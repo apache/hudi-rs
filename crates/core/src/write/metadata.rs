@@ -18,7 +18,7 @@
  */
 //! Metadata table bootstrap and files / record_index / stats partition updates.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::Result;
 use crate::config::properties::escape_property;
@@ -44,8 +44,9 @@ use crate::metadata::table::records::{
 };
 use crate::storage::Storage;
 use crate::table::{ReadOptions, Table};
-use crate::timeline::instant::{Action, Instant};
+use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::InstantRange;
+use crate::util::concurrency::bounded_in_order;
 use arrow_schema::Schema;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
@@ -1929,17 +1930,9 @@ async fn compute_partition_stats_records(
 /// Returns `(file id, base hfile relative path, ordered log relative paths)`.
 /// The base is `None` for a log-only file group: Spark initializes
 /// column_stats and partition_stats that way, and every log of such a group
-/// is live.
-pub(crate) async fn mdt_partition_latest_slices(
-    storage: &Storage,
-    partition: &str,
-) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
-}
-
-/// [`mdt_partition_latest_slices`] with the listed size of every file in the
-/// partition, keyed by the relative path the slices name it by, so a caller
-/// opening a base file can skip asking storage for its size.
+/// is live. With them comes the listed size of every file in the partition,
+/// keyed by the relative path the slices name it by, so a caller opening a base
+/// file can skip asking storage for its size.
 pub(crate) async fn mdt_partition_latest_slices_with_sizes(
     storage: &Storage,
     partition: &str,
@@ -2064,6 +2057,11 @@ pub(crate) async fn list_mdt_partition(
 /// Instants a base file may be admitted on: completed on the active
 /// timeline, or below its earliest instant, which archival only moves past
 /// completed ones.
+///
+/// An instant that builds a metadata table partition sorts below every other
+/// whenever it is from, so an active one does not say how far archival has come.
+/// Builds reuse their instants after archival, so it does not order the other
+/// builds either.
 pub(crate) struct CommittedInstants {
     /// Completed instants, each with its completion time when the timeline
     /// records one.
@@ -2071,6 +2069,11 @@ pub(crate) struct CommittedInstants {
     /// Those of [`Self::completed`] that are compactions, which complete as a
     /// `commit`.
     compactions: HashSet<String>,
+    /// Active commits and compactions that were requested. One that is not in
+    /// [`Self::completed`] too is not committed, although a partition build or a
+    /// compaction can sort below [`Self::earliest_active`].
+    pending: HashSet<String>,
+    /// The earliest active instant that does not build a partition.
     earliest_active: Option<String>,
 }
 
@@ -2094,7 +2097,8 @@ impl CommittedInstants {
                 .filter(|instant| instant.action == Action::Commit)
                 .map(|instant| instant.requested_time.clone())
                 .collect(),
-            earliest_active: mdt_timeline.earliest_active_instant.clone(),
+            pending: &mdt_timeline.pending_instants | &mdt_timeline.pending_compactions,
+            earliest_active: mdt_timeline.earliest_active_non_build.clone(),
         }
     }
 
@@ -2115,20 +2119,34 @@ impl CommittedInstants {
         use std::str::FromStr;
         let mut completed: HashMap<String, Option<String>> = HashMap::new();
         let mut compactions: HashSet<String> = HashSet::new();
+        let mut pending: HashSet<String> = HashSet::new();
         let mut earliest_active: Option<String> = None;
         for file in files {
             let name = &file.name;
-            if let Ok(instant) = Instant::from_str(name)
-                && crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action)
-                && earliest_active
-                    .as_ref()
-                    .is_none_or(|earliest| instant.requested_time < *earliest)
-            {
-                earliest_active = Some(instant.requested_time);
+            if let Ok(instant) = Instant::from_str(name) {
+                let is_commit = crate::timeline::DEFAULT_LOADING_ACTIONS.contains(&instant.action);
+                if instant.state != State::Completed
+                    && (is_commit || instant.action == Action::Compaction)
+                {
+                    pending.insert(instant.requested_time.clone());
+                }
+                if is_commit
+                    && !Table::is_partition_build_instant(&instant.requested_time)
+                    && earliest_active
+                        .as_ref()
+                        .is_none_or(|earliest| instant.requested_time < *earliest)
+                {
+                    earliest_active = Some(instant.requested_time);
+                }
             }
             if !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 || name.ends_with(".requested")
                 || name.ends_with(".inflight")
+                // Only these write base and log files. A clean, say, does not
+                // make a log file of the same instant committed.
+                || ![".commit", ".deltacommit", ".replacecommit"]
+                    .iter()
+                    .any(|action| name.ends_with(action))
             {
                 continue;
             }
@@ -2147,6 +2165,7 @@ impl CommittedInstants {
         Self {
             completed,
             compactions,
+            pending,
             earliest_active,
         }
     }
@@ -2156,6 +2175,12 @@ impl CommittedInstants {
         self.completed.get(timestamp)?.as_deref()
     }
 
+    /// Whether `timestamp` is known to have completed before `instant`.
+    fn completed_before(&self, timestamp: &str, instant: &str) -> bool {
+        self.completion_time(timestamp)
+            .is_some_and(|completion| completion < instant)
+    }
+
     /// Whether `timestamp` is known to be a compaction.
     pub(crate) fn is_compaction(&self, timestamp: &str) -> bool {
         self.compactions.contains(timestamp)
@@ -2163,14 +2188,108 @@ impl CommittedInstants {
 
     pub(crate) fn is_committed(&self, timestamp: &str) -> bool {
         self.completed.contains_key(timestamp)
-            || self
-                .earliest_active
-                .as_deref()
-                .is_some_and(|earliest| timestamp < earliest)
+            || (!self.pending.contains(timestamp)
+                && self
+                    .earliest_active
+                    .as_deref()
+                    .is_some_and(|earliest| timestamp < earliest))
     }
 }
 
-/// [`mdt_partition_latest_slices`], fencing bases with `mdt_timeline` when
+/// Metadata partitions listed at once to plan a compaction.
+const MAX_CONCURRENT_LISTS: usize = 16;
+
+/// The latest slices of each of `partitions` as a compaction at `instant` merges
+/// them: with the log files whose delta commit completed before it, as in
+/// Java's `BaseHoodieCompactionPlanGenerator`. The others belong to the slice
+/// that the compaction creates, or have no known completion time.
+///
+/// Archival can remove a delta commit from both active timelines before any
+/// compaction has merged it, so an instant that the metadata timeline does not
+/// hold is looked up in its history. Whether it sorts below the active timeline
+/// does not tell: the instants that build a partition sort below every other
+/// and can still be active. The instants found there are returned too.
+///
+/// The history is looked up by instant alone, whatever the action. No writer
+/// gives another action a delta commit's instant: Java 1.2.1 cleans the metadata
+/// table under a new instant, and under the delta commit's with a suffix on
+/// table version 6. hudi-rs does not clean it.
+pub(crate) async fn mdt_slices_to_compact(
+    storage: &Storage,
+    partitions: &[String],
+    instant: &str,
+) -> Result<(Vec<PartitionSlices>, HashSet<String>)> {
+    let listed = bounded_in_order(partitions, MAX_CONCURRENT_LISTS, |partition| async move {
+        let dir = format!("{METADATA_BASE}/{partition}");
+        Ok(list_mdt_partition(storage, &dir).await?.unwrap_or_default())
+    })
+    .await?;
+    // After the partitions: a log file listed there whose delta commit this
+    // did not show would be left out.
+    let mut committed = CommittedInstants::list(storage).await?;
+    let unknown: BTreeSet<String> = listed
+        .iter()
+        .flatten()
+        .filter_map(|file| mdt_file_instant(&file.name))
+        .filter(|written_by| !committed.completed.contains_key(written_by))
+        .collect();
+    let mut archived = HashMap::new();
+    if !unknown.is_empty() {
+        // Java and hudi-rs create the metadata table with the default timeline
+        // and history folders. Other folders are not supported here.
+        archived = crate::timeline::lsm_tree::read_archived_completion_times(
+            storage,
+            &format!("{METADATA_BASE}/.hoodie/timeline/history"),
+            &unknown,
+        )
+        .await?;
+        committed.completed.extend(
+            archived
+                .iter()
+                .map(|(instant, completion)| (instant.clone(), Some(completion.clone()))),
+        );
+    }
+    let slices = partitions
+        .iter()
+        .zip(listed)
+        .map(|(partition, files)| {
+            let mut slices = latest_slices_of(partition, files, &committed)?;
+            for (_, _, logs) in &mut slices {
+                logs.retain(|log| {
+                    mdt_file_instant(log)
+                        .is_some_and(|written_by| committed.completed_before(&written_by, instant))
+                });
+            }
+            slices.retain(|(_, _, logs)| !logs.is_empty());
+            Ok(slices)
+        })
+        .collect::<Result<_>>()?;
+    Ok((slices, archived.into_keys().collect()))
+}
+
+/// The instant that wrote the metadata table base or log file at `path`.
+pub(crate) fn mdt_file_instant(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    if name.ends_with(".hfile") {
+        let base = name
+            .parse::<crate::file_group::base_file::BaseFile>()
+            .ok()?;
+        return Some(base.commit_time);
+    }
+    let log = name.parse::<crate::file_group::log_file::LogFile>().ok()?;
+    Some(log.delta_commit_time)
+}
+
+/// The slices of [`mdt_partition_latest_slices_with_sizes`] without the sizes.
+#[cfg(test)]
+pub(crate) async fn mdt_partition_latest_slices(
+    storage: &Storage,
+    partition: &str,
+) -> Result<PartitionSlices> {
+    mdt_partition_latest_slices_fenced(storage, partition, None, None).await
+}
+
+/// The latest slices of `partition`, fencing bases with `mdt_timeline` when
 /// given and by listing the MDT timeline otherwise, from `listed` when given
 /// and by listing the partition otherwise.
 async fn mdt_partition_latest_slices_fenced(
@@ -2209,7 +2328,8 @@ fn latest_slices_of(
     // let the orphan base shadow the committed slice (and silently drop the
     // still-live pre-compaction logs). Log blocks are fenced separately by the
     // callers: on the read path with the plan's snapshot valid-instant set, on
-    // the write path via valid_metadata_instants.
+    // the write path via valid_metadata_instants, and in a compaction with the
+    // instants of the log files it merges.
 
     // Two passes: log-to-slice association requires the base files to be in
     // place first, and storage listing order is not guaranteed.
@@ -2232,8 +2352,9 @@ fn latest_slices_of(
             // its deltacommit *completed*. Its request time cannot stand in for
             // that: Java compacts the metadata table inside a data commit, so
             // the compaction sorts above that commit's instant without holding
-            // its changes. One the timeline has no completion time for has been
-            // archived, below every active compaction, or is not committed.
+            // its changes. One that `committed` has no completion time for is
+            // archived or not committed. A compaction looks archived ones up
+            // first; a reader fences the blocks by their instants.
             log.completion_time = Some(
                 committed
                     .completion_time(&log.delta_commit_time)
@@ -2954,20 +3075,23 @@ mod tests {
         partition: &str,
         loaded: bool,
     ) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
-        use crate::config::HudiConfigs;
-        use crate::config::table::HudiTableConfig;
         if !loaded {
             return mdt_partition_latest_slices(storage, partition).await;
         }
+        let timeline = load_mdt_timeline(storage).await?;
+        mdt_partition_latest_slices_fenced(storage, partition, Some(&timeline), None).await
+    }
+
+    async fn load_mdt_timeline(storage: &Storage) -> Result<crate::timeline::Timeline> {
+        use crate::config::HudiConfigs;
+        use crate::config::table::HudiTableConfig;
         let mdt_url = crate::storage::util::join_url_segments(&storage.base_url, &[METADATA_BASE])?;
         let configs = std::sync::Arc::new(HudiConfigs::new([
             (HudiTableConfig::BasePath, mdt_url.to_string()),
             (HudiTableConfig::TableVersion, "8".to_string()),
         ]));
         let mdt_storage = Storage::new(std::sync::Arc::new(HashMap::new()), configs.clone())?;
-        let timeline =
-            crate::timeline::Timeline::new_from_storage(configs, mdt_storage, None).await?;
-        mdt_partition_latest_slices_fenced(storage, partition, Some(&timeline), None).await
+        crate::timeline::Timeline::new_from_storage(configs, mdt_storage, None).await
     }
 
     /// Fabricate an MDT partition dir plus a timeline whose completed
@@ -3048,9 +3172,9 @@ mod tests {
         let partition_dir = dir.path().join(".hoodie/metadata/column_stats");
         std::fs::create_dir_all(&partition_dir).unwrap();
         for name in [
-            "col-stats-0000-0_0-0-0_00000000000000010.hfile",
-            ".col-stats-0000-0_00000000000000020.log.1_0-0-0",
-            "col-stats-0000-0_0-1-0_00000000000000040.hfile",
+            "col-stats-0000-0_0-0-0_20260101000000010.hfile",
+            ".col-stats-0000-0_20260101000000020.log.1_0-0-0",
+            "col-stats-0000-0_0-1-0_20260101000000040.hfile",
         ] {
             std::fs::write(partition_dir.join(name), b"").unwrap();
         }
@@ -3058,19 +3182,19 @@ mod tests {
         let history_dir = timeline_dir.join("history");
         std::fs::create_dir_all(&history_dir).unwrap();
         std::fs::write(
-            timeline_dir.join("00000000000000020_00000000000000021.deltacommit"),
+            timeline_dir.join("20260101000000020_20260101000000021.deltacommit"),
             b"{}",
         )
         .unwrap();
-        std::fs::write(timeline_dir.join("00000000000000040.commit.requested"), b"").unwrap();
+        std::fs::write(timeline_dir.join("20260101000000040.commit.requested"), b"").unwrap();
         std::fs::write(history_dir.join("_version_"), b"1").unwrap();
         std::fs::write(
             history_dir.join("manifest_1"),
-            br#"{"files":[{"fileName":"00000000000000010_00000000000000010_0.parquet","fileLen":3}]}"#,
+            br#"{"files":[{"fileName":"20260101000000010_20260101000000010_0.parquet","fileLen":3}]}"#,
         )
         .unwrap();
         std::fs::write(
-            history_dir.join("00000000000000010_00000000000000010_0.parquet"),
+            history_dir.join("20260101000000010_20260101000000010_0.parquet"),
             b"bad",
         )
         .unwrap();
@@ -3085,7 +3209,7 @@ mod tests {
             let (_, base, logs) = &slices[0];
             assert!(
                 base.as_ref().is_some_and(
-                    |base| base.ends_with("col-stats-0000-0_0-0-0_00000000000000010.hfile")
+                    |base| base.ends_with("col-stats-0000-0_0-0-0_20260101000000010.hfile")
                 ),
                 "loaded {loaded}: {base:?}"
             );
@@ -4067,5 +4191,87 @@ mod tests {
             recording.log.matching(RequestKind::Put, ".hfile").len(),
             DEFAULT_RLI_NUM_FILE_GROUPS - 1
         );
+    }
+
+    /// A log file that completed at a compaction's instant belongs to the slice
+    /// that the compaction creates, and one with no completion time to none.
+    #[test]
+    fn test_completed_before_is_strict_and_needs_a_completion_time() {
+        let at = |second| format!("202601010000{second:02}000");
+        let name = format!("{}_{}.deltacommit", at(2), at(5));
+        let file = crate::storage::file_metadata::FileMetadata::new(name, 1);
+        let committed = CommittedInstants::from_files(&[file]);
+        assert!(committed.completed_before(&at(2), &at(6)));
+        assert!(!committed.completed_before(&at(2), &at(5)));
+        assert!(committed.is_committed(&at(1)));
+        assert!(!committed.completed_before(&at(1), &at(6)));
+    }
+
+    /// An active partition build does not make the base files of archived
+    /// instants look uncommitted, those of earlier builds included, and is itself
+    /// committed only once it has completed, as is a compaction older than every
+    /// active commit. Without a build, the earliest active instant is the boundary.
+    #[tokio::test]
+    async fn test_a_partition_build_does_not_hide_archived_instants() {
+        let build = |n| format!("{n:017}");
+        let (archived, active) = ("20260101000001000", "20260101000003000");
+        let compaction = "20260101000002000";
+        let completed = format!("{}_20260101000005000.deltacommit", build(0));
+        let requested = format!("{}.deltacommit.requested", build(0));
+        let inflight = format!("{}.deltacommit.inflight", build(0));
+        for (names, committed_build) in [
+            (vec![], true),
+            (vec![&requested], false),
+            (vec![&requested, &inflight], false),
+            (vec![&requested, &inflight, &completed], true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let timeline = dir.path().join(format!("{METADATA_BASE}/.hoodie/timeline"));
+            std::fs::create_dir_all(&timeline).unwrap();
+            let other = format!("{active}_20260101000004000.deltacommit");
+            let compacting = format!("{compaction}.compaction.requested");
+            for name in names.into_iter().chain([&other, &compacting]) {
+                std::fs::write(timeline.join(name), "").unwrap();
+            }
+            let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+            let storage = Storage::new_with_base_url(base_url).unwrap();
+            let loaded = load_mdt_timeline(&storage).await.unwrap();
+            for committed in [
+                CommittedInstants::list(&storage).await.unwrap(),
+                CommittedInstants::from_timeline(&loaded),
+            ] {
+                assert!(committed.is_committed(archived));
+                assert!(committed.is_committed(active));
+                assert!(committed.is_committed(&build(1)), "an archived build");
+                assert_eq!(committed.is_committed(&build(0)), committed_build);
+                assert!(!committed.is_committed(compaction));
+                assert!(!committed.is_committed("20260101000006000"));
+            }
+        }
+    }
+
+    /// A metadata table clean under the instant of a log file whose delta commit
+    /// never completed does not let a compaction merge the log file, and one
+    /// under a completed delta commit's instant does not hide that commit.
+    #[test]
+    fn test_only_commit_actions_complete_the_files_of_their_instant() {
+        let at = |second| format!("202601010000{second:02}000");
+        let committed = |names: &[String]| {
+            let files: Vec<_> = names
+                .iter()
+                .map(|name| crate::storage::file_metadata::FileMetadata::new(name, 1))
+                .collect();
+            CommittedInstants::from_files(&files)
+        };
+        let clean = format!("{}_{}.clean", at(2), at(8));
+        let pending = format!("{}.deltacommit.inflight", at(2));
+        let completed = format!("{}_{}.deltacommit", at(2), at(5));
+
+        let orphan = committed(&[pending, clean.clone()]);
+        assert!(!orphan.completed_before(&at(2), &at(9)));
+        assert!(!orphan.is_committed(&at(2)));
+        for names in [[clean.clone(), completed.clone()], [completed, clean]] {
+            assert!(committed(&names).completed_before(&at(2), &at(6)));
+        }
     }
 }

@@ -37,6 +37,7 @@ use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::metadata::clean::CleanMetadata;
+use crate::metadata::table::SOLO_COMMIT_TIMESTAMP;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
 };
@@ -71,12 +72,16 @@ pub struct Timeline {
     /// A data file whose instant sorts *below* this was written by a commit that
     /// has since been archived, and archived instants are committed by
     /// definition: archival only ever moves completed ones, and never moves past
-    /// the oldest pending instant. So it is the second half of
-    /// [`CompletionTimeView::is_committed`], mirroring Java's
-    /// `containsInstant(ts) || isBeforeTimelineStarts(ts)`
-    /// (`BaseHoodieTimeline.java:494`). `None` means the active timeline is
-    /// empty, so nothing can be treated as archived.
+    /// the oldest pending instant. `None` means the active timeline is empty, so
+    /// nothing can be treated as archived.
     pub(crate) earliest_active_instant: Option<String>,
+    /// As [`Self::earliest_active_instant`], leaving out the instants that build
+    /// a metadata table partition: they sort first whenever they are from, so
+    /// they do not show how far archival has come. `None` also when only builds
+    /// are active. It is the second half of [`CompletionTimeView::is_committed`],
+    /// as in Java's `containsInstant(ts) || isBeforeTimelineStarts(ts)`
+    /// (`BaseHoodieTimeline.java:494`), which does not leave the builds out.
+    pub(crate) earliest_active_non_build: Option<String>,
     /// Request timestamps of the active instants that have NOT completed —
     /// requested or inflight.
     ///
@@ -195,6 +200,7 @@ impl Timeline {
             archived_loader,
             completed_commits: Vec::new(),
             earliest_active_instant: None,
+            earliest_active_non_build: None,
             pending_instants: HashSet::new(),
             listed: Arc::default(),
             pending_compactions: HashSet::new(),
@@ -290,6 +296,12 @@ impl Timeline {
             .iter()
             .map(|instant| instant.requested_time.clone())
             .min();
+        self.earliest_active_non_build = all_active
+            .iter()
+            .map(|instant| &instant.requested_time)
+            .filter(|timestamp| !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP))
+            .min()
+            .cloned();
         let (completed, pending): (Vec<Instant>, Vec<Instant>) = all_active
             .into_iter()
             .partition(|instant| instant.state == State::Completed);
@@ -668,8 +680,9 @@ impl Timeline {
             &self.completed_commits,
             excludes,
             &self.hudi_configs,
-            self.earliest_active_instant.clone(),
+            self.earliest_active_non_build.clone(),
         )
+        .with_pending_instants(self.pending_instants.clone())
         .with_pending_compactions(self.pending_compactions.clone());
         // Timeline layout 1 records no completion times, archived or active.
         if !self.active_loader.is_layout_two_active() {
@@ -889,6 +902,7 @@ impl Timeline {
             archived_loader: self.archived_loader.clone(),
             completed_commits,
             earliest_active_instant: self.earliest_active_instant.clone(),
+            earliest_active_non_build: self.earliest_active_non_build.clone(),
             pending_instants: self.pending_instants.clone(),
             pending_compactions: self.pending_compactions.clone(),
             completed_compactions: self.completed_compactions.clone(),
@@ -1766,5 +1780,44 @@ mod tests {
             .map(|i| i.requested_time.as_str())
             .collect();
         assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
+    }
+
+    /// An active partition build of the metadata table does not hide archived
+    /// instants. What has not completed is not committed, and neither is a commit
+    /// left out of a derived timeline.
+    #[tokio::test]
+    async fn test_view_counts_archived_instants_as_committed_beside_a_partition_build() {
+        use crate::timeline::completion_time::CompletionTimeView;
+        let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
+        let mut timeline = create_test_timeline(base_url).await;
+        let instant = |timestamp: &str, action: Action, state: State| Instant {
+            requested_time: timestamp.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        let (build, archived) = ("00000000000000000", "20240101000000000");
+        let compaction = "20240102000000000";
+        let (first, second) = ("20240103000000000", "20240104000000000");
+        timeline.set_active_instants(vec![
+            instant(build, Action::DeltaCommit, State::Requested),
+            instant(compaction, Action::Compaction, State::Requested),
+            instant(first, Action::DeltaCommit, State::Completed),
+            instant(second, Action::DeltaCommit, State::Completed),
+        ]);
+
+        let view = timeline.create_view_as_of(second).await.unwrap();
+        for committed in [archived, first, second] {
+            assert!(view.is_committed(committed), "{committed}");
+        }
+        for pending in [build, compaction] {
+            assert!(!view.is_committed(pending), "{pending}");
+        }
+
+        let derived = timeline.with_completed_commits(vec![timeline.completed_commits[1].clone()]);
+        let view = derived.create_view_as_of(second).await.unwrap();
+        assert!(view.is_committed(archived));
+        assert!(!view.is_committed(first));
     }
 }

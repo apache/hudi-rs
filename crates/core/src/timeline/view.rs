@@ -79,8 +79,12 @@ pub struct TimelineView {
 
     /// The archival boundary: a request timestamp below this belongs to an
     /// archived — hence completed — commit. See
-    /// [`Timeline::earliest_active_instant`](crate::timeline::Timeline).
+    /// [`Timeline::earliest_active_non_build`](crate::timeline::Timeline).
     earliest_active_instant: Option<String>,
+
+    /// Request timestamps of the active commits, delta commits and replace
+    /// commits that have not completed.
+    pending_instants: HashSet<String>,
 
     /// Request timestamps of compactions that are scheduled and have not
     /// completed.
@@ -161,9 +165,16 @@ impl TimelineView {
             request_to_completion,
             completed_requests,
             earliest_active_instant,
+            pending_instants: HashSet::new(),
             pending_compactions: HashSet::new(),
             log_placement: None,
         }
+    }
+
+    /// Set the active instants that have not completed.
+    pub(crate) fn with_pending_instants(mut self, pending_instants: HashSet<String>) -> Self {
+        self.pending_instants = pending_instants;
+        self
     }
 
     /// Set the compactions that are scheduled and have not completed.
@@ -298,9 +309,15 @@ impl CompletionTimeView for TimelineView {
             return true;
         }
         // Below where the active timeline starts, so archived — and archival only
-        // moves completed instants, and never past the oldest pending one.
+        // moves completed instants, and never past the oldest pending one. The
+        // boundary leaves out compactions and partition builds, so a pending one
+        // can sort below it.
         match &self.earliest_active_instant {
-            Some(boundary) => requested_time < boundary.as_str(),
+            Some(boundary) => {
+                requested_time < boundary.as_str()
+                    && !self.pending_instants.contains(requested_time)
+                    && !self.pending_compactions.contains(requested_time)
+            }
             None => false,
         }
     }
@@ -484,6 +501,29 @@ mod tests {
             // At or above the boundary and not in the set => in flight.
             assert!(!view.is_committed("20240101130000000"));
         }
+    }
+
+    /// A pending partition build of the metadata table and a pending compaction
+    /// can sort below the boundary.
+    #[test]
+    fn test_is_committed_refuses_pending_instants_below_the_boundary() {
+        let (build, archived) = ("00000000000000000", "20231231000000000");
+        let compaction = "20240101110000000";
+        let view = TimelineView::new_with_archival_boundary(
+            "20240101120000000".to_string(),
+            None,
+            &[],
+            HashSet::new(),
+            &create_layout_v2_configs(),
+            Some("20240101120000000".to_string()),
+        );
+        assert!(view.is_committed(build) && view.is_committed(compaction));
+        let view = view
+            .with_pending_instants(HashSet::from([build.to_string()]))
+            .with_pending_compactions(HashSet::from([compaction.to_string()]));
+        assert!(!view.is_committed(build));
+        assert!(!view.is_committed(compaction));
+        assert!(view.is_committed(archived));
     }
 
     /// Without a boundary the archived half is disabled, and the failure has to

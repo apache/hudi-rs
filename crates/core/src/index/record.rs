@@ -334,7 +334,7 @@ pub(super) async fn index_slices(
         // Listed after the slices, so it shows every compaction and every
         // commit that can be in the files above.
         let mdt = table.metadata_table_now().await?;
-        reason = table.metadata_table_past_snapshot(&mdt).await?;
+        reason = table.partition_compacted_past_snapshot(&mdt).await?;
     }
     if let Some(reason) = reason {
         log::warn!("{reason}; not using {partition} for this snapshot");
@@ -665,6 +665,7 @@ mod tests {
     use super::*;
     use crate::hfile::HFileReader;
     use crate::metadata::table::encode::decode_record_index_entry;
+    use crate::timeline::instant::Action;
 
     #[test]
     fn test_a_build_is_told_by_the_files_it_writes() {
@@ -1707,6 +1708,153 @@ mod tests {
         assert!(handle.timeline.listed.pending.contains(&deleted));
         assert!(index_compacted_after_snapshot(&handle).await);
         assert_eq!(key_read(&handle, "c").await, (3, 1));
+    }
+
+    /// The compactions of the metadata table, in order.
+    async fn metadata_compactions(path: &str) -> Vec<String> {
+        let table = Table::new(path).await.unwrap();
+        let mdt = table.metadata_table_now().await.unwrap();
+        mdt.timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == Action::Commit)
+            .map(|instant| instant.requested_time.clone())
+            .collect()
+    }
+
+    /// Remove the `archived` instants from the metadata table's active timeline,
+    /// as archival does, but none that build a partition: an index created
+    /// after the last archival leaves such an instant there.
+    fn archive_metadata_instants(path: &str, archived: impl Fn(&str) -> bool) {
+        let timeline = std::path::Path::new(path).join(".hoodie/metadata/.hoodie/timeline");
+        let mut builds = 0;
+        for entry in std::fs::read_dir(&timeline).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let instant: String = name.chars().take_while(char::is_ascii_digit).collect();
+            if Table::is_partition_build_instant(&instant) {
+                builds += 1;
+            } else if !instant.is_empty() && archived(&instant) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert!(builds > 0, "a partition build must stay active");
+    }
+
+    /// The delete that the compaction folded in is archived, and an active
+    /// partition build sorts below the snapshot, so nothing on the metadata
+    /// timeline names a commit that the handle cannot see.
+    #[tokio::test]
+    async fn a_key_read_skips_a_record_index_whose_later_commits_were_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        let handle = Table::new(path).await.unwrap();
+        compacting_writer(path)
+            .await
+            .delete("id = 'c'")
+            .await
+            .unwrap();
+        let compaction = metadata_compactions(path).await.pop().unwrap();
+        archive_metadata_instants(path, |instant| instant < compaction.as_str());
+
+        assert!(index_compacted_after_snapshot(&handle).await);
+        assert_eq!(key_read(&handle, "c").await, (3, 1));
+
+        // The compaction archived as well, after the partition was listed.
+        archive_metadata_instants(path, |_| true);
+        let mdt = handle.metadata_table_now().await.unwrap();
+        let reason = handle.partition_compacted_past_snapshot(&mdt).await;
+        assert!(reason.unwrap().is_some());
+    }
+
+    /// As above for a delete pending when the handle opened and completed since,
+    /// below a commit that the handle sees and that is still active.
+    #[tokio::test]
+    async fn a_key_read_skips_a_record_index_whose_commit_pending_at_open_was_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        let mut writer = Table::new(path).await.unwrap();
+        writer.delete("id = 'c'").await.unwrap();
+        let deleted = writer.timeline.get_latest_commit_time().unwrap();
+        let mut writer = compacting_writer(path).await;
+        writer.append([key_batch(&["d", "w"])]).await.unwrap();
+        let latest = writer.timeline.get_latest_commit_time().unwrap();
+
+        // Open the handle while the delete's data commit is inflight.
+        let timeline = dir.path().join(".hoodie/timeline");
+        let completed = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| {
+                let name = file.file_name().unwrap().to_str().unwrap();
+                name.starts_with(&format!("{deleted}_"))
+            })
+            .unwrap();
+        let aside = dir.path().join(".hoodie/completed");
+        std::fs::rename(&completed, &aside).unwrap();
+        let handle = Table::new(path).await.unwrap();
+        std::fs::rename(&aside, &completed).unwrap();
+        assert!(handle.timeline.listed.pending.contains(&deleted));
+        archive_metadata_instants(path, |instant| instant < latest.as_str());
+
+        assert!(index_compacted_after_snapshot(&handle).await);
+        assert_eq!(key_read(&handle, "c").await, (3, 1));
+
+        // A handle that sees every commit still uses the index.
+        let fresh = Table::new(path).await.unwrap();
+        assert!(index_compacted_after_snapshot(&fresh).await);
+        assert_eq!(key_read(&fresh, "c").await, (0, 0));
+        assert_eq!(key_read(&fresh, "x").await, (1, 1));
+    }
+
+    /// The same for a secondary index, on a table and compactions that Spark
+    /// wrote.
+    #[tokio::test]
+    async fn a_read_skips_a_secondary_index_whose_later_commits_were_archived() {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/secondary_index/cow.zip");
+        let dir = hudi_test::extract_test_table_fresh(&zip).join("cow");
+        let path = dir.to_str().unwrap();
+        // Open the table as it was when its indexes had just been created.
+        let timeline = dir.join(".hoodie/timeline");
+        let names: Vec<String> = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "history")
+            .collect();
+        let created = names.iter().filter(|name| name.ends_with(".indexing"));
+        let created = created.max().unwrap().split('_').next().unwrap();
+        let later = |name: &&String| &name[..created.len()] > created;
+        let aside = dir.join("aside");
+        std::fs::create_dir(&aside).unwrap();
+        for name in names.iter().filter(later) {
+            std::fs::rename(timeline.join(name), aside.join(name)).unwrap();
+        }
+        let use_index = [("hoodie.read.use.secondary.index", "true")];
+        let handle = Table::new_with_options(path, use_index).await.unwrap();
+        for name in names.iter().filter(later) {
+            std::fs::rename(aside.join(name), timeline.join(name)).unwrap();
+        }
+        // The last compaction did not write every file group of the index, so the
+        // one before it, which is also after the snapshot, stays as well.
+        let compactions = metadata_compactions(path).await;
+        let [.., previous, last] = compactions.as_slice() else {
+            panic!("the table has two compactions: {compactions:?}");
+        };
+        assert!(previous.as_str() > created);
+        archive_metadata_instants(path, |instant| {
+            instant < last.as_str() && instant != previous
+        });
+
+        // `c1`, the one row of this city, was deleted after the indexes were created.
+        let options = crate::config::read_options::ReadOptions::new()
+            .with_filters([("city", "=", "gone")])
+            .unwrap();
+        assert_eq!(handle.get_file_slices(&options).await.unwrap().len(), 3);
+        let batches = handle.read(&options).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
     }
 
     /// Java compacts the metadata table inside a data commit, before that

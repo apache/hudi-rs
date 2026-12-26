@@ -25,7 +25,7 @@ through them. [generate.py](generate.py) writes them:
 
 ```sh
 pip install pyspark==3.5.8
-python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt cow_rebuilt_async
+python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt cow_rebuilt_async cow_dropped
 python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 ```
 
@@ -37,8 +37,9 @@ python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 | `v8_cow` | 1.0.2 | 8 | `city`, `note` |
 | `cow_rebuilt` | 1.2.1 | 9 | `city` |
 | `cow_rebuilt_async` | 1.2.1 | 9 | `city` |
+| `cow_dropped` | 1.2.1 | 9 | none left |
 
-Each but the last two has four file groups and the same history: three inserts, `create index`,
+Each but the last three has four file groups and the same history: three inserts, `create index`,
 then an update of `b1`'s city, a delete of `c1`, an insert of `d0` and an update of
 `a1`'s note. The metadata table is compacted during it, so the entries are in
 both HFiles and log files.
@@ -51,3 +52,8 @@ then the index is dropped and created again.
 
 `cow_rebuilt_async` also has the delete of `c1`, and then both the record index
 and the index are dropped and created again with `hoodie.metadata.index.async`.
+
+`cow_dropped` has the three inserts, twelve updates of `a0`'s note with settings
+that archive early, then `create index` and `drop index`. The build's instant is on
+the metadata table's active timeline, while the last compaction that wrote the
+record index is archived.
