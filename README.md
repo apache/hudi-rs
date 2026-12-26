@@ -776,7 +776,8 @@ silently redirect every later read.
 Read options also accept the keys Spark uses: `hoodie.datasource.query.type`, and
 `hoodie.datasource.read.begin.instanttime` / `hoodie.datasource.read.end.instanttime` for the start
 and end timestamps. The query type `read_optimized` is a snapshot read with
-`hoodie.read.use.read_optimized.mode` on; the other query types turn that off.
+`hoodie.read.use.read_optimized.mode` on; the other query types, or a `hoodie.read.query.type` that
+overrides it, turn that off.
 
 | Config                                                          | Default       | Scope         | Notes                                                                                                                    |
 |-----------------------------------------------------------------|---------------|---------------|--------------------------------------------------------------------------------------------------------------------------|
