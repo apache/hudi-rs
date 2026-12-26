@@ -71,7 +71,10 @@ async fn copy_on_write_partitions_with_spaces_and_percent_signs() {
     let provider = HudiDataSource::new(base_uri).await.unwrap();
     ctx.register_table("t", Arc::new(provider)).unwrap();
 
-    assert_eq!(ids(&ctx, "SELECT id FROM t ORDER BY id").await, [1, 2, 3, 4]);
+    assert_eq!(
+        ids(&ctx, "SELECT id FROM t ORDER BY id").await,
+        [1, 2, 3, 4]
+    );
     let spaced = "SELECT id FROM t WHERE city = 'san francisco'";
     assert_eq!(ids(&ctx, spaced).await, [2]);
     assert_eq!(ids(&ctx, "SELECT id FROM t WHERE city = '100%'").await, [3]);
