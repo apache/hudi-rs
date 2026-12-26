@@ -684,6 +684,25 @@ impl Timeline {
         )))
     }
 
+    /// The view that plans the file slices of an incremental window, on the
+    /// timeline [`Self::as_of_completion_time`] returns for `window_end`.
+    /// `last_commit` is the latest requested time in the window.
+    ///
+    /// It takes each file group's latest slice at `window_end`. A compaction can
+    /// be requested after `last_commit` and complete before the window, and the
+    /// log files of the window's commits then belong to its slice. The replaced
+    /// file groups stay those as of `last_commit`, as in Java's
+    /// `MergeOnReadIncrementalRelationV2`: a commit in the window may have
+    /// written to one that was replaced later.
+    pub(crate) async fn create_window_view(
+        &self,
+        last_commit: &str,
+        window_end: &str,
+    ) -> Result<TimelineView> {
+        let view = self.create_view_as_of(last_commit).await?;
+        Ok(view.with_as_of_timestamp(window_end.to_string()))
+    }
+
     /// Refuse a time-travel timestamp the latest completed clean may have
     /// deleted data for, as Java's `TimelineUtils.validateTimestampAsOf` does.
     ///

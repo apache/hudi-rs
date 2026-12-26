@@ -49,7 +49,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TimelineView {
     /// The "as of" timestamp for the snapshot query.
-    /// It is also the end timestamp for incremental queries.
+    /// It is also the end of the window for incremental queries.
     as_of_timestamp: String,
 
     /// The start timestamp when the view is used for incremental queries.
@@ -95,7 +95,7 @@ impl TimelineView {
     /// Create a new timeline view.
     ///
     /// # Arguments
-    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; also the end timestamp for incremental queries
+    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; also the end of the window for incremental queries
     /// * `start_timestamp` - The start timestamp for incremental queries
     /// * `completed_commits` - Iterator over completed commit instants to build the view from
     /// * `excluding_file_groups` - File groups to exclude (e.g., replaced by clustering)
@@ -164,6 +164,12 @@ impl TimelineView {
             pending_compactions: HashSet::new(),
             log_placement: None,
         }
+    }
+
+    /// Take file slices as of `timestamp`, and leave the excluded file groups.
+    pub(crate) fn with_as_of_timestamp(mut self, timestamp: String) -> Self {
+        self.as_of_timestamp = timestamp;
+        self
     }
 
     /// Set the compactions that are scheduled and have not completed.
