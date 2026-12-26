@@ -4423,6 +4423,36 @@ mod incremental_windows_match_hudi {
         Ok(())
     }
 
+    /// The options that produced the gold file, by Spark's own names.
+    #[tokio::test]
+    async fn a_window_given_with_the_keys_spark_uses() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.path()).await?;
+        let gold = gold_for("after_insert_through_c")?;
+        for reader_version in READER_VERSIONS {
+            let options = ReadOptions::new().with_hudi_options([
+                ("hoodie.datasource.query.type", "incremental"),
+                (
+                    "hoodie.datasource.read.begin.instanttime",
+                    "20260807223524868",
+                ),
+                (
+                    "hoodie.datasource.read.end.instanttime",
+                    "20260807223530767",
+                ),
+                (
+                    HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                    reader_version,
+                ),
+            ]);
+            let records = table.read(&options).await?;
+            let actual = concat_batches(&records[0].schema(), &records)?;
+            hudi_test::gold::compare_against_gold_keyed(&actual, &gold, "uuid")
+                .map_err(CoreError::ReadFileSliceError)?;
+        }
+        Ok(())
+    }
+
     /// Opens after the insert, closes on `c`'s update: `a`, `b`, `c` changed.
     #[tokio::test]
     async fn a_window_spanning_the_compaction_and_a_later_update() -> Result<()> {
