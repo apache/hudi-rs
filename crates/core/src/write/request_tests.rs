@@ -1323,7 +1323,17 @@ async fn test_rollback_deletes_planned_files_together_before_fencing_files() {
                 .unwrap();
         }
         write_markers(&storage, &instant, &markers).await.unwrap();
+        // Count streams outside the recorder, which splits them into individual deletes.
+        let (store, counts) =
+            crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
         assert!(table.rollback(&instant).await.unwrap());
+        // One stream for all data files, two fences, one marker batch and the heartbeat.
+        assert_eq!(counts.delete_streams(), 1 + 2 + 1 + 1);
         instant
     })
     .await;
