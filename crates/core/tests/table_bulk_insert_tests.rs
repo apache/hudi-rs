@@ -20,7 +20,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use arrow::array::{Int32Array, StringArray};
+use arrow::array::{Array, ArrayRef, Decimal128Array, Float64Array, Int32Array, StringArray};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
@@ -485,6 +485,53 @@ async fn append_only_writes_version_6_commit_metadata() -> Result<()> {
         ])
     );
 
+    Ok(())
+}
+
+/// The base file keeps the old types; only the commit's schema has the new ones, as after
+/// an `ALTER TABLE ... ALTER COLUMN` with schema-on-read.
+#[tokio::test]
+async fn a_column_changed_to_or_from_decimal_reads_as_java_converts_it() -> Result<()> {
+    let temp_dir = tempdir()?;
+    write_table_properties(temp_dir.path())?;
+    let path = temp_dir.path().to_str().expect("valid temp path");
+    let decimals = Decimal128Array::from(vec![1, 250_000_000]).with_precision_and_scale(10, 8)?;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "d",
+            Arc::new(Float64Array::from(vec![1.005, 2.5])) as ArrayRef,
+        ),
+        ("m", Arc::new(decimals)),
+    ])?;
+    let result = Table::new(path).await?.append([batch]).await?;
+
+    let instant = result.requested_time.as_deref().expect("append commits");
+    let commit_path = temp_dir.path().join(format!(".hoodie/{instant}.commit"));
+    let mut commit: serde_json::Value =
+        serde_json::from_slice(&fs::read(&commit_path)?).expect("v1 commit metadata is JSON");
+    let decimal = r#"{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}"#;
+    commit["extraMetadata"]["schema"] = format!(
+        r#"{{"type":"record","name":"r","fields":[
+            {{"name":"d","type":["null",{decimal}]}},{{"name":"m","type":["null","string"]}}]}}"#
+    )
+    .into();
+    fs::write(&commit_path, commit.to_string())?;
+
+    let table = Table::new(path).await?;
+    let batches = table.read(&ReadOptions::new()).await?;
+    let expected = Decimal128Array::from(vec![101, 250]).with_precision_and_scale(10, 2)?;
+    assert_eq!(batches[0]["d"].as_ref(), &expected as &dyn Array);
+    let expected = StringArray::from(vec!["1E-8", "2.50000000"]);
+    assert_eq!(batches[0]["m"].as_ref(), &expected as &dyn Array);
+
+    let filtered = ReadOptions::new().with_filters([("d", "=", "1.01")])?;
+    let rows: usize = table
+        .read(&filtered)
+        .await?
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(rows, 1);
     Ok(())
 }
 

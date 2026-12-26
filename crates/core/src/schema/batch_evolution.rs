@@ -25,12 +25,17 @@
 //! promoted types. Java-parity cast rules:
 //!   * Float32→Float64: STRING-MEDIATED (both Java paths do this) so values stay exact
 //!   * numeric→Utf8: Java `String.valueOf` formatting
+//!   * float→decimal: through the decimal string, HALF_UP; an overflow is an error
+//!   * decimal→Utf8: Java `BigDecimal.toString` formatting
 //!   * struct/list/map: recursive
 //!   * everything else: `arrow_cast::cast`
 
 use crate::Result;
 use crate::error::CoreError;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
+use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
 use std::sync::Arc;
@@ -422,6 +427,25 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
             arrow_cast::cast(src, &DataType::Utf8)
                 .map_err(|e| CoreError::Schema(format!("evolution int->utf8: {e}")))
         }
+        // Through the decimal string, as both Java paths do: 1.005 as a double is a
+        // little less than 1.005, so rounding the double itself gives 1.00.
+        (DataType::Float32 | DataType::Float64, DataType::Decimal128(_, scale)) => {
+            cast_strict(&floats_to_decimal_strings(src, *scale)?, tt)
+        }
+        (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+            DataType::Decimal128(_, _),
+        ) => cast_strict(src, tt),
+        (DataType::Decimal128(_, _), DataType::Utf8) => {
+            let plain = arrow_cast::cast(src, &DataType::Utf8)
+                .map_err(|e| CoreError::Schema(format!("evolution decimal->utf8: {e}")))?;
+            let out: StringArray = plain
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(java_decimal_repr))
+                .collect();
+            Ok(Arc::new(out))
+        }
         // Nested struct: recurse field-by-field (handles add+promote inside).
         (DataType::Struct(_), DataType::Struct(tfields)) => {
             let sa = src
@@ -627,6 +651,39 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
     }
 }
 
+/// Cast that fails on a value `target` cannot hold, where `arrow_cast::cast` gives null.
+fn cast_strict(src: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    cast_with_options(src, target, &options)
+        .map_err(|e| CoreError::Schema(format!("evolution cast to {target}: {e}")))
+}
+
+/// Java `BigDecimal.toString` semantics for a decimal printed without an exponent:
+/// a value whose first digit is past the sixth decimal place gets one.
+fn java_decimal_repr(plain: &str) -> String {
+    let (sign, number) = match plain.strip_prefix('-') {
+        Some(number) => ("-", number),
+        None => ("", plain),
+    };
+    let Some(fraction) = number.strip_prefix("0.") else {
+        return plain.to_string();
+    };
+    let digits = match fraction.trim_start_matches('0') {
+        "" => "0",
+        digits => digits,
+    };
+    let exponent = fraction.len() + 1 - digits.len();
+    if exponent <= 6 {
+        return plain.to_string();
+    }
+    let (first, rest) = digits.split_at(1);
+    let point = if rest.is_empty() { "" } else { "." };
+    format!("{sign}{first}{point}{rest}E-{exponent}")
+}
+
 /// Classified parts of a finite, non-zero float value, computed at the value's
 /// native width (f32 vs f64) so the digits match Java's per-type shortest repr.
 struct FiniteFloatParts {
@@ -707,6 +764,37 @@ fn java_float_repr(v: f32) -> String {
     })
 }
 
+/// The shortest decimal string of each float, cut one digit past `scale`: all that
+/// HALF_UP looks at, and arrow cannot parse the 300 digits of the smallest doubles.
+/// NaN and the infinities have no decimal value and become null, as Spark reads them.
+fn floats_to_decimal_strings(src: &ArrayRef, scale: i8) -> Result<ArrayRef> {
+    let digits = usize::try_from(scale).unwrap_or(0) + 1;
+    let cut = |mut number: String| {
+        if let Some(point) = number.find('.') {
+            number.truncate(point + 1 + digits);
+        }
+        number
+    };
+    let out: StringArray = match src.data_type() {
+        DataType::Float32 => src
+            .as_primitive::<Float32Type>()
+            .iter()
+            .map(|v| v.filter(|v| v.is_finite()).map(|v| cut(v.to_string())))
+            .collect(),
+        DataType::Float64 => src
+            .as_primitive::<Float64Type>()
+            .iter()
+            .map(|v| v.filter(|v| v.is_finite()).map(|v| cut(v.to_string())))
+            .collect(),
+        other => {
+            return Err(CoreError::Schema(format!(
+                "floats_to_decimal_strings on non-float {other}"
+            )));
+        }
+    };
+    Ok(Arc::new(out))
+}
+
 fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
     let out: StringArray = match src.data_type() {
         DataType::Float32 => {
@@ -734,10 +822,11 @@ fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
 
 #[cfg(test)]
 mod tests {
-    use super::{project_batch_to_schema, promotion_only};
+    use super::{evolve_array, project_batch_to_schema, promotion_only};
+    use crate::Result;
     use arrow_array::{
-        Array, ArrayRef, Float32Array, Int32Array, RecordBatch, StringArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray,
+        Array, ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use std::sync::Arc;
@@ -1136,6 +1225,76 @@ mod tests {
         assert_eq!(col(0), "123");
         assert_eq!(col(1), "1.0");
         assert_eq!(col(2), "1.0E10");
+    }
+
+    fn evolve(src: ArrayRef, target: DataType) -> Result<ArrayRef> {
+        evolve_array(&src, &Arc::new(Field::new("c", target, true)))
+    }
+
+    #[test]
+    fn test_numbers_to_decimal_round_their_decimal_string_half_up() {
+        let doubles = Float64Array::from(vec![
+            Some(1.005),
+            Some(-1.005),
+            Some(1.0e7),
+            Some(f64::MIN_POSITIVE),
+            Some(f64::NAN),
+            None,
+        ]);
+        let expected = Decimal128Array::from(vec![
+            Some(101),
+            Some(-101),
+            Some(1_000_000_000),
+            Some(0),
+            None,
+            None,
+        ])
+        .with_precision_and_scale(12, 2)
+        .unwrap();
+        let actual = evolve(Arc::new(doubles), DataType::Decimal128(12, 2)).unwrap();
+        assert_eq!(actual.as_ref(), &expected as &dyn Array);
+
+        let floats = Float32Array::from(vec![0.1, 1.005]);
+        let expected = Decimal128Array::from(vec![1_000_000_000, 10_050_000_000])
+            .with_precision_and_scale(20, 10)
+            .unwrap();
+        let actual = evolve(Arc::new(floats), DataType::Decimal128(20, 10)).unwrap();
+        assert_eq!(actual.as_ref(), &expected as &dyn Array);
+    }
+
+    #[test]
+    fn test_a_number_too_large_for_the_decimal_is_an_error() {
+        let target = DataType::Decimal128(4, 2);
+        for src in [
+            Arc::new(Float64Array::from(vec![100.0])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![100.0])),
+            Arc::new(Int32Array::from(vec![100])),
+            Arc::new(Int64Array::from(vec![100])),
+        ] {
+            assert!(evolve(src, target.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_decimal_to_string_matches_java_big_decimal() {
+        for (unscaled, scale, expected) in [
+            (1, 8, "1E-8"),
+            (-123, 10, "-1.23E-8"),
+            (0, 8, "0E-8"),
+            (0, 2, "0.00"),
+            (1, 6, "0.000001"),
+            (1, 7, "1E-7"),
+            (10, 7, "0.0000010"),
+            (12345, 2, "123.45"),
+            (-5, 0, "-5"),
+        ] {
+            let src = Decimal128Array::from(vec![Some(unscaled), None])
+                .with_precision_and_scale(20, scale)
+                .unwrap();
+            let actual = evolve(Arc::new(src), DataType::Utf8).unwrap();
+            let expected = StringArray::from(vec![Some(expected), None]);
+            assert_eq!(actual.as_ref(), &expected as &dyn Array);
+        }
     }
 
     #[test]
