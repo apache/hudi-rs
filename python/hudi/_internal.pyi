@@ -479,10 +479,16 @@ class HudiFileSlice:
             created it.
         base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
-        base_file_byte_size (int): The in-memory size of the base file in bytes.
+        base_file_byte_size (int): The in-memory size of the base file in bytes. It is estimated
+            from ``base_file_size`` when the plan does not read the file's footer (see
+            :meth:`HudiTable.get_file_slices`), and 0 when the slice has no base file or
+            nothing is known about the file.
         log_file_names (List[str]): The names of the ordered log files.
         log_file_sizes (List[int]): On-disk sizes of the log files, parallel to ``log_file_names``.
-        num_records (int): The number of records in the file slice.
+        num_records (int): The number of records in the base file; rows that are only in log
+            files are not counted. It is estimated from ``base_file_size`` when the plan does
+            not read the file's footer (see :meth:`HudiTable.get_file_slices`), and 0 when the
+            slice has no base file or nothing is known about the file.
     """
 
     file_id: str
