@@ -110,8 +110,7 @@ pub(crate) fn dropped_partition_fields(hudi_configs: &HudiConfigs) -> Result<Vec
 }
 
 /// The text `partition_path` holds for each of `fields`; `None` for the default
-/// partition. One field takes the whole path, as in Spark, so its value may
-/// contain a `/`.
+/// partition. One field takes the whole path, so its value may contain a `/`.
 pub(crate) fn partition_values_from_path<S: AsRef<str>>(
     fields: &[S],
     partition_path: &str,
@@ -168,6 +167,8 @@ pub struct PartitionPruner {
     is_hive_style: bool,
     is_url_encoded: bool,
     is_partitioned: bool,
+    /// The table drops its partition columns, so a column's value is its path text.
+    reads_path_text: bool,
     and_filters: Vec<SchemableFilter>,
     /// Filters that reached the pruner but could not be bound to the partition schema, and
     /// so prune nothing. Retained so a caller can tell "no partition matches your
@@ -257,6 +258,7 @@ impl PartitionPruner {
             is_hive_style,
             is_url_encoded,
             is_partitioned,
+            reads_path_text,
             and_filters,
             unapplied_filters,
             keygen_unavailable,
@@ -270,6 +272,7 @@ impl PartitionPruner {
             is_hive_style: false,
             is_url_encoded: false,
             is_partitioned: false,
+            reads_path_text: false,
             and_filters: Vec::new(),
             unapplied_filters: Vec::new(),
             keygen_unavailable: false,
@@ -445,6 +448,14 @@ impl PartitionPruner {
             .iter()
             .map(|f| f.name().as_str())
             .collect();
+        // A table that keeps its partition columns can store a value under a
+        // different path (`2024-01-10` as `2024/01/10`), so such a path is not parsed.
+        if !self.reads_path_text && names.len() == 1 && partition_path.contains('/') {
+            return Err(InvalidPartitionPath(format!(
+                "Partition path should have 1 part(s) but got {}",
+                partition_path.split('/').count()
+            )));
+        }
         let values = partition_values_from_path(
             &names,
             partition_path,
@@ -625,17 +636,24 @@ mod tests {
     }
 
     #[test]
-    fn pruner_takes_the_whole_path_for_one_field() {
+    fn pruner_takes_the_whole_path_for_one_field_only_when_columns_are_dropped() {
         let schema = Schema::new(vec![Field::new("dt", DataType::Utf8, true)]);
-        let configs = create_hudi_configs(false, false);
-        let includes = |value: &str| {
+        let includes = |configs: &HudiConfigs, value: &str| {
             let filter = Filter::try_from(("dt", "=", value)).unwrap();
-            PartitionPruner::new(&[filter], &schema, &configs)
+            PartitionPruner::new(&[filter], &schema, configs)
                 .unwrap()
                 .should_include("2024/01/10")
         };
-        assert!(includes("2024/01/10"));
-        assert!(!includes("2025/02/20"));
+        let dropping = dropping_configs("dt", false, false);
+        assert!(includes(&dropping, "2024/01/10"));
+        assert!(!includes(&dropping, "2025/02/20"));
+
+        // The files hold the column, and its value can differ from the path
+        // (`2024-01-10` stored under `2024/01/10`), so the partition is kept.
+        let keeping = create_hudi_configs(false, false);
+        for value in ["2024-01-10", "2024/01/10", "2025/02/20"] {
+            assert!(includes(&keeping, value), "{value}");
+        }
     }
 
     /// A table that drops its partition columns reads them back as the path
