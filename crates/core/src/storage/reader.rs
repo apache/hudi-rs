@@ -166,8 +166,8 @@ pub(crate) fn split_range(
 ///
 /// Not for the local filesystem: its streamed body yields empty chunks
 /// without end once a file truncated after the read opened runs out, so the
-/// length check is never reached. Local reads take one buffered range instead,
-/// which fails at the end of the file; see [`crate::storage::Storage::splits_large_reads`].
+/// length check is never reached. The base-file reader reads a local file
+/// straight into place instead, which fails at the end of the file.
 pub(crate) async fn fill_range(
     object_store: &Arc<dyn ObjectStore>,
     location: &ObjPath,
@@ -242,8 +242,9 @@ pub struct LogBlockFetcher {
     /// when the content ran past the walk's window. Set on the block's own
     /// clone, so reading the content fetches only what follows it.
     held_prefix: Option<Bytes>,
-    /// Whether a large content read is split into concurrent parts, which only
-    /// a store with per-connection throughput benefits from.
+    /// Whether a large content read is split into concurrent parts, each
+    /// streamed into place with [`fill_range`]: set where ranged reads stream,
+    /// [`crate::storage::Storage::streams_ranged_reads`].
     split_reads: bool,
 }
 
@@ -754,6 +755,7 @@ impl StorageReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use object_store::local::LocalFileSystem;
     use std::io::Write;
 
