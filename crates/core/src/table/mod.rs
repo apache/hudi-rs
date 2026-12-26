@@ -1142,6 +1142,8 @@ impl Table {
     ///
     /// Equality / `IN` predicates on the configured record key field or
     /// `_hoodie_record_key` are routed through [`Self::delete_keys`] (RLI when enabled).
+    /// For composite keys, quote each complete key in an `IN` or `NOT IN` list on
+    /// `_hoodie_record_key`, e.g. `_hoodie_record_key IN ('id:1,sku:a', 'id:2,sku:b')`.
     /// Other predicates scan the snapshot and rewrite (COW) or write delete logs (MOR).
     /// A filter that matches no rows succeeds without creating a commit and reports zero deletes.
     ///
@@ -1262,7 +1264,8 @@ impl Table {
     ///
     /// `updates` must contain exactly one row. Every non-meta data column present in
     /// `updates` is written onto matching target rows; other columns are preserved.
-    /// Predicates may target any column. Zero matches succeed without a commit.
+    /// Predicates may target any column and follow the same quoting rules as [`Self::delete`].
+    /// Zero matches succeed without a commit.
     ///
     /// # Errors
     ///
@@ -4057,9 +4060,8 @@ fn refuse_bootstrap_skeletons(hudi_configs: &HudiConfigs, file_slices: &[FileSli
     )))
 }
 
-/// Every composite record key contains a `,`, which [`parse_write_filter`] reads as a list
-/// separator in an unquoted `IN` list, so an `IN` list on the record key field is refused
-/// whenever the keys are composite, quoted or not.
+/// Every composite key contains a comma. Only quoted commas survive [`parse_write_filter`],
+/// so a value without one could be a fragment of an unquoted key.
 fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) -> Result<()> {
     if filter.field == MetaField::RecordKey.as_ref()
         && matches!(
@@ -4067,10 +4069,11 @@ fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) 
             crate::expr::ExprOperator::In | crate::expr::ExprOperator::NotIn
         )
         && configured_record_key_fields(hudi_configs)?.len() > 1
+        && filter.values.iter().any(|key| !key.contains(','))
     {
         return Err(CoreError::Unsupported(format!(
-            "an IN list on {} cannot hold composite record keys, which contain ','; \
-             use one `=` predicate per key or a predicate on a non-key column",
+            "an unquoted IN list on {} cannot hold composite record keys, which contain ','; \
+             quote each complete key",
             filter.field
         )));
     }
