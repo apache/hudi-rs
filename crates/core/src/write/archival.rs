@@ -1497,11 +1497,11 @@ mod compaction_retention_tests {
 
     #[test]
     fn test_keeps_the_latest_compaction_while_below_the_threshold() {
-        let mut completed = deltas(&["01", "02"]);
-        completed.push(instant("03", "05", "commit"));
+        let mut completed = deltas(&["01"]);
         // A delta commit requested before the compaction but completed after
         // it still counts towards the next one.
-        completed.push(instant("04", "06", "deltacommit"));
+        completed.push(instant("02", "06", "deltacommit"));
+        completed.push(instant("03", "05", "commit"));
         completed.extend(deltas(&["07"]));
         assert_eq!(
             earliest_instant_to_retain_for_compaction(&completed, 3).as_deref(),
@@ -1509,7 +1509,7 @@ mod compaction_retention_tests {
         );
         assert_eq!(
             earliest_instant_to_retain_for_compaction(&completed, 2).as_deref(),
-            Some("04")
+            Some("02")
         );
     }
 
