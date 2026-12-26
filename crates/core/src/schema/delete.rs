@@ -23,9 +23,9 @@ use apache_avro::schema::Schema as AvroSchema;
 use apache_avro::types::Value as AvroValue;
 use arrow::compute::nullif;
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
-use arrow_array::{BooleanArray, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::types::{Int32Type, Int64Type, TimestampMicrosecondType};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use once_cell::sync::Lazy;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -203,6 +203,26 @@ pub fn avro_schema_for_delete_record_list() -> Result<&'static AvroSchema> {
         .map_err(|e| CoreError::Schema(e.to_string()))
 }
 
+/// The branch of `HoodieDeleteRecordList.orderingVal` that carries epoch
+/// microseconds, including inside an ArrayWrapper. LongWrapper is also an
+/// Avro long but carries no time unit.
+pub(crate) const TIMESTAMP_MICROS_WRAPPER: i8 = 11;
+
+/// Express a delete's time in ticks of the ordering column. A delete at
+/// -1 µs must still lose to a row at 0 ms, so round down across the epoch.
+pub(crate) fn delete_timestamp_ticks(micros: i64, unit: TimeUnit) -> Result<i64> {
+    match unit {
+        TimeUnit::Second => Ok(micros.div_euclid(1_000_000)),
+        TimeUnit::Millisecond => Ok(micros.div_euclid(1_000)),
+        TimeUnit::Microsecond => Ok(micros),
+        TimeUnit::Nanosecond => micros.checked_mul(1_000).ok_or_else(|| {
+            CoreError::LogBlockError(format!(
+                "Delete timestamp {micros} µs overflows nanosecond ordering"
+            ))
+        }),
+    }
+}
+
 /// Transforms a RecordBatch representing delete records into a new RecordBatch
 pub fn transform_delete_record_batch(
     batch: &RecordBatch,
@@ -224,12 +244,18 @@ pub fn transform_delete_record_batch(
         Some(target) if target != batch.schema().field(2).data_type() => {
             // An int 0 means the delete has no ordering value. Once cast it is
             // an ordinary value ("0", 0.0, the epoch), so it becomes null first.
-            let values = match batch.column(2).as_primitive_opt::<Int32Type>() {
-                Some(ints) => {
-                    let is_zero = BooleanArray::from_unary(ints, |v| v == 0);
-                    nullif(ints, &is_zero).map_err(CoreError::ArrowError)?
-                }
-                None => batch.column(2).clone(),
+            let column = batch.column(2);
+            let values: ArrayRef = if let Some(ints) = column.as_primitive_opt::<Int32Type>() {
+                let is_zero = BooleanArray::from_unary(ints, |v| v == 0);
+                nullif(ints, &is_zero)?
+            } else if let DataType::Timestamp(unit, _) = target
+                && let Some(times) = column.as_primitive_opt::<TimestampMicrosecondType>()
+            {
+                Arc::new(
+                    times.try_unary::<_, Int64Type, _>(|us| delete_timestamp_ticks(us, *unit))?,
+                )
+            } else {
+                column.clone()
             };
             arrow::compute::cast(&values, target).map_err(CoreError::ArrowError)?
         }
@@ -272,6 +298,17 @@ mod tests {
     use super::*;
     use apache_avro::schema::{RecordField, RecordSchema};
     use arrow_array::{Array, Int64Array};
+
+    #[test]
+    fn test_delete_timestamp_ticks_preserves_order_before_epoch_and_rejects_overflow() -> Result<()>
+    {
+        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Second)?, -1);
+        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Millisecond)?, -1);
+        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Microsecond)?, -1);
+        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Nanosecond)?, -1000);
+        assert!(delete_timestamp_ticks(i64::MAX, TimeUnit::Nanosecond).is_err());
+        Ok(())
+    }
 
     fn validate_delete_fields(
         fields: &[RecordField],

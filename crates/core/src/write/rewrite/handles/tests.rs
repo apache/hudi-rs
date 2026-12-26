@@ -502,6 +502,125 @@ async fn test_append_reads_back_against_mor_base() -> Result<()> {
     Ok(())
 }
 
+async fn timestamp_delete_fixture(
+    store: &Arc<InMemory>,
+) -> Result<(String, SchemaRef, RecordBatch)> {
+    use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+    use arrow_schema::TimeUnit;
+
+    let timestamp = |name: &str, unit| Field::new(name, DataType::Timestamp(unit, None), false);
+    let schema = Arc::new(Schema::new(vec![
+        timestamp("time", TimeUnit::Millisecond),
+        timestamp("source_time", TimeUnit::Microsecond),
+    ]));
+    let rows = |millis: Vec<i64>, micros: Vec<i64>, deleted: bool| {
+        RecordBatch::try_from_iter([
+            (
+                "_hoodie_record_key",
+                Arc::new(StringArray::from(vec!["older", "equal", "newer", "epoch"])) as ArrayRef,
+            ),
+            (
+                "time",
+                Arc::new(TimestampMillisecondArray::from(millis)) as ArrayRef,
+            ),
+            (
+                "source_time",
+                Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef,
+            ),
+            (
+                "_hoodie_is_deleted",
+                Arc::new(BooleanArray::from(vec![deleted; 4])) as ArrayRef,
+            ),
+        ])
+    };
+    let mut base = create(store, FIRST)
+        .with_resolved_options(MOR)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base_path = base.path().to_owned();
+    base.write(&rows(vec![20, 20, -20, 1], vec![1001; 4], false)?)
+        .await?;
+    base.close().await?;
+    let deletes = rows(vec![19, 20, -19, 0], vec![1001, 1000, 1001, 1002], true)?;
+    Ok((base_path, schema, deletes))
+}
+
+fn sorted_record_keys(batch: &RecordBatch) -> Result<Vec<&str>> {
+    let mut keys: Vec<_> = string_column(batch, "_hoodie_record_key")?
+        .iter()
+        .flatten()
+        .collect();
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+#[tokio::test]
+async fn test_append_timestamp_deletes_respect_event_time_in_both_readers() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, deletes) = timestamp_delete_fixture(&store).await?;
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append.write(&deletes).await?;
+    append.close().await?;
+
+    for version in ["1", "2"] {
+        let reader = FileGroupReader::builder(URI)
+            .with_object_store(store.clone())
+            .with_resolved_options(MOR.into_iter().chain([
+                ("hoodie.timeline.layout.version", "2"),
+                ("hoodie.read.file.group.reader.version", version),
+            ]))
+            .build()?;
+        let result = reader
+            .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+            .await?;
+        assert_eq!(
+            sorted_record_keys(&result)?,
+            ["epoch", "older"],
+            "reader v{version}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_block_timestamp_ordering_compares_each_composite_field_in_v2() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, deletes) = timestamp_delete_fixture(&store).await?;
+    // Table config validation accepts only one ordering field. Exercise the
+    // composite block encoder and v2 reader with an externally planned slice.
+    let configs = Arc::new(HudiConfigs::new(MOR.into_iter().chain([
+        ("hoodie.base.path", URI),
+        ("hoodie.timeline.layout.version", "2"),
+        ("hoodie.read.file.group.reader.version", "2"),
+        ("hoodie.table.ordering.fields", "source_time,time"),
+    ])));
+    let storage =
+        Storage::new_with_object_store(url::Url::parse(URI).unwrap(), store, configs.clone());
+    let log_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(
+        &deletes,
+        &[0, 1, 2, 3],
+        SECOND,
+        "p=1",
+        &["source_time".into(), "time".into()],
+    )?;
+    storage.put_file(&log_path, block).await?;
+    let result = FileGroupReader::from_storage(configs, storage)?
+        .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+        .await?;
+    // A 1 µs difference decides "equal" and "epoch". For the other keys
+    // the first field ties, so the millisecond field must break the tie.
+    assert_eq!(sorted_record_keys(&result)?, ["equal", "older"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_append_accepts_a_slice_newer_than_its_delta_instant() -> Result<()> {
     let store = Arc::new(InMemory::new());
