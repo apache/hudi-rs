@@ -1661,13 +1661,23 @@ async fn seeded_table_with(
     table
 }
 
-/// A handle on `dir` as another process opens it: the base path is spelled
-/// as a file URL, so the handle shares neither the in-process lock nor the
-/// completed write count with handles opened on the bare path.
+/// A handle on `dir` as another process opens it: through a symlink, which this
+/// process takes for another table, so the handle shares neither the in-process
+/// lock nor the completed write count with handles opened on `dir`.
 async fn other_process(dir: &std::path::Path) -> Table {
-    Table::new(&format!("file://{}", dir.display()))
-        .await
-        .unwrap()
+    Table::new(&other_process_uri(dir)).await.unwrap()
+}
+
+/// The symlink is under `.hoodie`, where it is no partition of the table.
+fn other_process_uri(dir: &std::path::Path) -> String {
+    let link = dir.join(".hoodie/other-process");
+    if !link.exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &link).unwrap();
+    }
+    link.to_str().unwrap().to_string()
 }
 
 /// Rows written by writer `prefix`.
