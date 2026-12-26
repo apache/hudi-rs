@@ -51,14 +51,14 @@ leave them out.
 
 ## To a pyarrow Table, pandas or Polars
 
-There is no `to_pandas()` or `to_pyarrow()` method on the table yet: build a pyarrow `Table`
-from the batches and convert that.
+`to_pyarrow_table()` returns the read as a pyarrow `Table`, and `to_pandas()` returns a pandas
+`DataFrame`. Both take the same `HudiReadOptions` as `read()`.
 
 ```python
-arrow = pa.Table.from_batches(table.read(HudiReadOptions(projection=["uuid", "fare"])))
+arrow = table.to_pyarrow_table(HudiReadOptions(projection=["uuid", "fare"]))
 print(arrow.sort_by("uuid").to_pydict())
 
-df = arrow.to_pandas()
+df = table.to_pandas(HudiReadOptions(projection=["uuid", "fare"]))
 print(df.sort_values("uuid")["fare"].tolist())
 ```
 
@@ -68,6 +68,7 @@ print(df.sort_values("uuid")["fare"].tolist())
 ```
 
 <!-- docs-test: requires polars -->
+
 ```python
 import polars as pl
 
@@ -78,18 +79,15 @@ print(pl.from_arrow(arrow).sort("uuid")["fare"].to_list())
 [10.0, 20.0, 30.0, 40.0]
 ```
 
-A read that matches no rows returns an empty list, and `pa.Table.from_batches([])` raises
-`ValueError: Must pass schema, or at least one RecordBatch`. Pass the table's schema to get an
-empty table instead; without a projection that is `get_schema_with_meta_fields()`:
+A read that matches no rows returns an empty table that still has the read's columns:
 
 ```python
-batches = table.read(HudiReadOptions(filters=[("city", "=", "paris")]))
-empty = pa.Table.from_batches(batches, schema=table.get_schema_with_meta_fields())
-print(len(batches), empty.num_rows, empty.num_columns)
+empty = table.to_pyarrow_table(HudiReadOptions(filters=[("city", "=", "paris")]))
+print(empty.num_rows, empty.num_columns)
 ```
 
 ```text
-0 0 8
+0 8
 ```
 
 ## Select columns
