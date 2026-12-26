@@ -203,6 +203,61 @@ impl TimelineView {
         else {
             return Ok(());
         };
+        let mut file_groups: Vec<&mut FileGroup> = file_groups.into_iter().collect();
+
+        // On timeline layout 2, drop abandoned rolled-back clustering/replacecommit
+        // log files in slices without a base file (see docs/writer-design.md §3.5).
+        // `hoodie.fail.on.timeline.archiving=false` must be passed as a table
+        // option (it has no effect in `ReadOptions`).
+        if reader.trust_archived_history() {
+            let candidates: Vec<(usize, LogFile)> = file_groups
+                .iter()
+                .enumerate()
+                .flat_map(|(index, fg)| {
+                    fg.archived_log_files_below(boundary)
+                        .map(move |log_file| (index, log_file.clone()))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let requested: BTreeSet<String> = candidates
+                    .iter()
+                    .map(|(_, log_file)| log_file.delta_commit_time.clone())
+                    .collect();
+                let archived = reader.archived_completion_times(&requested).await?;
+                let missing: Vec<(usize, LogFile)> = candidates
+                    .into_iter()
+                    .filter(|(_, log_file)| {
+                        archived
+                            .get(&log_file.delta_commit_time)
+                            .and_then(Option::as_deref)
+                            .is_none()
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    let targets: HashSet<String> = missing
+                        .iter()
+                        .map(|(_, log_file)| log_file.delta_commit_time.clone())
+                        .collect();
+                    let rolled_back = reader.rolled_back_clustering_instants(&targets).await?;
+                    // After a Hudi 0.15 -> 1.x upgrade, a completed resize can
+                    // be older than both parts of its history file's name.
+                    // Check every history file before dropping anything.
+                    let completed_anywhere = if rolled_back.is_empty() {
+                        HashSet::new()
+                    } else {
+                        reader.archived_completed_in_any_file(&rolled_back).await?
+                    };
+                    for (index, log_file) in missing {
+                        if rolled_back.contains(&log_file.delta_commit_time)
+                            && !completed_anywhere.contains(&log_file.delta_commit_time)
+                        {
+                            file_groups[index].remove_log_file(&log_file);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut file_groups: Vec<&mut FileGroup> = file_groups
             .into_iter()
             .filter(|fg| fg.archived_log_files_to_place(boundary).next().is_some())
@@ -525,5 +580,328 @@ mod tests {
         );
 
         assert_eq!(view.excluding_file_groups().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_place_archived_log_files_drops_only_abandoned_rolled_back_clustering() {
+        use crate::config::table::HudiTableConfig::{
+            BasePath, TimelineHistoryPath, TimelineLayoutVersion, TimelinePath,
+        };
+        use crate::file_group::log_file::LogFile;
+        use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackMetadata};
+        use crate::storage::Storage;
+        use crate::timeline::loader::TimelineLoader;
+        use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
+        use crate::timeline::lsm_tree::lsm_instant_schema;
+        use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray};
+        use parquet::arrow::ArrowWriter;
+        use std::str::FromStr;
+        use url::Url;
+
+        const FILE_ID: &str = "7483a08a-02f1-4510-bc1d-1317924f4189-0";
+        const BOUNDARY: &str = "20240105000000000";
+        const ACTIVE_RB_CLUSTERING: &str = "20240101000000000";
+        const ARCHIVED_RB_REPLACE: &str = "20240102000000000";
+        const RB_THEN_COMPLETED: &str = "20240103000000000";
+        const RB_DELTACOMMIT: &str = "20240103500000000";
+        const NO_RB_MISSING: &str = "20240104000000000";
+        const ACTIVE_RB_INSTANT: &str = "20240105000000000";
+        const ACTIVE_RB_COMPLETION: &str = "20240105000001000";
+        const ARCHIVED_RB_INSTANT: &str = "20240104500000000";
+
+        let dir = tempfile::tempdir().unwrap();
+        let timeline_dir = dir.path().join(".hoodie/timeline");
+        let history_dir = timeline_dir.join("history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+
+        // Active completed rollback naming ACTIVE_RB_CLUSTERING (clustering) and RB_DELTACOMMIT (deltacommit).
+        let active_rb_bytes = HoodieRollbackMetadata {
+            start_rollback_time: ACTIVE_RB_INSTANT.to_string(),
+            instants_rollback: vec![
+                HoodieInstantInfo {
+                    commit_time: ACTIVE_RB_CLUSTERING.to_string(),
+                    action: "clustering".to_string(),
+                },
+                HoodieInstantInfo {
+                    commit_time: RB_DELTACOMMIT.to_string(),
+                    action: "deltacommit".to_string(),
+                },
+            ],
+            ..Default::default()
+        }
+        .to_avro_bytes()
+        .unwrap();
+        std::fs::write(
+            timeline_dir.join(format!(
+                "{ACTIVE_RB_INSTANT}_{ACTIVE_RB_COMPLETION}.rollback"
+            )),
+            active_rb_bytes,
+        )
+        .unwrap();
+
+        // Archived LSM history:
+        // - ARCHIVED_RB_INSTANT: completed rollback naming ARCHIVED_RB_REPLACE (replacecommit) and RB_THEN_COMPLETED (clustering).
+        // - RB_THEN_COMPLETED: completed replacecommit entry (rolled back, then completed at same instant).
+        let archived_rb_bytes = HoodieRollbackMetadata {
+            start_rollback_time: ARCHIVED_RB_INSTANT.to_string(),
+            instants_rollback: vec![
+                HoodieInstantInfo {
+                    commit_time: ARCHIVED_RB_REPLACE.to_string(),
+                    action: "replacecommit".to_string(),
+                },
+                HoodieInstantInfo {
+                    commit_time: RB_THEN_COMPLETED.to_string(),
+                    action: "clustering".to_string(),
+                },
+            ],
+            ..Default::default()
+        }
+        .to_avro_bytes()
+        .unwrap();
+
+        let schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    RB_THEN_COMPLETED,
+                    ARCHIVED_RB_INSTANT,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    Some("20240103000001000"),
+                    Some("20240104500001000"),
+                ])),
+                Arc::new(StringArray::from(vec!["replacecommit", "rollback"])),
+                Arc::new(BinaryArray::from(vec![
+                    None,
+                    Some(archived_rb_bytes.as_slice()),
+                ])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>, None::<&[u8]>])),
+                Arc::new(Int32Array::from(vec![2, 2])),
+            ],
+        )
+        .unwrap();
+        let lsm_name = format!("{RB_THEN_COMPLETED}_{ARCHIVED_RB_INSTANT}_0.parquet");
+        let mut lsm_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut lsm_buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let lsm_len = lsm_buf.len() as i64;
+        std::fs::write(history_dir.join(&lsm_name), &lsm_buf).unwrap();
+        std::fs::write(history_dir.join("_version_"), "1").unwrap();
+        std::fs::write(
+            history_dir.join("manifest_1"),
+            format!(r#"{{"files":[{{"fileName":"{lsm_name}","fileLen":{lsm_len}}}]}}"#),
+        )
+        .unwrap();
+
+        // Active empty .rollback file left by a crash (must be skipped cleanly).
+        const EMPTY_RB_INSTANT: &str = "20240105000002000";
+        const EMPTY_RB_COMPLETION: &str = "20240105000003000";
+        std::fs::write(
+            timeline_dir.join(format!("{EMPTY_RB_INSTANT}_{EMPTY_RB_COMPLETION}.rollback")),
+            b"",
+        )
+        .unwrap();
+
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let hudi_configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (TimelineLayoutVersion.as_ref(), "2"),
+            (TimelinePath.as_ref(), "timeline"),
+            (TimelineHistoryPath.as_ref(), "history"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), hudi_configs.clone()).unwrap();
+        let loader = TimelineLoader::new_layout_two_active(hudi_configs.clone(), storage.clone());
+        let active_rb = Instant::from_str(&format!(
+            "{ACTIVE_RB_INSTANT}_{ACTIVE_RB_COMPLETION}.rollback"
+        ))
+        .unwrap();
+        let empty_rb = Instant::from_str(&format!(
+            "{EMPTY_RB_INSTANT}_{EMPTY_RB_COMPLETION}.rollback"
+        ))
+        .unwrap();
+
+        let run = |trust_archived_history: bool| {
+            let mut fgs: Vec<FileGroup> = [
+                ACTIVE_RB_CLUSTERING,
+                ARCHIVED_RB_REPLACE,
+                RB_THEN_COMPLETED,
+                RB_DELTACOMMIT,
+                NO_RB_MISSING,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ts)| {
+                let mut fg = FileGroup::new(format!("{FILE_ID}-{i}"), "p=1".to_string());
+                let lf = LogFile::from_str(&format!(".{FILE_ID}-{i}_{ts}.log.1_0-1-1")).unwrap();
+                fg.add_log_files([lf]).unwrap();
+                fg
+            })
+            .collect();
+            let view = TimelineView::new_with_archival_boundary(
+                BOUNDARY.to_string(),
+                None,
+                &[],
+                HashSet::new(),
+                &hudi_configs,
+                Some(BOUNDARY.to_string()),
+            )
+            .with_log_placement(LogPlacementReader::new(
+                storage.clone(),
+                loader.clone(),
+                ".hoodie/timeline/history".to_string(),
+                Arc::new(HashSet::new()),
+                vec![empty_rb.clone(), active_rb.clone()],
+                trust_archived_history,
+                Arc::new(LogPlacementCache::default()),
+            ));
+            async move {
+                view.place_archived_log_files(fgs.iter_mut()).await.unwrap();
+                fgs.into_iter()
+                    .map(|fg| fg.file_slices.is_empty())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // Default (trust_archived_history = true):
+        // drop only ACTIVE_RB_CLUSTERING and ARCHIVED_RB_REPLACE.
+        assert_eq!(run(true).await, vec![true, true, false, false, false]);
+        // With hoodie.fail.on.timeline.archiving=false: keep everything.
+        assert_eq!(run(false).await, vec![false, false, false, false, false]);
+
+        // A base-less file group carrying both a rolled-back resize log file
+        // and a committed delta commit's log file drops only the resize file,
+        // even when the history file's name range starts after the committed
+        // instant (as Hudi 0.15 -> 1.x upgrades can write).
+        let unindexed_history_dir = timeline_dir.join("history-narrow-range");
+        std::fs::create_dir_all(&unindexed_history_dir).unwrap();
+        let narrow_name = format!("{NO_RB_MISSING}_{ARCHIVED_RB_INSTANT}_0.parquet");
+        std::fs::write(unindexed_history_dir.join(&narrow_name), &lsm_buf).unwrap();
+        std::fs::write(unindexed_history_dir.join("_version_"), "1").unwrap();
+        std::fs::write(
+            unindexed_history_dir.join("manifest_1"),
+            format!(r#"{{"files":[{{"fileName":"{narrow_name}","fileLen":{lsm_len}}}]}}"#),
+        )
+        .unwrap();
+        let mut mixed = FileGroup::new(format!("{FILE_ID}-mixed"), "p=1".to_string());
+        let resize_lf = LogFile::from_str(&format!(
+            ".{FILE_ID}-mixed_{ACTIVE_RB_CLUSTERING}.log.1_0-1-1"
+        ))
+        .unwrap();
+        let committed_lf =
+            LogFile::from_str(&format!(".{FILE_ID}-mixed_{RB_THEN_COMPLETED}.log.1_0-1-1"))
+                .unwrap();
+        mixed.add_log_files([resize_lf, committed_lf]).unwrap();
+        let mixed_view = TimelineView::new_with_archival_boundary(
+            BOUNDARY.to_string(),
+            None,
+            &[],
+            HashSet::new(),
+            &hudi_configs,
+            Some(BOUNDARY.to_string()),
+        )
+        .with_log_placement(LogPlacementReader::new(
+            storage.clone(),
+            loader.clone(),
+            ".hoodie/timeline/history-narrow-range".to_string(),
+            Arc::new(HashSet::new()),
+            vec![active_rb.clone()],
+            true,
+            Arc::new(LogPlacementCache::default()),
+        ));
+        mixed_view
+            .place_archived_log_files(std::iter::once(&mut mixed))
+            .await
+            .unwrap();
+        let remaining: Vec<_> = mixed
+            .file_slices
+            .values()
+            .flat_map(|slice| {
+                slice
+                    .log_files
+                    .iter()
+                    .map(|lf| lf.delta_commit_time.as_str())
+            })
+            .collect();
+        assert_eq!(remaining, vec![RB_THEN_COMPLETED]);
+
+        // Slice with both a base file and a log file of a rolled-back instant
+        // missing from history is kept without reading the history.
+        let mut with_base = FileGroup::new(format!("{FILE_ID}-base"), "p=1".to_string());
+        with_base
+            .add_base_file_from_name(&format!(
+                "{FILE_ID}-base_0-1-1_{ACTIVE_RB_CLUSTERING}.parquet"
+            ))
+            .unwrap();
+        with_base
+            .add_log_files([LogFile::from_str(&format!(
+                ".{FILE_ID}-base_{ACTIVE_RB_CLUSTERING}.log.1_0-1-1"
+            ))
+            .unwrap()])
+            .unwrap();
+        let no_history_view = TimelineView::new_with_archival_boundary(
+            BOUNDARY.to_string(),
+            None,
+            &[],
+            HashSet::new(),
+            &hudi_configs,
+            Some(BOUNDARY.to_string()),
+        )
+        .with_log_placement(LogPlacementReader::new(
+            storage.clone(),
+            loader.clone(),
+            ".hoodie/timeline/nonexistent-history".to_string(),
+            Arc::new(HashSet::new()),
+            vec![active_rb.clone()],
+            true,
+            Arc::new(LogPlacementCache::default()),
+        ));
+        no_history_view
+            .place_archived_log_files(std::iter::once(&mut with_base))
+            .await
+            .unwrap();
+        assert_eq!(
+            with_base.file_slices[ACTIVE_RB_CLUSTERING].log_files.len(),
+            1
+        );
+
+        // Log-only file group whose instant has a completed entry in history
+        // is kept without reading any rollback record.
+        let mut completed_only = FileGroup::new(format!("{FILE_ID}-done"), "p=1".to_string());
+        completed_only
+            .add_log_files([LogFile::from_str(&format!(
+                ".{FILE_ID}-done_{RB_THEN_COMPLETED}.log.1_0-1-1"
+            ))
+            .unwrap()])
+            .unwrap();
+        let corrupt_rb_path = timeline_dir.join("20240105000004000_20240105000005000.rollback");
+        std::fs::write(&corrupt_rb_path, b"not-valid-avro").unwrap();
+        let corrupt_rb = Instant::from_str("20240105000004000_20240105000005000.rollback").unwrap();
+        let completed_view = TimelineView::new_with_archival_boundary(
+            BOUNDARY.to_string(),
+            None,
+            &[],
+            HashSet::new(),
+            &hudi_configs,
+            Some(BOUNDARY.to_string()),
+        )
+        .with_log_placement(LogPlacementReader::new(
+            storage.clone(),
+            loader.clone(),
+            ".hoodie/timeline/history".to_string(),
+            Arc::new(HashSet::new()),
+            vec![corrupt_rb],
+            true,
+            Arc::new(LogPlacementCache::default()),
+        ));
+        completed_view
+            .place_archived_log_files(std::iter::once(&mut completed_only))
+            .await
+            .unwrap();
+        assert_eq!(completed_only.file_slices.len(), 1);
+        let _ = std::fs::remove_file(&corrupt_rb_path);
     }
 }

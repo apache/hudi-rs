@@ -300,6 +300,41 @@ impl FileGroup {
     }
 
     /// The log files with no completion time, written by an instant below
+    /// `archival_boundary`, in slices that have no base file.
+    pub(crate) fn archived_log_files_below<'a>(
+        &'a self,
+        archival_boundary: &'a str,
+    ) -> impl Iterator<Item = &'a LogFile> + 'a {
+        self.file_slices
+            .values()
+            .filter(|file_slice| file_slice.base_file.is_none())
+            .flat_map(|file_slice| &file_slice.log_files)
+            .filter(move |log_file| {
+                log_file.completion_time.is_none()
+                    && log_file.delta_commit_time.as_str() < archival_boundary
+            })
+    }
+
+    /// Remove `log_file` from its slice, dropping a slice without a base file
+    /// that it leaves empty.
+    pub(crate) fn remove_log_file(&mut self, log_file: &LogFile) {
+        let Some(from) = self
+            .file_slices
+            .iter()
+            .find(|(_, file_slice)| file_slice.log_files.contains(log_file))
+            .map(|(instant, _)| instant.clone())
+        else {
+            return;
+        };
+        if let Some(file_slice) = self.file_slices.get_mut(&from) {
+            file_slice.log_files.remove(log_file);
+            if file_slice.base_file.is_none() && file_slice.log_files.is_empty() {
+                self.file_slices.remove(&from);
+            }
+        }
+    }
+
+    /// The log files with no completion time, written by an instant below
     /// `archival_boundary`, that a slice with a base file starts after: placed
     /// by requested time, though their completion time could put them in a
     /// later slice.

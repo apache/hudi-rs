@@ -26,18 +26,19 @@ use crate::config::table::HudiTableConfig::{TimelineHistoryPath, TimelinePath};
 use crate::error::CoreError;
 use crate::file_group::base_file::parquet::ObjectStoreReader;
 use crate::metadata::HUDI_METADATA_DIR;
+use crate::metadata::rollback::RollbackMetadata;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::storage::util::join_url_segments;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
-use arrow_array::{Array, StringArray};
+use arrow_array::{Array, BinaryArray, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use object_store::path::Path as ObjPath;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -167,7 +168,7 @@ pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
 /// again, so a `_version_` that cannot be read or parsed falls back to the
 /// latest `manifest_N` listed, as Java's `LSMTimeline.latestSnapshotVersion`
 /// does.
-async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
+pub(crate) async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
     let path = format!("{history_dir}/_version_");
     match storage.get_file_data(&path).await {
         Ok(bytes) => match String::from_utf8_lossy(&bytes).trim().parse() {
@@ -392,6 +393,182 @@ async fn completion_times_in(
         }
     }
     Ok(completion_times)
+}
+
+/// Subset of `requested` that has a completed entry in any file of the LSM
+/// history at `version`, ignoring file-name ranges (which can omit older rows
+/// after a Hudi 0.15 -> 1.x upgrade). Retries once if `_version_` moves.
+pub(crate) async fn read_archived_completed_instants_in_any_file(
+    storage: &Storage,
+    history_dir: &str,
+    mut version: i64,
+    requested: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    if requested.is_empty() || version == 0 {
+        return Ok(HashSet::new());
+    }
+    let mut retried = false;
+    loop {
+        let read = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            let times = archived_completion_times(storage, history_dir, &manifest, "", "~").await?;
+            Ok(requested
+                .iter()
+                .filter(|instant| times.contains_key(*instant))
+                .cloned()
+                .collect())
+        };
+        match read.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Subset of `targets` rolled back with action `clustering` or `replacecommit`
+/// by any completed rollback in the LSM history at `version`, stopping once
+/// every target is matched (retrying once if the published manifest version
+/// moves mid-read).
+pub(crate) async fn read_archived_rolled_back_clustering_instants(
+    storage: &Storage,
+    history_dir: &str,
+    mut version: i64,
+    targets: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    let Some(earliest) = targets.iter().min().map(String::as_str) else {
+        return Ok(HashSet::new());
+    };
+    if version == 0 {
+        return Ok(HashSet::new());
+    }
+    let mut retried = false;
+    loop {
+        let read = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            let mut matched = HashSet::new();
+            for entry in &manifest.files {
+                // A rollback is always later than the instant it rolls back,
+                // so files ending before `earliest` cannot hold one. Hudi can
+                // write the later instant first when upgrading from version 6,
+                // so compare against the later of the two instants.
+                if file_range(entry).is_some_and(|(first, second)| first.max(second) < earliest) {
+                    continue;
+                }
+                let found = rolled_back_clustering_in(storage, history_dir, entry).await?;
+                for instant in found {
+                    if targets.contains(&instant) {
+                        matched.insert(instant);
+                    }
+                }
+                if matched.len() == targets.len() {
+                    break;
+                }
+            }
+            Ok(matched)
+        };
+        match read.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn rolled_back_clustering_in(
+    storage: &Storage,
+    history_dir: &str,
+    entry: &LsmFileEntry,
+) -> Result<Vec<String>> {
+    let read_error = |e: parquet::errors::ParquetError| {
+        CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
+    };
+    let url = join_url_segments(
+        &storage.base_url,
+        &[&format!("{history_dir}/{}", entry.file_name)],
+    )?;
+    let path =
+        ObjPath::from_url_path(url.path()).map_err(|e| CoreError::Timeline(e.to_string()))?;
+    let file_size = match u64::try_from(entry.file_len) {
+        Ok(size) if size > 0 => size,
+        _ => {
+            object_store::ObjectStoreExt::head(storage.object_store.as_ref(), &path)
+                .await
+                .map_err(|e| {
+                    CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
+                })?
+                .size
+        }
+    };
+    let reader = ObjectStoreReader::new(storage.object_store.clone(), path, file_size)
+        .with_footer_size_hint(FOOTER_SIZE_HINT);
+    let builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(read_error)?;
+    let cols = ProjectionMask::columns(builder.parquet_schema(), ["action", "metadata"]);
+    let mut batches = builder.with_projection(cols).build().map_err(read_error)?;
+    let mut instants = Vec::new();
+    while let Some(batch) = batches.try_next().await.map_err(read_error)? {
+        let Some(actions) = batch.column_by_name("action") else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'action' column",
+                entry.file_name
+            )));
+        };
+        let Some(metadatas) = batch.column_by_name("metadata") else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'metadata' column",
+                entry.file_name
+            )));
+        };
+        let strict = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let actions =
+            arrow_cast::cast_with_options(actions, &DataType::Utf8, &strict).map_err(|e| {
+                CoreError::Timeline(format!(
+                    "read LSM file {}: column 'action': {e}",
+                    entry.file_name
+                ))
+            })?;
+        let Some(actions) = actions.as_any().downcast_ref::<StringArray>() else {
+            continue;
+        };
+        let metadatas = arrow_cast::cast_with_options(metadatas, &DataType::Binary, &strict)
+            .map_err(|e| {
+                CoreError::Timeline(format!(
+                    "read LSM file {}: column 'metadata': {e}",
+                    entry.file_name
+                ))
+            })?;
+        let Some(metadatas) = metadatas.as_any().downcast_ref::<BinaryArray>() else {
+            continue;
+        };
+        for row in 0..batch.num_rows() {
+            if !actions.is_valid(row) || actions.value(row) != "rollback" {
+                continue;
+            }
+            if !metadatas.is_valid(row) || metadatas.value(row).is_empty() {
+                continue;
+            }
+            let meta = RollbackMetadata::from_avro_bytes(metadatas.value(row))?;
+            instants.extend(meta.rolled_back_clustering_instants().map(str::to_string));
+        }
+    }
+    Ok(instants)
 }
 
 #[cfg(test)]

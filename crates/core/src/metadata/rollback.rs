@@ -43,9 +43,19 @@ pub struct RollbackMetadata {
     /// The commits this rollback rolled back. Their log blocks were written and
     /// then re-applied, which is why the metadata table counts them as valid.
     pub commits_rollback: Vec<String>,
+    /// The instants this rollback rolled back, with their action names.
+    #[serde(default)]
+    pub instants_rollback: Vec<HoodieInstantInfo>,
 }
 
 impl RollbackMetadata {
+    /// Instants this rollback rolled back with action `clustering` or `replacecommit`.
+    pub(crate) fn rolled_back_clustering_instants(&self) -> impl Iterator<Item = &str> {
+        self.instants_rollback
+            .iter()
+            .filter(|info| info.action == "clustering" || info.action == "replacecommit")
+            .map(|info| info.commit_time.as_str())
+    }
     /// Decode the bytes of a completed `.rollback` instant.
     ///
     /// The file is an Avro **object container** -- schema in the header, one
@@ -184,7 +194,7 @@ impl RollbackPlan {
 // ---- Write-side rollback plan / metadata (full Java shapes, serialized by the writer) ----
 
 /// Java `HoodieInstantInfo`: the instant being rolled back.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HoodieInstantInfo {
     pub commit_time: String,
