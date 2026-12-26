@@ -39,6 +39,7 @@ use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
+    resolve_data_schema_of_commit,
 };
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
@@ -52,9 +53,9 @@ use futures::FutureExt;
 use instant::Instant;
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A [Timeline] contains transaction logs of all actions performed on the table at different [Instant]s of time.
 #[derive(Clone, Debug)]
@@ -143,7 +144,13 @@ pub(crate) struct ListedInstants {
     latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
     /// The data schema resolved from [`Self::latest_commit_metadata`].
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
+    /// The data schema of each earlier commit a time-travel read asked for, by
+    /// requested time. Planning and reading both need it.
+    data_schemas: Arc<Mutex<HashMap<String, CommitSchemaCell>>>,
 }
+
+/// A commit's data schema once resolved, `None` inside for one without any.
+type CommitSchemaCell = Arc<tokio::sync::OnceCell<Option<SchemaRef>>>;
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 
@@ -275,6 +282,7 @@ impl Timeline {
                 .cloned(),
             latest_commit_metadata: Arc::default(),
             latest_data_schema: Arc::default(),
+            data_schemas: Arc::default(),
         });
         Ok(admitted)
     }
@@ -793,6 +801,29 @@ impl Timeline {
             resolve().boxed().await?
         };
         Ok(schema.as_ref().clone())
+    }
+
+    /// The data schema `instant` recorded, or that of a data file it wrote,
+    /// without Hudi meta fields. `None` when it has neither.
+    ///
+    /// Resolved once per listing.
+    pub(crate) async fn get_schema_at(&self, instant: &Instant) -> Result<Option<SchemaRef>> {
+        let cell = self
+            .listed
+            .data_schemas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(instant.requested_time.clone())
+            .or_default()
+            .clone();
+        let resolve = || async {
+            let commit_metadata = self.get_instant_metadata(instant).await?;
+            let schema =
+                resolve_data_schema_of_commit(&commit_metadata, self.storage.clone()).await?;
+            Ok::<_, CoreError>(schema.map(SchemaRef::new))
+        };
+        // Boxed for the same layout-depth reason as `get_instant_metadata`.
+        cell.get_or_try_init(resolve).boxed().await.cloned()
     }
 
     /// Get all completed instants (commit/deltacommit/replacecommit) whose
