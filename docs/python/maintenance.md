@@ -164,6 +164,11 @@ the layout-1 timeline. Pending clustering plans scheduled by Java are left alone
 heartbeat rules apply. Older orphaned files written without markers cannot be recovered
 automatically and may still become visible when the active timeline advances.
 
+Do not run a version 6 append alongside a Spark write. A pending write with no heartbeat
+looks abandoned and can be rolled back while it is still running. If a failed Java write
+requires rollback blocks in a log file, finish that rollback with the original engine before
+retrying the append. Deleting the log could also remove committed data.
+
 ## Cleaning old file versions (not yet)
 
 hudi-rs does not clean yet: updates, deletes, overwrites and compactions leave the replaced

@@ -777,8 +777,8 @@ async fn rollback_instant(
             .is_some_and(|blocks| !blocks.is_empty())
         {
             return Err(CoreError::Unsupported(format!(
-                "rollback {rollback_ts} appends rollback blocks to log files, which table \
-                 version 8+ does not use"
+                "rollback {rollback_ts} requires log rollback blocks. Finish the rollback \
+                 with the engine that started it"
             )));
         }
         for file in &request.files_to_be_deleted {
