@@ -1164,3 +1164,171 @@ async fn test_record_index_lookup_across_shards_blocks_and_tombstones() {
     assert_eq!(value(updated[2]), Some(2));
     assert_eq!(value("never-written"), Some(3));
 }
+
+/// A read with `hoodie.metadata.enable=false` lists storage, so it returns rows
+/// that a stale metadata table leaves out. Writes keep using the metadata table.
+#[tokio::test]
+async fn test_read_with_metadata_table_disabled() {
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    async fn streamed(table: &Table, options: &ReadOptions) -> Vec<(String, i64)> {
+        let batches: Vec<_> = table
+            .read_stream(options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        rows_by_id(&batches)
+    }
+
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("table");
+    let path = base.to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_column_stats_enabled(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .upsert([partitioned_batch(vec![("a", "sf", 1)])])
+        .await
+        .unwrap();
+    let metadata = base.join(".hoodie/metadata");
+    let stale = dir.path().join("stale");
+    copy_dir(&metadata, &stale);
+    table
+        .upsert([partitioned_batch(vec![("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&metadata).unwrap();
+    copy_dir(&stale, &metadata);
+
+    let rows = |rows: &[(&str, i64)]| -> Vec<(String, i64)> {
+        rows.iter().map(|(id, v)| (id.to_string(), *v)).collect()
+    };
+    let disabled = ("hoodie.metadata.enable", "false");
+    let on = ReadOptions::new();
+    let off = ReadOptions::new().with_hudi_option(disabled.0, disabled.1);
+
+    // The first read caches the stale listing on the table.
+    let table = Table::new(path).await.unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&on).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+    let all = rows(&[("a", 1), ("b", 2)]);
+    assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
+    assert_eq!(streamed(&table, &off).await, all);
+    assert_eq!(table.get_file_slices(&off).await.unwrap().len(), 2);
+    let slices: Vec<_> = table
+        .get_file_slices_stream(&off)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(slices.len(), 2);
+    let by_key = off.clone().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        rows(&[("b", 2)])
+    );
+    let incremental = off
+        .clone()
+        .with_query_type(QueryType::Incremental)
+        .with_start_timestamp("20000101000000000");
+    assert_eq!(rows_by_id(&table.read(&incremental).await.unwrap()), all);
+    assert!(table.compute_table_stats(Some(&on)).await.is_some());
+    assert!(table.compute_table_stats(Some(&off)).await.is_none());
+
+    // A value other than `true` or `false` is refused.
+    for invalid in ["flase", "False"] {
+        let invalid = ReadOptions::new().with_hudi_option(disabled.0, invalid);
+        for error in [
+            table.read(&invalid).await.err(),
+            table.read_stream(&invalid).await.err(),
+            table.get_file_slices(&invalid).await.err(),
+            table.get_file_slices_stream(&invalid).await.err(),
+        ] {
+            assert!(error.unwrap().to_string().contains(disabled.0));
+        }
+    }
+
+    // A read can turn off what the table sets to `true`.
+    let table = Table::new_with_options(path, [(disabled.0, "true")])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&on).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+    assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
+
+    // Set on the table, a read can still override it.
+    let table = Table::new_with_options(path, [disabled]).await.unwrap();
+    assert_eq!(rows_by_id(&table.read(&on).await.unwrap()), all);
+    let by_key = ReadOptions::new().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        rows(&[("b", 2)])
+    );
+    assert!(table.compute_table_stats(None).await.is_none());
+    let slices = table.get_file_slices(&on).await.unwrap();
+    assert!(
+        table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let enabled = ReadOptions::new().with_hudi_option(disabled.0, "true");
+    assert_eq!(
+        rows_by_id(&table.read(&enabled).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+}
+
+/// A write on a table opened with `hoodie.metadata.enable=false` still updates
+/// the metadata table, so later reads through it see the write.
+#[tokio::test]
+async fn test_write_with_metadata_table_disabled_updates_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let mut table = Table::new_with_options(path, [("hoodie.metadata.enable", "false")])
+        .await
+        .unwrap();
+    table.upsert([batch(vec![("a", 1)])]).await.unwrap();
+    table
+        .upsert([batch(vec![("a", 10), ("b", 2)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+
+    let table = Table::new(path).await.unwrap();
+    assert!(table.is_metadata_table_enabled());
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+    let by_key = ReadOptions::new().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        [("b".to_string(), 2)]
+    );
+}
