@@ -34,6 +34,7 @@ use super::{
     stats_by_partition, table_version, update_metadata_table, write_task_parallelism,
 };
 use crate::Result;
+use crate::config::table::WRITABLE_TABLE_VERSIONS;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
@@ -117,7 +118,7 @@ const PARTITION_PATHS_KEY: &str = "partitionPaths";
 
 /// Refused before any side effect.
 fn ensure_supported(table: &Table) -> Result<()> {
-    if table_version(table) < 8 {
+    if !WRITABLE_TABLE_VERSIONS.contains(&table_version(table)) {
         return Err(CoreError::Unsupported(
             "staged commits support tables at version 8 or 9".into(),
         ));
