@@ -1604,7 +1604,8 @@ pub(crate) async fn complete_updated_write(
             log::warn!("post-commit bookkeeping for {instant} failed: {error}");
         }
         // Under the lock: a compaction instant minted here sorts above every
-        // metadata log block written so far and below every one written later.
+        // metadata log block this process wrote so far and below every one it
+        // writes later.
         if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
             && let Err(error) =
                 metadata_compaction::compact_metadata_table_if_needed(table, codec).await

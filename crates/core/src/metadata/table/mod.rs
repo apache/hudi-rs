@@ -963,9 +963,10 @@ impl Table {
     /// instant of the same name.
     ///
     /// This source is also what keeps a data instant archived off the data
-    /// timeline readable: an archived instant is never pending, and the
-    /// metadata table keeps its delta commits active until compaction folds
-    /// their log blocks into base files.
+    /// timeline readable: an archived instant is never pending, and hudi-rs
+    /// does not archive the metadata timeline. The log blocks of a commit that
+    /// another writer archived from both timelines before a compaction merged
+    /// them are not read.
     ///
     /// An indexing delta commit has no data instant at all and is valid. One
     /// whose data instant is still pending is the case where the data write
