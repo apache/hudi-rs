@@ -888,11 +888,7 @@ pub(crate) async fn ensure_supported_metadata_layout(table: &Table) -> Result<()
         .hudi_configs
         .get_or_default(MetadataTablePartitions)
         .into();
-    if let Some(partition) = partitions
-        .iter()
-        .map(|p| p.trim())
-        .find(|p| !p.is_empty() && !supported.contains(p))
-    {
+    if let Some(partition) = partitions.iter().find(|p| !supported.contains(&p.as_str())) {
         return Err(CoreError::Unsupported(format!(
             "writing a table whose metadata table has the '{partition}' partition \
              ({}) is not supported; supported partitions are {}",
@@ -966,9 +962,7 @@ fn mdt_partition_listed(
 ) -> bool {
     use crate::config::table::HudiTableConfig::MetadataTablePartitions;
     let partitions: Vec<String> = configs.get_or_default(MetadataTablePartitions).into();
-    partitions
-        .iter()
-        .any(|p| p.trim() == partition.partition_name())
+    partitions.iter().any(|p| p == partition.partition_name())
 }
 
 /// Java `HoodieTableMetadataUtil.existingIndexVersionOrDefault`: stats keep

@@ -30,6 +30,7 @@
 //! struct.
 
 use crate::Result;
+use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
@@ -445,14 +446,10 @@ impl RecordContext {
     pub(crate) fn configured_record_key_fields(
         table_config: &HashMap<String, String>,
     ) -> Vec<String> {
-        table_config
-            .get(HudiTableConfig::RecordKeyFields.as_ref())
-            .into_iter()
-            .flat_map(|fields| fields.split(','))
-            .map(str::trim)
-            .filter(|field| !field.is_empty())
-            .map(str::to_string)
-            .collect()
+        HudiTableConfig::RecordKeyFields
+            .parse_value(table_config)
+            .map(Into::into)
+            .unwrap_or_default()
     }
 
     /// Create a new RecordContext from table configuration.
