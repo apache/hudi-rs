@@ -18,7 +18,7 @@
  */
 use crate::error::CoreError;
 use crate::error::Result;
-use crate::metadata::meta_field::MetaField;
+use crate::schema::MetaField;
 use apache_avro::schema::Schema as AvroSchema;
 use apache_avro::types::Value as AvroValue;
 use arrow::compute::nullif;

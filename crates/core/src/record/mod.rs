@@ -18,7 +18,7 @@
  */
 use crate::Result;
 use crate::error::CoreError;
-use crate::metadata::meta_field::MetaField;
+use crate::schema::MetaField;
 use crate::util::arrow::{create_row_converter, get_column_arrays, nested_column, nested_field};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_row::{RowConverter, Rows, SortField};

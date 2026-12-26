@@ -20,12 +20,12 @@ pub mod clean;
 pub mod commit;
 pub mod compaction;
 pub mod merger;
-pub mod meta_field;
 pub mod payload_merger;
 pub mod replace_commit;
 pub mod rollback;
 pub mod savepoint;
 pub mod table;
+pub use crate::schema::meta_field;
 pub use table::records as table_record;
 
 use std::io::Cursor;

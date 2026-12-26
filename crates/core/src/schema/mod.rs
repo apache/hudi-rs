@@ -17,7 +17,6 @@
  * under the License.
  */
 use crate::error::{CoreError, Result};
-use crate::metadata::meta_field::MetaField;
 use crate::schema::resolver::sanitize_avro_schema_str;
 use arrow_schema::{Schema, SchemaRef};
 use serde_json::Value;
@@ -29,9 +28,12 @@ pub mod batch_evolution;
 pub mod delete;
 pub mod extended_promotion;
 pub(crate) mod history;
+pub mod meta_field;
 pub mod parquet_list_norm;
 pub mod resolver;
 pub mod variant;
+
+pub use meta_field::MetaField;
 
 pub fn prepend_meta_fields(schema: SchemaRef) -> Result<Schema> {
     let meta_field_schema = MetaField::schema();
