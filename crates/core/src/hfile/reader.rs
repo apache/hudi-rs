@@ -556,9 +556,9 @@ impl HFileReader {
     /// still filter the records it gets back.
     pub fn blocks_for_predicate(
         &self,
-        predicate: &crate::file_group::base_file::reader::KeyPredicate,
+        predicate: &crate::hfile::KeyPredicate,
     ) -> Vec<BlockIndexEntry> {
-        use crate::file_group::base_file::reader::KeyPredicate;
+        use crate::hfile::KeyPredicate;
         match predicate {
             KeyPredicate::Keys(keys) => {
                 let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -1819,7 +1819,7 @@ mod tests {
     /// file whose schema entry is not valid Avro still reads.
     #[test]
     fn test_raw_reads_ignore_invalid_embedded_schema() {
-        use crate::file_group::base_file::reader::KeyPredicate;
+        use crate::hfile::KeyPredicate;
         let bytes = crate::hfile::HFileWriter::write(
             &[("k1".to_string(), b"v1".to_vec())],
             BTreeMap::from([(FILE_INFO_SCHEMA.to_string(), b"not-avro".to_vec())]),
@@ -4080,7 +4080,7 @@ mod key_pushdown_tests {
     /// between its cells, and the selected blocks' cells in order.
     #[test]
     fn test_records_in_block_matching_agrees_with_the_key_filter() {
-        use crate::file_group::base_file::reader::KeyPredicate;
+        use crate::hfile::KeyPredicate;
         for (copies, codec) in [3, 5, 7].into_iter().flat_map(|copies| {
             [
                 (copies, CompressionCodec::None),
@@ -4131,7 +4131,7 @@ mod key_pushdown_tests {
     /// between its cells, belongs to a later block, or is above the file.
     #[test]
     fn test_records_in_block_matching_without_a_wanted_key_in_the_block() {
-        use crate::file_group::base_file::reader::KeyPredicate;
+        use crate::hfile::KeyPredicate;
         for codec in [CompressionCodec::None, CompressionCodec::Gzip] {
             // Blocks [key-a, key-k], [key-k, key-k], [key-m].
             let (bytes, _) = spanning_key_hfile_with(3, codec);
