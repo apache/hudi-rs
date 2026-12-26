@@ -36,7 +36,8 @@ use crate::storage::error::StorageError;
 use crate::timeline::instant::Instant;
 use crate::timeline::loader::TimelineLoader;
 use crate::timeline::lsm_tree::{
-    read_archived_completion_times, read_archived_rolled_back_clustering_instants, read_version,
+    read_archived_completed_instants_in_any_file, read_archived_completion_times,
+    read_archived_rolled_back_clustering_instants, read_version,
 };
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -80,6 +81,9 @@ pub(crate) struct LogPlacementCache {
     /// Per-instant rollback match results (`clustering` or `replacecommit`) in
     /// the LSM history, keyed by the manifest version they were read from.
     archived_rolled_back: tokio::sync::Mutex<Option<(i64, HashMap<String, bool>)>>,
+    /// Per-instant completed presence across every LSM history file (ignoring
+    /// file-name ranges), keyed by manifest version.
+    archived_completed_any: tokio::sync::Mutex<Option<(i64, HashMap<String, bool>)>>,
 }
 
 impl LogPlacementCache {
@@ -221,6 +225,53 @@ impl LogPlacementReader {
                 let found = archived.contains(&instant);
                 cached.insert(instant.clone(), found);
                 if found {
+                    matched.insert(instant);
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Subset of `requested` that has a completed entry in any LSM history file
+    /// regardless of the file's name range, cached by manifest version.
+    pub(crate) async fn archived_completed_in_any_file(
+        &self,
+        requested: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        if requested.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let version = read_version(&self.storage, &self.history_dir).await?;
+        let mut cache = self.cache.archived_completed_any.lock().await;
+        if cache.as_ref().is_some_and(|(v, _)| *v != version) {
+            *cache = None;
+        }
+        let (_, cached) = cache.get_or_insert_with(|| (version, HashMap::new()));
+        let mut matched = HashSet::new();
+        let mut uncached = HashSet::new();
+        for instant in requested {
+            match cached.get(instant) {
+                Some(true) => {
+                    matched.insert(instant.clone());
+                }
+                Some(false) => {}
+                None => {
+                    uncached.insert(instant.clone());
+                }
+            }
+        }
+        if !uncached.is_empty() {
+            let found = read_archived_completed_instants_in_any_file(
+                &self.storage,
+                &self.history_dir,
+                version,
+                &uncached,
+            )
+            .await?;
+            for instant in uncached {
+                let present = found.contains(&instant);
+                cached.insert(instant.clone(), present);
+                if present {
                     matched.insert(instant);
                 }
             }

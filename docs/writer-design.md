@@ -269,7 +269,17 @@ the same rule admits MDT base files whose instant the MDT timeline has
 archived. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
-instants from the history files whose range holds them. The MDT's own
+instants from the history files whose range holds them. It also reads the
+history on layout 2 to drop abandoned rolled-back `clustering` / `replacecommit`
+log files in slices without a base file below the archival boundary (unless
+`hoodie.fail.on.timeline.archiving=false` is passed as a table option, since it
+is a Java writer setting not stored in the table): it checks range-bounded
+completion times first, searches rollback metadata only for instants missing
+from that lookup (skipping history files whose later instant precedes the
+earliest target), and checks every history file for a completed entry before
+dropping any matched instant (because Hudi 0.15 -> 1.x upgrades can place an
+older completed resize in a file whose name range starts after it). The MDT's
+own
 timeline is *not* archived yet. Like Java's archiver, this one keeps every data
 commit from the first that completed after the latest MDT compaction was
 requested, and archives nothing before the first MDT compaction: Java's MDT

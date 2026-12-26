@@ -395,6 +395,43 @@ async fn completion_times_in(
     Ok(completion_times)
 }
 
+/// Subset of `requested` that has a completed entry in any file of the LSM
+/// history at `version`, ignoring file-name ranges (which can omit older rows
+/// after a Hudi 0.15 -> 1.x upgrade). Retries once if `_version_` moves.
+pub(crate) async fn read_archived_completed_instants_in_any_file(
+    storage: &Storage,
+    history_dir: &str,
+    mut version: i64,
+    requested: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    if requested.is_empty() || version == 0 {
+        return Ok(HashSet::new());
+    }
+    let mut retried = false;
+    loop {
+        let read = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            let times = archived_completion_times(storage, history_dir, &manifest, "", "~").await?;
+            Ok(requested
+                .iter()
+                .filter(|instant| times.contains_key(*instant))
+                .cloned()
+                .collect())
+        };
+        match read.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Subset of `targets` rolled back with action `clustering` or `replacecommit`
 /// by any completed rollback in the LSM history at `version`, stopping once
 /// every target is matched (retrying once if the published manifest version
@@ -485,10 +522,16 @@ async fn rolled_back_clustering_in(
     let mut instants = Vec::new();
     while let Some(batch) = batches.try_next().await.map_err(read_error)? {
         let Some(actions) = batch.column_by_name("action") else {
-            continue;
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'action' column",
+                entry.file_name
+            )));
         };
         let Some(metadatas) = batch.column_by_name("metadata") else {
-            continue;
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'metadata' column",
+                entry.file_name
+            )));
         };
         let strict = arrow_cast::CastOptions {
             safe: false,

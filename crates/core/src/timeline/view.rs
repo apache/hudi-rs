@@ -205,18 +205,10 @@ impl TimelineView {
         };
         let mut file_groups: Vec<&mut FileGroup> = file_groups.into_iter().collect();
 
-        // On timeline layout 2, drop archived-range log files in slices without
-        // a base file when both hold:
-        // 1. the archived LSM history has no completed entry for the instant
-        //    (checked first, reading only the files whose range holds it); and
-        // 2. a completed rollback on the active or archived timeline names the
-        //    instant in `instantsRollback` with action `clustering` or
-        //    `replacecommit` (searched only for instants missing from history,
-        //    stopping once each has a match).
-        // `hoodie.fail.on.timeline.archiving` is a Java writer setting and is
-        // not stored in the table, so the history is assumed to be complete
-        // unless `hoodie.fail.on.timeline.archiving=false` is passed as a
-        // table option (it has no effect in `ReadOptions`).
+        // On timeline layout 2, drop abandoned rolled-back clustering/replacecommit
+        // log files in slices without a base file (see docs/writer-design.md §3.5).
+        // `hoodie.fail.on.timeline.archiving=false` must be passed as a table
+        // option (it has no effect in `ReadOptions`).
         if reader.trust_archived_history() {
             let candidates: Vec<(usize, LogFile)> = file_groups
                 .iter()
@@ -247,8 +239,18 @@ impl TimelineView {
                         .map(|(_, log_file)| log_file.delta_commit_time.clone())
                         .collect();
                     let rolled_back = reader.rolled_back_clustering_instants(&targets).await?;
+                    // After a Hudi 0.15 -> 1.x upgrade, a completed resize can
+                    // be older than both parts of its history file's name.
+                    // Check every history file before dropping anything.
+                    let completed_anywhere = if rolled_back.is_empty() {
+                        HashSet::new()
+                    } else {
+                        reader.archived_completed_in_any_file(&rolled_back).await?
+                    };
                     for (index, log_file) in missing {
-                        if rolled_back.contains(&log_file.delta_commit_time) {
+                        if rolled_back.contains(&log_file.delta_commit_time)
+                            && !completed_anywhere.contains(&log_file.delta_commit_time)
+                        {
                             file_groups[index].remove_log_file(&log_file);
                         }
                     }
@@ -771,7 +773,19 @@ mod tests {
         assert_eq!(run(false).await, vec![false, false, false, false, false]);
 
         // A base-less file group carrying both a rolled-back resize log file
-        // and a committed delta commit's log file drops only the resize file.
+        // and a committed delta commit's log file drops only the resize file,
+        // even when the history file's name range starts after the committed
+        // instant (as Hudi 0.15 -> 1.x upgrades can write).
+        let unindexed_history_dir = timeline_dir.join("history-narrow-range");
+        std::fs::create_dir_all(&unindexed_history_dir).unwrap();
+        let narrow_name = format!("{NO_RB_MISSING}_{ARCHIVED_RB_INSTANT}_0.parquet");
+        std::fs::write(unindexed_history_dir.join(&narrow_name), &lsm_buf).unwrap();
+        std::fs::write(unindexed_history_dir.join("_version_"), "1").unwrap();
+        std::fs::write(
+            unindexed_history_dir.join("manifest_1"),
+            format!(r#"{{"files":[{{"fileName":"{narrow_name}","fileLen":{lsm_len}}}]}}"#),
+        )
+        .unwrap();
         let mut mixed = FileGroup::new(format!("{FILE_ID}-mixed"), "p=1".to_string());
         let resize_lf = LogFile::from_str(&format!(
             ".{FILE_ID}-mixed_{ACTIVE_RB_CLUSTERING}.log.1_0-1-1"
@@ -792,7 +806,7 @@ mod tests {
         .with_log_placement(LogPlacementReader::new(
             storage.clone(),
             loader.clone(),
-            ".hoodie/timeline/history".to_string(),
+            ".hoodie/timeline/history-narrow-range".to_string(),
             Arc::new(HashSet::new()),
             vec![active_rb.clone()],
             true,
