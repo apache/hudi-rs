@@ -329,10 +329,12 @@ async fn timeline_files(table: &Table) -> Result<Vec<FileMetadata>> {
 }
 
 /// Whether [`start_commit`] creates instants of `action` on `table`: those
-/// of `CommitUtils#getCommitActionType` for every operation.
+/// of `CommitUtils#getCommitActionType` for every operation, or the legacy
+/// append's commit action.
 fn is_staged_action(table: &Table, action: &str) -> bool {
     action == Action::ReplaceCommit.as_ref()
         || action == table_commit_action_type(table.is_mor()).as_ref()
+        || (table_version(table) < 8 && action == Action::Commit.as_ref())
 }
 
 /// The inflight file of `pending` when it is an inflight instant of an

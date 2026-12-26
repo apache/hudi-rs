@@ -592,6 +592,16 @@ impl WriteFence {
         })
     }
 
+    /// The legacy append transfers its heartbeat to its completion task, so
+    /// it is not owned by the caller's write scope.
+    pub(crate) fn for_legacy_append(table: &crate::table::Table) -> Result<Self> {
+        Ok(Self {
+            scope: None,
+            commit_is_compaction: false,
+            ..Self::new(table, false)?
+        })
+    }
+
     /// The fence of an instant of `Table::start_commit` on `table`, whose
     /// start found the pending writes `failed`.
     pub(crate) fn for_staged_commit(

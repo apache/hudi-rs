@@ -41,7 +41,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
@@ -537,9 +537,17 @@ async fn rollback_requests_from_markers(
     let base = base.as_str().trim_end_matches('/');
     let mut requests = Vec::new();
     for marker in &markers {
-        let Some((file_path, _io_type)) = parse_marker_name(marker) else {
+        let Some((file_path, io_type)) = parse_marker_name(marker) else {
             continue;
         };
+        // A legacy append only creates base files. A Java log append on
+        // layout 1 may share a file with committed blocks and needs a
+        // rollback block, not the deletion-only rollback used here.
+        if !is_layout_two(table) && (io_type == "APPEND" || !file_path.ends_with(".parquet")) {
+            return Err(CoreError::Unsupported(format!(
+                "rollback of legacy marker '{marker}' requires the writer that created it"
+            )));
+        }
         let (partition, file_name) = match file_path.rsplit_once('/') {
             Some((partition, name)) => (partition, name),
             None => ("", file_path.as_str()),
@@ -751,16 +759,20 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    // Rollback runs only on timeline layout 2 (enforced by
-    // `ensure_writable_table_version`), so completed rollbacks always carry a
-    // distinct completion timestamp.
-    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
-        &table.hudi_configs,
-    ))
-    .await;
+    // Rollback metadata is Avro on both layouts, but only layout 2 gives
+    // its completed instant a distinct completion timestamp.
+    let completed_name = if is_layout_two(table) {
+        let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        format!("{rollback_ts}_{completion}.rollback")
+    } else {
+        format!("{rollback_ts}.rollback")
+    };
     storage
         .put_file_if_absent(
-            &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
+            &format!("{timeline_dir}/{completed_name}"),
             metadata.to_avro_bytes()?,
         )
         .await?;
