@@ -65,6 +65,10 @@ pub struct TimelineView {
     /// or insert overwrite operations before the query timestamp.
     excluding_file_groups: HashSet<FileGroup>,
 
+    /// File IDs by partition for an incremental window. A snapshot has no
+    /// restriction, while an empty window has an empty map.
+    pub(crate) touched_file_groups: Option<HashMap<String, HashSet<String>>>,
+
     /// Map from request timestamp to completion timestamp.
     ///
     /// Populated for timeline layout v2. Empty for v1.
@@ -162,6 +166,7 @@ impl TimelineView {
             as_of_timestamp,
             start_timestamp,
             excluding_file_groups,
+            touched_file_groups: None,
             request_to_completion,
             completed_requests,
             earliest_active_instant,
@@ -174,6 +179,20 @@ impl TimelineView {
     /// Set the active instants that have not completed.
     pub(crate) fn with_pending_instants(mut self, pending_instants: HashSet<String>) -> Self {
         self.pending_instants = pending_instants;
+        self
+    }
+
+    /// Only the identities survive. The slice at the window's end can include
+    /// a base file and logs written before the window.
+    pub(crate) fn with_touched_file_groups(mut self, groups: HashSet<FileGroup>) -> Self {
+        let mut touched: HashMap<String, HashSet<String>> = HashMap::new();
+        for group in groups {
+            touched
+                .entry(group.partition_path)
+                .or_default()
+                .insert(group.file_id);
+        }
+        self.touched_file_groups = Some(touched);
         self
     }
 
