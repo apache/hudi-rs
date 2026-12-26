@@ -57,10 +57,7 @@ pub(crate) mod transaction;
 pub(crate) use append::append_batches;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
-pub(crate) use keygen::{
-    complex_keygen_validation_enabled, ensure_complex_keygen_validated,
-    ensure_supported_key_generator,
-};
+pub(crate) use keygen::ensure_supported_key_generator;
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
 pub use rewrite::handles::{

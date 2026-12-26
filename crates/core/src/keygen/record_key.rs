@@ -32,8 +32,8 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::RecordKeyFields;
 use crate::error::CoreError;
+use crate::keygen::ensure_complex_keygen_validated;
 use crate::keygen::{KeyGeneratorKind, encodes_single_key_field_name, key_generator_kind};
-use crate::write::ensure_complex_keygen_validated;
 
 /// Java `KeyGenerator.NULL_RECORDKEY_PLACEHOLDER`.
 pub(crate) const NULL_RECORDKEY_PLACEHOLDER: &str = "__null__";
