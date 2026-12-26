@@ -35,6 +35,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
+/// A snapshot admits every file ID. An incremental read keeps all versions
+/// of a touched ID so its base file and earlier logs can still be merged.
+pub(crate) fn includes_file_id(touched: Option<&HashSet<String>>, file_id: &str) -> bool {
+    touched.is_none_or(|ids| ids.contains(file_id))
+}
+
 pub trait FileGroupMerger {
     fn merge<I>(&mut self, file_groups: I) -> Result<()>
     where
@@ -283,7 +289,7 @@ pub(crate) fn file_groups_from_files_partition_records(
                     ))
                 })?;
 
-                if touched.is_some_and(|ids| !ids.contains(&log_file.file_id)) {
+                if !includes_file_id(touched, &log_file.file_id) {
                     continue;
                 }
                 log_file.set_completion_time(completion_time_view);
@@ -310,7 +316,7 @@ pub(crate) fn file_groups_from_files_partition_records(
                     ))
                 })?;
 
-                if touched.is_some_and(|ids| !ids.contains(&base_file.file_id)) {
+                if !includes_file_id(touched, &base_file.file_id) {
                     continue;
                 }
                 base_file.set_completion_time(completion_time_view);

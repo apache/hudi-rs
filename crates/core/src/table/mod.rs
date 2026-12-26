@@ -84,6 +84,7 @@ use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -364,6 +365,36 @@ impl Table {
             mdt.timeline.reload_completed_commits().await?;
         }
         Ok(mdt)
+    }
+
+    /// Whether a read with `options` uses the metadata table: not with
+    /// `hoodie.metadata.enable=false`, in the options or, when they do not set
+    /// it, on the table. Writes do not ask this: they keep the metadata table up
+    /// to date whatever the config says.
+    fn reads_metadata_table(&self, options: &ReadOptions) -> Result<bool> {
+        let config = HudiTableConfig::MetadataTableEnabled;
+        let enabled = if options.hudi_options.contains_key(config.as_ref()) {
+            config.parse_value(&options.hudi_options)?.into()
+        } else {
+            self.hudi_configs.get(config).map_or(true, bool::from)
+        };
+        Ok(enabled && self.is_metadata_table_enabled())
+    }
+
+    /// The table a read with `options` plans on: this handle, or a copy of it
+    /// without its metadata table when the read does not use that, so the read
+    /// lists storage and uses no index or stats kept there.
+    fn for_read(&self, options: &ReadOptions) -> Result<Cow<'_, Self>> {
+        if self.reads_metadata_table(options)? || !self.is_metadata_table_enabled() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut configs = self.hudi_configs.as_options();
+        configs.remove(HudiTableConfig::MetadataTableEnabled.as_ref());
+        configs.remove(HudiTableConfig::MetadataTablePartitions.as_ref());
+        let mut table = self.clone();
+        table.hudi_configs = Arc::new(HudiConfigs::new(configs));
+        table.cached_metadata_snapshot = Default::default();
+        Ok(Cow::Owned(table))
     }
 
     /// The metadata table a plan lists through, or `None` when the plan lists
@@ -1613,7 +1644,8 @@ impl Table {
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
-        let file_slices = boxed(self.plan_file_slices_with(options, FileStats::Estimate)).await?;
+        let table = self.for_read(options)?;
+        let file_slices = boxed(table.plan_file_slices_with(options, FileStats::Estimate)).await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
     }
@@ -1683,7 +1715,8 @@ impl Table {
         &self,
         options: &ReadOptions,
     ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
-        boxed(self.get_file_slices_stream_inner(options)).await
+        let table = self.for_read(options)?;
+        boxed(table.get_file_slices_stream_inner(options)).await
     }
 
     async fn get_file_slices_stream_inner(
@@ -2103,12 +2136,7 @@ impl Table {
     /// record index: the latest commit on table version 8 or later, whose
     /// metadata table this reader can list.
     fn record_index_version_for_read(&self, filters: &[Filter], timestamp: &str) -> Option<isize> {
-        let metadata_off = self
-            .hudi_configs
-            .get_raw(HudiTableConfig::MetadataTableEnabled.as_ref())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
         if filters.is_empty()
-            || metadata_off
             || !self.is_metadata_table_enabled()
             || !crate::index::is_record_index_enabled(self)
             || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
@@ -2797,11 +2825,12 @@ impl Table {
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
         boxed(async move {
-            self.validate_variant_fields(&scan).await?;
-            let prepared = self.prepare_reader_options(options).await?;
+            let table = self.for_read(options)?;
+            table.validate_variant_fields(&scan).await?;
+            let prepared = table.prepare_reader_options(options).await?;
             match prepared.query_type()? {
-                QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
-                QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
+                QueryType::Snapshot => table.read_snapshot_inner(&prepared, scan).await,
+                QueryType::Incremental => table.read_incremental_inner(&prepared, scan).await,
             }
         })
         .await
@@ -3040,10 +3069,11 @@ impl Table {
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         boxed(async move {
-            self.validate_variant_fields(&scan).await?;
-            let prepared = self.prepare_reader_options(options).await?;
+            let table = self.for_read(options)?;
+            table.validate_variant_fields(&scan).await?;
+            let prepared = table.prepare_reader_options(options).await?;
             match prepared.query_type()? {
-                QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
+                QueryType::Snapshot => table.read_snapshot_stream_inner(&prepared, scan).await,
                 QueryType::Incremental => Err(CoreError::Unsupported(
                     "Streaming for incremental queries is not yet supported".to_string(),
                 )),
@@ -3539,7 +3569,10 @@ impl Table {
             }
         }
 
-        if !self.is_metadata_table_enabled() {
+        if !self
+            .reads_metadata_table(options.unwrap_or(&ReadOptions::new()))
+            .ok()?
+        {
             return None;
         }
 
@@ -3597,7 +3630,7 @@ impl Table {
     pub fn base_file_column_stats_configured(&self) -> Result<bool> {
         use crate::metadata::table::records::MetadataPartitionType;
 
-        if !self.is_metadata_table_enabled()
+        if !self.reads_metadata_table(&ReadOptions::new())?
             || !self
                 .get_metadata_table_partitions()
                 .iter()
@@ -5485,6 +5518,48 @@ mod tests {
                 table.get_file_slices(&options).await.unwrap_err()
             };
             assert!(err.to_string().contains("injected LIST failure"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_non_partitioned_cow_with_metadata_override() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = Table::create(path)
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(true)
+            .create()
+            .await?;
+        let first = writer.append([id_value_batch("a")]).await?;
+        let second = writer.append([id_value_batch("b")]).await?;
+        let table = Table::new(path).await?;
+        assert!(table.is_metadata_table_enabled());
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(first.completion_time.unwrap())
+            .with_end_timestamp(second.completion_time.unwrap());
+
+        for enabled in ["true", "false"] {
+            let options = window
+                .clone()
+                .with_hudi_option(HudiTableConfig::MetadataTableEnabled.as_ref(), enabled);
+            let changed = table.get_file_slices(&options).await?;
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].partition_path.is_empty());
+            assert_eq!(
+                changed[0].base_instant_time(),
+                table.timeline.get_latest_commit_time()?
+            );
+            let streamed = table
+                .get_file_slices_stream(&options)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(streamed, changed);
         }
         Ok(())
     }

@@ -140,6 +140,9 @@ impl Table {
     /// The metadata table is considered active when partitions are configured,
     /// even without explicit `hoodie.metadata.enable=true`. When metadata table
     /// is enabled, it must have at least the `files` partition enabled.
+    ///
+    /// An explicit `hoodie.metadata.enable=false` does not change this: it only
+    /// makes reads list storage, while writes keep the metadata table up to date.
     pub fn is_metadata_table_enabled(&self) -> bool {
         // TODO: drop v6 support then no need to check table version here
         let table_version: isize = self
