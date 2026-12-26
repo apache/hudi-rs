@@ -217,8 +217,9 @@ pub(crate) async fn read_manifest(
 
 /// Completion times, keyed by requested time, of the archived instants in
 /// `requested`, read from the current history files whose name range holds
-/// one of them. An instant the history does not hold, or no history, is left
-/// out. Retried as [`read_current_history`] says.
+/// one of them, and from every file whose name lists the newer instant first
+/// ([`file_range`]). An instant the history does not hold, or no history, is
+/// left out. Retried as [`read_current_history`] says.
 pub(crate) async fn read_archived_completion_times(
     storage: &Storage,
     history_dir: &str,
@@ -413,16 +414,35 @@ pub(crate) async fn archived_completion_times(
         .files
         .iter()
         .filter(|entry| {
-            file_range(entry).is_some_and(|(file_min, file_max)| file_max >= min && file_min <= max)
+            file_name_parts(entry)
+                .is_some_and(|(file_min, file_max)| file_max >= min && file_min <= max)
         })
         .collect();
     completion_times_in_files(storage, history_dir, &files).await
 }
 
-/// The `{min}_{max}` instant range a history file's name gives.
-fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
+/// The two instants a history file's name gives, in name order. Archival
+/// compares them as written, which never fails, so it selects the files it
+/// always did.
+fn file_name_parts(entry: &LsmFileEntry) -> Option<(&str, &str)> {
     let mut range = entry.file_name.splitn(3, '_');
     Some((range.next()?, range.next()?))
+}
+
+/// The `{min}_{max}` instant range a history file's name gives. Java names a
+/// file by its batch's first and last rows, and an upgrade from table
+/// version 6 can name one newer instant first, a range that need not bound
+/// its instants: such a name gives the widest range, so every lookup reads
+/// that file. An ordered name can still miss some instants, when the upgrade
+/// copied unsorted rows or Java compacted such files, which this cannot tell.
+fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
+    let mut range = entry.file_name.splitn(3, '_');
+    let (first, second) = (range.next()?, range.next()?);
+    Some(if first <= second {
+        (first, second)
+    } else {
+        ("", "~")
+    })
 }
 
 async fn completion_times_in_files(
@@ -1036,6 +1056,82 @@ pub(crate) mod tests {
             1,
             "a file whose range holds no instant asked for is not read, though it lies between them"
         );
+    }
+
+    /// A history file named newer instant first, as the upgrade from table
+    /// version 6 can name a batch by its first and last rows, need not bound
+    /// its instants: a read finds an instant below both name parts and one
+    /// above both without failing on the name, and archival selects files by
+    /// the name parts as written.
+    #[tokio::test]
+    async fn test_reversed_history_file_name_is_read_for_any_instant() {
+        const REVERSED: &str = "20260101000000500_20260101000000300_0.parquet";
+        let dir = tempfile::tempdir().unwrap();
+        publish(
+            dir.path(),
+            1,
+            &[
+                (
+                    A,
+                    history_file(&[("20260101000000100", Some("20260101000000150"))]),
+                ),
+                (
+                    REVERSED,
+                    history_file(&[
+                        ("20260101000000500", Some("20260101000000550")),
+                        ("20260101000000600", Some("20260101000000650")),
+                        ("20260101000000200", Some("20260101000000250")),
+                        ("20260101000000300", Some("20260101000000350")),
+                    ]),
+                ),
+            ],
+            &[A, REVERSED],
+        );
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        // Each alone, so a range open on one side only cannot pass.
+        for (instant, completed) in [
+            ("20260101000000200", "20260101000000250"),
+            ("20260101000000600", "20260101000000650"),
+        ] {
+            let times = read_archived_completion_times(&storage, HISTORY, &instants(&[instant]))
+                .await
+                .unwrap();
+            assert_eq!(
+                times,
+                HashMap::from([(instant.to_string(), completed.to_string())]),
+                "{instant}"
+            );
+        }
+        // Archival compares the name parts as written, as it did: a range
+        // spanning both reads the file, a single instant between or above them
+        // does not.
+        let (_, manifest) = read_manifest(&storage, HISTORY).await.unwrap();
+        let times = archived_completion_times(
+            &storage,
+            HISTORY,
+            &manifest,
+            "20260101000000100",
+            "20260101000000600",
+        )
+        .await
+        .unwrap();
+        for (instant, completed) in [
+            ("20260101000000100", "20260101000000150"),
+            ("20260101000000200", "20260101000000250"),
+            ("20260101000000600", "20260101000000650"),
+        ] {
+            assert_eq!(
+                times.get(instant).map(String::as_str),
+                Some(completed),
+                "{instant}"
+            );
+        }
+        for instant in ["20260101000000400", "20260101000000600"] {
+            let times = archived_completion_times(&storage, HISTORY, &manifest, instant, instant)
+                .await
+                .unwrap();
+            assert!(times.is_empty(), "{instant}: {times:?}");
+        }
     }
 
     /// A `_version_` that is missing or does not parse, as a Java archiver can

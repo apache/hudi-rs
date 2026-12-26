@@ -1420,6 +1420,23 @@ async fn test_pending_clustering_plan_requests() {
             let ((), requests) = requests_on(
                 async |_| {
                     let path = hudi_test::pending_clustering_table_fresh(mor);
+                    // A table opens on its timeline listing only when a
+                    // timeline file is stamped in a later second than
+                    // `hoodie.properties`; extraction usually stamps both in
+                    // the same second, so set the properties back for both
+                    // runs to open alike.
+                    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+                    for properties in [
+                        ".hoodie/hoodie.properties",
+                        ".hoodie/metadata/.hoodie/hoodie.properties",
+                    ] {
+                        std::fs::File::options()
+                            .write(true)
+                            .open(path.join(properties))
+                            .unwrap()
+                            .set_modified(long_ago)
+                            .unwrap();
+                    }
                     if !planned {
                         let timeline = path.join(".hoodie/timeline");
                         for entry in std::fs::read_dir(&timeline).unwrap() {
