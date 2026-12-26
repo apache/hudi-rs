@@ -2066,6 +2066,65 @@ mod version_6_tests {
         assert_eq!(std::fs::read(&requested).unwrap(), b"not avro");
     }
 
+    /// Legacy log APPEND markers may name files containing committed blocks.
+    /// The append must refuse recovery rather than delete the shared log.
+    #[tokio::test]
+    async fn test_version_6_append_refuses_legacy_log_append_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let previous = table
+            .append([id_batch(vec![1])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        let timeline = dir.path().join(".hoodie");
+        let requested = timeline.join(format!("{instant}.deltacommit.requested"));
+        let inflight = timeline.join(format!("{instant}.deltacommit.inflight"));
+        std::fs::write(&requested, []).unwrap();
+        std::fs::write(&inflight, []).unwrap();
+
+        let log = format!(".bulk-insert-{previous}_{previous}.log.1_0-0-0");
+        // The refusal must happen before reading or deleting the log.
+        let contents = b"committed and uncommitted log blocks";
+        std::fs::write(dir.path().join(&log), contents).unwrap();
+        let marker_dir = timeline.join(".temp").join(&instant);
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::write(marker_dir.join("MARKERS.type"), b"TIMELINE_SERVER_BASED").unwrap();
+        let marker = format!("{log}.marker.APPEND");
+        let marker_body = format!("{marker}\n");
+        std::fs::write(marker_dir.join("MARKERS0"), &marker_body).unwrap();
+        let timeline_entries = || {
+            let mut entries: Vec<_> = std::fs::read_dir(&timeline)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            entries.sort_unstable();
+            entries
+        };
+        let before = timeline_entries();
+
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::CoreError::Unsupported(message)
+                if message.contains(&marker) && message.contains("requires the writer that created it")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(&log)).unwrap(), contents);
+        assert_eq!(
+            std::fs::read_to_string(marker_dir.join("MARKERS0")).unwrap(),
+            marker_body
+        );
+        assert!(requested.exists() && inflight.exists());
+        assert_eq!(timeline_entries(), before);
+        assert_eq!(read_ids(uri).await, [1]);
+    }
+
     fn fault_commit_put(table: &mut Table, fault: PutFault) -> Arc<FaultyPutStore> {
         let storage = table.file_system_view.storage.clone();
         let store = FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {
