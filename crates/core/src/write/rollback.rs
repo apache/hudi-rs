@@ -41,7 +41,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
@@ -93,6 +93,31 @@ impl PendingKind {
             PendingKind::Compaction => action == "compaction",
         }
     }
+}
+
+/// Layout 1 records clustering as a replacecommit. Its requested metadata
+/// carries the operation type even after the instant moves to inflight (Java
+/// `ClusteringUtils#getClusteringPlan`, release 0.15). An empty or absent
+/// requested file is not a clustering plan; an unreadable plan is an error.
+pub(crate) async fn is_legacy_clustering(
+    storage: &Storage,
+    timeline_dir: &str,
+    instant: &str,
+) -> Result<bool> {
+    let requested = format!("{timeline_dir}/{instant}.replacecommit.requested");
+    let bytes = match storage.get_file_data(&requested).await {
+        Ok(bytes) => bytes,
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let metadata =
+        crate::metadata::replace_commit::HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes)?;
+    Ok(metadata.operation_type.as_deref() == Some("CLUSTER"))
 }
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
@@ -215,6 +240,20 @@ async fn rollback_pending_instants(
     pending.retain(|instant| {
         kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
     });
+    // Java's eager rollback excludes clustering on the legacy timeline, even
+    // though it has the same action as a data replacecommit.
+    let legacy_data_writes = kind == PendingKind::DataWrite && !is_layout_two(table);
+    if legacy_data_writes {
+        let mut data_writes = Vec::with_capacity(pending.len());
+        for instant in pending {
+            if instant.action != "replacecommit"
+                || !is_legacy_clustering(storage.as_ref(), &timeline, &instant.timestamp).await?
+            {
+                data_writes.push(instant);
+            }
+        }
+        pending = data_writes;
+    }
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
         // A rollback of one instant leaves other rollbacks' plans alone.
@@ -230,6 +269,12 @@ async fn rollback_pending_instants(
         // A rollback follows its target: a data write's to the eager pass
         // every write runs, a compaction's to the compaction verb.
         if !kind.matches(&target.action) || only.is_some_and(|only| target.commit_time != only) {
+            continue;
+        }
+        if legacy_data_writes
+            && target.action == "replacecommit"
+            && is_legacy_clustering(storage.as_ref(), &timeline, &target.commit_time).await?
+        {
             continue;
         }
         // Java reverts a completed target to inflight before deleting its
@@ -567,9 +612,17 @@ async fn rollback_requests_from_markers(
     let base = base.as_str().trim_end_matches('/');
     let mut requests = Vec::new();
     for marker in &markers {
-        let Some((file_path, _io_type)) = parse_marker_name(marker) else {
+        let Some((file_path, io_type)) = parse_marker_name(marker) else {
             continue;
         };
+        // A legacy append only creates base files. A Java log append on
+        // layout 1 may share a file with committed blocks and needs a
+        // rollback block, not the deletion-only rollback used here.
+        if !is_layout_two(table) && (io_type == "APPEND" || !file_path.ends_with(".parquet")) {
+            return Err(CoreError::Unsupported(format!(
+                "rollback of legacy marker '{marker}' requires the writer that created it"
+            )));
+        }
         let (partition, file_name) = match file_path.rsplit_once('/') {
             Some((partition, name)) => (partition, name),
             None => ("", file_path.as_str()),
@@ -724,8 +777,8 @@ async fn rollback_instant(
             .is_some_and(|blocks| !blocks.is_empty())
         {
             return Err(CoreError::Unsupported(format!(
-                "rollback {rollback_ts} appends rollback blocks to log files, which table \
-                 version 8+ does not use"
+                "rollback {rollback_ts} requires log rollback blocks. Finish the rollback \
+                 with the engine that started it"
             )));
         }
         for file in &request.files_to_be_deleted {
@@ -781,16 +834,20 @@ async fn rollback_instant(
         version: Some(1),
         instants_rollback: vec![target],
     };
-    // Rollback runs only on timeline layout 2 (enforced by
-    // `ensure_writable_table_version`), so completed rollbacks always carry a
-    // distinct completion timestamp.
-    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
-        &table.hudi_configs,
-    ))
-    .await;
+    // Rollback metadata is Avro on both layouts, but only layout 2 gives
+    // its completed instant a distinct completion timestamp.
+    let completed_name = if is_layout_two(table) {
+        let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        format!("{rollback_ts}_{completion}.rollback")
+    } else {
+        format!("{rollback_ts}.rollback")
+    };
     storage
         .put_file_if_absent(
-            &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
+            &format!("{timeline_dir}/{completed_name}"),
             metadata.to_avro_bytes()?,
         )
         .await?;

@@ -41,7 +41,7 @@ use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
 use crate::table::Table;
-use crate::timeline::instant::{Action, Instant};
+use crate::timeline::instant::Action;
 use crate::write::file::{
     DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
     max_parquet_file_size, parquet_writer_props,
@@ -589,33 +589,29 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
 
 /// The narrow path for tables below version 8: one base file for an
 /// unpartitioned append-only table with `hoodie.populate.meta.fields=false`
-/// and no metadata table, in the layout 0.x readers expect.
-///
-/// The completed commit is the only timeline file it writes. It takes no
-/// lock, fences no requested or inflight instant, rolls back no earlier
-/// failed write, and writes no markers and no archival, so it does not share
-/// `complete_write` with the version 8 path, and a crashed write leaves
-/// nothing on the timeline for a later writer to roll back.
+/// and no metadata table, in the layout 0.x readers expect. It fences and
+/// marks the write before storing data, and recovers failed writes on the
+/// next append; neither the metadata table nor archival runs on this path.
 async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
     crate::write::lock::ensure_supported_concurrency(&table.hudi_configs)?;
-    ensure_batches_share_schema(batches)?;
-    let batches = &match_table_schema(table, batches).await?;
-    let schema = batches[0].schema();
-    let num_rows = ensure_rows_present(batches)?;
     ensure_version_6_append_only(table)?;
     ensure_unpartitioned(table)?;
     ensure_no_meta_fields(table)?;
     ensure_no_metadata_table(table).await?;
-    // The commit records the write schema as Avro; refuse before any file is written.
-    let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
+    ensure_batches_share_schema(batches)?;
 
-    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
-        &table.hudi_configs,
-    ))
-    .await;
-    let file_id = format!("bulk-insert-{instant}");
-    let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
-    let storage = table.file_system_view.storage.clone();
+    let num_rows = ensure_rows_present(batches)?;
+    let listed = table.timeline.list_active_timeline().await?;
+    let rolled_back = super::rollback::rollback_failed_writes(table, &listed.files).await?;
+    table
+        .timeline
+        .reload_completed_commits_from((!rolled_back).then_some(listed))
+        .await?;
+    table.clear_read_caches();
+    // Validate against the same timeline snapshot used by the write fence.
+    let batches = &match_table_schema(table, batches).await?;
+    let schema = batches[0].schema();
+    let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
     let encoded = encode_parquet(
         parquet_writer_props(&table.hudi_configs),
         base_file_bloom_filter_config(&table.hudi_configs),
@@ -623,9 +619,16 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
         false,
     )
     .await?;
-    let file_size = encoded.bytes.len() as i64;
-    storage.put_file(&base_file_path, encoded.bytes).await?;
 
+    let fence = super::WriteFence::for_legacy_append(table)?;
+    let lock = crate::write::lock::lock_provider_for(table);
+    let cs1 = lock.lock().await?;
+    let instant =
+        generate_instant_time(&super::metadata::timeline_timezone(&table.hudi_configs)).await;
+    let file_id = format!("bulk-insert-{instant}");
+    let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
+    let storage = table.file_system_view.storage.clone();
+    let file_size = encoded.bytes.len() as i64;
     let write_stat = HoodieWriteStat {
         file_id: Some(file_id),
         path: Some(base_file_path.clone()),
@@ -649,24 +652,32 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
         extra_metadata: Some(HashMap::from([("schema".to_string(), schema_json)])),
         partition_to_replace_file_ids: None,
     };
-    let commit_relative_path = Instant::new_completed(instant.clone(), Action::Commit, None)?
-        .relative_path_with_base(HUDI_METADATA_DIR)?;
-    if let Err(error) = storage
-        .put_file(&commit_relative_path, commit.to_json_bytes()?)
-        .await
-    {
-        // An errored PUT may still have stored the commit, which needs the
-        // base file. Without the commit the file must go: no requested
-        // instant marks it pending, so it reads as committed once a later
-        // commit starts the timeline after this instant.
-        if let Ok(false) = storage.exists(&commit_relative_path).await {
-            let _ = storage.delete_file(&base_file_path).await;
-        }
-        return Err(error.into());
-    }
-    // The commit is durable; a failed refresh must not turn it into an error.
-    let _ = table.timeline.reload_completed_commits().await;
-    table.clear_read_caches();
+    let commit_bytes = commit.to_json_bytes()?;
+    let inflight = super::inflight_commit_metadata_bytes("BULK_INSERT", false)?;
+    fence
+        .fence(&instant, Action::Commit, Vec::new(), inflight, cs1, async {
+            Ok(())
+        })
+        .await?;
+    super::markers::write_markers(
+        storage.as_ref(),
+        &instant,
+        &[super::markers::Marker::create("", &base_file_path)],
+    )
+    .await?;
+    super::complete_updated_write(
+        table,
+        &instant,
+        Action::Commit,
+        commit_bytes,
+        super::UpdatedMetadataTable::default(),
+        std::slice::from_ref(&base_file_path),
+        super::WriteCompletion::LegacyAppend {
+            path: base_file_path.clone(),
+            bytes: encoded.bytes,
+        },
+    )
+    .await?;
     Ok(WriteResult {
         requested_time: Some(instant),
         num_writes: num_rows,
@@ -1873,6 +1884,276 @@ mod version_6_tests {
         .unwrap()
     }
 
+    /// Layout 1 represents planned clustering as a pending replacecommit.
+    #[tokio::test]
+    async fn test_version_6_append_preserves_pending_clustering() {
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+        use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackPlan};
+
+        for inflight in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            table.append([id_batch(vec![1])]).await.unwrap();
+            let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
+            let requested = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.requested"));
+            let mut metadata = HoodieRequestedReplaceMetadata::for_operation("CLUSTER");
+            metadata.clustering_plan = Some(serde_json::json!({}));
+            let plan = metadata.to_avro_bytes().unwrap();
+            std::fs::write(&requested, &plan).unwrap();
+            let inflight_path = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.inflight"));
+            let heartbeat = dir
+                .path()
+                .join(super::super::heartbeat::heartbeat_path(&instant));
+            let rollback_instant = super::generate_instant_time(
+                &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+            )
+            .await;
+            let rollback_path = dir
+                .path()
+                .join(format!(".hoodie/{rollback_instant}.rollback.requested"));
+            let rollback_plan = HoodieRollbackPlan {
+                instant_to_rollback: Some(HoodieInstantInfo {
+                    commit_time: instant.clone(),
+                    action: "replacecommit".to_string(),
+                }),
+                rollback_requests: Some(Vec::new()),
+                version: Some(1),
+            }
+            .to_avro_bytes()
+            .unwrap();
+            if inflight {
+                std::fs::write(&inflight_path, []).unwrap();
+                std::fs::create_dir_all(heartbeat.parent().unwrap()).unwrap();
+                std::fs::write(&heartbeat, []).unwrap();
+                std::fs::write(&rollback_path, &rollback_plan).unwrap();
+            }
+
+            table.append([id_batch(vec![2])]).await.unwrap();
+            assert_eq!(row_count(uri).await, 2);
+            assert_eq!(std::fs::read(&requested).unwrap(), plan);
+            assert_eq!(inflight_path.exists(), inflight);
+            assert_eq!(heartbeat.exists(), inflight);
+            if inflight {
+                assert_eq!(std::fs::read(&rollback_path).unwrap(), rollback_plan);
+            }
+            assert!(
+                !dir.path()
+                    .join(format!(".hoodie/{rollback_instant}.rollback"))
+                    .exists()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_rolls_back_data_replacecommit() {
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+
+        // Java also creates empty requested replacecommit files for some data writes.
+        for plan in [
+            HoodieRequestedReplaceMetadata::for_operation("INSERT_OVERWRITE")
+                .to_avro_bytes()
+                .unwrap(),
+            Vec::new(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            table.append([id_batch(vec![1])]).await.unwrap();
+            let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
+            let requested = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.requested"));
+            std::fs::write(&requested, plan).unwrap();
+
+            table.append([id_batch(vec![2])]).await.unwrap();
+            assert_eq!(row_count(uri).await, 2);
+            assert!(!requested.exists());
+            assert_layout_one_rollback(dir.path(), &instant);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_preserves_unreadable_replacecommit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        table.append([id_batch(vec![1])]).await.unwrap();
+        let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        let requested = dir
+            .path()
+            .join(format!(".hoodie/{instant}.replacecommit.requested"));
+        std::fs::write(&requested, b"not avro").unwrap();
+
+        assert!(table.append([id_batch(vec![2])]).await.is_err());
+        assert_eq!(row_count(uri).await, 1);
+        assert_eq!(std::fs::read(&requested).unwrap(), b"not avro");
+    }
+
+    /// Legacy log APPEND markers may name files containing committed blocks.
+    /// The append must refuse recovery rather than delete the shared log.
+    #[tokio::test]
+    async fn test_version_6_append_refuses_legacy_log_append_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let previous = table
+            .append([id_batch(vec![1])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        let timeline = dir.path().join(".hoodie");
+        let requested = timeline.join(format!("{instant}.deltacommit.requested"));
+        let inflight = timeline.join(format!("{instant}.deltacommit.inflight"));
+        std::fs::write(&requested, []).unwrap();
+        std::fs::write(&inflight, []).unwrap();
+
+        let log = format!(".bulk-insert-{previous}_{previous}.log.1_0-0-0");
+        // The refusal must happen before reading or deleting the log.
+        let contents = b"committed and uncommitted log blocks";
+        std::fs::write(dir.path().join(&log), contents).unwrap();
+        let marker_dir = timeline.join(".temp").join(&instant);
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::write(marker_dir.join("MARKERS.type"), b"TIMELINE_SERVER_BASED").unwrap();
+        let marker = format!("{log}.marker.APPEND");
+        let marker_body = format!("{marker}\n");
+        std::fs::write(marker_dir.join("MARKERS0"), &marker_body).unwrap();
+        let timeline_entries = || {
+            let mut entries: Vec<_> = std::fs::read_dir(&timeline)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            entries.sort_unstable();
+            entries
+        };
+        let before = timeline_entries();
+
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::CoreError::Unsupported(message)
+                if message.contains(&marker) && message.contains("requires the writer that created it")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(&log)).unwrap(), contents);
+        assert_eq!(
+            std::fs::read_to_string(marker_dir.join("MARKERS0")).unwrap(),
+            marker_body
+        );
+        assert!(requested.exists() && inflight.exists());
+        assert_eq!(timeline_entries(), before);
+        assert_eq!(read_ids(uri).await, [1]);
+    }
+
+    /// The schema and the fence must come from the same timeline snapshot.
+    /// A commit arriving during schema resolution must not be folded into a
+    /// newer fence listing that accepts the older schema.
+    #[tokio::test]
+    async fn test_version_6_append_refuses_schema_change_during_planning() {
+        use crate::metadata::commit::HoodieCommitMetadata;
+        use crate::storage::fault::BeforeRequestStore;
+        use crate::table::builder::TableBuilder;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut original = version_6_table(dir.path()).await;
+        let prior = original
+            .append([id_batch(vec![1])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let external = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &original.hudi_configs,
+        ))
+        .await;
+        let evolved_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("note", DataType::Utf8, true),
+        ]);
+        let metadata = HoodieCommitMetadata {
+            version: Some(1),
+            operation_type: Some("BULK_INSERT".to_string()),
+            partition_to_write_stats: Some(Default::default()),
+            compacted: Some(false),
+            extra_metadata: Some(std::collections::HashMap::from([(
+                "schema".to_string(),
+                super::arrow_schema_to_avro_json(&evolved_schema).unwrap(),
+            )])),
+            ..Default::default()
+        };
+        let external_path = dir
+            .path()
+            .join(".hoodie")
+            .join(format!("{external}.commit"));
+        let external_commit = metadata.to_json_bytes().unwrap();
+        let prior_suffix = format!("{prior}.commit");
+        let enabled = Arc::new(AtomicBool::new(false));
+        let armed = enabled.clone();
+        let path = external_path.clone();
+        let store = BeforeRequestStore::before_get(
+            original.file_system_view.storage.object_store.clone(),
+            move |path| armed.load(Ordering::SeqCst) && path.as_ref().ends_with(&prior_suffix),
+            Box::pin(async move {
+                // Publish the schema-only commit of an independent writer
+                // after our listing, just as the old schema is being read.
+                std::fs::write(path, external_commit).unwrap();
+            }),
+        );
+        let mut table = TableBuilder::from_base_uri(uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        enabled.store(true, Ordering::SeqCst);
+
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(
+            matches!(&error, crate::error::CoreError::WriteConflict {
+                reason: crate::error::WriteConflictReason::InstantLost, message
+            } if message.contains("completed after this write listed the timeline")),
+            "{error}"
+        );
+        assert!(external_path.exists());
+        let reopened = Table::new(uri).await.unwrap();
+        assert_eq!(
+            reopened.timeline.get_latest_commit_time().unwrap(),
+            external
+        );
+        assert_eq!(reopened.get_schema().await.unwrap(), evolved_schema);
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".parquet"))
+                .count(),
+            1
+        );
+    }
+
     fn fault_commit_put(table: &mut Table, fault: PutFault) -> Arc<FaultyPutStore> {
         let storage = table.file_system_view.storage.clone();
         let store = FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {
@@ -1920,6 +2201,416 @@ mod version_6_tests {
             retry.append([id_batch(vec![3, 4, 5])]).await.unwrap();
             assert_eq!(row_count(uri).await, rows_after_retry, "{fault:?}");
         }
+    }
+
+    async fn read_ids(base_uri: &str) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for batch in Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap()
+        {
+            let column = batch.column_by_name("id").unwrap();
+            ids.extend_from_slice(
+                column
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    fn set_store(table: &mut Table, store: Arc<dyn object_store::ObjectStore>) {
+        let storage = table.file_system_view.storage.clone();
+        table.file_system_view.storage = Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
+    }
+
+    async fn failed_cleanup_is_rolled_back(failed_head: bool) {
+        use crate::storage::fault::{DeleteFails, GetFails};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let inner = table.file_system_view.storage.object_store.clone();
+        let inner: Arc<dyn object_store::ObjectStore> = if failed_head {
+            Arc::new(GetFails(inner, |path| path.ends_with(".commit")))
+        } else {
+            Arc::new(DeleteFails(inner, |path| path.ends_with(".parquet")))
+        };
+        let store = FaultyPutStore::new_for_any_put(inner, PutFault::NotLanded, |path| {
+            path.as_ref().ends_with(".commit")
+        });
+        set_store(&mut table, store.clone());
+        assert!(table.append([id_batch(vec![1, 2])]).await.is_err());
+        assert!(!store.is_armed());
+        let orphan = std::fs::read_dir(dir.path())
+            .unwrap()
+            .find_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.ends_with(".parquet").then_some(name)
+            })
+            .unwrap();
+        let failed = orphan
+            .rsplit_once('_')
+            .unwrap()
+            .1
+            .strip_suffix(".parquet")
+            .unwrap();
+        let timeline = dir.path().join(".hoodie");
+        assert!(timeline.join(format!("{failed}.commit.requested")).exists());
+        assert!(timeline.join(format!("{failed}.inflight")).exists());
+        let markers = timeline.join(".temp").join(failed);
+        assert!(
+            std::fs::read_to_string(markers.join("MARKERS0"))
+                .unwrap()
+                .contains(&orphan)
+        );
+        let mut retry = Table::new(uri).await.unwrap();
+        retry.append([id_batch(vec![3, 4, 5])]).await.unwrap();
+        assert_eq!(read_ids(uri).await, [3, 4, 5]);
+        assert!(!dir.path().join(&orphan).exists());
+        assert!(!timeline.join(format!("{failed}.commit.requested")).exists());
+        assert!(!timeline.join(format!("{failed}.inflight")).exists());
+        assert!(!markers.join("MARKERS0").exists());
+        assert_layout_one_rollback(dir.path(), failed);
+    }
+
+    fn assert_layout_one_rollback(dir: &std::path::Path, failed: &str) {
+        let completed: Vec<_> = std::fs::read_dir(dir.join(".hoodie"))
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".rollback")
+                    .then_some(entry.path())
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        let name = completed[0].file_name().unwrap().to_string_lossy();
+        assert!(!name.contains('_'), "{name}");
+        let metadata = crate::metadata::rollback::HoodieRollbackMetadata::from_avro_bytes(
+            &std::fs::read(&completed[0]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata.commits_rollback, [failed]);
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_failed_delete_is_rolled_back() {
+        failed_cleanup_is_rolled_back(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_failed_head_is_rolled_back() {
+        failed_cleanup_is_rolled_back(true).await;
+    }
+
+    async fn wait_for_heartbeat_to_stop(dir: &std::path::Path) {
+        let heartbeat_dir = dir.join(".hoodie/.heartbeat");
+        for _ in 0..1000 {
+            if std::fs::read_dir(&heartbeat_dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("the writer's heartbeat did not stop");
+    }
+
+    /// Stop waiting for a commit that cannot land. If the writer keeps the
+    /// PUT running, let it finish with a definite failure. Its base file
+    /// remains (the HEAD fails too), for the next writer to roll back.
+    async fn dropped_before_commit_is_rolled_back(prior_commit: bool) {
+        use crate::storage::fault::{BeforeRequestStore, GetFails};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let prior = if prior_commit {
+            table
+                .append([id_batch(vec![10])])
+                .await
+                .unwrap()
+                .requested_time
+        } else {
+            None
+        };
+        let inner = Arc::new(GetFails(
+            table.file_system_view.storage.object_store.clone(),
+            |path| path.ends_with(".commit"),
+        ));
+        let fault = FaultyPutStore::new_for_any_put(inner, PutFault::NotLanded, |path| {
+            path.as_ref().ends_with(".commit")
+        });
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let store = BeforeRequestStore::before_put(
+            fault,
+            |path| path.as_ref().ends_with(".commit"),
+            Box::pin(async move {
+                reached_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+            }),
+        );
+        set_store(&mut table, store.clone());
+        {
+            let append = std::pin::pin!(table.append([id_batch(vec![1, 2])]));
+            match futures::future::select(append, reached_rx).await {
+                futures::future::Either::Right((reached, _)) => reached.unwrap(),
+                futures::future::Either::Left((result, _)) => panic!("not dropped: {result:?}"),
+            }
+        }
+        assert!(!store.is_armed());
+        let _ = release_tx.send(());
+        wait_for_heartbeat_to_stop(dir.path()).await;
+        drop(table);
+        let mut retry = Table::new(uri).await.unwrap();
+        retry.append([id_batch(vec![3, 4, 5])]).await.unwrap();
+        let expected = if let Some(prior) = prior {
+            assert_eq!(read_ids(uri).await, [3, 4, 5, 10]);
+            // A Java writer may archive the older data commit, including
+            // its requested and inflight files.
+            for suffix in ["commit", "commit.requested", "inflight"] {
+                let instant = dir.path().join(".hoodie").join(format!("{prior}.{suffix}"));
+                if instant.exists() {
+                    std::fs::remove_file(instant).unwrap();
+                }
+            }
+            vec![3, 4, 5, 10]
+        } else {
+            vec![3, 4, 5]
+        };
+        assert_eq!(read_ids(uri).await, expected);
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_dropped_before_first_commit_is_rolled_back() {
+        dropped_before_commit_is_rolled_back(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_dropped_before_commit_stays_rolled_back_after_archival() {
+        dropped_before_commit_is_rolled_back(true).await;
+    }
+
+    /// A rollback whose data DELETE fails must leave both its plan and the
+    /// target's fencing in place, to resume before any later commit.
+    #[tokio::test]
+    async fn test_version_6_append_resumes_failed_rollback() {
+        use crate::storage::fault::DeleteFails;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let inner = Arc::new(DeleteFails(
+            table.file_system_view.storage.object_store.clone(),
+            |path| path.ends_with(".parquet"),
+        ));
+        let store = FaultyPutStore::new_for_any_put(inner, PutFault::NotLanded, |path| {
+            path.as_ref().ends_with(".commit")
+        });
+        set_store(&mut table, store.clone());
+        assert!(table.append([id_batch(vec![1, 2])]).await.is_err());
+        assert!(!store.is_armed());
+        let failed = std::fs::read_dir(dir.path().join(".hoodie"))
+            .unwrap()
+            .find_map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_suffix(".commit.requested")
+                    .map(str::to_string)
+            })
+            .unwrap();
+
+        let mut retry = Table::new(uri).await.unwrap();
+        let store = Arc::new(DeleteFails(
+            retry.file_system_view.storage.object_store.clone(),
+            |path| path.ends_with(".parquet"),
+        ));
+        set_store(&mut retry, store);
+        assert!(retry.append([id_batch(vec![3])]).await.is_err());
+        assert!(
+            dir.path()
+                .join(".hoodie")
+                .join(format!("{failed}.inflight"))
+                .exists()
+        );
+        assert_eq!(row_count(uri).await, 0);
+        let mut recovered = Table::new(uri).await.unwrap();
+        recovered.append([id_batch(vec![3, 4, 5])]).await.unwrap();
+        assert_eq!(read_ids(uri).await, [3, 4, 5]);
+        assert_layout_one_rollback(dir.path(), &failed);
+    }
+
+    /// A legacy append uses the commit action even on MOR. It must not
+    /// complete if another process rolls it back before its base PUT lands.
+    #[tokio::test]
+    async fn test_version_6_mor_append_refuses_rolled_back_instant() {
+        use crate::storage::fault::BeforeRequestStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        version_6_table(dir.path()).await;
+        let properties = dir.path().join(".hoodie/hoodie.properties");
+        let contents = std::fs::read_to_string(&properties)
+            .unwrap()
+            .replace("COPY_ON_WRITE", "MERGE_ON_READ");
+        std::fs::write(&properties, contents).unwrap();
+        let mut table = Table::new(uri).await.unwrap();
+        assert!(table.is_mor());
+        table.append([id_batch(vec![1])]).await.unwrap();
+
+        let rolled_back = Arc::new(std::sync::Mutex::new(None));
+        let (slot, other_uri) = (rolled_back.clone(), uri.to_string());
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            |path| path.as_ref().ends_with(".parquet"),
+            Box::pin(async move {
+                // Simulate another process's rollback: its lock is independent
+                // of the in-process lock held by this append's completion task.
+                let other = Table::new(&other_uri).await.unwrap();
+                let listed = other.timeline.list_active_timeline().await.unwrap();
+                let pending = crate::write::rollback::timeline_listing(&listed.files).pending;
+                assert_eq!(pending.len(), 1);
+                let instant = &pending[0].timestamp;
+                assert_eq!(pending[0].action, "commit");
+                assert!(
+                    crate::write::rollback::rollback_pending_write(&other, &listed.files, instant)
+                        .await
+                        .unwrap()
+                );
+                *slot.lock().unwrap() = Some(instant.clone());
+            }),
+        );
+        set_store(&mut table, store.clone());
+
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        let instant = rolled_back.lock().unwrap().take().unwrap();
+        assert!(!store.is_armed());
+        assert!(
+            matches!(&error, crate::error::CoreError::WriteConflict {
+                reason: crate::error::WriteConflictReason::InstantLost, message
+            } if message.contains("rolled it back")),
+            "{error}"
+        );
+        assert!(
+            !dir.path()
+                .join(".hoodie")
+                .join(format!("{instant}.commit"))
+                .exists()
+        );
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".parquet") && name.contains(&instant)
+        }));
+        assert_layout_one_rollback(dir.path(), &instant);
+        assert_eq!(read_ids(uri).await, [1]);
+    }
+
+    /// A dropped caller must not let another writer roll back a base or
+    /// commit PUT that can still land.
+    #[tokio::test]
+    async fn test_version_6_append_keeps_puts_fenced_after_caller_drops() {
+        use crate::storage::fault::BeforeRequestStore;
+        for suffix in [".parquet", ".commit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let store = BeforeRequestStore::before_put(
+                table.file_system_view.storage.object_store.clone(),
+                move |path| path.as_ref().ends_with(suffix),
+                Box::pin(async move {
+                    reached_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                }),
+            );
+            set_store(&mut table, store.clone());
+            {
+                let append = std::pin::pin!(table.append([id_batch(vec![1, 2])]));
+                match futures::future::select(append, reached_rx).await {
+                    futures::future::Either::Right((reached, _)) => reached.unwrap(),
+                    futures::future::Either::Left((result, _)) => panic!("not dropped: {result:?}"),
+                }
+            }
+            assert!(!store.is_armed());
+            let mut other = Table::new(uri).await.unwrap();
+            let attempted = tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                other.append([id_batch(vec![3])]),
+            )
+            .await;
+            assert!(
+                !matches!(attempted, Ok(Ok(_))),
+                "{suffix} completed too early"
+            );
+            release_tx.send(()).unwrap();
+            wait_for_heartbeat_to_stop(dir.path()).await;
+            assert_eq!(read_ids(uri).await, [1, 2]);
+            let committed = Table::new(uri)
+                .await
+                .unwrap()
+                .timeline
+                .get_latest_commit_time()
+                .unwrap();
+            let markers = dir.path().join(".hoodie/.temp").join(committed);
+            assert!(!markers.join("MARKERS0").exists());
+            assert!(!markers.join("MARKERS.type").exists());
+            other.append([id_batch(vec![3])]).await.unwrap();
+            assert_eq!(read_ids(uri).await, [1, 2, 3]);
+        }
+    }
+
+    /// Shared completion must not start layout-2 archival or metadata work
+    /// for the legacy append, even past the configured retention threshold.
+    #[tokio::test]
+    async fn test_version_6_append_does_not_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        version_6_table(dir.path()).await;
+        let properties = dir.path().join(".hoodie/hoodie.properties");
+        let mut contents = std::fs::read_to_string(&properties).unwrap();
+        contents.push_str("\nhoodie.keep.min.commits=1\nhoodie.keep.max.commits=1\n");
+        std::fs::write(&properties, contents).unwrap();
+        let mut table = Table::new(uri).await.unwrap();
+        assert_eq!(
+            crate::write::archival::validated_keep_range(&table.hudi_configs).unwrap(),
+            (1, 1)
+        );
+        for id in 1..=3 {
+            table.append([id_batch(vec![id])]).await.unwrap();
+        }
+        let commits = std::fs::read_dir(dir.path().join(".hoodie"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".commit")
+            })
+            .count();
+        assert_eq!(commits, 3);
+        assert!(!dir.path().join(".hoodie/timeline/history").exists());
+        assert!(!dir.path().join(".hoodie/metadata").exists());
+        assert_eq!(read_ids(uri).await, [1, 2, 3]);
     }
 
     #[tokio::test]

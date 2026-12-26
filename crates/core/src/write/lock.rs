@@ -18,12 +18,16 @@
  */
 //! Write-path locking (Java `LockProvider` / `TransactionManager`).
 //!
-//! Every write takes two short-lived critical sections:
+//! Every write takes two critical sections:
 //! 1. lock → generate instant time → create requested/inflight → unlock;
-//!    the actual work (data files, MDT log files) runs unlocked.
+//!    the actual work (data files, MDT log files) normally runs unlocked.
 //! 2. lock → generate completion time → complete the action (MDT
 //!    deltacommit + data instant) → bookkeeping (marker cleanup, timeline
 //!    archival) → unlock.
+//!
+//! Supported version 6 appends put their single base file under the second
+//! lock and keep the lock and heartbeat through the commit PUT even if the
+//! caller stops waiting. They do not update an MDT or run archival.
 //!
 //! Only [`InProcessLockProvider`] exists today (Java's single-writer default);
 //! the trait is the seam for external providers (DynamoDB, ZK, ...) later. A
@@ -31,9 +35,10 @@
 //! `hoodie.write.concurrency.mode` other than `SINGLE_WRITER`.
 //!
 //! A table supports one writer handle at a time, in this process or any
-//! other. The lock serializes instant minting and completion only. A second
-//! writer is refused rather than resolved: each data write on table version 8
-//! and later keeps a heartbeat, the eager rollback at write start does not
+//! other. The lock serializes instant minting and completion, including the
+//! legacy base-file PUT. A second writer is refused rather than resolved:
+//! each data write on table version 8 and later, and each supported version 6
+//! append, keeps a heartbeat. The eager rollback at write start does not
 //! roll back an instant whose heartbeat is live, and each such write checks
 //! the timeline again once its own fencing files are stored (see
 //! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
