@@ -29,7 +29,9 @@ use url::Url;
 use super::{AppendHandle, CreateHandle, DELETE_FIELD, MergeHandle, StagedWrite, write_error};
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
+use crate::config::table::{
+    BaseFileFormatValue, HudiTableConfig, TableTypeValue, WRITABLE_TABLE_VERSIONS,
+};
 use crate::error::CoreError;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::{base_file::BaseFile, log_file::LogFile};
@@ -190,7 +192,7 @@ impl<H> WriteHandleBuilder<H> {
         let version: isize = configs.get(HudiTableConfig::TableVersion)?.into();
         let table_type: String = configs.get(HudiTableConfig::TableType)?.into();
         let table_type: TableTypeValue = table_type.parse()?;
-        if !matches!(version, 8 | 9) {
+        if !WRITABLE_TABLE_VERSIONS.contains(&version) {
             return Err(CoreError::Unsupported(format!(
                 "staged writes support table versions 8 and 9, got {version}"
             )));

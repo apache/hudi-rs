@@ -24,7 +24,9 @@ use std::sync::Arc;
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::properties::escape_property;
-use crate::config::table::{HudiTableConfig, TableTypeValue, TimelineTimezoneValue};
+use crate::config::table::{
+    HudiTableConfig, TableTypeValue, TimelineTimezoneValue, WRITABLE_TABLE_VERSIONS,
+};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
@@ -349,7 +351,7 @@ impl TableCreateBuilder {
         let partition_stats_enabled =
             self.partition_stats_enabled && !self.partition_fields.is_empty();
 
-        if !(8..=9).contains(&self.table_version) {
+        if !WRITABLE_TABLE_VERSIONS.contains(&self.table_version) {
             return Err(CoreError::Unsupported(format!(
                 "creating table version {} is not supported; supported versions are 8 and 9",
                 self.table_version

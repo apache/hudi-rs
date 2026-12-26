@@ -19,10 +19,10 @@
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig::SkipConfigValidation;
 use crate::config::plan::HudiPlanConfig;
-use crate::config::table::HudiTableConfig;
 use crate::config::table::HudiTableConfig::{
     DropsPartitionFields, TableVersion, TimelineLayoutVersion,
 };
+use crate::config::table::{HudiTableConfig, READABLE_TABLE_VERSIONS};
 use crate::error::CoreError;
 use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
@@ -42,7 +42,7 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
 
     // additional validation
     let table_version: isize = hudi_configs.get(TableVersion)?.into();
-    if !matches!(table_version, 6 | 8 | 9) {
+    if !READABLE_TABLE_VERSIONS.contains(&table_version) {
         return Err(CoreError::Unsupported(format!(
             "Only support table version 6, 8, and 9. Found: {table_version}"
         )));
