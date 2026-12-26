@@ -1947,6 +1947,125 @@ mod version_6_tests {
         .unwrap()
     }
 
+    /// Layout 1 represents planned clustering as a pending replacecommit.
+    #[tokio::test]
+    async fn test_version_6_append_preserves_pending_clustering() {
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+        use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackPlan};
+
+        for inflight in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            table.append([id_batch(vec![1])]).await.unwrap();
+            let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
+            let requested = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.requested"));
+            let mut metadata = HoodieRequestedReplaceMetadata::for_operation("CLUSTER");
+            metadata.clustering_plan = Some(serde_json::json!({}));
+            let plan = metadata.to_avro_bytes().unwrap();
+            std::fs::write(&requested, &plan).unwrap();
+            let inflight_path = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.inflight"));
+            let heartbeat = dir
+                .path()
+                .join(super::super::heartbeat::heartbeat_path(&instant));
+            let rollback_instant = super::generate_instant_time(
+                &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+            )
+            .await;
+            let rollback_path = dir
+                .path()
+                .join(format!(".hoodie/{rollback_instant}.rollback.requested"));
+            let rollback_plan = HoodieRollbackPlan {
+                instant_to_rollback: Some(HoodieInstantInfo {
+                    commit_time: instant.clone(),
+                    action: "replacecommit".to_string(),
+                }),
+                rollback_requests: Some(Vec::new()),
+                version: Some(1),
+            }
+            .to_avro_bytes()
+            .unwrap();
+            if inflight {
+                std::fs::write(&inflight_path, []).unwrap();
+                std::fs::create_dir_all(heartbeat.parent().unwrap()).unwrap();
+                std::fs::write(&heartbeat, []).unwrap();
+                std::fs::write(&rollback_path, &rollback_plan).unwrap();
+            }
+
+            table.append([id_batch(vec![2])]).await.unwrap();
+            assert_eq!(row_count(uri).await, 2);
+            assert_eq!(std::fs::read(&requested).unwrap(), plan);
+            assert_eq!(inflight_path.exists(), inflight);
+            assert_eq!(heartbeat.exists(), inflight);
+            if inflight {
+                assert_eq!(std::fs::read(&rollback_path).unwrap(), rollback_plan);
+            }
+            assert!(
+                !dir.path()
+                    .join(format!(".hoodie/{rollback_instant}.rollback"))
+                    .exists()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_rolls_back_data_replacecommit() {
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+
+        // Java also creates empty requested replacecommit files for some data writes.
+        for plan in [
+            HoodieRequestedReplaceMetadata::for_operation("INSERT_OVERWRITE")
+                .to_avro_bytes()
+                .unwrap(),
+            Vec::new(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut table = version_6_table(dir.path()).await;
+            table.append([id_batch(vec![1])]).await.unwrap();
+            let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
+            let requested = dir
+                .path()
+                .join(format!(".hoodie/{instant}.replacecommit.requested"));
+            std::fs::write(&requested, plan).unwrap();
+
+            table.append([id_batch(vec![2])]).await.unwrap();
+            assert_eq!(row_count(uri).await, 2);
+            assert!(!requested.exists());
+            assert_layout_one_rollback(dir.path(), &instant);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_preserves_unreadable_replacecommit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        table.append([id_batch(vec![1])]).await.unwrap();
+        let instant = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        let requested = dir
+            .path()
+            .join(format!(".hoodie/{instant}.replacecommit.requested"));
+        std::fs::write(&requested, b"not avro").unwrap();
+
+        assert!(table.append([id_batch(vec![2])]).await.is_err());
+        assert_eq!(row_count(uri).await, 1);
+        assert_eq!(std::fs::read(&requested).unwrap(), b"not avro");
+    }
+
     fn fault_commit_put(table: &mut Table, fault: PutFault) -> Arc<FaultyPutStore> {
         let storage = table.file_system_view.storage.clone();
         let store = FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {

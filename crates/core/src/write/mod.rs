@@ -561,6 +561,8 @@ pub(crate) struct WriteFence {
     /// Whether a completed `commit` is a compaction, which completes beside a
     /// write on a merge-on-read table.
     commit_is_compaction: bool,
+    /// A layout-1 append must distinguish clustering from data replacecommits.
+    legacy_append: bool,
     fences_metadata_commit: bool,
     /// For an instant of `Table::start_commit`, the pending writes its start
     /// found failed. Those, and the open instants this handle keeps, are not
@@ -587,6 +589,7 @@ impl WriteFence {
                 .map(|instant| instant.requested_time.clone())
                 .collect(),
             commit_is_compaction: table.is_mor(),
+            legacy_append: false,
             fences_metadata_commit,
             staged_start: None,
         })
@@ -598,6 +601,7 @@ impl WriteFence {
         Ok(Self {
             scope: None,
             commit_is_compaction: false,
+            legacy_append: true,
             ..Self::new(table, false)?
         })
     }
@@ -745,6 +749,26 @@ impl WriteFence {
         };
         for pending in &listing.pending {
             if pending.timestamp != instant {
+                if self.legacy_append && pending.action == "replacecommit" {
+                    match rollback::is_legacy_clustering(
+                        self.storage.as_ref(),
+                        &self.timeline_dir,
+                        &pending.timestamp,
+                    )
+                    .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        // Refuse the write if we cannot identify the plan;
+                        // the normal conflict path also removes our fencing.
+                        Err(error) => {
+                            return conflict(format!(
+                                "cannot read requested replacecommit {}: {error}",
+                                pending.timestamp
+                            ));
+                        }
+                    }
+                }
                 if is_write(&pending.action) && !not_a_writer(&pending.timestamp) {
                     return conflict(format!(
                         "{} {} of another writer is pending",
