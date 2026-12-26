@@ -264,40 +264,47 @@ impl ReadOptions {
 
     /// The query type (defaults to [`QueryType::Snapshot`] when unset). Errors if
     /// the stored string is not a recognized variant, or if the options hold a key
-    /// that only Spark reads, such as `hoodie.datasource.query.type`.
+    /// that only Hudi's Spark or Flink connector reads, such as
+    /// `hoodie.datasource.query.type`.
     pub fn query_type(&self) -> crate::Result<QueryType> {
-        self.refuse_spark_keys()?;
+        self.refuse_connector_keys()?;
         match self.hudi_options.get(HudiReadConfig::QueryType.as_ref()) {
             Some(s) => Ok(QueryType::from_str(s)?),
             None => Ok(QueryType::default()),
         }
     }
 
-    pub(crate) fn refuse_spark_keys(&self) -> crate::Result<()> {
-        let spark_query_type = "hoodie.datasource.query.type";
+    pub(crate) fn refuse_connector_keys(&self) -> crate::Result<()> {
+        let connector_query_type = "hoodie.datasource.query.type";
         let read_optimized = self
             .hudi_options
-            .get(spark_query_type)
+            .get(connector_query_type)
             .is_some_and(|v| v.eq_ignore_ascii_case("read_optimized"));
         let query_type = if read_optimized {
             HudiReadConfig::UseReadOptimizedMode
         } else {
             HudiReadConfig::QueryType
         };
-        for (key, config) in [
-            (spark_query_type, query_type),
+        for (key, connectors, config) in [
+            (
+                connector_query_type,
+                "Spark and Flink connectors",
+                query_type,
+            ),
             (
                 "hoodie.datasource.read.begin.instanttime",
+                "Spark connector",
                 HudiReadConfig::StartTimestamp,
             ),
             (
                 "hoodie.datasource.read.end.instanttime",
+                "Spark connector",
                 HudiReadConfig::EndTimestamp,
             ),
         ] {
             if self.hudi_options.contains_key(key) {
                 return Err(CoreError::Unsupported(format!(
-                    "'{key}' is a Spark option that hudi-rs does not read; use '{}' instead",
+                    "'{key}' is an option of Hudi's {connectors}; use '{}' instead",
                     config.as_ref()
                 )));
             }
@@ -537,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn test_spark_keys_are_refused() {
+    fn test_connector_keys_are_refused() {
         for (key, value, setting) in [
             (
                 "hoodie.datasource.query.type",

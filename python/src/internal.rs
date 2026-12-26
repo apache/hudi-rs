@@ -506,7 +506,7 @@ impl HudiReadOptions {
 
     // ---- typed accessors (read from hudi_options) ----
 
-    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type.
+    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type. Raises ``HudiUnsupportedError`` if the options hold ``hoodie.datasource.query.type``, ``hoodie.datasource.read.begin.instanttime`` or ``hoodie.datasource.read.end.instanttime``.
     fn query_type(&self) -> PyResult<HudiQueryType> {
         self.inner
             .query_type()

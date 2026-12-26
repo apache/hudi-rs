@@ -106,7 +106,7 @@ impl FileGroupReader {
         slice: &FileSlicePaths,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
-        options.refuse_spark_keys()?;
+        options.refuse_connector_keys()?;
         let mut reader = self.clone();
         let mut configs = reader.hudi_configs.as_options();
         for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
