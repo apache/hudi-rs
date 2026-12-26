@@ -100,10 +100,8 @@ impl RecordMerger {
                     .map(Into::into)
                     .unwrap_or_default();
                 let commit_time_field = MetaField::CommitTime.as_ref().to_string();
-                let ordering_field = ordering_fields
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or(commit_time_field.as_str());
+                let precombine = ordering_fields.first().map(String::as_str);
+                let ordering_field = precombine.unwrap_or(commit_time_field.as_str());
                 let key_array = data_batch.get_array(MetaField::RecordKey.as_ref())?;
                 let ordering_array = event_time_ordering_column(&data_batch, ordering_field)?;
                 let commit_seqno_array = data_batch.get_array(MetaField::CommitSeqno.as_ref())?;
@@ -122,14 +120,13 @@ impl RecordMerger {
                     if record_batches.num_delete_rows() == 0 {
                         HashMap::new()
                     } else {
-                        let delete_batch = record_batches.concat_delete_batches_transformed(
-                            self.hudi_configs.clone(),
-                            &data_batch.schema(),
-                        )?;
+                        let (delete_batch, extra_micros) = record_batches
+                            .concat_delete_batches_for_merge(precombine, data_batch.schema_ref())?;
                         let mut delete_orderings: HashMap<OwnedRow, MaxOrderingInfo> =
                             HashMap::with_capacity(delete_batch.num_rows());
                         process_batch_for_max_orderings(
                             &delete_batch,
+                            extra_micros.as_deref(),
                             &mut delete_orderings,
                             &key_converter,
                             &event_time_converter,
@@ -461,6 +458,49 @@ mod tests {
                 ("c2".to_string(), "s2".to_string(), "k3".to_string(), 3, 60), // Latest value due to equal ts and seqno=s2
             ]
         );
+    }
+
+    #[test]
+    fn test_merge_keeps_fractional_delete_order_across_batches() -> Result<()> {
+        use arrow_array::{ArrayRef, Int64Array, TimestampMicrosecondArray, TimestampSecondArray};
+
+        let strings = |values| Arc::new(StringArray::from(values)) as ArrayRef;
+        let keys = strings(vec!["keep", "drop", "reset"]);
+        let data = RecordBatch::try_from_iter([
+            ("_hoodie_commit_time", strings(vec!["c3"; 3])),
+            ("_hoodie_commit_seqno", strings(vec!["s3"; 3])),
+            ("_hoodie_record_key", keys.clone()),
+            (
+                "ts",
+                Arc::new(TimestampSecondArray::from(vec![-1; 3])) as ArrayRef,
+            ),
+        ])?;
+        let configs = create_configs("OVERWRITE_WITH_LATEST", true, Some("ts"));
+        let merger = RecordMerger::new(data.schema(), Arc::new(configs));
+        let mut batches = RecordBatches::new_with_data_batches([data]);
+        let deletes = |keys, times| {
+            RecordBatch::try_from_iter([
+                ("recordKey", keys),
+                ("partitionPath", strings(vec!["p"; 3])),
+                ("orderingVal", times),
+            ])
+        };
+        // Supply the blocks out of commit order. The -999999 µs delete
+        // beats a later -1 s delete, but a natural delete resets it.
+        let seconds = Int64Array::from(vec![Some(-1), None, Some(-1)]);
+        let micros = TimestampMicrosecondArray::from(vec![None, Some(-999_999), Some(-999_999)]);
+        batches.push_delete_batch(
+            deletes(strings(vec!["drop", "reset", "keep"]), Arc::new(seconds))?,
+            "c2".into(),
+        );
+        batches.push_delete_batch(deletes(keys, Arc::new(micros))?, "c1".into());
+
+        let result = merger.merge_record_batches(batches)?;
+        let keys = result.get_string_array("_hoodie_record_key")?;
+        let mut keys: Vec<_> = keys.iter().flatten().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["keep", "reset"]);
+        Ok(())
     }
 
     /// Records what the append-only strategy does with a delete block.

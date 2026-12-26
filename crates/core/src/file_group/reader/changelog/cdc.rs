@@ -192,7 +192,7 @@ impl FileGroupReader {
         let delta = self.cdc_snapshot_reader(instant);
         let range = delta.create_instant_range_for_log_file_scan()?;
         let range = InstantRange::exact_match([instant], range.timezone());
-        let blocks = delta
+        let mut blocks = delta
             .changelog_log_blocks(&[path.to_owned()], range)
             .await?;
         let mut context =
@@ -204,7 +204,7 @@ impl FileGroupReader {
         context.rebuild_record_context(partition);
         let merger =
             BufferedRecordMergerFactory::create_with(&context.merge_mode, &context.table_config)?;
-        let record_context = context.get_record_context().clone();
+        let mut record_context = context.record_context;
         let spill = SpillConfig::from_config(&context.hoodie_reader_config)?;
         let mut images = SpillableRecordMap::with_config(spill.clone());
         let mut schema = if before.base_file.is_some() || !before.log_files.is_empty() {
@@ -240,6 +240,29 @@ impl FileGroupReader {
         } else {
             delta.data_schema_override.clone()
         };
+        if schema.is_none()
+            && !record_context.ordering_field_names.is_empty()
+            && blocks.iter().any(|block| block.is_delete_block())
+        {
+            // A new log-only group can start with a delete. Use the first
+            // data batch's actual Arrow units even for that first delete.
+            // The decoder reuses the loaded block in its original position.
+            let decoder = delta.changelog_decoder();
+            for block in blocks.iter_mut().filter(|b| is_data_block(&b.block_type)) {
+                block.load_content(&decoder).await?;
+                if let Some(batch) = block
+                    .content
+                    .as_records()
+                    .and_then(|r| r.data_batches.first())
+                {
+                    schema = Some(batch.schema());
+                    break;
+                }
+            }
+        }
+        if let Some(schema) = &schema {
+            record_context.bind_ordering_units(schema);
+        }
         let mut batches = delta.decode_changelog_blocks(blocks.into_iter().filter(|block| {
             is_data_block(&block.block_type) || block.block_type == BlockType::Delete
         }));

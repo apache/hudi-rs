@@ -223,6 +223,13 @@ impl BufferedRecord {
 #[derive(Debug, Clone)]
 pub enum OrderingValue {
     Long(i64),
+    /// A delete between two ticks of a second or millisecond ordering column.
+    /// A whole tick is still a `Long`. The remainder must break ties before
+    /// the next field of a composite ordering key is consulted.
+    FractionalTimestamp {
+        ticks: i64,
+        extra_micros: u32,
+    },
     /// Floating-point ordering value (e.g. a `double`/`float` precombine field
     /// such as `weight`). Compared via `f64::total_cmp` for a total order
     /// (`Float32` is widened to `f64` on extraction). Mirrors Java Hudi, where a
@@ -268,59 +275,43 @@ pub enum OrderingValue {
 }
 
 impl OrderingValue {
-    /// Stable discriminant rank for cross-variant comparison (Long < String <
-    /// Composite). Only used as a total-order fallback when two values are of
-    /// different variants; the merge path gates real comparisons on
-    /// `is_same_class`, so this never decides a same-class merge.
-    fn variant_rank(&self) -> u8 {
+    /// Whole and fractional timestamps compare in the column's native units.
+    /// A null ordering field has the integer value zero for comparisons.
+    fn tick_parts(&self) -> Option<(i64, u32)> {
         match self {
-            OrderingValue::Long(_) => 0,
+            Self::Long(value) => Some((*value, 0)),
+            Self::FractionalTimestamp {
+                ticks,
+                extra_micros,
+            } => Some((*ticks, *extra_micros)),
+            Self::Default => Some((0, 0)),
+            _ => None,
+        }
+    }
+
+    /// Stable total-order fallback across incomparable classes.
+    fn class_rank(&self) -> u8 {
+        match self {
+            OrderingValue::Long(_)
+            | OrderingValue::FractionalTimestamp { .. }
+            | OrderingValue::Default => 0,
             OrderingValue::String(_) => 1,
             OrderingValue::Composite(_) => 2,
             OrderingValue::Double(_) => 3,
             OrderingValue::Decimal { .. } => 4,
-            // `Default` shares the integer domain with `Long` (it compares as `0`
-            // against `Long`; see `cmp`), so it takes `Long`'s rank. This only
-            // affects the cross-variant fallback for `Default` vs a non-integer
-            // type (Double/Decimal/String/Composite), which the merge paths never
-            // reach for a same-class decision (they gate on `is_same_class`).
-            OrderingValue::Default => 0,
         }
     }
 
-    /// True if this is the default ordering value (`HoodieRecord.DEFAULT_ORDERING_VALUE`
-    /// == int `0`, "natural order"). Mirrors Java `OrderingValues.isDefault`.
-    /// hudi-rs maps both Avro Int/Long ordering wrappers to [`OrderingValue::Long`],
-    /// so the default surfaces here as `Long(0)`. Used by the delete-merge tie-break:
-    /// a delete carrying the default ordering always applies.
-    ///
-    /// Note: an *absent* ordering (`None`) is ALSO the default — the caller
-    /// (`is_default_ordering` in `record_merger.rs`, and `pick_winner`'s delete
-    /// arm) treats `None` and `Some(Default)` identically. A GENUINE `Long(0)`
-    /// is NOT the default (mirrors Java `OrderingValues.isDefault`,
-    /// `Integer(0).equals(Long(0))` == `false`).
+    /// A default-order delete always applies. The epoch and a genuine
+    /// `Long(0)` are ordinary values even though they compare equal to zero.
     pub fn is_default(&self) -> bool {
         matches!(self, OrderingValue::Default)
     }
 
-    /// True if `self` and `other` are the same variant (mirrors Java
-    /// `OrderingValues.isSameClass`). Cross-variant ordering comparisons are not
-    /// meaningful, so the delete-merge tie-break only defers to the base when the
-    /// two ordering values share a class.
-    ///
-    /// The null-coerced [`Default`](Self::Default) is in the same (integer)
-    /// class as [`Long`](Self::Long): hudi-rs collapses Int/Long/Date/Timestamp/
-    /// Boolean → `Long`, and Java coerces a null integer-domain ordering field to
-    /// `Integer(0)`, comparing it numerically against the field's `Long`/`Integer`
-    /// values. `Default` is NOT the same class as Double/Decimal/String/Composite
-    /// (Java throws on those cross-type compares; the merge paths' `is_same_class`
-    /// guard turns that into "newer wins" rather than a panic).
+    /// Mirrors Java's `OrderingValues.isSameClass`. A delete can lose to a
+    /// base row only when their ordering values share a comparison domain.
     pub fn is_same_class(&self, other: &OrderingValue) -> bool {
-        use OrderingValue::{Default, Long};
-        match (self, other) {
-            (Default, Default) | (Default, Long(_)) | (Long(_), Default) => true,
-            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
-        }
+        self.class_rank() == other.class_rank()
     }
 }
 
@@ -367,17 +358,10 @@ impl Ord for OrderingValue {
             ) => cmp_decimal(*a, *a_scale, *b, *b_scale),
             // Element-wise lexicographic comparison (Vec<OrderingValue>: Ord).
             (OrderingValue::Composite(a), OrderingValue::Composite(b)) => a.cmp(b),
-            // The null-coerced default compares as the integer `0` (Java
-            // `Integer(0)`), in the same domain as `Long`: `Default` vs `Long(n)`
-            // is `0.cmp(n)`, and two defaults are equal. This makes a null-ordering
-            // record compare `>= / <` a positive-ordering record instead of
-            // auto-winning the merge.
-            (OrderingValue::Default, OrderingValue::Default) => std::cmp::Ordering::Equal,
-            (OrderingValue::Default, OrderingValue::Long(b)) => 0i64.cmp(b),
-            (OrderingValue::Long(a), OrderingValue::Default) => a.cmp(&0i64),
-            // Cross-variant: order by a stable discriminant rank (consistent, but
-            // never relied upon for a same-class merge — see `is_same_class`).
-            _ => self.variant_rank().cmp(&other.variant_rank()),
+            _ => match (self.tick_parts(), other.tick_parts()) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => self.class_rank().cmp(&other.class_rank()),
+            },
         }
     }
 }

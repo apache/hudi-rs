@@ -344,12 +344,16 @@ impl FileGroupReader {
         .map(|files| files.into_iter().flatten().collect())
     }
 
+    fn changelog_decoder(&self) -> Decoder {
+        Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true)
+    }
+
     fn decode_changelog_blocks(
         &self,
         blocks: impl Iterator<Item = LogBlock> + Send + 'static,
     ) -> BoxStream<'static, Result<(BlockType, RecordBatch)>> {
         crate::file_group::reader_v2::log_record_reader::decode_log_blocks(
-            Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true),
+            self.changelog_decoder(),
             blocks,
         )
     }

@@ -23,9 +23,9 @@ use apache_avro::schema::Schema as AvroSchema;
 use apache_avro::types::Value as AvroValue;
 use arrow::compute::nullif;
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
-use arrow_array::{BooleanArray, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::types::{Int32Type, TimestampMicrosecondType};
+use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use once_cell::sync::Lazy;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -203,12 +203,59 @@ pub fn avro_schema_for_delete_record_list() -> Result<&'static AvroSchema> {
         .map_err(|e| CoreError::Schema(e.to_string()))
 }
 
+/// The branch of `HoodieDeleteRecordList.orderingVal` that carries epoch
+/// microseconds, including inside an ArrayWrapper. LongWrapper is also an
+/// Avro long but carries no time unit.
+pub(crate) const TIMESTAMP_MICROS_WRAPPER: i8 = 11;
+
+/// Split a delete timestamp into whole column ticks and the remaining microseconds.
+/// Euclidean division keeps the remainder nonnegative even before the epoch.
+pub(crate) fn delete_timestamp_parts(micros: i64, unit: TimeUnit) -> Result<(i64, u32)> {
+    let split = |per_tick| {
+        (
+            micros.div_euclid(per_tick),
+            micros.rem_euclid(per_tick) as u32,
+        )
+    };
+    Ok(match unit {
+        TimeUnit::Second => split(1_000_000),
+        TimeUnit::Millisecond => split(1_000),
+        TimeUnit::Microsecond => (micros, 0),
+        TimeUnit::Nanosecond => {
+            let nanos = micros.checked_mul(1_000).ok_or_else(|| {
+                CoreError::LogBlockError(format!(
+                    "Delete timestamp {micros} µs overflows nanosecond ordering"
+                ))
+            })?;
+            (nanos, 0)
+        }
+    })
+}
+
 /// Transforms a RecordBatch representing delete records into a new RecordBatch
 pub fn transform_delete_record_batch(
     batch: &RecordBatch,
     commit_time: &str,
     ordering_field: &str,
     target_ordering_type: Option<&DataType>,
+) -> Result<RecordBatch> {
+    transform_delete_record_batch_with_remainders(
+        batch,
+        commit_time,
+        ordering_field,
+        target_ordering_type,
+        |_, _| {},
+    )
+}
+
+/// Report sub-tick microseconds while producing the schema-compatible column
+/// so the merger can distinguish a later event from a commit-time tie.
+pub(crate) fn transform_delete_record_batch_with_remainders(
+    batch: &RecordBatch,
+    commit_time: &str,
+    ordering_field: &str,
+    target_ordering_type: Option<&DataType>,
+    mut on_remainder: impl FnMut(usize, u32),
 ) -> Result<RecordBatch> {
     let num_rows = batch.num_rows();
 
@@ -224,12 +271,28 @@ pub fn transform_delete_record_batch(
         Some(target) if target != batch.schema().field(2).data_type() => {
             // An int 0 means the delete has no ordering value. Once cast it is
             // an ordinary value ("0", 0.0, the epoch), so it becomes null first.
-            let values = match batch.column(2).as_primitive_opt::<Int32Type>() {
-                Some(ints) => {
-                    let is_zero = BooleanArray::from_unary(ints, |v| v == 0);
-                    nullif(ints, &is_zero).map_err(CoreError::ArrowError)?
+            let column = batch.column(2);
+            let values: ArrayRef = if let Some(ints) = column.as_primitive_opt::<Int32Type>() {
+                let is_zero = BooleanArray::from_unary(ints, |v| v == 0);
+                nullif(ints, &is_zero)?
+            } else if let DataType::Timestamp(unit, _) = target
+                && let Some(times) = column.as_primitive_opt::<TimestampMicrosecondType>()
+            {
+                let mut ticks = Int64Array::builder(num_rows);
+                for (row, value) in times.iter().enumerate() {
+                    if let Some(micros) = value {
+                        let (whole, extra) = delete_timestamp_parts(micros, *unit)?;
+                        ticks.append_value(whole);
+                        if extra != 0 {
+                            on_remainder(row, extra);
+                        }
+                    } else {
+                        ticks.append_null();
+                    }
                 }
-                None => batch.column(2).clone(),
+                Arc::new(ticks.finish())
+            } else {
+                column.clone()
             };
             arrow::compute::cast(&values, target).map_err(CoreError::ArrowError)?
         }
@@ -271,7 +334,23 @@ pub fn transform_delete_record_batch(
 mod tests {
     use super::*;
     use apache_avro::schema::{RecordField, RecordSchema};
-    use arrow_array::{Array, Int64Array};
+    use arrow_array::Array;
+
+    #[test]
+    fn test_delete_timestamp_parts_before_epoch_and_overflow() -> Result<()> {
+        assert_eq!(delete_timestamp_parts(-1, TimeUnit::Second)?, (-1, 999_999));
+        assert_eq!(
+            delete_timestamp_parts(-1, TimeUnit::Millisecond)?,
+            (-1, 999)
+        );
+        assert_eq!(delete_timestamp_parts(-1, TimeUnit::Microsecond)?, (-1, 0));
+        assert_eq!(
+            delete_timestamp_parts(-1, TimeUnit::Nanosecond)?,
+            (-1000, 0)
+        );
+        assert!(delete_timestamp_parts(i64::MAX, TimeUnit::Nanosecond).is_err());
+        Ok(())
+    }
 
     fn validate_delete_fields(
         fields: &[RecordField],
