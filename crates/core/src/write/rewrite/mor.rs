@@ -21,6 +21,8 @@
 //! groups the index locates, with inserts written to new base file groups.
 
 use super::*;
+use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 use std::sync::Arc;
 
 pub(super) struct MorFileLocation {
@@ -1103,7 +1105,8 @@ async fn mor_delete_copies(
 /// partition move (HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded):
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
-/// against the located slices (strictly lower ordering; ties move).
+/// against the located slices by [`should_keep_newer_ordering`] (ties move, and
+/// so does a delete marker without an ordering value).
 pub(super) async fn moved_keys_rejected_by_event_time(
     table: &Table,
     incoming: &RecordBatch,
@@ -1115,9 +1118,15 @@ pub(super) async fn moved_keys_rejected_by_event_time(
     if moved.is_empty() {
         return Ok(rejected);
     }
-    let Some(ordering_field) = ordering_fields.first() else {
+    if ordering_fields.is_empty() {
         return Ok(rejected);
+    }
+    let ctx = RecordContext {
+        ordering_field_names: ordering_fields.to_vec(),
+        ..Default::default()
     };
+    let new_orderings = ctx.ordering_accessor(incoming)?;
+    let new_deletes = delete_marker_rows(incoming);
     let incoming_keys = hoodie_keys_for_batch(&table.hudi_configs, incoming, None)?;
     let mut incoming_row_by_key = HashMap::new();
     for (row, key) in incoming_keys.into_iter().enumerate() {
@@ -1134,17 +1143,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
         }
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
         let wanted: HashSet<&String> = moved_keys.iter().collect();
-        let (Some(old_ordering), Some(new_ordering)) = (
-            nested_column(&old, ordering_field)?,
-            nested_column(incoming, ordering_field)?,
-        ) else {
-            continue;
-        };
-        let cmp = arrow_ord::ord::make_comparator(
-            new_ordering.as_ref(),
-            old_ordering.as_ref(),
-            arrow_schema::SortOptions::default(),
-        )?;
+        let old_orderings = ctx.ordering_accessor(&old)?;
         for (old_row, old_key) in old_keys.iter().enumerate() {
             if !wanted.contains(old_key) {
                 continue;
@@ -1152,7 +1151,13 @@ pub(super) async fn moved_keys_rejected_by_event_time(
             let Some(&new_row) = incoming_row_by_key.get(old_key) else {
                 continue;
             };
-            if cmp(new_row, old_row) == std::cmp::Ordering::Less {
+            if !should_keep_newer_ordering(
+                (false, old_orderings.value_at(old_row).as_ref()),
+                (
+                    new_deletes[new_row],
+                    new_orderings.value_at(new_row).as_ref(),
+                ),
+            ) {
                 rejected.insert(old_key.clone());
             }
         }

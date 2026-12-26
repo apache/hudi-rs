@@ -3968,6 +3968,73 @@ async fn test_mor_unsupported_verbs_error_clearly() {
     );
 }
 
+/// A delete marker without an ordering value removes the stored row whatever
+/// its ordering value is, and the record index forgets the key, whether or not
+/// the marker names the stored partition. The key can then be written again
+/// with a lower ordering value than the deleted row had.
+#[tokio::test]
+async fn test_null_ordering_delete_forgets_the_key() {
+    let row = |city: &str, value: Option<i64>, deleted: bool| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, true),
+            Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["k"])),
+                Arc::new(StringArray::from(vec![city])),
+                Arc::new(Int64Array::from(vec![value])),
+                Arc::new(BooleanArray::from(vec![deleted])),
+            ],
+        )
+        .unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for delete_city in ["sf", "nyc"] {
+            let case = format!("{table_type:?}, delete names {delete_city}");
+            let dir = tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["value"])
+                .create()
+                .await
+                .unwrap();
+            table.append([row("sf", Some(10), false)]).await.unwrap();
+            table.upsert([row(delete_city, None, true)]).await.unwrap();
+            let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
+            assert!(rows.is_empty(), "{case}: {rows:?}");
+
+            let key = HoodieKey {
+                record_key: "k".to_string(),
+                partition_path: "city=sf".to_string(),
+            };
+            let located = hudi_core::index::for_table_checked(&table)
+                .await
+                .tag_location(&table, std::slice::from_ref(&key))
+                .await
+                .unwrap();
+            assert!(
+                located.get(&key).and_then(Option::as_ref).is_none(),
+                "{case}: still indexed"
+            );
+
+            let result = table.upsert([row("sf", Some(5), false)]).await.unwrap();
+            assert_eq!(result.num_inserts, 1, "{case}");
+            assert_eq!(
+                rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+                vec![("k".to_string(), 5)],
+                "{case}"
+            );
+        }
+    }
+}
+
 /// Update-partition-path: upserting a key with a changed partition value must
 /// MOVE the row — visible in the new partition, gone from the old, with
 /// partition column and path in agreement. (Regression: the row used to stay
