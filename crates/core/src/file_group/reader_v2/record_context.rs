@@ -38,7 +38,7 @@ use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delet
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::meta_field::Operation;
-use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_ticks};
+use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_parts};
 use crate::util::arrow::{borrowed_nested_column, nested_column, nested_field};
 use arrow_array::{
     Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
@@ -56,6 +56,18 @@ use std::sync::Arc;
 /// is treated as an unsupported ordering type — silently on the read path,
 /// LOUDLY on the delete path (matching every other unsupported ordering type).
 const MAX_DECIMAL_ORDERING_SCALE: i8 = 38;
+
+fn delete_timestamp_ordering(micros: i64, unit: TimeUnit) -> Result<OrderingValue> {
+    let (ticks, extra_micros) = delete_timestamp_parts(micros, unit)?;
+    Ok(if extra_micros == 0 {
+        OrderingValue::Long(ticks)
+    } else {
+        OrderingValue::FractionalTimestamp {
+            ticks,
+            extra_micros,
+        }
+    })
+}
 
 /// Resolve delete columns once per decoded log batch. The reader schema
 /// controls which built-in markers apply, but the arrays come from the batch
@@ -832,9 +844,7 @@ impl RecordContext {
                     && let Some(OrderingValue::Long(micros)) = ordering
                     && let Some(Some(unit)) = self.ordering_timestamp_units.get(field)
                 {
-                    return Ok(Some(OrderingValue::Long(delete_timestamp_ticks(
-                        micros, *unit,
-                    )?)));
+                    return Ok(Some(delete_timestamp_ordering(micros, *unit)?));
                 }
                 Ok(ordering)
             }
@@ -1145,9 +1155,7 @@ impl RecordContext {
                     col.as_primitive::<arrow_array::types::TimestampMicrosecondType>()
                         .iter()
                         .map(|value| match value {
-                            Some(us) => Ok(Some(OrderingValue::Long(delete_timestamp_ticks(
-                                us, *unit,
-                            )?))),
+                            Some(us) => delete_timestamp_ordering(us, *unit).map(Some),
                             None => Ok(Some(OrderingValue::Default)),
                         })
                         .collect::<Result<Vec<_>>>()?
@@ -2168,6 +2176,20 @@ mod tests {
         assert!(markers.is_delete(1), "-U (UPDATE_BEFORE) is a delete");
         assert!(!markers.is_delete(2), "U (UPDATE_AFTER) is a live row");
         assert!(!markers.is_delete(3), "I (INSERT) is a live row");
+    }
+
+    #[test]
+    fn test_timestamp_deletes_order_within_a_tick_across_the_epoch() -> Result<()> {
+        use OrderingValue::{Default, Long};
+
+        let before = delete_timestamp_ordering(-1, TimeUnit::Millisecond)?;
+        let after = delete_timestamp_ordering(1, TimeUnit::Millisecond)?;
+        let later = delete_timestamp_ordering(2, TimeUnit::Millisecond)?;
+        assert!(before.is_same_class(&Long(0)));
+        assert!(!after.is_default());
+        assert!(Long(-1) < before && before < Default);
+        assert!(Default < after && after < later && later < Long(1));
+        Ok(())
     }
 
     #[test]

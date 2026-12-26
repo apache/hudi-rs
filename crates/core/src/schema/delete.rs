@@ -208,19 +208,28 @@ pub fn avro_schema_for_delete_record_list() -> Result<&'static AvroSchema> {
 /// Avro long but carries no time unit.
 pub(crate) const TIMESTAMP_MICROS_WRAPPER: i8 = 11;
 
-/// Express a delete's time in ticks of the ordering column. A delete at
-/// -1 µs must still lose to a row at 0 ms, so round down across the epoch.
-pub(crate) fn delete_timestamp_ticks(micros: i64, unit: TimeUnit) -> Result<i64> {
-    match unit {
-        TimeUnit::Second => Ok(micros.div_euclid(1_000_000)),
-        TimeUnit::Millisecond => Ok(micros.div_euclid(1_000)),
-        TimeUnit::Microsecond => Ok(micros),
-        TimeUnit::Nanosecond => micros.checked_mul(1_000).ok_or_else(|| {
-            CoreError::LogBlockError(format!(
-                "Delete timestamp {micros} µs overflows nanosecond ordering"
-            ))
-        }),
-    }
+/// Split a delete timestamp into whole column ticks and the remaining microseconds.
+/// Euclidean division keeps the remainder nonnegative even before the epoch.
+pub(crate) fn delete_timestamp_parts(micros: i64, unit: TimeUnit) -> Result<(i64, u32)> {
+    let split = |per_tick| {
+        (
+            micros.div_euclid(per_tick),
+            micros.rem_euclid(per_tick) as u32,
+        )
+    };
+    Ok(match unit {
+        TimeUnit::Second => split(1_000_000),
+        TimeUnit::Millisecond => split(1_000),
+        TimeUnit::Microsecond => (micros, 0),
+        TimeUnit::Nanosecond => {
+            let nanos = micros.checked_mul(1_000).ok_or_else(|| {
+                CoreError::LogBlockError(format!(
+                    "Delete timestamp {micros} µs overflows nanosecond ordering"
+                ))
+            })?;
+            (nanos, 0)
+        }
+    })
 }
 
 /// Transforms a RecordBatch representing delete records into a new RecordBatch
@@ -251,9 +260,11 @@ pub fn transform_delete_record_batch(
             } else if let DataType::Timestamp(unit, _) = target
                 && let Some(times) = column.as_primitive_opt::<TimestampMicrosecondType>()
             {
-                Arc::new(
-                    times.try_unary::<_, Int64Type, _>(|us| delete_timestamp_ticks(us, *unit))?,
-                )
+                // V1 compares a single field against whole ticks. A later
+                // delete wins ties, so flooring preserves that decision.
+                Arc::new(times.try_unary::<_, Int64Type, _>(|us| {
+                    delete_timestamp_parts(us, *unit).map(|(ticks, _)| ticks)
+                })?)
             } else {
                 column.clone()
             };
@@ -300,13 +311,18 @@ mod tests {
     use arrow_array::{Array, Int64Array};
 
     #[test]
-    fn test_delete_timestamp_ticks_preserves_order_before_epoch_and_rejects_overflow() -> Result<()>
-    {
-        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Second)?, -1);
-        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Millisecond)?, -1);
-        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Microsecond)?, -1);
-        assert_eq!(delete_timestamp_ticks(-1, TimeUnit::Nanosecond)?, -1000);
-        assert!(delete_timestamp_ticks(i64::MAX, TimeUnit::Nanosecond).is_err());
+    fn test_delete_timestamp_parts_before_epoch_and_overflow() -> Result<()> {
+        assert_eq!(delete_timestamp_parts(-1, TimeUnit::Second)?, (-1, 999_999));
+        assert_eq!(
+            delete_timestamp_parts(-1, TimeUnit::Millisecond)?,
+            (-1, 999)
+        );
+        assert_eq!(delete_timestamp_parts(-1, TimeUnit::Microsecond)?, (-1, 0));
+        assert_eq!(
+            delete_timestamp_parts(-1, TimeUnit::Nanosecond)?,
+            (-1000, 0)
+        );
+        assert!(delete_timestamp_parts(i64::MAX, TimeUnit::Nanosecond).is_err());
         Ok(())
     }
 
