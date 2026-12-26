@@ -623,7 +623,12 @@ async fn test_rollback_lists_metadata_partitions_together() {
     assert_eq!(serial_round_trips(&lists), 1, "{lists:?}");
     let deletes = recording.log.matching(RequestKind::Delete, "");
     assert_eq!(deletes.len(), partitions.len() + 1);
-    assert!(deletes.last().unwrap().path.ends_with(instant));
+    let (instant_delete, logs) = deletes.split_last().unwrap();
+    assert!(instant_delete.path.ends_with(instant));
+    let listings_done = lists.iter().map(|r| r.end).max().unwrap();
+    assert!(logs.iter().all(|r| r.start >= listings_done), "{deletes:?}");
+    let logs_done = logs.iter().map(|r| r.end).max().unwrap();
+    assert!(instant_delete.start >= logs_done, "{deletes:?}");
 }
 
 #[tokio::test]

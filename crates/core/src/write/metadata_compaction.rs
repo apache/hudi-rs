@@ -66,8 +66,8 @@ const HFILE_BLOCK_SIZE: usize = 1024 * 1024;
 /// memory, so this keeps the peak near two record index shards however many
 /// cores the writer has.
 const MAX_CONCURRENT_SLICES: usize = 2;
-/// Metadata partitions listed at once to plan a compaction.
-const MAX_CONCURRENT_LISTS: usize = 16;
+/// Metadata partitions listed at once during compaction or rollback.
+pub(super) const MAX_CONCURRENT_LISTS: usize = 16;
 /// Java `HoodieAvroHFileWriter` records a base file's key range in its file info.
 const MIN_RECORD_KEY: &str = "minRecordKey";
 const MAX_RECORD_KEY: &str = "maxRecordKey";

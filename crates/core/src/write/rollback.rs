@@ -41,9 +41,12 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
+use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
+
+use super::metadata_compaction::MAX_CONCURRENT_LISTS;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 
@@ -828,7 +831,7 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
             name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
         })
         .collect();
-    let partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
+    let mut partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
         Ok(partitions) => partitions,
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
@@ -837,34 +840,26 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
     };
     // Only the listings are independent. Keep just the matching paths and
     // finish deleting their logs before removing the MDT instant files.
-    let log_pattern = format!("_{failed_ts}.log.");
-    let listings = partitions
-        .into_iter()
-        .filter(|partition| partition != ".hoodie")
-        .map(|partition| {
-            let log_pattern = &log_pattern;
-            async move {
-                let dir = format!("{METADATA_BASE}/{partition}");
-                let files = match storage.list_files(Some(&dir)).await {
-                    Ok(files) => files,
-                    Err(crate::storage::error::StorageError::ObjectStoreError(
-                        object_store::Error::NotFound { .. },
-                    )) => return Ok(Vec::new()),
-                    Err(error) => return Err(error),
-                };
-                // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
-                Ok(files
-                    .into_iter()
-                    .filter(|file| file.name.contains(log_pattern))
-                    .map(|file| format!("{dir}/{}", file.name))
-                    .collect::<Vec<_>>())
-            }
-        });
-    for path in futures::future::try_join_all(listings)
-        .await?
-        .into_iter()
-        .flatten()
-    {
+    let log_pattern = &format!("_{failed_ts}.log.");
+    partitions.retain(|partition| partition != ".hoodie");
+    let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
+        let dir = format!("{METADATA_BASE}/{partition}");
+        let files = match storage.list_files(Some(&dir)).await {
+            Ok(files) => files,
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
+        Ok(files
+            .into_iter()
+            .filter(|file| file.name.contains(log_pattern))
+            .map(|file| format!("{dir}/{}", file.name))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    for path in logs.into_iter().flatten() {
         storage.delete_file(&path).await?;
     }
     for name in mdt_instant_files {
