@@ -2557,9 +2557,19 @@ mod tests {
         src: &Arc<RecordBatch>,
         rows: impl IntoIterator<Item = usize>,
     ) -> Vec<(String, i32)> {
+        insert_rows_from(map, src, 0, rows)
+    }
+
+    /// [`insert_rows`] for a batch made by `wide_batch_from(base, _)`.
+    fn insert_rows_from(
+        map: &mut SpillableRecordMap,
+        src: &Arc<RecordBatch>,
+        base: usize,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> Vec<(String, i32)> {
         let mut expected = Vec::new();
         for row in rows {
-            let (key, v) = row_data(0, row);
+            let (key, v) = row_data(base, row);
             map.insert(
                 key.clone(),
                 BufferedRecord::new_batch_ref(key.clone(), src.clone(), row, None),
@@ -2623,12 +2633,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_sparse_batches_rewrites_only_the_sparse_batch() {
+        let mut map = SpillableRecordMap::with_config(mem_only_config());
+        let sparse = wide_batch(256);
+        let dense = wide_batch_from(1000, 10);
+        let mut expected = insert_rows(&mut map, &sparse, (0..256).step_by(64));
+        expected.extend(insert_rows_from(&mut map, &dense, 1000, 0..10));
+
+        map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+
+        assert_eq!(map.pinned_batch_count(), 2);
+        for (key, record) in &map.in_memory {
+            let RecordPayload::BatchRef { batch, .. } = &record.payload else {
+                panic!("{key} is not a BatchRef");
+            };
+            if key.as_str() >= "k001000" {
+                assert!(Arc::ptr_eq(batch, &dense), "{key} left the dense batch");
+            } else {
+                assert_eq!(batch.num_rows(), 4, "{key} is not in the compact batch");
+            }
+        }
+        assert_eq!(sorted_data(&map), expected);
+        assert_eq!(map.true_retained_bytes(), true_retained_from_scratch(&map));
+    }
+
+    #[test]
     fn compact_sparse_batches_second_pass_changes_nothing() {
         let mut map = SpillableRecordMap::with_config(mem_only_config());
         let expected = insert_rows(&mut map, &wide_batch(256), (0..256).step_by(64));
 
         map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
         let compacted = only_pinned_batch(&map);
+        assert_eq!(compacted.num_rows(), expected.len());
         let retained = map.true_retained_bytes();
         map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
 
