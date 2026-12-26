@@ -257,9 +257,15 @@ async fn rollback_pending_instants(
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
         // A rollback of one instant leaves other rollbacks' plans alone.
-        let Some(rollback) =
-            load_pending_rollback(storage.as_ref(), &timeline, rollback, only.is_none(), false)
-                .await?
+        let Some(rollback) = load_pending_rollback(
+            storage.as_ref(),
+            &timeline,
+            rollback,
+            only.is_none(),
+            false,
+            legacy_data_writes,
+        )
+        .await?
         else {
             continue;
         };
@@ -422,15 +428,17 @@ async fn failed_writes(
 
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
 /// never reached inflight is deleted when `delete_unreadable` (nothing ran
-/// yet); one that did is skipped, as Java does. With `fail_on_read_error`, a
-/// failed read of a plan that exists fails the call instead of counting as
-/// unreadable.
+/// yet); one that did is skipped, as Java does, unless
+/// `fail_unreadable_inflight` is set for legacy recovery. With
+/// `fail_on_read_error`, a failed read of a plan that exists fails the call
+/// instead of counting as unreadable.
 async fn load_pending_rollback(
     storage: &Storage,
     timeline_dir: &str,
     rollback: PendingInstant,
     delete_unreadable: bool,
     fail_on_read_error: bool,
+    fail_unreadable_inflight: bool,
 ) -> Result<Option<PendingRollback>> {
     let requested = format!("{}.rollback.requested", rollback.timestamp);
     let inflight = rollback
@@ -455,6 +463,16 @@ async fn load_pending_rollback(
             inflight,
         })),
         None => {
+            // An inflight legacy rollback may be a listing-based rollback
+            // without markers. Do not unfence a failed write whose plan is
+            // unknown, since a later read could then trust its orphaned file.
+            if inflight && fail_unreadable_inflight {
+                return Err(CoreError::Unsupported(format!(
+                    "cannot read the inflight rollback plan {}; finish the rollback with the \
+                     engine that started it before retrying",
+                    rollback.timestamp
+                )));
+            }
             if !inflight && delete_unreadable {
                 storage
                     .delete_file(&format!("{timeline_dir}/{requested}"))
@@ -467,8 +485,9 @@ async fn load_pending_rollback(
 
 /// The instants that pending rollbacks in `listing` target, from their
 /// readable plans. Reads only; a plan that does not parse, or is gone, is
-/// skipped, and one that cannot be read fails the call, so a commit is not
-/// completed under a rollback it could not see.
+/// skipped unless it is an inflight legacy rollback. A failed read of an
+/// existing plan fails the call, so a commit is not completed under a rollback
+/// it could not see.
 pub(crate) async fn pending_rollback_targets(
     table: &Table,
     listing: TimelineListing,
@@ -478,8 +497,15 @@ pub(crate) async fn pending_rollback_targets(
     let (_, pending_rollbacks, _) = find_pending_instants(listing);
     let mut targets = std::collections::HashSet::new();
     for rollback in pending_rollbacks {
-        if let Some(rollback) =
-            load_pending_rollback(storage.as_ref(), &timeline, rollback, false, true).await?
+        if let Some(rollback) = load_pending_rollback(
+            storage.as_ref(),
+            &timeline,
+            rollback,
+            false,
+            true,
+            !is_layout_two(table),
+        )
+        .await?
             && let Some(target) = rollback.plan.instant_to_rollback
         {
             targets.insert(target.commit_time);
@@ -660,26 +686,27 @@ fn relative_to_base(base: &url::Url, path: &str) -> Result<String> {
             "rollback plan path {path} is not under the table base path {base}"
         ))
     };
-    let raw_path = match path.split_once(':') {
-        Some((scheme, rest))
-            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
-        {
-            match rest.strip_prefix("//") {
-                Some(rest) => {
-                    let (authority, raw_path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                    if bucket_of(authority) != bucket_of(base.authority()) {
-                        return Err(not_under_base());
-                    }
-                    raw_path
-                }
-                None => rest,
+    let scheme_and_path = path.split_once(':').filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    let without_scheme = scheme_and_path.map_or(path, |(_, rest)| rest);
+    // Java's listing-based rollback plans also use //authority/path without
+    // a scheme. Check the authority before stripping the table's path prefix.
+    let raw_path = match without_scheme.strip_prefix("//") {
+        Some(rest) => {
+            let (authority, raw_path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            if bucket_of(authority) != bucket_of(base.authority()) {
+                return Err(not_under_base());
             }
+            raw_path
         }
-        _ if !path.starts_with('/') => return Ok(path.to_string()),
-        _ => path,
+        None if scheme_and_path.is_none() && !path.starts_with('/') => {
+            return Ok(path.to_string());
+        }
+        None => without_scheme,
     };
     let base_path = percent_encoding::percent_decode_str(base.path())
         .decode_utf8()
@@ -968,6 +995,46 @@ mod tests {
         assert!(relative_to_base(&hdfs, "hdfs://nn2:8020/t/f.parquet").is_err());
         assert!(relative_to_base(&base, "file:///tmp/other/f.parquet").is_err());
         assert!(relative_to_base(&base, "file:///tmp/t2/f.parquet").is_err());
+    }
+
+    #[test]
+    fn test_relative_to_base_accepts_scheme_less_authority() {
+        for (base, path, expected) in [
+            (
+                "s3://bucket/t",
+                "//bucket/t/city=sf/f.parquet",
+                "city=sf/f.parquet",
+            ),
+            ("s3://bucket", "//bucket/f.parquet", "f.parquet"),
+            ("hdfs://nn/t", "//nn:8020/t/f.parquet", "f.parquet"),
+            (
+                "az://container/t",
+                "//container@acct.dfs.core.windows.net/t/f.parquet",
+                "f.parquet",
+            ),
+            (
+                "s3://bucket/my%20t",
+                "//bucket/my t/city=é/f%20.parquet",
+                "city=é/f%20.parquet",
+            ),
+        ] {
+            assert_eq!(
+                relative_to_base(&url::Url::parse(base).unwrap(), path).unwrap(),
+                expected
+            );
+        }
+        for (base, path) in [
+            ("s3://bucket/t", "//other-bucket/t/f.parquet"),
+            ("s3://bucket", "//other-bucket/f.parquet"),
+            ("s3://bucket/t", "//bucket/t2/f.parquet"),
+            ("s3://bucket/t", "//bucket/f.parquet"),
+            ("s3://bucket", "//bucket"),
+        ] {
+            assert!(
+                relative_to_base(&url::Url::parse(base).unwrap(), path).is_err(),
+                "{base}: {path}"
+            );
+        }
     }
 
     /// Java writes plan paths unescaped, so they are matched as raw text: a

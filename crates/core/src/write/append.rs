@@ -1884,6 +1884,223 @@ mod version_6_tests {
         .unwrap()
     }
 
+    /// Seed a real Parquet file, then model Java reverting that completed
+    /// commit to inflight before persisting its listing-based rollback plan.
+    /// Use an injected store so both S3 URL layouts run without credentials.
+    async fn version_6_pending_java_rollback(
+        uri: &str,
+        plan_authority: &str,
+        readable_plan: bool,
+    ) -> (Table, String, String, String) {
+        use crate::metadata::rollback::{
+            HoodieInstantInfo, HoodieRollbackPlan, HoodieRollbackRequest,
+        };
+        use crate::table::builder::TableBuilder;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+
+        let store = Arc::new(InMemory::new());
+        let url = url::Url::parse(uri).unwrap();
+        let prefix = url.path().trim_matches('/');
+        let properties = [
+            "hoodie.table.name=t",
+            "hoodie.table.type=COPY_ON_WRITE",
+            "hoodie.table.version=6",
+            "hoodie.timeline.layout.version=1",
+            "hoodie.populate.meta.fields=false",
+            "hoodie.base.file.format=parquet",
+        ]
+        .join("\n");
+        let properties_path = [prefix, ".hoodie/hoodie.properties"]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        store
+            .put(&Path::from(properties_path), properties.into())
+            .await
+            .unwrap();
+        let mut table = TableBuilder::from_base_uri(uri)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let failed = table
+            .append([id_batch(vec![1])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let file_id = format!("bulk-insert-{failed}");
+        let file = format!("{file_id}_0-0-0_{failed}.parquet");
+        let storage = table.file_system_view.storage.clone();
+        assert!(storage.exists(&file).await.unwrap());
+
+        storage
+            .delete_file(&format!(".hoodie/{failed}.commit"))
+            .await
+            .unwrap();
+        storage
+            .put_file(&format!(".hoodie/{failed}.commit.requested"), Vec::new())
+            .await
+            .unwrap();
+        storage
+            .put_file(&format!(".hoodie/{failed}.inflight"), Vec::new())
+            .await
+            .unwrap();
+        let rollback = super::generate_instant_time(&crate::write::metadata::timeline_timezone(
+            &table.hudi_configs,
+        ))
+        .await;
+        let path = [plan_authority, prefix, &file]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        let plan = HoodieRollbackPlan {
+            instant_to_rollback: Some(HoodieInstantInfo {
+                commit_time: failed.clone(),
+                action: "commit".to_string(),
+            }),
+            rollback_requests: Some(vec![HoodieRollbackRequest {
+                partition_path: String::new(),
+                file_id: Some(file_id),
+                latest_base_instant: Some(failed.clone()),
+                files_to_be_deleted: vec![format!("//{path}")],
+                log_blocks_to_be_deleted: Some(Default::default()),
+            }]),
+            version: Some(1),
+        };
+        let plan_bytes = if readable_plan {
+            plan.to_avro_bytes().unwrap()
+        } else {
+            b"not avro".to_vec()
+        };
+        storage
+            .put_file(
+                &format!(".hoodie/{rollback}.rollback.requested"),
+                plan_bytes,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_file(&format!(".hoodie/{rollback}.rollback.inflight"), Vec::new())
+            .await
+            .unwrap();
+        (table, file, failed, rollback)
+    }
+
+    async fn assert_scheme_less_rollback_is_recovered(uri: &str) {
+        use crate::table::builder::TableBuilder;
+        let (mut table, file, failed, rollback) =
+            version_6_pending_java_rollback(uri, "bucket", true).await;
+        let storage = table.file_system_view.storage.clone();
+        table.append([id_batch(vec![2])]).await.unwrap();
+
+        let reopened = TableBuilder::from_base_uri(uri)
+            .with_object_store(storage.object_store.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in reopened.read(&ReadOptions::new()).await.unwrap() {
+            ids.extend_from_slice(
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [2]);
+        assert!(!storage.exists(&file).await.unwrap());
+        assert!(
+            !storage
+                .exists(&format!(".hoodie/{failed}.inflight"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .exists(&format!(".hoodie/{rollback}.rollback"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_resumes_scheme_less_rollback_at_bucket_root() {
+        assert_scheme_less_rollback_is_recovered("s3://bucket").await;
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_resumes_scheme_less_rollback_under_prefix() {
+        assert_scheme_less_rollback_is_recovered("s3://bucket/t").await;
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_refuses_scheme_less_rollback_for_another_bucket() {
+        let (mut table, file, failed, rollback) =
+            version_6_pending_java_rollback("s3://bucket", "other-bucket", true).await;
+        let storage = table.file_system_view.storage.clone();
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::CoreError::Unsupported(message) if message.contains("is not under the table base path")),
+            "{error}"
+        );
+        assert!(storage.exists(&file).await.unwrap());
+        assert!(
+            storage
+                .exists(&format!(".hoodie/{failed}.inflight"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .exists(&format!(".hoodie/{rollback}.rollback.inflight"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_version_6_append_refuses_unreadable_inflight_rollback_plan() {
+        let (mut table, file, failed, rollback) =
+            version_6_pending_java_rollback("s3://bucket/t", "bucket", false).await;
+        let storage = table.file_system_view.storage.clone();
+        let error = table.append([id_batch(vec![2])]).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::CoreError::Unsupported(message)
+            if message.contains(&rollback) && message.contains("cannot read the inflight rollback plan")),
+            "{error}"
+        );
+        assert!(storage.exists(&file).await.unwrap());
+        assert!(
+            storage
+                .exists(&format!(".hoodie/{failed}.inflight"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .exists(&format!(".hoodie/{rollback}.rollback.inflight"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .get_file_data(&format!(".hoodie/{rollback}.rollback.requested"))
+                .await
+                .unwrap()
+                .as_ref(),
+            b"not avro"
+        );
+    }
+
     /// Layout 1 represents planned clustering as a pending replacecommit.
     #[tokio::test]
     async fn test_version_6_append_preserves_pending_clustering() {
