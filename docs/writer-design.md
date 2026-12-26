@@ -450,20 +450,27 @@ commits since its latest compaction. It skips the compaction while a data
 instant is pending whose metadata delta commit has completed: merging its logs
 would put a write that can still fail into a base file, while leaving them out
 would lose them, since a log belongs to the slice of the last compaction before
-its delta commit completed. A pending write, compaction or clustering or an
-inflight index build is about to complete one, and a pending rollback may still
-take one back, so these hold the compaction back either way. A clean, or an index build that was only scheduled, does not, so one
-that is never finished stops neither the compaction nor archival. Java instead
-schedules the compaction 1 ms below the earliest pending data instant whose
-metadata delta commit completed; that rule is not yet implemented here.
+its delta commit completed. Any other pending data instant holds the compaction
+back too, since it is about to complete a metadata delta commit or, as a rollback
+or a restore, may still take one back. Java cannot finish a rollback of a completed
+commit that a metadata compaction has merged (`validateRollback` in
+`HoodieBackedTableMetadataWriter`). The exceptions are a savepoint, a clean and an
+index build that was only scheduled. A clean that is never finished therefore stops
+neither the compaction nor archival, unless it had started to update the metadata
+table. Java instead schedules the compaction 1 ms below the earliest pending data
+instant whose metadata delta commit completed; that rule is not yet implemented
+here.
 
-The compaction takes its instant before it checks for pending data instants
-and lists the slices. A write from another process that stores its requested
-file after the check then completes after that instant, so its logs belong to
-the new slice. This relies on timeline times that are comparable between the
-two hosts: their clocks differ by less than such a write takes until it reads
-the clock for its metadata commit's completion time, they use the same time
-zone, and local time does not go back, as it does when daylight saving ends.
+The compaction takes its instant before it lists the metadata timeline, checks for
+pending data instants and lists the slices. A write from another process that
+stores its requested file after the check then completes after that instant, so
+its logs belong to the new slice. So do those of a pending clean that starts to
+update the metadata table after its timeline was listed. This relies on timeline
+times that are comparable between the two hosts: their clocks differ by less than
+such a write takes until it reads the clock for its metadata commit's completion
+time, they use the same time zone, and local time does not go back, as it does
+when daylight saving ends.
+
 After the listing the compaction looks for pending data instants of every action
 and does not run if it would merge the logs of one.
 

@@ -194,6 +194,10 @@ pub(crate) async fn compact_metadata_table_if_needed(
     }
     let max_delta_commits = max_delta_commits(table);
     let storage = table.file_system_view.storage.clone();
+    let instant = crate::write::append::generate_instant_time(
+        &crate::write::metadata::timeline_timezone(&table.hudi_configs),
+    )
+    .await;
     let timeline = crate::write::rollback::list_timeline(storage.as_ref(), MDT_TIMELINE).await?;
     let mut blocked = false;
     for pending in &timeline.pending {
@@ -228,13 +232,6 @@ pub(crate) async fn compact_metadata_table_if_needed(
     if delta_commits < max_delta_commits {
         return Ok(None);
     }
-    // Taken before the check below: a write in another process that stores its
-    // requested file after the check then completes after this instant, so its
-    // log files belong to the slices this compaction creates.
-    let instant = crate::write::append::generate_instant_time(
-        &crate::write::metadata::timeline_timezone(&table.hudi_configs),
-    )
-    .await;
     let data_timeline_dir = crate::write::append::timeline_dir(table);
     let data_timeline =
         crate::write::rollback::list_timeline(storage.as_ref(), &data_timeline_dir).await?;
@@ -303,19 +300,14 @@ pub(crate) async fn compact_metadata_table_if_needed(
     }
 }
 
-/// Whether the pending data instant is one whose metadata delta commit is on its
-/// way: a write, a compaction, a clustering, or an index build that has started.
-/// Also a rollback: Java cannot finish one of a completed commit that a metadata
-/// compaction has merged (`HoodieBackedTableMetadataWriter.java:1942-1964`).
 fn holds_back_metadata_compaction(pending: &PendingInstant) -> bool {
     match pending.action.as_str() {
-        "commit" | "deltacommit" | "replacecommit" | "compaction" | "logcompaction"
-        | "clustering" | "rollback" => true,
+        "clean" | "savepoint" => false,
         "indexing" => pending
             .fencing_files
             .iter()
             .any(|name| name.ends_with(".inflight")),
-        _ => false,
+        _ => true,
     }
 }
 
@@ -1720,6 +1712,9 @@ mod tests {
             ("clustering.requested", Update::None, false),
             ("rollback.requested", Update::None, false),
             ("rollback.inflight", Update::None, false),
+            ("restore.requested", Update::None, false),
+            ("restore.inflight", Update::None, false),
+            ("savepoint.inflight", Update::None, true),
         ] {
             let case = format!("{file} {update:?}");
             let dir = tempfile::tempdir().unwrap();
@@ -1943,6 +1938,50 @@ mod tests {
         }
         assert!(checked_pending, "no listing looked for pending writes");
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    #[tokio::test]
+    async fn test_metadata_compaction_keeps_a_clean_that_updates_the_metadata_table_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut table = indexed_table(path, TableTypeValue::CopyOnWrite, "1000").await;
+        for round in 0..2 {
+            let rows = batch(&[("a", "sf", round, round)]);
+            table.upsert([rows]).await.unwrap();
+        }
+        let clean = leave_pending(path, "clean.inflight").await;
+
+        let mut handle =
+            Table::new_with_options(path.to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+        let (listing, listed) = oneshot::channel();
+        let store = BeforeRequestStore::before_list(
+            handle.storage.object_store.clone(),
+            |prefix| prefix.as_ref().ends_with(MDT_TIMELINE),
+            async move { listing.send(generate_instant_time("local").await).unwrap() }.boxed(),
+        );
+        with_store(&mut handle, store).await;
+        compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+            .await
+            .unwrap()
+            .expect("a pending clean does not hold the compaction back");
+
+        // The clean read its completion time at the listing and stores it now.
+        let completion = listed.await.unwrap();
+        clean_oldest_file(path, &clean).await;
+        let stored = metadata_timeline_files(path)
+            .into_iter()
+            .find(|name| name.starts_with(&format!("{clean}_")))
+            .unwrap();
+        std::fs::rename(
+            path.join(MDT_TIMELINE).join(stored),
+            path.join(MDT_TIMELINE)
+                .join(format!("{clean}_{completion}.deltacommit")),
+        )
+        .unwrap();
+        complete(path, &clean, "clean.inflight").await;
+        assert_eq!(indexed_files(path).await, stored_files(path));
     }
 
     /// The compaction does not run when a write whose log files it would merge
