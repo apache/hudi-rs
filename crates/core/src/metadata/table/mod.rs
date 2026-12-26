@@ -809,6 +809,20 @@ impl Table {
         instant.starts_with(SOLO_COMMIT_TIMESTAMP)
     }
 
+    /// The earliest active instant of the metadata table's `timeline` that does
+    /// not build a partition, which is how far archival has come: a build's
+    /// instant sorts first whenever it is from.
+    fn earliest_active_non_build(timeline: &Timeline) -> Option<&str> {
+        timeline
+            .completed_commits
+            .iter()
+            .map(|instant| &instant.requested_time)
+            .chain(&timeline.pending_instants)
+            .filter(|instant| !Self::is_partition_build_instant(instant))
+            .min()
+            .map(String::as_str)
+    }
+
     /// Why a partition that `builds` wrote files of cannot be read as of this
     /// handle's snapshot, or `None` when it can.
     ///
@@ -849,16 +863,8 @@ impl Table {
                         .is_none_or(|built| built > unseen)
                 })
             } else if !Self::is_partition_build_instant(build) {
-                // The instants of `create index` sort first whenever they are
-                // from, so they do not show how far archival has come.
-                let archived = timeline
-                    .completed_commits
-                    .iter()
-                    .map(|instant| &instant.requested_time)
-                    .chain(&timeline.pending_instants)
-                    .filter(|instant| !Self::is_partition_build_instant(instant))
-                    .min()
-                    .is_some_and(|earliest| build < earliest);
+                let archived = Self::earliest_active_non_build(timeline)
+                    .is_some_and(|earliest| build.as_str() < earliest);
                 !archived || unseen.is_some()
             } else {
                 if now.is_none() {
@@ -896,13 +902,13 @@ impl Table {
     /// - A replacecommit that is itself such an instant, since it swaps file
     ///   groups at its own instant.
     /// - Such an instant archived off the metadata timeline, which leaves its
-    ///   changes in a base file and nothing here to bound them by.
+    ///   changes in a base file and nothing here to bound them by. An active
+    ///   partition build hides this one, which
+    ///   [`Self::partition_compacted_past_snapshot`] looks for.
     ///
     /// A clean removes only file slices older than the latest, and a rollback
     /// only log blocks, so neither changes a base file a read takes.
     pub(crate) async fn metadata_table_past_snapshot(&self, mdt: &Table) -> Result<Option<String>> {
-        let listed = &self.timeline.listed;
-        let latest = listed.latest.as_deref();
         let timeline = &mdt.timeline;
         let bound = self.earliest_unseen_completion(mdt);
         let past_snapshot =
@@ -924,8 +930,41 @@ impl Table {
             )));
         }
 
-        let (Some(earliest), Some(latest)) = (timeline.earliest_active_instant.as_deref(), latest)
-        else {
+        let Some(earliest) = timeline.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        self.archived_past_snapshot(earliest).await
+    }
+
+    /// Why an index partition of `mdt` that was compacted after this handle's
+    /// snapshot cannot be read as of it, or `None` when it can.
+    ///
+    /// Adds to [`Self::metadata_table_past_snapshot`] the instants that the
+    /// snapshot cannot see and that may have been archived, which it misses while
+    /// a partition build is active. An index without a key it held at the snapshot
+    /// loses the row, while not using the index only makes the read slower.
+    pub(crate) async fn partition_compacted_past_snapshot(
+        &self,
+        mdt: &Table,
+    ) -> Result<Option<String>> {
+        if let Some(reason) = self.metadata_table_past_snapshot(mdt).await? {
+            return Ok(Some(reason));
+        }
+        match Self::earliest_active_non_build(&mdt.timeline) {
+            // The compaction itself was archived since the partition was listed.
+            None => Ok(Some(
+                "The metadata table archived the compaction of this partition".to_string(),
+            )),
+            Some(earliest) => self.archived_past_snapshot(earliest).await,
+        }
+    }
+
+    /// Why instants that this handle's snapshot cannot see may have been archived
+    /// off a metadata timeline whose earliest active instant is `earliest`, or
+    /// `None` when none was.
+    async fn archived_past_snapshot(&self, earliest: &str) -> Result<Option<String>> {
+        let listed = &self.timeline.listed;
+        let Some(latest) = listed.latest.as_deref() else {
             return Ok(None);
         };
         let mut archived = earliest > latest;
