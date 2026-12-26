@@ -27,9 +27,8 @@ use crate::config::HudiConfigs;
 use crate::config::error::ConfigError;
 use crate::config::read::HudiReadConfig;
 pub use crate::config::read::QueryType;
+use crate::error::CoreError;
 use crate::expr::filter::{Filter, from_str_tuples};
-
-const SPARK_QUERY_TYPE: &str = "hoodie.datasource.query.type";
 
 /// Options for all Hudi read APIs (snapshot, time-travel, incremental, etc).
 ///
@@ -108,8 +107,12 @@ impl ReadOptions {
     // ---- typed builders (insert into hudi_options under the right key) ----
 
     /// Sets the query type. Stored as [`HudiReadConfig::QueryType`].
-    pub fn with_query_type(self, query_type: QueryType) -> Self {
-        self.with_hudi_option(HudiReadConfig::QueryType.as_ref(), query_type.as_ref())
+    pub fn with_query_type(mut self, query_type: QueryType) -> Self {
+        self.hudi_options.insert(
+            HudiReadConfig::QueryType.as_ref().to_string(),
+            query_type.as_ref().to_string(),
+        );
+        self
     }
 
     /// Sets the as-of timestamp for snapshot/time-travel queries.
@@ -235,62 +238,24 @@ impl ReadOptions {
     }
 
     /// Sets a single Hudi config that applies to this read only.
-    ///
-    /// Spark's `hoodie.datasource.read.begin.instanttime` and `end.instanttime` are
-    /// stored as the start and end timestamps, and its `hoodie.datasource.query.type`
-    /// as the query type. `read_optimized` is a snapshot with read-optimized mode on,
-    /// until the query type is set again; the other Spark query types turn that mode off.
     pub fn with_hudi_option<K, V>(mut self, key: K, value: V) -> Self
     where
         K: Into<String>,
         V: Into<String>,
     {
-        let (key, value) = (key.into(), value.into());
-        let query_type = HudiReadConfig::QueryType.as_ref();
-        let read_optimized_mode = HudiReadConfig::UseReadOptimizedMode.as_ref();
-        let key = match key.as_str() {
-            SPARK_QUERY_TYPE if value.eq_ignore_ascii_case("read_optimized") => {
-                self = self.with_query_type(QueryType::Snapshot);
-                if matches!(self.is_read_optimized(), Ok(true)) {
-                    return self;
-                }
-                // Keep Spark's key to mark that the mode is on because of it.
-                self = self.with_hudi_option(read_optimized_mode, "true");
-                SPARK_QUERY_TYPE
-            }
-            SPARK_QUERY_TYPE => {
-                self = self.with_hudi_option(read_optimized_mode, "false");
-                query_type
-            }
-            "hoodie.datasource.read.begin.instanttime" => HudiReadConfig::StartTimestamp.as_ref(),
-            "hoodie.datasource.read.end.instanttime" => HudiReadConfig::EndTimestamp.as_ref(),
-            other => other,
-        };
-        if (key == query_type || key == read_optimized_mode)
-            && self.hudi_options.remove(SPARK_QUERY_TYPE).is_some()
-        {
-            self.hudi_options
-                .insert(read_optimized_mode.to_string(), "false".to_string());
-        }
-        self.hudi_options.insert(key.to_string(), value);
+        self.hudi_options.insert(key.into(), value.into());
         self
     }
 
-    /// Sets a batch of Hudi configs that apply to this read only, as
-    /// [`Self::with_hudi_option`] does. In one batch, a `hoodie.read.*` key wins
-    /// over the Spark key for the same config.
+    /// Sets a batch of Hudi configs that apply to this read only.
     pub fn with_hudi_options<I, K, V>(mut self, opts: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
         V: Into<String>,
     {
-        let (spark, other): (Vec<_>, Vec<_>) = opts
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .partition(|(k, _): &(String, String)| k.starts_with("hoodie.datasource."));
-        for (k, v) in spark.into_iter().chain(other) {
-            self = self.with_hudi_option(k, v);
+        for (k, v) in opts {
+            self.hudi_options.insert(k.into(), v.into());
         }
         self
     }
@@ -298,12 +263,46 @@ impl ReadOptions {
     // ---- typed accessors (read from hudi_options) ----
 
     /// The query type (defaults to [`QueryType::Snapshot`] when unset). Errors if
-    /// the stored string is not a recognized variant.
+    /// the stored string is not a recognized variant, or if the options hold a key
+    /// that only Spark reads, such as `hoodie.datasource.query.type`.
     pub fn query_type(&self) -> crate::Result<QueryType> {
+        self.refuse_spark_keys()?;
         match self.hudi_options.get(HudiReadConfig::QueryType.as_ref()) {
             Some(s) => Ok(QueryType::from_str(s)?),
             None => Ok(QueryType::default()),
         }
+    }
+
+    pub(crate) fn refuse_spark_keys(&self) -> crate::Result<()> {
+        let spark_query_type = "hoodie.datasource.query.type";
+        let read_optimized = self
+            .hudi_options
+            .get(spark_query_type)
+            .is_some_and(|v| v.eq_ignore_ascii_case("read_optimized"));
+        let query_type = if read_optimized {
+            HudiReadConfig::UseReadOptimizedMode
+        } else {
+            HudiReadConfig::QueryType
+        };
+        for (key, config) in [
+            (spark_query_type, query_type),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                HudiReadConfig::StartTimestamp,
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                HudiReadConfig::EndTimestamp,
+            ),
+        ] {
+            if self.hudi_options.contains_key(key) {
+                return Err(CoreError::Unsupported(format!(
+                    "'{key}' is a Spark option that hudi-rs does not read; use '{}' instead",
+                    config.as_ref()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The as-of timestamp for snapshot/time-travel queries, if set.
@@ -538,101 +537,35 @@ mod tests {
     }
 
     #[test]
-    fn test_spark_keys_set_the_configs_they_name() -> crate::Result<()> {
-        const QUERY_TYPE: &str = "hoodie.datasource.query.type";
-        let options = ReadOptions::new()
-            .with_hudi_option(QUERY_TYPE, "incremental")
-            .with_hudi_option("hoodie.datasource.read.begin.instanttime", "1")
-            .with_hudi_option("hoodie.datasource.read.end.instanttime", "2");
-        assert_eq!(options.query_type()?, QueryType::Incremental);
-        assert_eq!(options.start_timestamp(), Some("1"));
-        assert_eq!(options.end_timestamp(), Some("2"));
-
-        let options = options.with_hudi_option(QUERY_TYPE, "read_optimized");
-        assert_eq!(options.query_type()?, QueryType::Snapshot);
-        assert!(options.is_read_optimized()?);
-        let options = options.with_hudi_option(QUERY_TYPE, "snapshot");
-        assert_eq!(options.query_type()?, QueryType::Snapshot);
-        assert!(!options.is_read_optimized()?);
-
-        let options = options.with_hudi_option(QUERY_TYPE, "incrementl");
-        let error = options.query_type().unwrap_err().to_string();
-        assert!(error.contains("incrementl"), "{error}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_hudi_rs_keys_win_over_spark_keys_set_together() {
-        let start = HudiReadConfig::StartTimestamp.as_ref();
-        let spark_start = "hoodie.datasource.read.begin.instanttime";
-        for options in [
-            [(start, "1"), (spark_start, "2")],
-            [(spark_start, "2"), (start, "1")],
+    fn test_spark_keys_are_refused() {
+        for (key, value, setting) in [
+            (
+                "hoodie.datasource.query.type",
+                "incremental",
+                "'hoodie.read.query.type'",
+            ),
+            (
+                "hoodie.datasource.query.type",
+                "read_optimized",
+                "'hoodie.read.use.read_optimized.mode'",
+            ),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "1",
+                "'hoodie.read.start.timestamp'",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "2",
+                "'hoodie.read.end.timestamp'",
+            ),
         ] {
-            let options = ReadOptions::new().with_hudi_options(options);
-            assert_eq!(options.start_timestamp(), Some("1"));
+            let options = ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_hudi_option(key, value);
+            let error = options.query_type().unwrap_err().to_string();
+            assert!(error.contains(key) && error.contains(setting), "{error}");
         }
-
-        let read_optimized = HudiReadConfig::UseReadOptimizedMode.as_ref();
-        let spark_query_type = "hoodie.datasource.query.type";
-        for options in [
-            [(read_optimized, "true"), (spark_query_type, "snapshot")],
-            [(spark_query_type, "snapshot"), (read_optimized, "true")],
-        ] {
-            let options = ReadOptions::new().with_hudi_options(options);
-            assert!(options.is_read_optimized().unwrap());
-        }
-    }
-
-    #[test]
-    fn test_overriding_the_query_type_turns_off_spark_read_optimized() -> crate::Result<()> {
-        let spark = ("hoodie.datasource.query.type", "read_optimized");
-        let query_type = (HudiReadConfig::QueryType.as_ref(), "incremental");
-        let mode = (HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
-
-        for options in [
-            ReadOptions::new().with_hudi_options([spark, query_type]),
-            ReadOptions::new().with_hudi_options([query_type, spark]),
-            ReadOptions::new()
-                .with_hudi_option(spark.0, spark.1)
-                .with_query_type(QueryType::Incremental),
-        ] {
-            assert_eq!(options.query_type()?, QueryType::Incremental);
-            assert!(!options.is_read_optimized()?);
-        }
-
-        let options = ReadOptions::new()
-            .with_hudi_option(mode.0, mode.1)
-            .with_hudi_option(spark.0, spark.1)
-            .with_query_type(QueryType::Incremental);
-        assert!(options.is_read_optimized()?);
-
-        // Stored as off, so that a table with the mode on does not turn it back on.
-        let options = ReadOptions::new()
-            .with_hudi_option(spark.0, spark.1)
-            .with_query_type(QueryType::Incremental);
-        assert_eq!(options.hudi_options[mode.0], "false");
-
-        // The reader sees the mode under its own key, and the options can be passed on.
-        let options = ReadOptions::new().with_hudi_option(spark.0, spark.1);
-        assert_eq!(options.hudi_options[mode.0], "true");
-        let options = ReadOptions::new().with_hudi_options(options.hudi_options);
-        assert!(options.is_read_optimized()?);
-
-        let options = ReadOptions::new().with_hudi_options([spark, (mode.0, "false")]);
-        assert!(!options.is_read_optimized()?);
-
-        // A mode set by its own key stays on.
-        for options in [
-            [mode, spark, query_type],
-            [query_type, spark, mode],
-            [spark, mode, query_type],
-        ] {
-            let options = ReadOptions::new().with_hudi_options(options);
-            assert_eq!(options.query_type()?, QueryType::Incremental);
-            assert!(options.is_read_optimized()?);
-        }
-        Ok(())
     }
 
     #[test]

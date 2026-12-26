@@ -472,6 +472,7 @@ impl FileGroupReader {
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        options.refuse_spark_keys()?;
         options.with_defaults_from(&self.hudi_configs)
     }
 

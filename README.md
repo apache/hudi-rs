@@ -773,12 +773,6 @@ Read configs reach a read either through `ReadOptions` / `HudiReadOptions` or, f
 a per-read value wins. A `per read` config set on the table is dropped: baked in there, it would
 silently redirect every later read.
 
-Read options also accept the keys Spark uses: `hoodie.datasource.query.type`, and
-`hoodie.datasource.read.begin.instanttime` / `hoodie.datasource.read.end.instanttime` for the start
-and end timestamps. The query type `read_optimized` is a snapshot read with
-`hoodie.read.use.read_optimized.mode` on; the other query types, or a `hoodie.read.query.type` that
-overrides it, turn that off.
-
 | Config                                                          | Default       | Scope         | Notes                                                                                                                    |
 |-----------------------------------------------------------------|---------------|---------------|--------------------------------------------------------------------------------------------------------------------------|
 | `hoodie.read.query.type`                                        | `snapshot`    | per read      | `snapshot` or `incremental`.                                                                                             |
