@@ -375,21 +375,28 @@ mod tests {
 
     #[test]
     fn mixed_projection_decodes_only_the_uncovered_rows() {
+        use arrow_array::{BinaryViewArray, StructArray};
+
         let json: ArrayRef = Arc::new(StringArray::from(vec![
-            Some(r#"{"qty":7}"#),
-            Some(r#"{"qty":"n/a"}"#),
-            None,
-            Some(r#"{"qty":9,"other":1}"#),
-            Some("{}"),
+            r#"{"qty":7}"#,
+            r#"{"qty":"n/a"}"#,
+            r#"{"qty":42}"#,
+            r#"{"qty":9,"other":1}"#,
+            "{}",
         ]));
         let target = DataType::Struct(vec![Field::new("qty", DataType::Int64, true)].into());
         let shredded =
             parquet::variant::shred_variant(&json_to_variant(&json).unwrap(), &target).unwrap();
-        let field = shredded.field("v");
-        let column: ArrayRef = Arc::new(shredded.into_inner());
+        let field = shredded.field("v").with_nullable(true);
+        let (fields, mut columns, _) = shredded.into_inner().into_parts();
+        // A whole-batch decode would fail on the first row's broken metadata.
+        let mut metadata: Vec<_> = columns[0].as_binary_view().iter().collect();
+        metadata[0] = Some(&[255, 255]);
+        columns[0] = Arc::new(BinaryViewArray::from(metadata));
+        // A null parent must hide the otherwise valid typed value 42.
+        let nulls = NullBuffer::from(vec![true, true, false, true, true]);
+        let column: ArrayRef = Arc::new(StructArray::new(fields, columns, Some(nulls)));
         let path = TypedVariantPath::new("qty", DataType::Int64).unwrap();
-        let (_, valid) = path.typed_child(&column).unwrap();
-        assert_eq!(valid.unwrap().valid_indices().collect::<Vec<_>>(), [0, 3]);
         let result = path.extract(&field, &column).unwrap();
         assert_eq!(
             result
