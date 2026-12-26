@@ -34,7 +34,7 @@ use crate::expr::ExprOperator;
 use crate::expr::filter::{
     Filter, filters_to_row_mask, filters_to_row_mask_strict, validate_fields_against_schemas,
 };
-use crate::index::{HoodieIndex, HoodieKey, is_record_index_enabled};
+use crate::index::{HoodieIndex, HoodieKey, RecordLocation, is_record_index_enabled};
 use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::record_key::{
     configured_record_key_fields, record_keys_for_batch, render_key_field,
@@ -255,6 +255,13 @@ async fn request_deltacommit(table: &Table, operation: &str) -> Result<String> {
     Ok(instant)
 }
 
+// A file id identifies a group only within its partition.
+type FileGroupKey = (String, String);
+
+fn file_group_key(location: &RecordLocation) -> FileGroupKey {
+    (location.partition_path.clone(), location.file_id.clone())
+}
+
 pub async fn upsert_batches(
     table: &mut Table,
     batches: &[RecordBatch],
@@ -362,7 +369,7 @@ pub async fn upsert_batches(
                 .push(index);
         }
     }
-    let mut insert_target_by_row: HashMap<usize, Option<String>> = HashMap::new();
+    let mut insert_target_by_row: HashMap<usize, Option<FileGroupKey>> = HashMap::new();
     for (partition, rows) in &insert_rows_by_partition {
         // A group in pending clustering takes no inserts (Java
         // `UpsertPartitioner#filterSmallFilesInClustering`).
@@ -386,7 +393,8 @@ pub async fn upsert_batches(
             for row in &rows[cursor..cursor + count] {
                 match &bucket {
                     crate::write::sizing::InsertBucket::Existing { file_id } => {
-                        insert_target_by_row.insert(*row, Some(file_id.clone()));
+                        insert_target_by_row
+                            .insert(*row, Some((partition.clone(), file_id.clone())));
                     }
                     crate::write::sizing::InsertBucket::New => {
                         insert_target_by_row.insert(*row, None);
@@ -399,13 +407,13 @@ pub async fn upsert_batches(
     // MergeHandle model: route each input row to its target file group, then
     // per-group workers read+merge+write. The driver only holds the input and
     // plan metadata.
-    let mut slice_by_file_id: HashMap<String, (String, crate::file_group::file_slice::FileSlice)> =
+    let mut slice_by_group: HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice> =
         HashMap::new();
     for (partition, slices) in &slices_by_partition {
         for slice in slices {
-            slice_by_file_id.insert(
-                slice.file_id().to_string(),
-                (partition.clone(), slice.clone()),
+            slice_by_group.insert(
+                (partition.clone(), slice.file_id().to_string()),
+                slice.clone(),
             );
         }
     }
@@ -421,44 +429,42 @@ pub async fn upsert_batches(
         locations
             .values()
             .flatten()
-            .filter(|location| slice_by_file_id.contains_key(&location.file_id))
+            .filter(|location| slice_by_group.contains_key(&file_group_key(location)))
             .map(|location| (location.partition_path.as_str(), location.file_id.as_str())),
     )
     .await?;
 
     let mut updates = 0usize;
     let mut inserts = 0usize;
-    let mut rows_by_group: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut rows_by_group: HashMap<FileGroupKey, Vec<u32>> = HashMap::new();
     let mut new_rows_by_partition: HashMap<String, Vec<u32>> = HashMap::new();
-    let mut row_target: Vec<Option<String>> = Vec::with_capacity(incoming.num_rows());
+    let mut row_target: Vec<Option<FileGroupKey>> = Vec::with_capacity(incoming.num_rows());
     // Update-partition-path (global index): a key upserted with a different
     // partition value MOVES — evicted from the group in its old partition and
     // inserted where its values say. Anything else leaves rows whose stored
     // partition columns disagree with the path they physically live in.
-    let mut evictions_by_group: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut evictions_by_group: HashMap<FileGroupKey, HashSet<String>> = HashMap::new();
     // Merge-before-move (Java parity): find the cross-partition updates whose
     // incoming row loses the event-time merge; they stay in their old group.
-    let mut moved_candidates: HashMap<String, Vec<String>> = HashMap::new();
+    let mut moved_candidates: HashMap<FileGroupKey, Vec<String>> = HashMap::new();
     for hoodie_key in &incoming_hoodie_keys {
         if let Some(location) = locations.get(hoodie_key).and_then(Option::as_ref)
             && location.partition_path != hoodie_key.partition_path
-            && slice_by_file_id.contains_key(&location.file_id)
         {
-            moved_candidates
-                .entry(location.file_id.clone())
-                .or_default()
-                .push(hoodie_key.record_key.clone());
+            let group = file_group_key(location);
+            if slice_by_group.contains_key(&group) {
+                moved_candidates
+                    .entry(group)
+                    .or_default()
+                    .push(hoodie_key.record_key.clone());
+            }
         }
     }
-    let move_slices: HashMap<String, crate::file_group::file_slice::FileSlice> = slice_by_file_id
-        .iter()
-        .map(|(id, (_, slice))| (id.clone(), slice.clone()))
-        .collect();
     let rejected_moves = moved_keys_rejected_by_event_time(
         table,
         &incoming,
         &moved_candidates,
-        &move_slices,
+        &slice_by_group,
         &ordering_fields,
     )
     .await?;
@@ -471,7 +477,7 @@ pub async fn upsert_batches(
                 &incoming,
                 &incoming_hoodie_keys,
                 &moved_candidates,
-                &move_slices,
+                &slice_by_group,
                 &rejected_moves,
                 columns,
             )
@@ -490,7 +496,7 @@ pub async fn upsert_batches(
         let located = locations
             .get(hoodie_key)
             .and_then(Option::as_ref)
-            .filter(|location| slice_by_file_id.contains_key(&location.file_id));
+            .filter(|location| slice_by_group.contains_key(&file_group_key(location)));
         // A delete marker that would land as a new row writes nothing (Java's
         // create handle skips it); on a partition move it only evicts the
         // stored row. In-place markers are resolved by the group merge.
@@ -502,7 +508,7 @@ pub async fn upsert_batches(
         {
             if let Some(location) = located {
                 evictions_by_group
-                    .entry(location.file_id.clone())
+                    .entry(file_group_key(location))
                     .or_default()
                     .insert(hoodie_key.record_key.clone());
                 moved_deletes.push((
@@ -516,18 +522,18 @@ pub async fn upsert_batches(
         let target = match located {
             Some(location) if location.partition_path == route_key.partition_path => {
                 updates += 1;
-                Some(location.file_id.clone())
+                Some(file_group_key(location))
             }
             // Losing cross-partition update: route to the OLD group as a
             // plain update; the event-time merge keeps the old row.
             Some(location) if rejected_moves.contains(&hoodie_key.record_key) => {
                 updates += 1;
-                Some(location.file_id.clone())
+                Some(file_group_key(location))
             }
             Some(location) => {
                 updates += 1;
                 evictions_by_group
-                    .entry(location.file_id.clone())
+                    .entry(file_group_key(location))
                     .or_default()
                     .insert(hoodie_key.record_key.clone());
                 insert_target_by_row.get(&index).cloned().flatten()
@@ -538,12 +544,12 @@ pub async fn upsert_batches(
             }
         };
         match &target {
-            Some(file_id) => match rows_by_group.get_mut(file_id) {
-                Some(rows) => rows.push(index as u32),
-                None => {
-                    rows_by_group.insert(file_id.clone(), vec![index as u32]);
-                }
-            },
+            Some(group) => {
+                rows_by_group
+                    .entry(group.clone())
+                    .or_default()
+                    .push(index as u32);
+            }
             None => new_rows_by_partition
                 .entry(route_key.partition_path.clone())
                 .or_default()
@@ -555,18 +561,19 @@ pub async fn upsert_batches(
     let mut plans = Vec::new();
     let mut sorted_groups: Vec<_> = rows_by_group.into_iter().collect();
     sorted_groups.sort_by(|a, b| a.0.cmp(&b.0));
-    for (file_id, rows) in sorted_groups {
-        let (partition, slice) = slice_by_file_id.get(&file_id).cloned().ok_or_else(|| {
+    for (group, rows) in sorted_groups {
+        let (partition, file_id) = &group;
+        let slice = slice_by_group.get(&group).cloned().ok_or_else(|| {
             CoreError::Write(format!(
-                "missing latest file slice for file group '{file_id}'"
+                "missing latest file slice for file group '{file_id}' in partition '{partition}'"
             ))
         })?;
         let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
-        let evict_keys =
-            std::sync::Arc::new(evictions_by_group.remove(&file_id).unwrap_or_default());
+        let evict_keys = std::sync::Arc::new(evictions_by_group.remove(&group).unwrap_or_default());
+        let (partition, file_id) = group;
         plans.push(MergePlan {
             partition,
-            file_id: file_id.clone(),
+            file_id,
             out_name,
             prev_commit: slice.base_instant_time().to_string(),
             slice,
@@ -581,16 +588,18 @@ pub async fn upsert_batches(
     // Groups that only lose rows (every touched key moved away).
     let mut evict_only: Vec<_> = evictions_by_group.into_iter().collect();
     evict_only.sort_by(|a, b| a.0.cmp(&b.0));
-    for (file_id, evicted) in evict_only {
-        let (partition, slice) = slice_by_file_id.get(&file_id).cloned().ok_or_else(|| {
+    for (group, evicted) in evict_only {
+        let (partition, file_id) = &group;
+        let slice = slice_by_group.get(&group).cloned().ok_or_else(|| {
             CoreError::Write(format!(
-                "missing latest file slice for file group '{file_id}'"
+                "missing latest file slice for file group '{file_id}' in partition '{partition}'"
             ))
         })?;
         let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
+        let (partition, file_id) = group;
         plans.push(MergePlan {
             partition,
-            file_id: file_id.clone(),
+            file_id,
             out_name,
             prev_commit: slice.base_instant_time().to_string(),
             slice,
@@ -604,7 +613,7 @@ pub async fn upsert_batches(
     // Untargeted inserts open new file groups, sized by the insert bucket.
     let per_bucket = sizing.insert_records_per_bucket(avg_record_size);
     let mut new_groups = Vec::new();
-    let mut new_group_by_row: HashMap<u32, String> = HashMap::new();
+    let mut new_group_by_row: HashMap<u32, FileGroupKey> = HashMap::new();
     let mut sorted_new: Vec<_> = new_rows_by_partition.into_iter().collect();
     sorted_new.sort_by(|a, b| a.0.cmp(&b.0));
     for (partition, rows) in sorted_new {
@@ -612,7 +621,7 @@ pub async fn upsert_batches(
             let file_id = crate::write::new_file_id();
             let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
             for row in chunk {
-                new_group_by_row.insert(*row, file_id.clone());
+                new_group_by_row.insert(*row, (partition.clone(), file_id.clone()));
             }
             let batch = restamp_file_name(&take_batch(&incoming, chunk)?, &out_name)?;
             new_groups.push(NewGroupWrite {
@@ -641,16 +650,8 @@ pub async fn upsert_batches(
             .zip(row_target)
             .enumerate()
             .filter_map(|(row, (key, target))| {
-                let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
-                let partition_path = if rejected_moves.contains(&key.record_key) {
-                    locations
-                        .get(key)
-                        .and_then(Option::as_ref)
-                        .map(|location| location.partition_path.clone())
-                        .unwrap_or_else(|| key.partition_path.clone())
-                } else {
-                    route_keys[row].partition_path.clone()
-                };
+                let (partition_path, file_id) =
+                    target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
                 Some(RecordIndexEntry {
                     record_key: key.record_key.clone(),
                     partition_path,
@@ -688,8 +689,8 @@ pub async fn upsert_batches(
         inserts,
         MergeCommitOptions {
             variant_shredding: options.variant_shredding,
-            // Rows are routed by file id alone, so when two partitions share
-            // one a row can land in a group other than the one checked above.
+            // Check the actual merge group as well as the indexed locations.
+            // Both checks use the partition path and file id together.
             pending_clustering: clustering_guard(&clustering, "upsert"),
             ..Default::default()
         },
