@@ -116,8 +116,43 @@ True
 On a merge-on-read table, writes are `deltacommit` instants (`get_completed_deltacommits()`),
 and compactions complete as `commit` instants.
 
-Not yet available in Python: a table history listing with each commit's operation and
-completion time, reading by a version number, and reading by a named tag or savepoint.
+## Table history
+
+`get_history()` lists the completed commits on the active timeline, newest first, one dict per
+commit. Each has the version, requested time, completion time, action, operation type and
+totals such as rows inserted, updated and deleted. `get_history(limit=n)` returns only the
+newest `n`.
+
+```python
+for commit in table.get_history():
+    print(commit["version"], commit["action"], commit["operation_type"])
+```
+
+```text
+2 replacecommit INSERT_OVERWRITE_TABLE
+1 commit UPSERT
+0 commit INSERT
+```
+
+## Read by version
+
+`HudiReadOptions().with_as_of_version(n)` reads the table as of version `n`; version 0 is the
+first commit. From table version 8, commits are numbered in the order they completed.
+
+```python
+print(rows(table.read(HudiReadOptions().with_as_of_version(0))))
+```
+
+```text
+[{'id': 'a', 'v': 1}, {'id': 'b', 'v': 1}]
+```
+
+Once the table has archived commits, versions can no longer be counted: `get_history()` gives
+`None` as the version, and a read by version raises `HudiCoreError`. Setting both a version and
+an as-of timestamp also raises. The docstring of `with_as_of_version` in
+[`_internal.pyi`](../../python/hudi/_internal.pyi) lists the other cases that are refused.
+
+Reading by a named tag or savepoint is not yet available in Python.
 
 ## Limits
 
