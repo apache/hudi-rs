@@ -28,6 +28,7 @@ use crate::metadata::table_record::FilesPartitionRecord;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::completion_time::CompletionTimeView;
+use crate::timeline::view::TimelineView;
 use dashmap::DashMap;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -234,7 +235,7 @@ pub fn replaced_file_groups_from_replace_commit(
 
 /// Build FileGroups from metadata-table FilesPartitionRecords.
 ///
-/// Used for **snapshot queries** when the metadata table is enabled. Parses file
+/// Used for snapshot and incremental queries when the metadata table is enabled. Parses file
 /// names from the `.hoodie/metadata` table's files partition records and
 /// constructs FileGroup objects. Only includes active (non-deleted) files.
 ///
@@ -252,18 +253,21 @@ pub fn replaced_file_groups_from_replace_commit(
 ///
 /// # Returns
 /// A map of partition paths to their FileGroups.
-pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
+pub(crate) fn file_groups_from_files_partition_records(
     records: &HashMap<String, FilesPartitionRecord>,
     configured_base_file_format: Option<&BaseFileFormatValue>,
-    completion_time_view: &V,
+    completion_time_view: &TimelineView,
     estimator: Option<&FileStatsEstimator>,
 ) -> Result<DashMap<String, Vec<FileGroup>>> {
     let file_groups_map = DashMap::new();
 
-    for (partition_path, record) in records {
+    let add_partition = |partition_path: &str,
+                         record: &FilesPartitionRecord,
+                         touched: Option<&HashSet<String>>|
+     -> Result<()> {
         // Skip __all_partitions__ record - it lists partition names, not files
         if record.is_all_partitions() {
-            continue;
+            return Ok(());
         }
 
         let mut file_id_to_base_files: HashMap<String, Vec<BaseFile>> = HashMap::new();
@@ -279,6 +283,9 @@ pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
                     ))
                 })?;
 
+                if touched.is_some_and(|ids| !ids.contains(&log_file.file_id)) {
+                    continue;
+                }
                 log_file.set_completion_time(completion_time_view);
                 if !log_file.is_readable(completion_time_view) {
                     continue;
@@ -303,6 +310,9 @@ pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
                     ))
                 })?;
 
+                if touched.is_some_and(|ids| !ids.contains(&base_file.file_id)) {
+                    continue;
+                }
                 base_file.set_completion_time(completion_time_view);
                 // Skip the file if the commit that wrote it never completed.
                 if !completion_time_view.is_committed(&base_file.commit_time) {
@@ -331,7 +341,21 @@ pub(crate) fn file_groups_from_files_partition_records<V: CompletionTimeView>(
         let file_groups =
             assemble_file_groups(partition_path, file_id_to_base_files, file_id_to_log_files)?;
         if !file_groups.is_empty() {
-            file_groups_map.insert(partition_path.clone(), file_groups);
+            file_groups_map.insert(partition_path.to_owned(), file_groups);
+        }
+        Ok(())
+    };
+
+    if let Some(touched) = &completion_time_view.touched_file_groups {
+        // A cached snapshot can contain every partition in the table.
+        for (path, ids) in touched {
+            if let Some(record) = records.get(path) {
+                add_partition(path, record, Some(ids))?;
+            }
+        }
+    } else {
+        for (path, record) in records {
+            add_partition(path, record, None)?;
         }
     }
 

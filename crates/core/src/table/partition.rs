@@ -33,6 +33,7 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::config::table::HudiTableConfig::{KeyGeneratorClass, KeyGeneratorType, PartitionFields};
 use crate::keygen::{is_timestamp_based_keygen, partition_field_specs};
 use crate::metadata::meta_field::MetaField;
+use crate::timeline::view::TimelineView;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -238,6 +239,22 @@ impl PartitionPruner {
     /// Returns `true` if the table is partitioned.
     pub fn is_table_partitioned(&self) -> bool {
         self.is_partitioned
+    }
+
+    /// An incremental plan already knows its candidate partition paths. Keep
+    /// their on-disk spelling for storage listings and metadata record keys.
+    pub(crate) fn touched_partitions<'a>(
+        &self,
+        view: &'a TimelineView,
+    ) -> Option<impl Iterator<Item = &'a str>> {
+        let touched = view.touched_file_groups.as_ref()?;
+        Some(touched.keys().map(String::as_str).filter(|path| {
+            if self.is_partitioned {
+                !path.is_empty() && (self.is_empty() || self.should_include(path))
+            } else {
+                path.is_empty()
+            }
+        }))
     }
 
     /// Returns `true` if the partition path should be included based on the filters.
