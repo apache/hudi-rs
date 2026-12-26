@@ -502,10 +502,37 @@ async fn test_append_reads_back_against_mor_base() -> Result<()> {
     Ok(())
 }
 
+fn timestamp_rows(
+    keys: &[&str],
+    millis: Vec<i64>,
+    micros: Vec<i64>,
+    deleted: bool,
+) -> Result<RecordBatch> {
+    use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+
+    Ok(RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMillisecondArray::from(millis)) as ArrayRef,
+        ),
+        (
+            "source_time",
+            Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef,
+        ),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![deleted; keys.len()])) as ArrayRef,
+        ),
+    ])?)
+}
+
 async fn timestamp_delete_fixture(
     store: &Arc<InMemory>,
 ) -> Result<(String, SchemaRef, RecordBatch)> {
-    use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
     use arrow_schema::TimeUnit;
 
     let timestamp = |name: &str, unit| Field::new(name, DataType::Timestamp(unit, None), false);
@@ -513,35 +540,26 @@ async fn timestamp_delete_fixture(
         timestamp("time", TimeUnit::Millisecond),
         timestamp("source_time", TimeUnit::Microsecond),
     ]));
-    let rows = |millis: Vec<i64>, micros: Vec<i64>, deleted: bool| {
-        RecordBatch::try_from_iter([
-            (
-                "_hoodie_record_key",
-                Arc::new(StringArray::from(vec!["older", "equal", "newer", "epoch"])) as ArrayRef,
-            ),
-            (
-                "time",
-                Arc::new(TimestampMillisecondArray::from(millis)) as ArrayRef,
-            ),
-            (
-                "source_time",
-                Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef,
-            ),
-            (
-                "_hoodie_is_deleted",
-                Arc::new(BooleanArray::from(vec![deleted; 4])) as ArrayRef,
-            ),
-        ])
-    };
+    let keys = &["older", "equal", "newer", "epoch"];
     let mut base = create(store, FIRST)
         .with_resolved_options(MOR)
         .with_data_schema(schema.clone())
         .build()?;
     let base_path = base.path().to_owned();
-    base.write(&rows(vec![20, 20, -20, 1], vec![1001; 4], false)?)
-        .await?;
+    base.write(&timestamp_rows(
+        keys,
+        vec![20, 20, -20, 1],
+        vec![1001; 4],
+        false,
+    )?)
+    .await?;
     base.close().await?;
-    let deletes = rows(vec![19, 20, -19, 0], vec![1001, 1000, 1001, 1002], true)?;
+    let deletes = timestamp_rows(
+        keys,
+        vec![19, 20, -19, 0],
+        vec![1001, 1000, 1001, 1002],
+        true,
+    )?;
     Ok((base_path, schema, deletes))
 }
 
@@ -569,6 +587,135 @@ async fn test_append_timestamp_deletes_respect_event_time_in_both_readers() -> R
     append.write(&deletes).await?;
     append.close().await?;
 
+    assert_timestamp_keys(&store, &base_path, &[&log_path], &["epoch", "older"]).await
+}
+
+#[tokio::test]
+async fn test_cdc_delta_compares_timestamp_deletes_in_milliseconds() -> Result<()> {
+    use crate::cdc::CdcFileSplit;
+    use crate::file_group::file_slice::FileSlicePaths;
+    use crate::metadata::meta_field::Operation;
+    use futures::TryStreamExt;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    // Keep both mutations for each key so CDC must merge them within the delta.
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .with_precombine(false)
+        .build()?;
+    let log_file = append.path().to_owned();
+    let keys = &["older", "equal"];
+    append
+        .write(&timestamp_rows(keys, vec![22, 22], vec![1001; 2], false)?)
+        .await?;
+    append
+        .write(&timestamp_rows(keys, vec![21, 22], vec![1001; 2], true)?)
+        .await?;
+    append.close().await?;
+
+    let reader = FileGroupReader::builder(URI)
+        .with_object_store(store)
+        .with_resolved_options(
+            MOR.into_iter()
+                .chain([("hoodie.timeline.layout.version", "2")]),
+        )
+        .build()?;
+    for (base_file, expected) in [
+        (
+            Some(base_path),
+            vec![
+                ("older", Operation::UpdateBefore),
+                ("older", Operation::UpdateAfter),
+                ("equal", Operation::Delete),
+            ],
+        ),
+        (None, vec![("older", Operation::Insert)]),
+    ] {
+        let split = CdcFileSplit::LogFile {
+            before_file_slice: FileSlicePaths {
+                base_file,
+                log_files: vec![],
+            },
+            log_file: log_file.clone(),
+        };
+        let changes: Vec<_> = reader
+            .read_cdc_file_split_stream(SECOND, &split, &ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        let mut actual = Vec::new();
+        for change in &changes {
+            let keys = string_column(&change.rows, "_hoodie_record_key")?;
+            for (i, op) in change.operations.values().iter().enumerate() {
+                actual.push((keys.value(i), Operation::try_from(*op)?));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_submillisecond_delete_beats_a_later_upsert_in_both_readers() -> Result<()> {
+    use arrow_array::TimestampMicrosecondArray;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    let keys = &["older", "equal", "newer", "epoch"];
+    // The delete block can carry finer timestamps than the data column.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                19_999, 20_000, 20_001, 21_000,
+            ])) as ArrayRef,
+        ),
+    ])?;
+    let delete_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(&deletes, &[0, 1, 2, 3], SECOND, "p=1", &["time".into()])?;
+    store
+        .put(&Path::from(format!("table/{delete_path}")), block.into())
+        .await
+        .map_err(crate::storage::error::StorageError::from)?;
+
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time("20261201000000003")
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[&delete_path])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append
+        .write(&timestamp_rows(keys, vec![20; 4], vec![1001; 4], false)?)
+        .await?;
+    append.close().await?;
+
+    // Only an exact tie at 20 ms lets commit time decide the winner.
+    assert_timestamp_keys(
+        &store,
+        &base_path,
+        &[&delete_path, &log_path],
+        &["equal", "older"],
+    )
+    .await
+}
+
+async fn assert_timestamp_keys(
+    store: &Arc<InMemory>,
+    base_path: &str,
+    log_paths: &[&str],
+    expected: &[&str],
+) -> Result<()> {
     for version in ["1", "2"] {
         let reader = FileGroupReader::builder(URI)
             .with_object_store(store.clone())
@@ -578,13 +725,9 @@ async fn test_append_timestamp_deletes_respect_event_time_in_both_readers() -> R
             ]))
             .build()?;
         let result = reader
-            .read_file_slice_from_paths(&base_path, [&log_path], &ReadOptions::new())
+            .read_file_slice_from_paths(base_path, log_paths, &ReadOptions::new())
             .await?;
-        assert_eq!(
-            sorted_record_keys(&result)?,
-            ["epoch", "older"],
-            "reader v{version}"
-        );
+        assert_eq!(sorted_record_keys(&result)?, expected, "reader v{version}");
     }
     Ok(())
 }
@@ -598,6 +741,29 @@ async fn test_delete_block_timestamp_ordering_compares_each_composite_field_in_v
     // A 1 µs difference decides "equal" and "epoch". For the other keys
     // the first field ties, so the millisecond field must break the tie.
     assert_eq!(sorted_record_keys(&result)?, ["equal", "older"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_composite_delete_long_wrapper_preserves_milliseconds() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, _) = timestamp_delete_fixture(&store).await?;
+    // Java can store native column ticks in LongWrapper. Both rows tie
+    // on source_time, so only the delete at exactly 20 ms should win.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["older", "equal"])) as ArrayRef,
+        ),
+        ("time", Arc::new(Int64Array::from(vec![19, 20])) as ArrayRef),
+        (
+            "source_time",
+            Arc::new(Int64Array::from(vec![1001; 2])) as ArrayRef,
+        ),
+    ])?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["source_time", "time"]).await?;
+    assert_eq!(sorted_record_keys(&result)?, ["epoch", "newer", "older"]);
     Ok(())
 }
 
