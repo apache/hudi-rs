@@ -4035,6 +4035,77 @@ async fn test_null_ordering_delete_forgets_the_key() {
     }
 }
 
+/// A live row with a null ordering value counts as zero when it names another
+/// partition: it moves a stored row with a negative ordering value and loses to
+/// one with a positive value, which stays in its partition.
+#[tokio::test]
+async fn test_null_ordering_partition_move_compares_as_zero() {
+    let row = |city: &str, value: Option<i64>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["k"])),
+                Arc::new(StringArray::from(vec![city])),
+                Arc::new(Int64Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for (stored, expected_city, expected_value) in [(-5, "nyc", None), (10, "sf", Some(10))] {
+            let dir = tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["value"])
+                .create()
+                .await
+                .unwrap();
+            table.append([row("sf", Some(stored))]).await.unwrap();
+            table.upsert([row("nyc", None)]).await.unwrap();
+
+            for city in ["sf", "nyc"] {
+                let batches = table
+                    .read(
+                        &ReadOptions::new()
+                            .with_filters([("city", "=", city)])
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let values: Vec<Option<i64>> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column_by_name("value")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .iter()
+                    })
+                    .collect();
+                let expected = if city == expected_city {
+                    vec![expected_value]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    values, expected,
+                    "{table_type:?}: stored ordering value {stored}, reading {city}"
+                );
+            }
+        }
+    }
+}
+
 /// Update-partition-path: upserting a key with a changed partition value must
 /// MOVE the row — visible in the new partition, gone from the old, with
 /// partition column and path in agreement. (Regression: the row used to stay
