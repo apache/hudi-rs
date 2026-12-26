@@ -37,23 +37,30 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+use crate::write_handle_internal::HudiWriteStatus;
+
 #[cfg(feature = "datafusion")]
 use datafusion::error::DataFusionError;
 
 use hudi::config::plan::HudiPlanConfig;
 use hudi::config::read::HudiReadConfig;
 use hudi::config::table::{HudiTableConfig, TableTypeValue};
-use hudi::error::CoreError;
 use hudi::error::Result as HudiResult;
+use hudi::error::{CoreError, WriteConflictReason};
+use hudi::expr::ExprOperator;
+use hudi::expr::filter::Filter;
 use hudi::file_group::file_slice::FileSlice;
+use hudi::file_group::log_file::BlockMetadataKey;
+use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
-use hudi::storage::util::join_path_segments;
+use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
+use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -100,14 +107,24 @@ create_exception!(
     hudi._internal,
     HudiWriteConflictError,
     HudiCoreError,
-    "An instant file this write needs already exists, so the write stopped before\n\
-     committing. It changed no rows; a pending instant may remain for rollback.\n\
+    "Another writer's action conflicts with this write, so it stopped before committing.\n\
+     It changed no rows; a pending instant may remain for rollback.\n\
      \n\
-     Another writer may have started the same instant, or a failed write left the file\n\
-     behind, so make sure no other writer is running on the table before retrying. Table\n\
+     Another writer may have started the same instant, or a failed write left an instant\n\
+     file behind; or another writer completed, rolled back or changed what this write\n\
+     depends on. Make sure no other writer is running on the table before retrying. Table\n\
      creation writes the metadata table's first instants under fixed names, so a conflict\n\
      there comes from files a failed creation left behind, and every retry fails the same\n\
-     way until they are removed."
+     way until they are removed.\n\
+     \n\
+     ``reason`` says whether the write's instant is still the caller's.\n\
+     ``\"instant_lost\"``: another writer started, completed or rolled back the instant,\n\
+     may roll it back, or is writing to the table, or a pending rollback targets it, so\n\
+     do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
+     under a new instant.\n\
+     ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
+     writer's commit changed a file group it writes, so roll it back and write again\n\
+     against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
@@ -145,11 +162,26 @@ fn core_error_to_py_err(err: CoreError) -> PyErr {
         PyErrorClass::TableNotFound => HudiTableNotFoundError::new_err(message),
         PyErrorClass::SchemaMismatch => HudiSchemaMismatchError::new_err(message),
         PyErrorClass::Unsupported => HudiUnsupportedError::new_err(message),
-        PyErrorClass::WriteConflict => HudiWriteConflictError::new_err(message),
+        PyErrorClass::WriteConflict(reason) => write_conflict_error(message, reason),
         PyErrorClass::InvalidConfig => HudiInvalidConfigError::new_err(message),
         PyErrorClass::Storage => HudiStorageError::new_err(message),
         PyErrorClass::Core => HudiCoreError::new_err(message),
     }
+}
+
+/// A [`HudiWriteConflictError`] whose `reason` attribute names `reason`.
+#[cfg(not(tarpaulin_include))]
+fn write_conflict_error(message: String, reason: WriteConflictReason) -> PyErr {
+    let err = HudiWriteConflictError::new_err(message);
+    Python::attach(|py| {
+        match err
+            .value(py)
+            .setattr(intern!(py, "reason"), reason.as_str())
+        {
+            Ok(()) => err,
+            Err(failed) => failed,
+        }
+    })
 }
 
 /// The Python exception class for a [`CoreError`], one variant per class.
@@ -158,7 +190,7 @@ enum PyErrorClass {
     TableNotFound,
     SchemaMismatch,
     Unsupported,
-    WriteConflict,
+    WriteConflict(WriteConflictReason),
     InvalidConfig,
     Storage,
     Core,
@@ -169,7 +201,7 @@ fn py_error_class(err: &CoreError) -> PyErrorClass {
         CoreError::TableNotFound(_) => PyErrorClass::TableNotFound,
         CoreError::Schema(_) => PyErrorClass::SchemaMismatch,
         CoreError::Unsupported(_) => PyErrorClass::Unsupported,
-        CoreError::WriteConflict(_) => PyErrorClass::WriteConflict,
+        CoreError::WriteConflict { reason, .. } => PyErrorClass::WriteConflict(*reason),
         CoreError::Config(_) => PyErrorClass::InvalidConfig,
         CoreError::Storage(
             StorageError::ObjectStoreError(_)
@@ -249,15 +281,17 @@ impl HudiQueryType {
 
 /// Options for all Hudi read APIs (snapshot, time-travel, incremental, eager and streaming).
 ///
-/// Mirrors the Rust ``ReadOptions`` struct shape, with only three stored attributes:
-/// ``filters``, ``projection``, ``hudi_options``. All other knobs (query type,
-/// timestamps, batch size) are set via the chainable ``with_*`` builders, which
-/// insert into ``hudi_options`` under the matching ``HudiReadConfig`` key.
-/// Typed accessors (``query_type()``, ``as_of_timestamp()``, etc.) read back
-/// from the bag.
+/// Mirrors the Rust ``ReadOptions`` struct shape: three stored attributes,
+/// ``filters``, ``projection`` and ``hudi_options``, plus the version set with
+/// ``with_as_of_version`` and read back with ``as_of_version()``. All other knobs
+/// (query type, timestamps, batch size) are set via the chainable ``with_*``
+/// builders, which insert into ``hudi_options`` under the matching
+/// ``HudiReadConfig`` key. Typed accessors (``query_type()``, ``as_of_timestamp()``,
+/// etc.) read back from the bag.
 ///
 /// Attributes:
-///     filters (List[Tuple[str, str, str]]): Column filters as ``(field, op, value)`` tuples.
+///     filters (List[Tuple[str, str, Union[str, List[str]]]]): Column filters as ``(field, op, value)``
+///         tuples. ``IN`` and ``NOT IN`` values are returned as a list, also when set as a string.
 ///     projection (Optional[List[str]]): Column names to read. If None, all columns are read.
 ///     hudi_options (Dict[str, str]): Per-read Hudi configs (``hoodie.*``).
 #[cfg(not(tarpaulin_include))]
@@ -276,24 +310,22 @@ impl From<QueryType> for HudiQueryType {
 #[cfg(not(tarpaulin_include))]
 #[pymethods]
 impl HudiReadOptions {
-    /// Construct read options. Mirrors the Rust `ReadOptions` struct shape:
-    /// only the three stored fields are accepted directly. All other knobs
-    /// (`query_type`, timestamps, `batch_size`) are set via the chainable
-    /// `with_*` builders, matching the Rust API.
+    /// Construct read options. Only `filters`, `projection` and `hudi_options`
+    /// are accepted directly. All other knobs (`query_type`, timestamps, the
+    /// version, `batch_size`) are set via the chainable `with_*` builders,
+    /// matching the Rust API.
     ///
     /// `filters` are parsed and cardinality-validated here; an unrecognized
     /// operator or empty `IN`/`NOT IN` value list raises immediately.
     #[new]
     #[pyo3(signature = (filters=None, projection=None, hudi_options=None))]
     fn new(
-        filters: Option<Vec<(String, String, String)>>,
+        filters: Option<Vec<(String, String, OneOrMany)>>,
         projection: Option<Vec<String>>,
         hudi_options: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
-        let mut inner = ReadOptions::new()
-            .with_filters(filters.unwrap_or_default())
-            .map_err(PythonError::from)?
-            .with_hudi_options(hudi_options.unwrap_or_default());
+        let mut inner = ReadOptions::new().with_hudi_options(hudi_options.unwrap_or_default());
+        inner.filters = to_filters(filters.unwrap_or_default())?;
         if let Some(projection) = projection {
             inner = inner.with_projection(projection);
         }
@@ -301,8 +333,12 @@ impl HudiReadOptions {
     }
 
     fn __repr__(&self) -> String {
+        let version = self
+            .inner
+            .as_of_version
+            .map_or_else(String::new, |v| format!(", as_of_version={v}"));
         format!(
-            "HudiReadOptions(filters={:?}, projection={:?}, hudi_options={:?})",
+            "HudiReadOptions(filters={:?}, projection={:?}, hudi_options={:?}{version})",
             self.filters(),
             self.inner.projection,
             self.inner.hudi_options,
@@ -310,12 +346,18 @@ impl HudiReadOptions {
     }
 
     #[getter]
-    fn filters(&self) -> Vec<(String, String, String)> {
+    fn filters(&self) -> Vec<(String, String, OneOrMany)> {
         self.inner
             .filters
             .iter()
-            .cloned()
-            .map(|f| f.into())
+            .map(|f| {
+                let value = if f.operator.is_multi_value() {
+                    OneOrMany::Many(f.values.clone())
+                } else {
+                    OneOrMany::One(f.values.first().cloned().unwrap_or_default())
+                };
+                (f.field.clone(), f.operator.to_string(), value)
+            })
             .collect()
     }
 
@@ -357,6 +399,38 @@ impl HudiReadOptions {
         }
     }
 
+    /// Set the version a snapshot (time-travel) read reads as of.
+    ///
+    /// Version ``n`` is the table after its ``n``-th completed commit, counting from 0 at
+    /// the first. Every commit counts, compactions and clustering included, as
+    /// :meth:`HudiTable.get_history` numbers them; each entry there carries its ``version``.
+    /// From table version 8, commits are numbered in the order they completed and the read
+    /// sees exactly the commits up to version ``n``, so a version keeps its number and its
+    /// rows until the table is restored, its latest commit is rolled back, or it is
+    /// archived. On table version 6, which records no completion times, commits are
+    /// numbered in requested order and the read plans what :meth:`with_as_of_timestamp`
+    /// plans at the version's ``requested_time``, though it is refused in more cases; a
+    /// pending log compaction is not counted as pending there, and renumbers the versions
+    /// after it when it completes. The cleaner limits it as it limits a read as of a
+    /// timestamp; from table version 8 the read is also refused when the cleaner may have
+    /// removed the files from before a commit that was requested before the version's
+    /// commit and completed after it. After a clean that keeps the latest file versions,
+    /// which records no commit to retain, a version that leaves out a commit requested
+    /// before that clean is refused on any table version, where a read as of a timestamp
+    /// is checked only against the first active commit.
+    ///
+    /// The read raises ``HudiCoreError`` when the version does not exist, when
+    /// ``as_of_timestamp`` is also set, when the table has archived commits (by default
+    /// once it has more than 30), since the commits before the active timeline then cannot
+    /// be counted, or, on table version 6, when the version's commit was requested after
+    /// an instant that is still pending; read as of a timestamp instead. Incremental
+    /// queries ignore it.
+    fn with_as_of_version(&self, version: usize) -> Self {
+        Self {
+            inner: self.inner.clone().with_as_of_version(version),
+        }
+    }
+
     /// Set the exclusive start of an incremental read window. Stored under
     /// ``hoodie.read.start.timestamp``; when unset, the window has no lower bound.
     ///
@@ -393,15 +467,20 @@ impl HudiReadOptions {
         })
     }
 
-    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises ``HudiCoreError``.
-    fn with_filters(&self, filters: Vec<(String, String, String)>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self
-                .inner
-                .clone()
-                .with_filters(filters)
-                .map_err(PythonError::from)?,
-        })
+    /// Set column filters as ``(field, op, value)`` tuples. Parses and cardinality-validates
+    /// immediately; an unrecognized operator or empty ``IN`` / ``NOT IN`` value list raises
+    /// ``HudiCoreError``.
+    ///
+    /// For ``IN`` and ``NOT IN``, each item of a list or tuple ``value`` is matched exactly:
+    /// ``("id", "IN", [" a", "c,d"])`` matches the keys ``" a"`` and ``"c,d"``. The items must
+    /// be ``str``; any other item raises ``TypeError``. A string ``value`` is split on commas
+    /// and each item is trimmed of surrounding whitespace; ``\,`` is a literal comma and ``\\``
+    /// a literal backslash. Other operators take a string ``value``; a list raises
+    /// ``HudiCoreError``.
+    fn with_filters(&self, filters: Vec<(String, String, OneOrMany)>) -> PyResult<Self> {
+        let mut inner = self.inner.clone();
+        inner.filters = to_filters(filters)?;
+        Ok(Self { inner })
     }
 
     /// Set the column names to read, replacing any previous projection.
@@ -441,6 +520,11 @@ impl HudiReadOptions {
         self.inner.as_of_timestamp().map(String::from)
     }
 
+    /// The snapshot (time-travel) version, or ``None`` if unset.
+    fn as_of_version(&self) -> Option<usize> {
+        self.inner.as_of_version
+    }
+
     /// The exclusive start of the incremental window as stored, or ``None`` if unset.
     fn start_timestamp(&self) -> Option<String> {
         self.inner.start_timestamp().map(String::from)
@@ -458,6 +542,33 @@ impl HudiReadOptions {
             .map_err(PythonError::from)
             .map_err(PyErr::from)
     }
+}
+
+/// Filters from `(field, op, value)` tuples. A list value is matched exactly by `IN` /
+/// `NOT IN`, without the string form's splitting and trimming.
+#[cfg(not(tarpaulin_include))]
+fn to_filters(filters: Vec<(String, String, OneOrMany)>) -> PyResult<Vec<Filter>> {
+    to_core_filters(filters).map_err(|e| PythonError::from(e).into())
+}
+
+fn to_core_filters(filters: Vec<(String, String, OneOrMany)>) -> HudiResult<Vec<Filter>> {
+    filters
+        .into_iter()
+        .map(|(field, op, value)| match value {
+            OneOrMany::One(value) => {
+                Filter::try_from((field.as_str(), op.as_str(), value.as_str()))
+            }
+            OneOrMany::Many(values) => ExprOperator::from_str(&op).and_then(|op| {
+                if !op.is_multi_value() {
+                    return Err(CoreError::Schema(format!(
+                        "Operator {op} takes a single string value for field '{field}', \
+                         not a list; only IN and NOT IN take a list"
+                    )));
+                }
+                Filter::new(field, op, values)
+            }),
+        })
+        .collect()
 }
 
 impl HudiReadOptions {
@@ -707,6 +818,10 @@ impl HudiFileGroupReader {
     }
 
     /// Read a file slice from a base file path and a list of log file paths.
+    ///
+    /// An empty ``base_file_path`` merges the log files alone. From table version 8,
+    /// pass :meth:`HudiFileSlice.log_files_relative_paths` to leave out the log files
+    /// of a commit that never completed.
     #[pyo3(signature = (base_file_path, log_file_paths, options=None))]
     fn read_file_slice_from_paths(
         &self,
@@ -774,10 +889,104 @@ impl HudiFileGroupReader {
         Ok(HudiRecordBatchStream::from_stream(stream, None))
     }
 
+    /// Describe the blocks of one log file, without decoding its data records.
+    ///
+    /// Every block is returned, in file order, including corrupt blocks, rollback
+    /// blocks, and blocks written by a commit that did not complete.
+    ///
+    /// Parameters:
+    ///     log_file_path (str): The path of the log file, relative to the table's base
+    ///         path, such as one of :meth:`HudiFileSlice.log_files_relative_paths`.
+    ///
+    /// Returns:
+    ///     List[HudiLogBlock]: The blocks of the file.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the file cannot be read, or a block that is not corrupt cannot
+    ///         be parsed.
+    fn read_log_blocks(&self, log_file_path: &str, py: Python) -> PyResult<Vec<HudiLogBlock>> {
+        let blocks = py.detach(|| {
+            rt().block_on(self.inner.read_log_blocks(log_file_path))
+                .map_err(PythonError::from)
+        })?;
+        Ok(blocks.into_iter().map(HudiLogBlock::from).collect())
+    }
+
     /// Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
     #[getter]
     fn is_metadata_table(&self) -> bool {
         self.inner.is_metadata_table()
+    }
+}
+
+/// One block of a log file, as returned by :meth:`HudiFileGroupReader.read_log_blocks`.
+///
+/// Attributes:
+///     block_type (str): The kind of block: ``AVRO_DATA_BLOCK``, ``PARQUET_DATA_BLOCK``,
+///         ``HFILE_DATA_BLOCK``, ``CDC_DATA_BLOCK``, ``DELETE_BLOCK``, ``COMMAND_BLOCK`` (a
+///         rollback), or ``CORRUPT_BLOCK``.
+///     instant_time (Optional[str]): The instant that wrote the block. ``None`` when the header
+///         does not record one, as for a corrupt block.
+///     target_instant_time (Optional[str]): The instant a rollback block rolls back.
+///     record_count (Optional[int]): The records a block declares: rows of a data block,
+///         deleted keys of a delete block, and 0 for a command block. Data blocks are
+///         not decoded to count them; a delete block is. ``None`` for a corrupt block, and for a block whose content
+///         is in a version that cannot be counted, such as the delete blocks of Hudi 0.13 and
+///         earlier.
+///     header (Dict[str, str]): The block's header, keyed by the names Hudi's Java
+///         ``HeaderMetadataType`` uses, such as ``INSTANT_TIME`` and ``SCHEMA``.
+///     footer (Dict[str, str]): The block's footer.
+///     offset (int): Byte offset in the log file where the block starts.
+///     size (int): Bytes from the start of the block to the next one or the end of the file.
+#[cfg(not(tarpaulin_include))]
+#[derive(Clone, Debug)]
+#[pyclass(from_py_object, get_all)]
+pub struct HudiLogBlock {
+    block_type: String,
+    instant_time: Option<String>,
+    target_instant_time: Option<String>,
+    record_count: Option<u64>,
+    header: HashMap<String, String>,
+    footer: HashMap<String, String>,
+    offset: u64,
+    size: u64,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiLogBlock {
+    fn __repr__(&self) -> String {
+        let or_none = |value: Option<String>| value.unwrap_or_else(|| "None".to_string());
+        format!(
+            "HudiLogBlock(block_type={}, instant_time={}, record_count={}, offset={}, size={})",
+            self.block_type,
+            or_none(self.instant_time.clone()),
+            or_none(self.record_count.map(|count| count.to_string())),
+            self.offset,
+            self.size,
+        )
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl From<LogBlockSummary> for HudiLogBlock {
+    fn from(block: LogBlockSummary) -> Self {
+        let named = |metadata: HashMap<BlockMetadataKey, String>| {
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.java_name().to_string(), value))
+                .collect()
+        };
+        HudiLogBlock {
+            block_type: block.block_type.java_name().to_string(),
+            instant_time: block.instant_time().map(String::from),
+            target_instant_time: block.target_instant_time().map(String::from),
+            record_count: block.record_count,
+            header: named(block.header),
+            footer: named(block.footer),
+            offset: block.offset,
+            size: block.size,
+        }
     }
 }
 
@@ -1026,7 +1235,7 @@ impl HudiInstant {
     }
 
     /// The requested time (:attr:`requested_time`) as milliseconds since the Unix epoch, reading
-    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, UTC when unset).
+    /// it in the table's timeline timezone (``hoodie.table.timeline.timezone``, local when unset).
     ///
     /// Returns:
     ///     int: Milliseconds since the Unix epoch.
@@ -1149,7 +1358,8 @@ impl HudiTable {
     /// Get timezone.
     ///
     /// Returns:
-    ///     str: The timezone of the table.
+    ///     str: The timezone of the table's instant times (``hoodie.table.timeline.timezone``),
+    ///         ``utc`` or ``local``; ``local`` when the table does not set it.
     #[getter]
     fn timezone(&self) -> String {
         self.inner.timezone()
@@ -1230,6 +1440,65 @@ impl HudiTable {
             let timeline = self.inner.get_timeline();
             HudiTimeline::from(timeline)
         })
+    }
+
+    /// The table's completed commits, newest version first, at most ``limit`` of them.
+    ///
+    /// Every commit, deltacommit and replacecommit on the active timeline is listed,
+    /// compactions and clustering included, with totals over its commit metadata. Each
+    /// entry is a dict with these keys:
+    ///
+    /// - ``version`` (Optional[int]): what :meth:`HudiReadOptions.with_as_of_version` takes
+    ///   to read the table as of this commit; 0 is the first commit. ``None`` when the
+    ///   table has archived commits, so versions cannot be counted, or, on table version
+    ///   6, when the commit was requested after an instant that is still pending.
+    /// - ``requested_time`` (str): the commit's instant time; ``with_as_of_timestamp``
+    ///   reads as of it.
+    /// - ``completion_time`` (Optional[str]): when it completed; ``None`` on tables whose
+    ///   timeline records no completion times (before table version 8).
+    /// - ``action`` (str): ``commit``, ``deltacommit`` or ``replacecommit``.
+    /// - ``operation_type`` (Optional[str]): as Hudi records it, such as ``INSERT``,
+    ///   ``UPSERT``, ``DELETE``, ``COMPACT`` or ``INSERT_OVERWRITE``.
+    /// - ``num_writes``, ``num_inserts``, ``num_updates``, ``num_deletes`` (int): rows
+    ///   written, inserted, updated and deleted, from the write stats.
+    /// - ``files_added`` (int): files written for new file groups.
+    /// - ``files_updated`` (int): files written onto existing file groups.
+    /// - ``file_groups_replaced`` (int): file groups a replacecommit replaced.
+    /// - ``bytes_written`` (int): bytes written.
+    ///
+    /// ``pyarrow.Table.from_pylist(table.get_history())`` turns it into a table.
+    /// Commits archived out of the active timeline are not listed.
+    #[pyo3(signature = (limit=None))]
+    fn get_history<'py>(
+        &self,
+        limit: Option<usize>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let entries = py.detach(|| {
+            rt().block_on(self.inner.get_history(limit))
+                .map_err(PythonError::from)
+        })?;
+        let dicts = entries
+            .into_iter()
+            .map(|entry| {
+                let dict = PyDict::new(py);
+                dict.set_item("version", entry.version)?;
+                dict.set_item("requested_time", entry.requested_time)?;
+                dict.set_item("completion_time", entry.completion_time)?;
+                dict.set_item("action", entry.action)?;
+                dict.set_item("operation_type", entry.operation_type)?;
+                dict.set_item("num_writes", entry.num_writes)?;
+                dict.set_item("num_inserts", entry.num_inserts)?;
+                dict.set_item("num_updates", entry.num_updates)?;
+                dict.set_item("num_deletes", entry.num_deletes)?;
+                dict.set_item("files_added", entry.files_added)?;
+                dict.set_item("files_updated", entry.files_updated)?;
+                dict.set_item("file_groups_replaced", entry.file_groups_replaced)?;
+                dict.set_item("bytes_written", entry.bytes_written)?;
+                Ok(dict)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, dicts)
     }
 
     /// Get the file slices the read targets, dispatching on ``options.query_type``.
@@ -1444,14 +1713,16 @@ impl HudiTable {
     /// turns off the indexes that live in it.
     ///
     /// Parameters:
-    ///     base_uri (str): Location of the new table.
+    ///     base_uri (str): Location of the new table. A relative local path is resolved against
+    ///         the current directory, folding ``..`` lexically without following symbolic links.
     ///     record_key (Union[str, List[str]]): Record key field(s).
     ///     partition_by (Optional[Union[str, List[str]]]): Partition field(s); unpartitioned if omitted.
     ///     ordering_fields (Optional[Union[str, List[str]]]): Field(s) that pick the winning
     ///         record when a key is written more than once; commit order if omitted.
     ///     table_type (str): ``"cow"``/``"COPY_ON_WRITE"`` or ``"mor"``/``"MERGE_ON_READ"``,
     ///         case-insensitive.
-    ///     table_name (Optional[str]): Defaults to the last path segment of ``base_uri``.
+    ///     table_name (Optional[str]): Defaults to the last path segment of the resolved
+    ///         ``base_uri``.
     ///     table_version (Optional[int]): Table version to write, 8 or 9.
     ///     metadata_table_enabled (Optional[bool]): Metadata table.
     ///     record_index_enabled (Optional[bool]): Record-level index in the metadata table.
@@ -1512,7 +1783,7 @@ impl HudiTable {
                 "invalid table_type '{table_type}': expected 'cow' (COPY_ON_WRITE) or 'mor' (MERGE_ON_READ)"
             ))
         })?;
-        let table_name = table_name.unwrap_or_else(|| last_path_segment(base_uri));
+        let table_name = table_name.unwrap_or_else(|| default_table_name(base_uri));
         let mut builder = Table::create(base_uri)
             .with_table_name(table_name)
             .with_table_type(table_type)
@@ -1684,7 +1955,8 @@ impl HudiTable {
     ///         partitioning. A bare key is looked up in every partition.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``keys`` is empty.
     fn delete_keys(&mut self, keys: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let keys = to_hoodie_keys(keys)?;
         let result = py.detach(|| {
@@ -1707,7 +1979,8 @@ impl HudiTable {
     ///         :meth:`append` for accepted types.
     ///
     /// Returns:
-    ///     HudiWriteResult: No commit is created when no key exists.
+    ///     HudiWriteResult: No commit is created when no key exists, including when
+    ///     ``data`` holds no rows.
     fn delete_records(&mut self, data: &Bound<'_, PyAny>, py: Python) -> PyResult<HudiWriteResult> {
         let batches = to_batches(data)?;
         let result = py.detach(|| {
@@ -1755,8 +2028,9 @@ impl HudiTable {
 
     /// Compact a merge-on-read table (experimental): every file group whose latest
     /// file slice carries log files gets a new base file holding its merged rows, under one
-    /// compaction instant that completes as a commit. Rows keep their commit time,
-    /// so incremental reads see no new rows from a compaction.
+    /// compaction instant that completes as a commit. A file group a pending clustering
+    /// plans is left out. Rows keep their commit time, so incremental reads see no new
+    /// rows from a compaction.
     ///
     /// Compaction also runs on its own after a delta commit when the table was
     /// opened with ``hoodie.compact.inline`` (in the write call) or
@@ -1769,7 +2043,8 @@ impl HudiTable {
     ///     HudiCompactionResult: No commit is created when no file group has log files.
     ///
     /// Raises:
-    ///     HudiCoreError: If the table is copy-on-write.
+    ///     HudiCoreError: If the table is copy-on-write, or if
+    ///         ``hoodie.read.file.group.reader.version`` is ``1``.
     fn compact(&mut self, py: Python) -> PyResult<HudiCompactionResult> {
         let result = py.detach(|| {
             rt().block_on(self.inner.compact())
@@ -1793,6 +2068,219 @@ impl HudiTable {
                 .map_err(PythonError::from)
         })?;
         Ok(result.map(HudiCompactionResult::from))
+    }
+
+    /// Start a write whose files are staged by write handles, possibly on other
+    /// processes or machines, and return its instant time.
+    ///
+    /// The instant is created as requested, then inflight, with ``operation``
+    /// recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
+    /// table or partition delete starts a replacecommit; the other operations
+    /// start a commit. Other pending instants stay pending, so
+    /// the next instant can start before this one commits, but the eager rollback
+    /// of any other write, such as :meth:`append` and the other write methods,
+    /// deletes the staged files of every pending instant. Supports copy-on-write
+    /// tables at version 8 or 9 whose metadata table, if enabled, indexes only
+    /// ``files``: a table with ``record_index``, ``column_stats`` or
+    /// ``partition_stats`` is refused (create it with ``record_index_enabled=False``
+    /// and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+    ///
+    /// Start worker processes that build write handles with the ``spawn`` or
+    /// ``forkserver`` start method: a forked child inherits this process's async
+    /// runtime without its threads.
+    ///
+    /// Parameters:
+    ///     operation (str): The Java ``WriteOperationType`` name or its lower-case
+    ///         value, case-insensitive: ``"insert"``, ``"upsert"``, ``"bulk_insert"``,
+    ///         ``"delete"``, ``"insert_overwrite"``, ``"insert_overwrite_table"`` or
+    ///         ``"delete_partition"``.
+    ///     partition_paths (Optional[List[str]]): Relative partition paths, such as
+    ///         ``"city=sf"``, or ``""`` on an unpartitioned table, recorded in the
+    ///         replacecommit's requested file so :meth:`commit` and :meth:`recommit`,
+    ///         even from another :class:`HudiTable` after a restart, replace the same
+    ///         partitions. For ``"insert_overwrite"``, the only partitions it replaces
+    ///         (a static overwrite): a status in another partition is a plain insert,
+    ///         and an overwrite with no statuses empties the partitions. For
+    ///         ``"delete_partition"``, the partitions it deletes; required, and the
+    ///         commit takes no statuses. Refused for every other operation.
+    ///
+    /// Returns:
+    ///     str: The instant time to pass to each handle and to :meth:`commit`.
+    ///
+    /// Raises:
+    ///     ValueError: If ``operation`` is not a write operation.
+    ///     HudiCoreError: If the table is not supported, such as a merge-on-read
+    ///         table or the metadata table index above; if ``partition_paths`` is
+    ///         non-empty for an operation other than ``"insert_overwrite"`` and
+    ///         ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
+    ///         or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
+    ///         partitioned table, or is not empty on an unpartitioned table. No
+    ///         instant is created.
+    #[pyo3(signature = (operation, *, partition_paths=None))]
+    fn start_commit(
+        &mut self,
+        operation: &str,
+        partition_paths: Option<Vec<String>>,
+        py: Python,
+    ) -> PyResult<String> {
+        let operation = WriteOperationType::from_str(operation)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let options =
+            StartCommitOptions::new().with_partition_paths(partition_paths.unwrap_or_default());
+        let instant = py.detach(|| {
+            rt().block_on(self.inner.start_commit_with_options(operation, &options))
+                .map_err(PythonError::from)
+        })?;
+        Ok(instant)
+    }
+
+    /// Complete the inflight ``instant`` from the statuses of every handle that
+    /// staged a file for it.
+    ///
+    /// Statuses of one file group are merged in flush order. Marked files that no
+    /// status names, such as those of a failed task attempt, are deleted first.
+    ///
+    /// A replacecommit replaces the latest file groups, listed when it commits,
+    /// of the ``partition_paths`` given to :meth:`start_commit`, or without them of
+    /// the partitions its statuses write (insert overwrite) or of every partition
+    /// of the table (insert overwrite table). Its statuses may only name new file
+    /// groups.
+    ///
+    /// Parameters:
+    ///     instant (str): The instant from :meth:`start_commit`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///         A repeated status counts once.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with,
+    ///         recorded as the commit schema.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for the commit
+    ///         metadata's ``extraMetadata``, such as an engine checkpoint. A
+    ///         ``"schema"`` entry is replaced by ``schema``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the instant is not inflight, a status belongs to another
+    ///         instant, a file group's statuses do not chain, or a merged file group
+    ///         changed since its base file was read, or if the statuses do not fit
+    ///         the operation. The instant stays inflight and its staged files stay
+    ///         in place: retry with :meth:`recommit` or abandon it with
+    ///         :meth:`rollback`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn commit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        let options = commit_options(extra_metadata);
+        self.complete(py, instant, statuses, schema, &options, false)
+    }
+
+    /// :meth:`commit` after a restart, from the statuses the caller kept for
+    /// ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
+    /// recorded. An instant that already completed keeps its commit and only has
+    /// its markers deleted.
+    ///
+    /// The table lock is in-process, so recommit an instant only once the writer
+    /// that started it has stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): An instant from :meth:`pending_commits`.
+    ///     statuses (List[HudiWriteStatus]): Every flush's status, in flush order.
+    ///     schema (pyarrow.Schema): The data schema the handles were built with.
+    ///     extra_metadata (Optional[Dict[str, str]]): Entries for ``extraMetadata``.
+    ///
+    /// Returns:
+    ///     HudiWriteResult: The completed commit and its counts.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+    #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
+    fn recommit(
+        &mut self,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        extra_metadata: Option<HashMap<String, String>>,
+        py: Python,
+    ) -> PyResult<HudiWriteResult> {
+        let options = commit_options(extra_metadata);
+        self.complete(py, instant, statuses, schema, &options, true)
+    }
+
+    /// Roll back the pending write ``instant``: delete the files its markers name
+    /// and what it wrote to the metadata table, remove the instant, and complete a
+    /// rollback instant. The writer that started the instant must have stopped.
+    ///
+    /// Parameters:
+    ///     instant (str): A pending instant.
+    ///
+    /// Returns:
+    ///     bool: ``False`` when no write is pending at ``instant``, so a repeated
+    ///     rollback is not an error.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If ``instant`` has completed.
+    fn rollback(&mut self, instant: &str, py: Python) -> PyResult<bool> {
+        let rolled_back = py.detach(|| {
+            rt().block_on(self.inner.rollback(instant))
+                .map_err(PythonError::from)
+        })?;
+        Ok(rolled_back)
+    }
+
+    /// Inflight instants of the actions :meth:`start_commit` creates, oldest first.
+    ///
+    /// These include instants other writers left behind, so recommit only the
+    /// instants whose statuses you kept, and roll back only instants whose writers
+    /// have stopped.
+    ///
+    /// Returns:
+    ///     List[str]: The pending instant times.
+    fn pending_commits(&self, py: Python) -> PyResult<Vec<String>> {
+        let instants = py.detach(|| {
+            rt().block_on(self.inner.pending_commits())
+                .map_err(PythonError::from)
+        })?;
+        Ok(instants)
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+fn commit_options(extra_metadata: Option<HashMap<String, String>>) -> CommitOptions {
+    extra_metadata
+        .unwrap_or_default()
+        .into_iter()
+        .fold(CommitOptions::new(), |options, (k, v)| {
+            options.with_extra_metadata(k, v)
+        })
+}
+
+#[cfg(not(tarpaulin_include))]
+impl HudiTable {
+    fn complete(
+        &mut self,
+        py: Python,
+        instant: &str,
+        statuses: Vec<HudiWriteStatus>,
+        schema: &Bound<'_, PyAny>,
+        options: &CommitOptions,
+        recommit: bool,
+    ) -> PyResult<HudiWriteResult> {
+        let schema = writable_schema(schema)?;
+        let statuses = statuses.into_iter().map(|s| s.inner).collect();
+        let result = py.detach(|| {
+            let completion = if recommit {
+                rt().block_on(self.inner.recommit(instant, statuses, &schema, options))
+            } else {
+                rt().block_on(self.inner.commit(instant, statuses, &schema, options))
+            };
+            completion.map_err(PythonError::from)
+        })?;
+        Ok(HudiWriteResult::from(result))
     }
 }
 
@@ -1905,12 +2393,22 @@ impl From<WriteResult> for HudiWriteResult {
     }
 }
 
-/// A Python argument that is either one string or a list of strings.
+/// A Python value that is either one string or a list of strings.
 #[cfg(not(tarpaulin_include))]
-#[derive(FromPyObject)]
+#[derive(FromPyObject, IntoPyObject)]
 enum OneOrMany {
     One(String),
     Many(Vec<String>),
+}
+
+#[cfg(not(tarpaulin_include))]
+impl std::fmt::Debug for OneOrMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OneOrMany::One(value) => value.fmt(f),
+            OneOrMany::Many(values) => values.fmt(f),
+        }
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -1921,6 +2419,18 @@ impl OneOrMany {
             OneOrMany::Many(v) => v,
         }
     }
+}
+
+/// The name of the directory `base_uri` resolves to. A local path resolves to a
+/// percent-encoded `file://` URL, so its name is read back from the decoded path.
+fn default_table_name(base_uri: &str) -> String {
+    let resolved = absolute_base_uri(base_uri);
+    parse_uri(&resolved)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| last_path_segment(&resolved))
 }
 
 fn last_path_segment(base_uri: &str) -> String {
@@ -1939,7 +2449,7 @@ fn last_path_segment(base_uri: &str) -> String {
 /// and pandas >= 2.2. The pyarrow class checks serve pyarrow releases that
 /// predate the PyCapsule interface.
 #[cfg(not(tarpaulin_include))]
-fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+pub(crate) fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     collect_batches(data)?
         .into_iter()
         .map(|batch| normalize_batch(batch).map_err(PyValueError::new_err))
@@ -1954,12 +2464,11 @@ fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 /// Errors are plain strings so the function runs without an interpreter.
 fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch, String> {
     let schema = batch.schema();
-    let from_pandas = schema.metadata().contains_key("pandas");
     let mut changed = false;
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        if from_pandas && is_unnamed_pandas_index(field.name()) {
+        if is_pandas_index_field(schema.metadata(), field) {
             changed = true;
             continue;
         }
@@ -2039,12 +2548,35 @@ fn referenced_values<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> ArrayRef
     list.values().slice(start, end - start)
 }
 
+/// Whether `field` of a schema with `metadata` is an unnamed index pandas
+/// added, which writes drop.
+fn is_pandas_index_field(metadata: &HashMap<String, String>, field: &FieldRef) -> bool {
+    metadata.contains_key(PANDAS_METADATA_KEY) && is_unnamed_pandas_index(field.name())
+}
+
+const PANDAS_METADATA_KEY: &str = "pandas";
+
 /// pandas exports an unnamed index as `__index_level_N__`; a named index
 /// keeps its name and may be the record key.
 fn is_unnamed_pandas_index(name: &str) -> bool {
     name.strip_prefix("__index_level_")
         .and_then(|rest| rest.strip_suffix("__"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A pyarrow schema with the fields and types [`to_batches`] gives its
+/// batches, without the pandas metadata that describes the dropped index.
+#[cfg(not(tarpaulin_include))]
+pub(crate) fn writable_schema(schema: &Bound<'_, PyAny>) -> PyResult<SchemaRef> {
+    let mut schema = Schema::from_pyarrow_bound(schema)?;
+    let fields: Vec<FieldRef> = schema
+        .fields()
+        .iter()
+        .filter(|field| !is_pandas_index_field(schema.metadata(), field))
+        .map(|field| writable_field(field).unwrap_or_else(|| field.clone()))
+        .collect();
+    schema.metadata.remove(PANDAS_METADATA_KEY);
+    Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata)))
 }
 
 /// The writable form of `field`, or `None` when it is already writable.
@@ -2443,7 +2975,7 @@ impl HudiTimeline {
     }
 
     /// Returns the completed ``replacecommit`` instants whose commit metadata has
-    /// ``operationType`` ``cluster``.
+    /// ``operationType`` ``CLUSTER``.
     ///
     /// Reads the commit metadata of every completed replace commit, and raises
     /// ``HudiCoreError`` if one of them has no operation type.
@@ -2711,10 +3243,11 @@ fn runtime_for_process(slot: &'static AtomicPtr<ProcessRuntime>, pid: u32) -> &'
 #[cfg(test)]
 mod tests {
     use super::{
-        HudiRecordBatchStream, HudiWriteResult, ProcessRuntime, PyErrorClass, RecordBatchBoxStream,
-        StreamReader, conform_batch, has_sub_microsecond, is_unnamed_pandas_index,
-        last_path_segment, next_batch, normalize_batch, pascal_to_screaming_snake, peek_schema,
-        py_error_class, run_on_runtime, runtime_for_process, writable_field, writable_type,
+        HudiRecordBatchStream, HudiWriteResult, OneOrMany, ProcessRuntime, PyErrorClass,
+        RecordBatchBoxStream, StreamReader, conform_batch, default_table_name, has_sub_microsecond,
+        is_unnamed_pandas_index, last_path_segment, next_batch, normalize_batch,
+        pascal_to_screaming_snake, peek_schema, py_error_class, run_on_runtime,
+        runtime_for_process, to_core_filters, writable_field, writable_type,
     };
     use arrow::array::{
         Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
@@ -2726,7 +3259,9 @@ mod tests {
     use arrow::record_batch::{RecordBatch, RecordBatchReader};
     use hudi::WriteResult;
     use hudi::config::error::ConfigError;
-    use hudi::error::{CoreError, Result as HudiResult};
+    use hudi::error::{CoreError, Result as HudiResult, WriteConflictReason};
+    use hudi::expr::ExprOperator;
+    use hudi::expr::filter::Filter;
     use hudi::object_store;
     use hudi::storage::error::StorageError;
     use std::collections::HashMap;
@@ -3145,6 +3680,72 @@ mod tests {
         assert_eq!(last_path_segment("trips"), "trips");
     }
 
+    fn filter_parts(f: &Filter) -> (&str, ExprOperator, Vec<&str>) {
+        let values = f.values.iter().map(String::as_str).collect();
+        (f.field.as_str(), f.operator, values)
+    }
+
+    #[test]
+    fn to_core_filters_splits_a_string_and_keeps_list_values_exact() {
+        let filters = to_core_filters(vec![
+            ("city".into(), "=".into(), OneOrMany::One("sf".into())),
+            ("city".into(), "IN".into(), OneOrMany::One("sf, la".into())),
+            (
+                "city".into(),
+                "IN".into(),
+                OneOrMany::Many(vec!["sf, la".into(), " ny ".into()]),
+            ),
+            (
+                "city".into(),
+                "not in".into(),
+                OneOrMany::Many(vec!["sf".into()]),
+            ),
+        ])
+        .unwrap();
+        let parts: Vec<_> = filters.iter().map(filter_parts).collect();
+        assert_eq!(
+            parts,
+            [
+                ("city", ExprOperator::Eq, vec!["sf"]),
+                ("city", ExprOperator::In, vec!["sf", "la"]),
+                ("city", ExprOperator::In, vec!["sf, la", " ny "]),
+                ("city", ExprOperator::NotIn, vec!["sf"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn to_core_filters_rejects_a_list_for_a_single_value_operator() {
+        let err = to_core_filters(vec![(
+            "city".into(),
+            ">=".into(),
+            OneOrMany::Many(vec!["sf".into()]),
+        )])
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Data type error: Operator >= takes a single string value for field 'city', not a \
+             list; only IN and NOT IN take a list"
+        );
+        let err = to_core_filters(vec![("city".into(), "IN".into(), OneOrMany::Many(vec![]))])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires at least one value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn default_table_name_reads_the_resolved_directory_name() {
+        assert_eq!(default_table_name("lake/trips"), "trips");
+        // A relative path resolves to a percent-encoded file:// URL.
+        assert_eq!(default_table_name("lake/my trips/"), "my trips");
+        if cfg!(not(windows)) {
+            assert_eq!(default_table_name("file:///lake/my%20trips/"), "my trips");
+        }
+        assert_eq!(default_table_name("s3://bucket/my%20trips"), "my%20trips");
+    }
+
     #[test]
     fn py_error_class_maps_each_core_error_kind() {
         let msg = || "m".to_string();
@@ -3159,7 +3760,20 @@ mod tests {
             (CoreError::TableNotFound(msg()), PyErrorClass::TableNotFound),
             (CoreError::Schema(msg()), PyErrorClass::SchemaMismatch),
             (CoreError::Unsupported(msg()), PyErrorClass::Unsupported),
-            (CoreError::WriteConflict(msg()), PyErrorClass::WriteConflict),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::InstantLost,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::InstantLost),
+            ),
+            (
+                CoreError::WriteConflict {
+                    reason: WriteConflictReason::ConflictingWrite,
+                    message: msg(),
+                },
+                PyErrorClass::WriteConflict(WriteConflictReason::ConflictingWrite),
+            ),
             (
                 CoreError::Config(ConfigError::ParseLine(msg())),
                 PyErrorClass::InvalidConfig,

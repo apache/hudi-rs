@@ -118,6 +118,24 @@ pub fn extract_test_table_fresh(zip_path: &Path) -> PathBuf {
     target_dir
 }
 
+/// A fresh copy of a table that Spark (Hudi 1.1.1) wrote and then scheduled,
+/// but did not run, a clustering of partition `p1` on: keys `a` and `b` in the
+/// planned file group of `p1`, keys `c` and `d` in the one file group of `p2`.
+/// `mor` selects the merge-on-read copy, which also has a log file in each
+/// group. See `data/pending_clustering/README.md`.
+pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
+    let (zip, table) = if mor {
+        ("mor.zip", "b3_mor")
+    } else {
+        ("cow.zip", "b3_cow")
+    };
+    let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("data")
+        .join("pending_clustering")
+        .join(zip);
+    extract_test_table_fresh(&zip_path).join(table)
+}
+
 fn cached_extract_dir(zip_path: &Path) -> PathBuf {
     let zip_path = zip_path
         .canonicalize()
@@ -525,6 +543,12 @@ impl QuickstartTripsTable {
         path_buf.to_str().unwrap().to_string()
     }
 
+    pub fn path_fresh(&self, format: TableFormat) -> String {
+        let zip_path = self.zip_path_for(format);
+        let path_buf = extract_test_table_fresh(zip_path.as_ref()).join(self.as_ref());
+        path_buf.to_str().unwrap().to_string()
+    }
+
     /// Where this fixture's Spark snapshot lives.
     ///
     /// Beside the table directory, never inside it: a full-table read lists the
@@ -594,6 +618,7 @@ pub enum SampleTable {
     V6CleanKeepLatestCommits,
     V6ComplexkeygenHivestyle,
     V6Empty,
+    V6MetadataTable,
     V6Nonpartitioned,
     V6NonpartitionedRollback,
     V6SchemaOnReadAddColumn,
@@ -676,6 +701,7 @@ impl SampleTable {
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
             Self::V6CleanKeepLatestCommits
+            | Self::V6MetadataTable
             | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
             | Self::V6TimebasedkeygenHivestyleDay

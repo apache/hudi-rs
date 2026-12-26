@@ -19,7 +19,8 @@
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelineHistoryPath, TimelinePath};
+use crate::config::table::BaseFileFormatValue;
+use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelinePath};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::HoodieCommitMetadata;
@@ -186,12 +187,18 @@ fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
 /// (HoodieArchivedTimeline.java:256 at release-0.14.1).
 const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
 
-/// The layout-2 LSM history directory, shared by the reader and the archiver
-/// so both resolve the same folder.
-pub(crate) fn lsm_history_dir(hudi_configs: &HudiConfigs) -> String {
-    let timeline_path: String = hudi_configs.get_or_default(TimelinePath).into();
-    let history_path: String = hudi_configs.get_or_default(TimelineHistoryPath).into();
-    format!("{HUDI_METADATA_DIR}/{timeline_path}/{history_path}")
+/// Java's layout-2 LSM history files: a `_version_` file, `manifest_{N}`
+/// snapshots and `{min}_{max}_{level}.parquet` files
+/// (LSMTimeline.java:112-118 at release-1.1.1).
+const LSM_VERSION_FILE_NAME: &str = "_version_";
+const LSM_MANIFEST_FILE_PREFIX: &str = "manifest_";
+
+/// Whether `name` is an LSM history file. The history folder exists from
+/// table creation, and an object store can list its marker object as a file.
+fn is_lsm_history_file(name: &str) -> bool {
+    name == LSM_VERSION_FILE_NAME
+        || name.starts_with(LSM_MANIFEST_FILE_PREFIX)
+        || BaseFileFormatValue::Parquet.matches_extension(name)
 }
 
 /// `(requested time, completion time, pending)` of an active timeline file of
@@ -269,8 +276,15 @@ impl TimelineLoader {
         &self.storage
     }
 
-    /// Check if this is a Layout Two Active loader (for testing/assertions)
-    #[cfg(test)]
+    /// Whether this loader reads timeline layout 2, which records completion times.
+    pub(crate) fn is_layout_two(&self) -> bool {
+        matches!(
+            self.layout,
+            TimelineLayout::V2Active | TimelineLayout::V2Archived
+        )
+    }
+
+    /// Check if this is a Layout Two Active loader
     pub(crate) fn is_layout_two_active(&self) -> bool {
         matches!(self.layout, TimelineLayout::V2Active)
     }
@@ -304,7 +318,7 @@ impl TimelineLoader {
                 layout_one_archive_dir(&self.hudi_configs)
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
-                lsm_history_dir(&self.hudi_configs)
+                crate::timeline::lsm_tree::history_dir(&self.hudi_configs)
             }
         }
     }
@@ -354,6 +368,33 @@ impl TimelineLoader {
         ))
     }
 
+    /// Whether instants have been archived out of the active timeline: the
+    /// archived timeline's directory holds an archive file (on layout 1, a
+    /// `.commits_.archive.*` log; on layout 2, a file of the LSM history).
+    pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
+        let layout_one = matches!(
+            self.layout,
+            TimelineLayout::V1Active | TimelineLayout::V1Archived
+        );
+        match self
+            .storage
+            .list_files(Some(&self.get_archived_timeline_dir()))
+            .await
+        {
+            Ok(files) => Ok(files.iter().any(|file| {
+                if layout_one {
+                    file.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX)
+                } else {
+                    is_lsm_history_file(&file.name)
+                }
+            })),
+            Err(crate::storage::error::StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            )) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// [`Self::list_pending_instant_times`] over a listing already taken.
     pub(crate) fn pending_instant_times(files: &[FileMetadata]) -> HashSet<String> {
         let mut pending: HashSet<String> = HashSet::new();
@@ -373,6 +414,52 @@ impl TimelineLoader {
         // also has a requested and an inflight file. Pending means it reached no
         // completed state at all.
         &pending - &completed
+    }
+
+    /// The `pending` instant times, from [`Self::pending_instant_times`], of
+    /// the actions that write metadata table index records; `{ts}.inflight`
+    /// is a commit's inflight file in both timeline layouts.
+    pub(crate) fn pending_write_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> HashSet<String> {
+        const WRITES: [&str; 7] = [
+            "commit",
+            "deltacommit",
+            "replacecommit",
+            "compaction",
+            "clustering",
+            "logcompaction",
+            "inflight",
+        ];
+        files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && WRITES.contains(&action))
+                    .then(|| timestamp.to_string())
+            })
+            .collect()
+    }
+
+    /// The `pending` instant times of clusterings, ascending. Table version 8
+    /// names a clustering's pending files `.clustering`; it completes as a
+    /// replacecommit.
+    pub(crate) fn pending_clustering_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> Vec<String> {
+        let clusterings: std::collections::BTreeSet<String> = files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && action == "clustering")
+                    .then(|| timestamp.to_string())
+            })
+            .collect();
+        clusterings.into_iter().collect()
     }
 
     /// The greatest requested or completion time in a listing of the active
@@ -778,6 +865,22 @@ mod tests {
         let loader = TimelineLoader::new_layout_one_archived(configs, storage);
 
         assert_eq!(loader.get_archived_timeline_dir(), ".hoodie/custom_archive");
+    }
+
+    /// A name an object store lists for the history folder's own marker
+    /// object, or any other stray file, is not an LSM timeline file.
+    #[test]
+    fn test_lsm_history_file_names() {
+        for name in [
+            "_version_",
+            "manifest_3",
+            "20240101000000000_20240102000000000_0.parquet",
+        ] {
+            assert!(is_lsm_history_file(name), "{name}");
+        }
+        for name in ["history", "_SUCCESS", "manifest", "version"] {
+            assert!(!is_lsm_history_file(name), "{name}");
+        }
     }
 
     /// Java writes `hoodie.archivelog.folder` relative to `.hoodie/`

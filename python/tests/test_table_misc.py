@@ -50,6 +50,13 @@ def test_table_metadata_getters(v8_trips_table):
     assert isinstance(table.hudi_options(), dict)
 
 
+def test_timezone_is_local_when_the_table_does_not_set_it(v8_trips_table):
+    """Spark leaves the timeline timezone unset and mints local-time instants."""
+    with open(f"{v8_trips_table}/.hoodie/hoodie.properties") as f:
+        assert "hoodie.table.timeline.timezone" not in f.read()
+    assert HudiTable(v8_trips_table).timezone == "local"
+
+
 def test_file_slice_log_files_relative_paths(v8_trips_table):
     """The log-files accessor must mirror log_file_names with the partition prefix attached."""
     table = HudiTable(v8_trips_table)

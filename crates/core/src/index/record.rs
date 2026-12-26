@@ -27,6 +27,7 @@ use crate::config::read::HudiReadConfig;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
+use crate::file_group::log_file::LogFile;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
 use crate::hfile::{HFileReader, HFileRecord};
 use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocation};
@@ -35,13 +36,14 @@ use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
 use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
 use crate::table::Table;
+use crate::timeline::instant::Instant;
 use crate::timeline::selector::InstantRange;
 use crate::util::concurrency::{available_cores, bounded_in_order, spawn_aborting};
 use crate::write::metadata::{
-    DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX, epoch_millis_to_instant_in,
-    map_record_key_to_file_group_index, mdt_partition_latest_slices_for_write,
-    mdt_partition_latest_slices_with_sizes, record_index_file_id, shard_count_from_slices,
-    timeline_timezone,
+    CommittedInstants, DEFAULT_RLI_NUM_FILE_GROUPS, RECORD_INDEX_FILE_ID_PREFIX,
+    epoch_millis_to_instant_in, map_record_key_to_file_group_index,
+    mdt_partition_latest_slices_for_write, mdt_partition_latest_slices_with_instants,
+    record_index_file_id, shard_count_from_slices, timeline_timezone,
 };
 
 /// Metadata-table record-level index (global: key = record key).
@@ -153,12 +155,36 @@ pub(crate) async fn locate_file_groups(
         snapshot_valid_instants,
     )
     .await?
-    .map(|found| {
-        found
-            .into_values()
-            .map(|location| (location.partition_path, location.file_id))
-            .collect()
-    }))
+    .map(file_groups_of))
+}
+
+/// As [`locate_file_groups`] for keys that are known to be in the snapshot:
+/// `None` as well when the index does not hold every one of them.
+pub(super) async fn locate_file_groups_of_existing(
+    table: &Table,
+    record_keys: &[&str],
+    as_of: &str,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+) -> Result<Option<HashSet<(String, String)>>> {
+    let storage = table.file_system_view.storage.clone();
+    let found = lookup_as_of(
+        table,
+        storage,
+        record_keys,
+        Some(as_of),
+        snapshot_valid_instants,
+    )
+    .await?;
+    Ok(found
+        .filter(|found| found.len() == record_keys.len())
+        .map(file_groups_of))
+}
+
+fn file_groups_of(found: Located) -> HashSet<(String, String)> {
+    found
+        .into_values()
+        .map(|location| (location.partition_path, location.file_id))
+        .collect()
 }
 
 /// Locations of `record_keys`, read from only the index shards and HFile
@@ -181,33 +207,11 @@ async fn lookup_as_of(
     snapshot_valid_instants: Option<&HashSet<String>>,
 ) -> Result<Option<Located>> {
     let partition = MetadataPartitionType::RecordIndex.partition_name();
-    // Slice-resolved: only each file group's LIVE slice (multi-base aware
-    // after a Spark MDT compaction), logs in version order. One listing serves
-    // both the shard modulus and the routing, so the two cannot disagree.
-    let (slices, file_sizes) = match as_of {
-        Some(_) => mdt_partition_latest_slices_with_sizes(storage.as_ref(), partition).await?,
-        // A lookup of the latest state takes the listing a write in progress
-        // keeps, and lists when there is none.
-        None => mdt_partition_latest_slices_for_write(table, partition).await?,
+    // One listing serves both the shard modulus and the routing, so the two
+    // cannot disagree.
+    let Some((slices, file_sizes)) = index_slices(table, &storage, partition, as_of).await? else {
+        return Ok(None);
     };
-    if let Some(as_of) = as_of {
-        // An empty partition answers every key with "absent", and a base file
-        // compacted after the snapshot may hold later commits' changes, which
-        // no instant filter can take back out.
-        let compacted_after = |base: &str| {
-            base.rsplit('/')
-                .next()
-                .and_then(|name| name.parse::<BaseFile>().ok())
-                .is_none_or(|base| base.commit_time.as_str() > as_of)
-        };
-        if slices.is_empty()
-            || slices
-                .iter()
-                .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after))
-        {
-            return Ok(None);
-        }
-    }
     let num_groups = shard_count_from_slices(
         &slices,
         RECORD_INDEX_FILE_ID_PREFIX,
@@ -223,7 +227,7 @@ async fn lookup_as_of(
         .filter(|(_, keys)| !keys.is_empty())
         .map(|(shard, keys)| (record_index_file_id(shard), keys))
         .collect();
-    let touched: Vec<(Arc<KeyPredicate>, Option<String>, Vec<String>)> = slices
+    let touched: Vec<IndexShard> = slices
         .into_iter()
         .filter_map(|(file_id, base, logs)| {
             keys_by_shard
@@ -240,6 +244,202 @@ async fn lookup_as_of(
         )));
     }
 
+    let per_shard = read_index_shards::<Located>(
+        table,
+        &storage,
+        touched,
+        &file_sizes,
+        as_of,
+        snapshot_valid_instants,
+        usize::MAX,
+    )
+    .await?;
+    let mut found = Located::with_capacity_and_hasher(
+        per_shard.iter().map(HashMap::len).sum(),
+        Default::default(),
+    );
+    for shard in per_shard {
+        found.extend(shard);
+    }
+    Ok(Some(found))
+}
+
+/// The latest slice of each file group of the index partition `partition`, as
+/// `(file id, base file, log files)`, and the listed file sizes. With `as_of`,
+/// `None` when the partition has no slices, is still being built, or was
+/// compacted or built with a commit that the snapshot whose latest commit is
+/// `as_of` cannot see.
+///
+/// Slice-resolved: only each file group's LIVE slice (multi-base aware after a
+/// Spark MDT compaction), logs in version order.
+pub(super) async fn index_slices(
+    table: &Table,
+    storage: &Storage,
+    partition: &str,
+    as_of: Option<&str>,
+) -> Result<Option<(Vec<IndexSlice>, HashMap<String, u64>)>> {
+    let Some(as_of) = as_of else {
+        // A lookup of the latest state takes the listing a write in progress
+        // keeps, and lists when there is none.
+        return Ok(Some(
+            mdt_partition_latest_slices_for_write(table, partition).await?,
+        ));
+    };
+    // Listed before the partition: a build that is complete here had written
+    // all of its files by then.
+    let opened = table.get_or_init_metadata_table().await?;
+    let Some((slices, file_sizes, instants)) =
+        mdt_partition_latest_slices_with_instants(storage, partition).await?
+    else {
+        return Ok(None);
+    };
+    // An empty partition answers every key with "absent".
+    if slices.is_empty() {
+        return Ok(None);
+    }
+    // A base file may hold changes of commits the snapshot cannot see,
+    // which no instant filter can take back out. One compacted after `as_of`
+    // may, but often holds nothing new, since a metadata compaction sorts
+    // above the commits it folds in, so its instant alone does not decide.
+    let compacted_after = |base: &str| {
+        base.rsplit('/')
+            .next()
+            .and_then(|name| name.parse::<BaseFile>().ok())
+            .is_none_or(|base| base.commit_time.as_str() > as_of)
+    };
+    let compacted = slices
+        .iter()
+        .any(|(_, base, _)| base.as_deref().is_some_and(compacted_after));
+    // An index dropped and built again since the table was opened holds the
+    // table as it was then, and its instant does not say when that was. What
+    // the snapshot cannot see completed after its latest commit began, so a
+    // build that finished before that commit began holds none of it.
+    let builds: HashSet<String> = slices
+        .iter()
+        .flat_map(|(_, base, logs)| base.iter().chain(logs))
+        .filter_map(|path| build_instant(path, file_sizes.get(path).copied(), &instants))
+        .filter(|instant| {
+            instants
+                .completion_time(instant)
+                .is_none_or(|built| built >= as_of)
+        })
+        .collect();
+    let mut reason = match unfilled_build(&slices, &builds, &opened.timeline.completed_commits) {
+        Some(build) => Some(format!(
+            "The metadata table's {build} has written only the log files that start its file groups"
+        )),
+        None => table.partition_built_past_snapshot(opened, &builds).await?,
+    };
+    if reason.is_none() && compacted {
+        // Listed after the slices, so it shows every compaction and every
+        // commit that can be in the files above.
+        let mdt = table.metadata_table_now().await?;
+        reason = table.metadata_table_past_snapshot(&mdt).await?;
+    }
+    if let Some(reason) = reason {
+        log::warn!("{reason}; not using {partition} for this snapshot");
+        return Ok(None);
+    }
+    Ok(Some((slices, file_sizes)))
+}
+
+/// One of `builds` that wrote no base file of `slices` and is not among
+/// `completed`, the metadata table's instants completed before `slices` were
+/// listed.
+///
+/// A build creates each file group with an empty log file before it starts the
+/// commit that fills them, so such a build may not have begun, and the
+/// partition would answer every key with "absent". It is not an archived
+/// build: archival stops at the latest compaction, which writes a base file in
+/// every file group.
+fn unfilled_build<'a>(
+    slices: &[IndexSlice],
+    builds: &'a HashSet<String>,
+    completed: &[Instant],
+) -> Option<&'a String> {
+    let filled: HashSet<String> = slices
+        .iter()
+        .filter_map(|(_, base, _)| {
+            base.as_deref()?
+                .rsplit('/')
+                .next()?
+                .parse::<BaseFile>()
+                .ok()
+        })
+        .map(|base| base.commit_time)
+        .collect();
+    builds.iter().find(|build| {
+        !filled.contains(*build)
+            && !completed
+                .iter()
+                .any(|instant| instant.requested_time == **build)
+    })
+}
+
+/// The instant that built the index partition, when the file at `path` is one
+/// that a build writes: a base file that no compaction wrote, or the empty log
+/// file that starts a file group.
+///
+/// `create index` builds with an instant of the metadata table's own, and
+/// asynchronous indexing with one like those of the data timeline.
+fn build_instant(path: &str, size: Option<u64>, instants: &CommittedInstants) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    if name.starts_with('.') {
+        let log: LogFile = name.parse().ok()?;
+        let is_empty = size.is_some_and(|size| size <= EMPTY_LOG_SIZE);
+        return (is_empty || Table::is_partition_build_instant(&log.delta_commit_time))
+            .then_some(log.delta_commit_time);
+    }
+    let base: BaseFile = name.parse().ok()?;
+    (!instants.is_compaction(&base.commit_time)).then_some(base.commit_time)
+}
+
+/// The size of the log file that starts each file group of an index partition: a
+/// delete block without keys. Its write token `0-0-0` does not tell it, since
+/// this crate gives that to every index log file it writes.
+const EMPTY_LOG_SIZE: u64 = 80;
+
+/// A file group of an index partition: file id, base file and log files.
+pub(super) type IndexSlice = (String, Option<String>, Vec<String>);
+
+/// What to read of one index file group: the keys, its base file and its logs.
+pub(super) type IndexShard = (Arc<KeyPredicate>, Option<String>, Vec<String>);
+
+/// The entries of one index file group, folded together in commit order.
+pub(super) trait IndexEntries: Default + Send + 'static {
+    /// Fold `records` in, later records overriding earlier ones and a tombstone
+    /// removing the key.
+    ///
+    /// Data records are already narrowed to the requested keys. Delete blocks
+    /// arrive whole, since a delete block names every key its commit removed,
+    /// so `matcher` has to drop those tombstones.
+    fn apply(
+        &mut self,
+        records: &[HFileRecord],
+        schema: Option<&AvroSchema>,
+        matcher: &KeyMatcher<'_>,
+    ) -> Result<()>;
+
+    /// Whether these entries are more than `limit`, so that the rest of the base
+    /// file need not be read.
+    fn stop_at(&mut self, _limit: usize) -> bool {
+        false
+    }
+}
+
+/// Read and fold each of `shards` of an index partition, in order.
+///
+/// `as_of` and `snapshot_valid_instants` are as for [`lookup_as_of`], and
+/// `limit` is for [`IndexEntries::stop_at`].
+pub(super) async fn read_index_shards<F: IndexEntries>(
+    table: &Table,
+    storage: &Arc<Storage>,
+    touched: Vec<IndexShard>,
+    file_sizes: &HashMap<String, u64>,
+    as_of: Option<&str>,
+    snapshot_valid_instants: Option<&HashSet<String>>,
+    limit: usize,
+) -> Result<Vec<F>> {
     // Only trust log blocks whose instant completed on the data timeline
     // (Java getValidInstantTimestamps): orphan MDT commits are skipped.
     let range = if touched.iter().any(|(_, _, logs)| !logs.is_empty()) {
@@ -253,14 +453,14 @@ async fn lookup_as_of(
     let whole_below =
         hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
 
-    // Shards hold disjoint keys, so each is folded on its own and the maps
-    // are combined afterwards.
+    // Shards hold disjoint keys, so each is folded on its own and the caller
+    // combines them.
     let concurrency = record_index_lookup_concurrency(&table.hudi_configs)?;
     // The same ceiling holds for the log files of all shards together, which
     // are read whole.
     let log_reads = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let range = range.map(Arc::new);
-    let per_shard = bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
+    bounded_in_order(&touched, concurrency, |(predicate, base, logs)| {
         let storage = storage.clone();
         let hudi_configs = table.hudi_configs.clone();
         let range = range.clone();
@@ -287,15 +487,17 @@ async fn lookup_as_of(
                     .await
             };
             let read_base = async {
-                let mut merged = Located::default();
+                let mut merged = F::default();
                 let Some(base) = &base else {
                     return Ok(merged);
                 };
+                // `{partition}/{file name}`, for errors.
+                let partition = base.rsplit('/').nth(1).unwrap_or(base);
                 let reader =
                     HFileReader::open_sized(storage.as_ref(), base, whole_below, base_size)
                         .await
                         .map_err(|e| {
-                            CoreError::HFile(format!("failed to open record_index base: {e:?}"))
+                            CoreError::HFile(format!("failed to open {partition} base: {e:?}"))
                         })?;
                 let blocks = reader.blocks_for_predicate(predicate);
                 // A scattered batch can select most blocks of a large shard, so
@@ -306,35 +508,30 @@ async fn lookup_as_of(
                     None => vec![blocks],
                 };
                 let schema = reader.get_avro_schema().map_err(|e| {
-                    CoreError::HFile(format!("failed to read record_index schema: {e:?}"))
+                    CoreError::HFile(format!("failed to read {partition} schema: {e:?}"))
                 })?;
                 for window in windows {
                     let records = reader
                         .read_admitted_records_batched(&window, |key| matcher.admits(key))
                         .await
                         .map_err(|e| {
-                            CoreError::HFile(format!("failed to read record_index base: {e:?}"))
+                            CoreError::HFile(format!("failed to read {partition} base: {e:?}"))
                         })?;
-                    apply_hfile_records(&mut merged, &records, schema, &matcher)?;
+                    merged.apply(&records, schema, &matcher)?;
+                    if merged.stop_at(limit) {
+                        break;
+                    }
                 }
                 Ok::<_, CoreError>(merged)
             };
             let (mut merged, log_groups) = futures::try_join!(read_base, scan_logs)?;
             for HFileRecordGroup { schema, records } in log_groups {
-                apply_hfile_records(&mut merged, &records, schema.as_deref(), &matcher)?;
+                merged.apply(&records, schema.as_deref(), &matcher)?;
             }
             Ok::<_, CoreError>(merged)
         })
     })
-    .await?;
-    let mut found = Located::with_capacity_and_hasher(
-        per_shard.iter().map(HashMap::len).sum(),
-        Default::default(),
-    );
-    for shard in per_shard {
-        found.extend(shard);
-    }
-    Ok(Some(found))
+    .await
 }
 
 /// The most shards a lookup reads at once when no concurrency is configured.
@@ -391,41 +588,36 @@ async fn log_block_instants(
     })
 }
 
-/// Fold `records` into `merged`, later records overriding earlier ones and a
-/// tombstone removing the key.
-///
-/// Data records reach here already narrowed to admitted, UTF-8 keys by both
-/// callers. Delete blocks arrive whole, since a delete block names every key its
-/// commit removed, so `matcher` still drops those tombstones; the UTF-8 check is
-/// only a guard.
-fn apply_hfile_records(
-    merged: &mut Located,
-    records: &[HFileRecord],
-    schema: Option<&AvroSchema>,
-    matcher: &KeyMatcher<'_>,
-) -> Result<()> {
-    let decoder = RecordIndexDecoder::new(schema)?;
-    for record in records {
-        let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
-            continue;
-        };
-        match decoder.decode_location(record.value())? {
-            Some(entry) => {
-                merged.insert(
-                    key.to_string(),
-                    LoadedLocation {
-                        file_id: entry.file_id,
-                        partition_path: entry.partition_path,
-                        instant_time_millis: entry.instant_time_millis,
-                    },
-                );
-            }
-            None => {
-                merged.remove(key);
+impl IndexEntries for Located {
+    fn apply(
+        &mut self,
+        records: &[HFileRecord],
+        schema: Option<&AvroSchema>,
+        matcher: &KeyMatcher<'_>,
+    ) -> Result<()> {
+        let decoder = RecordIndexDecoder::new(schema)?;
+        for record in records {
+            let Some(key) = record.key_as_str().filter(|key| matcher.admits(key)) else {
+                continue;
+            };
+            match decoder.decode_location(record.value())? {
+                Some(entry) => {
+                    self.insert(
+                        key.to_string(),
+                        LoadedLocation {
+                            file_id: entry.file_id,
+                            partition_path: entry.partition_path,
+                            instant_time_millis: entry.instant_time_millis,
+                        },
+                    );
+                }
+                None => {
+                    self.remove(key);
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Whether the table's record index is available for use.
@@ -473,6 +665,76 @@ mod tests {
     use super::*;
     use crate::hfile::HFileReader;
     use crate::metadata::table::encode::decode_record_index_entry;
+
+    #[test]
+    fn test_a_build_is_told_by_the_files_it_writes() {
+        let instants = CommittedInstants::from_files(
+            &[
+                "00000000000000002_20260101000000500.deltacommit",
+                "20260101000001000_20260101000001500.deltacommit",
+                "20260101000002000_20260101000002500.commit",
+            ]
+            .map(|name| crate::storage::file_metadata::FileMetadata::new(name, 0)),
+        );
+        let build = |name: &str, size| build_instant(&format!("p/{name}"), Some(size), &instants);
+        // `create index`, asynchronous indexing, and an instant that is no
+        // longer on the timeline, which may have been either.
+        for instant in [
+            "00000000000000002",
+            "20260101000001000",
+            "20250101000000000",
+        ] {
+            let expected = Some(instant.to_string());
+            let base = format!("s-0000-0_1-2-3_{instant}.hfile");
+            assert_eq!(build(&base, 9_000), expected);
+            let first_log = format!(".s-0000-0_{instant}.log.1_0-0-0");
+            assert_eq!(build(&first_log, EMPTY_LOG_SIZE), expected);
+        }
+        // A compaction, and the changes of a commit.
+        let compacted = "s-0000-0_1-2-3_20260101000002000.hfile";
+        assert_eq!(build(compacted, 9_000), None);
+        let one_delete = crate::write::build_delete_log_block(
+            "20260101000001000",
+            &[("k".to_string(), "record_index".to_string())],
+            0,
+        )
+        .unwrap();
+        for log in [
+            ".s-0000-0_20260101000001000.log.1_1-2-3",
+            ".s-0000-0_20260101000001000.log.1_0-0-0",
+        ] {
+            assert_eq!(build(log, one_delete.len() as u64), None);
+        }
+    }
+
+    #[test]
+    fn test_a_build_without_base_files_must_have_completed() {
+        let completed: Vec<Instant> = ["00000000000000001_20260101000000500.deltacommit"]
+            .iter()
+            .map(|name| name.parse().unwrap())
+            .collect();
+        let shard = |base: Option<&str>, log: &str| {
+            let logs = vec![format!("p/.s-0000-0_{log}.log.1_0-0-0")];
+            ("s-0000-0".to_string(), base.map(|b| format!("p/{b}")), logs)
+        };
+        let unfilled = |slices: &[IndexSlice], build: &str| {
+            unfilled_build(slices, &HashSet::from([build.to_string()]), &completed).cloned()
+        };
+        // Only its empty log files: complete, or with its commit not begun.
+        let started = [shard(None, "00000000000000001")];
+        assert_eq!(unfilled(&started, "00000000000000001"), None);
+        let started = [shard(None, "00000000000000004")];
+        assert_eq!(
+            unfilled(&started, "00000000000000004"),
+            Some("00000000000000004".to_string())
+        );
+        // A base file of the build, as an archived one has.
+        let filled = [shard(
+            Some("s-0000-0_0-1-2_00000000000000004.hfile"),
+            "00000000000000004",
+        )];
+        assert_eq!(unfilled(&filled, "00000000000000004"), None);
+    }
 
     /// A missing shard also shrinks the modulus, so the keys it misroutes are
     /// mostly ones that live in intact shards, not ones in the missing shard.
@@ -822,7 +1084,7 @@ mod tests {
                 std::fs::remove_file(&p).unwrap();
             }
         }
-        let compaction_instant = crate::write::append::generate_instant_time().await;
+        let compaction_instant = crate::write::append::generate_instant_time("local").await;
         std::fs::write(
             rli.join(format!(
                 "record-index-0000-0_0-0-0_{compaction_instant}.hfile"
@@ -1084,7 +1346,8 @@ mod tests {
             for keys in &probes {
                 let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
                 let mut expected = Located::default();
-                apply_hfile_records(&mut expected, &all, schema.as_ref(), &predicate.matcher())
+                expected
+                    .apply(&all, schema.as_ref(), &predicate.matcher())
                     .unwrap();
                 let found = lookup_record_index(&table, storage.clone(), keys)
                     .await
@@ -1159,15 +1422,15 @@ mod tests {
         };
         writer.append([batch(&["a", "b"])]).await.unwrap();
         // A crashed write, which the next write rolls back.
-        let crashed = crate::write::append::generate_instant_time().await;
+        let crashed = crate::write::append::generate_instant_time("local").await;
         put_timeline_file(format!("{crashed}.commit.requested")).await;
         put_timeline_file(format!("{crashed}.inflight")).await;
-        let completes_later = crate::write::append::generate_instant_time().await;
-        let clean_completes_later = crate::write::append::generate_instant_time().await;
+        let completes_later = crate::write::append::generate_instant_time("local").await;
+        let clean_completes_later = crate::write::append::generate_instant_time("local").await;
         writer.append([batch(&["c"])]).await.unwrap();
         // Actions in flight when the reader opens, all but one below the latest
         // commit.
-        let pending = crate::write::append::generate_instant_time().await;
+        let pending = crate::write::append::generate_instant_time("local").await;
         for instant in [&pending, &completes_later] {
             put_timeline_file(format!("{instant}.commit.requested")).await;
             put_timeline_file(format!("{instant}.inflight")).await;
@@ -1202,6 +1465,7 @@ mod tests {
                 storage.as_ref(),
                 instant,
                 HashMap::from([("files".to_string(), stats)]),
+                "local",
             )
             .await
             .unwrap();
@@ -1217,7 +1481,7 @@ mod tests {
         assert!(completes_later < as_of && clean_completes_later < as_of);
         let mdt = handle.metadata_table_now().await.unwrap();
         let snapshot = handle.valid_instant_timestamps(&mdt).await.unwrap();
-        let completion = crate::write::append::generate_instant_time().await;
+        let completion = crate::write::append::generate_instant_time("local").await;
         put_timeline_file(format!("{completes_later}_{completion}.commit")).await;
         put_timeline_file(format!("{clean_completes_later}_{completion}.clean")).await;
         let from_storage = log_block_instants(&handle, Some(&as_of), None)
@@ -1295,5 +1559,237 @@ mod tests {
             .collect::<HashSet<_>>()
             .len();
         assert_eq!(base_gets, shards, "{snapshot_requests:?}");
+    }
+
+    /// Key ranges that all cover `c` and `m`, so only the record index, and not
+    /// column statistics, can narrow a read of either.
+    const GROUPS: &[&[&str]] = &[&["a", "z"], &["b", "y"], &["c", "x"]];
+
+    /// A COW table with a record index, one commit per group of keys.
+    async fn key_table(path: &str, groups: &[&[&str]]) {
+        let mut writer = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        for ids in groups {
+            writer.append([key_batch(ids)]).await.unwrap();
+        }
+    }
+
+    fn key_batch(ids: &[&str]) -> arrow_array::RecordBatch {
+        use arrow_schema::{DataType, Field, Schema};
+        arrow_array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)])),
+            vec![Arc::new(arrow_array::StringArray::from(ids.to_vec()))],
+        )
+        .unwrap()
+    }
+
+    async fn compacting_writer(path: &str) -> Table {
+        Table::new_with_options(path, [("hoodie.metadata.compact.max.delta.commits", "1")])
+            .await
+            .unwrap()
+    }
+
+    fn key_options(id: &str) -> crate::config::read_options::ReadOptions {
+        crate::config::read_options::ReadOptions::new()
+            .with_filters([("id", "=", id)])
+            .unwrap()
+    }
+
+    /// File slices planned and rows returned for a read of one record key.
+    async fn key_read(handle: &Table, id: &str) -> (usize, usize) {
+        let options = key_options(id);
+        let slices = handle.get_file_slices(&options).await.unwrap().len();
+        let batches = handle.read(&options).await.unwrap();
+        (slices, batches.iter().map(|b| b.num_rows()).sum())
+    }
+
+    /// Whether a `record_index` base file sorts above the handle's latest commit.
+    async fn index_compacted_after_snapshot(handle: &Table) -> bool {
+        let as_of = handle.timeline.get_latest_commit_time_as_option().unwrap();
+        let storage = handle.file_system_view.storage.clone();
+        let (slices, _) = crate::write::metadata::mdt_partition_latest_slices_with_sizes(
+            storage.as_ref(),
+            "record_index",
+        )
+        .await
+        .unwrap();
+        slices
+            .iter()
+            .filter_map(|(_, base, _)| base.as_ref())
+            .any(|base| {
+                let name = base.rsplit('/').next().unwrap();
+                name.parse::<BaseFile>().unwrap().commit_time.as_str() > as_of
+            })
+    }
+
+    /// A metadata compaction that sorts above the latest commit but folds in
+    /// nothing the snapshot cannot see leaves the record index usable.
+    #[tokio::test]
+    async fn a_key_read_uses_a_record_index_compacted_after_the_latest_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        compacting_writer(path)
+            .await
+            .append([key_batch(&["d", "w"])])
+            .await
+            .unwrap();
+
+        let handle = Table::new(path).await.unwrap();
+        assert!(index_compacted_after_snapshot(&handle).await);
+        for id in ["a", "y", "c", "d"] {
+            assert_eq!(key_read(&handle, id).await, (1, 1), "{id}");
+        }
+        assert_eq!(key_read(&handle, "m").await, (0, 0));
+    }
+
+    /// A handle opened before a delete that a metadata compaction then folded
+    /// in must not ask the index, which no longer names the key its snapshot
+    /// still holds.
+    #[tokio::test]
+    async fn a_key_read_skips_a_record_index_compacted_with_a_commit_after_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        let handle = Table::new(path).await.unwrap();
+        compacting_writer(path)
+            .await
+            .delete("id = 'c'")
+            .await
+            .unwrap();
+
+        assert!(index_compacted_after_snapshot(&handle).await);
+        assert_eq!(key_read(&handle, "c").await, (3, 1));
+        let latest = Table::new(path).await.unwrap();
+        assert_eq!(key_read(&latest, "c").await, (0, 0));
+        assert_eq!(key_read(&latest, "x").await, (1, 1));
+    }
+
+    /// As above for a delete still in flight when the handle opened: its
+    /// metadata commit completed and was compacted, its data commit had not.
+    #[tokio::test]
+    async fn a_key_read_skips_a_record_index_compacted_with_a_commit_pending_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        compacting_writer(path)
+            .await
+            .delete("id = 'c'")
+            .await
+            .unwrap();
+        // Take the delete's data commit back to inflight.
+        let deleted = Table::new(path)
+            .await
+            .unwrap()
+            .timeline
+            .get_latest_commit_time_as_option()
+            .unwrap()
+            .to_string();
+        let timeline = dir.path().join(".hoodie/timeline");
+        for entry in std::fs::read_dir(&timeline).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with(&format!("{deleted}_"))
+            {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        let handle = Table::new(path).await.unwrap();
+        assert!(handle.timeline.listed.pending.contains(&deleted));
+        assert!(index_compacted_after_snapshot(&handle).await);
+        assert_eq!(key_read(&handle, "c").await, (3, 1));
+    }
+
+    /// Java compacts the metadata table inside a data commit, before that
+    /// commit's own metadata deltacommit: the compaction sorts above the commit
+    /// but does not hold its changes, and its log files must still be read.
+    #[tokio::test]
+    async fn a_key_read_finds_keys_of_the_commit_that_compacted_the_record_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        key_table(path, GROUPS).await;
+        let mut writer = compacting_writer(path).await;
+        writer.append([key_batch(&["d", "w"])]).await.unwrap();
+        let mdt = dir.path().join(".hoodie/metadata");
+        let names = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        let timeline = mdt.join(".hoodie/timeline");
+        let compaction = names(&timeline)
+            .iter()
+            .filter(|name| name.ends_with(".commit"))
+            .map(|name| name.split('_').next().unwrap().to_string())
+            .max()
+            .unwrap();
+        // A commit after the compaction, by a writer that does not compact.
+        let mut writer = Table::new(path).await.unwrap();
+        writer.append([key_batch(&["e", "v"])]).await.unwrap();
+        let handle = Table::new(path).await.unwrap();
+        let commit = handle.timeline.get_latest_commit_time_as_option().unwrap();
+        // Move the compaction inside it: requested just after the commit was,
+        // completed before the commit's metadata deltacommit.
+        let moved = format!("{:017}", commit.parse::<u64>().unwrap() + 1);
+        for dir in [&timeline, &mdt.join("files"), &mdt.join("record_index")]
+            .into_iter()
+            .chain([&mdt.join("column_stats"), &mdt.join("partition_stats")])
+            .filter(|dir| dir.exists())
+        {
+            for name in names(dir) {
+                let to = if name.starts_with(&format!("{compaction}_")) {
+                    format!("{moved}_{moved}.commit")
+                } else {
+                    name.replace(&compaction, &moved)
+                };
+                std::fs::rename(dir.join(&name), dir.join(to)).unwrap();
+            }
+        }
+
+        let handle = Table::new(path).await.unwrap();
+        assert!(index_compacted_after_snapshot(&handle).await);
+        for id in ["c", "d", "e", "v"] {
+            assert_eq!(key_read(&handle, id).await, (1, 1), "{id}");
+        }
+        assert_eq!(key_read(&handle, "m").await, (0, 0));
+        // Later commits must not hide them either.
+        writer.append([key_batch(&["f", "u"])]).await.unwrap();
+        let handle = Table::new(path).await.unwrap();
+        for id in ["c", "d", "e", "f"] {
+            assert_eq!(key_read(&handle, id).await, (1, 1), "{id}");
+        }
+
+        // An upsert by a freshly opened table takes the completion times from
+        // the loaded timeline, and must find the key rather than insert it again.
+        let mut writer = Table::new(path).await.unwrap();
+        writer.upsert([key_batch(&["e"])]).await.unwrap();
+        let handle = Table::new(path).await.unwrap();
+        let options = crate::config::read_options::ReadOptions::new();
+        let batches = handle.read(&options).await.unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = arrow_cast::cast(ids, &arrow_schema::DataType::Utf8).unwrap();
+                let ids = ids.as_any().downcast_ref::<arrow_array::StringArray>();
+                ids.unwrap()
+                    .iter()
+                    .flatten()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids.iter().filter(|id| *id == "e").count(), 1, "{ids:?}");
+        assert_eq!(ids.len(), 12, "{ids:?}");
     }
 }

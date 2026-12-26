@@ -171,6 +171,446 @@ fn assert_batch_size_respected(
     assert_eq!(total_rows, expected_rows, "{context}: total rows");
 }
 
+fn sorted_uuid_fares(batches: &[RecordBatch]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let uuids = arrow::compute::cast(
+            batch.column_by_name("uuid").unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        let fares = arrow::compute::cast(
+            batch.column_by_name("fare").unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        let uuids = uuids.as_any().downcast_ref::<StringArray>().unwrap();
+        let fares = fares.as_any().downcast_ref::<StringArray>().unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((uuids.value(i).to_string(), fares.value(i).to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Versions number the completed commits oldest first, the compaction among
+/// them, and a read as of a version reads what a read as of its requested
+/// time does.
+#[tokio::test]
+async fn history_versions_read_as_their_requested_times() -> Result<()> {
+    let table = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro()).await?;
+    let history = table.get_history(None).await?;
+    let count = history.len();
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, (0..count).rev().map(Some).collect::<Vec<_>>());
+    assert!(
+        history
+            .windows(2)
+            .all(|w| w[0].requested_time > w[1].requested_time)
+    );
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.action == "commit"
+                && entry.operation_type.as_deref() == Some("COMPACT")),
+        "{history:?}"
+    );
+    assert!(history.iter().all(|entry| entry.completion_time.is_some()));
+    assert_eq!(table.get_history(Some(2)).await?, history[..2]);
+
+    for entry in &history {
+        let version = entry.version.unwrap();
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(version))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert_eq!(
+            sorted_uuid_fares(&by_version),
+            sorted_uuid_fares(&by_time),
+            "{version}"
+        );
+    }
+
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(count))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidValue(_)), "{err}");
+
+    // The version a read plans at is not a caller's option.
+    let with_key = ReadOptions::new().with_hudi_option("hoodie.internal.read.as.of.version", "0");
+    assert_eq!(
+        sorted_uuid_fares(&table.read(&with_key).await?),
+        sorted_uuid_fares(&table.read(&ReadOptions::new()).await?)
+    );
+    Ok(())
+}
+
+/// `(_hoodie_record_key, _hoodie_commit_time)` of every row, sorted.
+fn sorted_keys_and_commit_times(batches: &[RecordBatch]) -> Vec<(String, String)> {
+    let column = |batch: &RecordBatch, name: &str| {
+        let array = arrow::compute::cast(
+            batch.column_by_name(name).unwrap(),
+            &arrow_schema::DataType::Utf8,
+        )
+        .unwrap();
+        array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let mut rows = Vec::new();
+    for batch in batches {
+        let keys = column(batch, "_hoodie_record_key");
+        let commit_times = column(batch, "_hoodie_commit_time");
+        for i in 0..batch.num_rows() {
+            rows.push((keys.value(i).to_string(), commit_times.value(i).to_string()));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// On timeline layout 1 (table version 6) versions follow requested time up to
+/// the earliest pending instant, and a version reads what its requested time
+/// reads. Versions from the pending instant on carry none and are refused.
+#[tokio::test]
+async fn v6_versions_follow_requested_time_up_to_a_pending_instant() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    let count = history.len();
+    assert!(count >= 2, "{history:?}");
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, (0..count).rev().map(Some).collect::<Vec<_>>());
+    assert!(history.iter().all(|entry| entry.completion_time.is_none()));
+    for entry in &history {
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(entry.version.unwrap()))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert!(!by_version.is_empty());
+        assert_eq!(
+            sorted_keys_and_commit_times(&by_version),
+            sorted_keys_and_commit_times(&by_time)
+        );
+    }
+
+    // A commit requested between the first two and still pending.
+    let first = &history[count - 1].requested_time;
+    let pending = (first.parse::<u64>().unwrap() + 1).to_string();
+    assert!(pending.as_str() < history[count - 2].requested_time.as_str());
+    std::fs::write(
+        std::path::Path::new(&path).join(format!(".hoodie/{pending}.commit.requested")),
+        b"",
+    )
+    .unwrap();
+    let table = Table::new(&path).await?;
+    let versions: Vec<Option<usize>> = table
+        .get_history(None)
+        .await?
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    let mut expected = vec![None; count - 1];
+    expected.push(Some(0));
+    assert_eq!(versions, expected);
+    table
+        .read(&ReadOptions::new().with_as_of_version(0))
+        .await?;
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Unsupported(_)) && err.to_string().contains(&pending),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// Java archives a version-6 table's commits into `.commits_.archive.*` logs
+/// under `.hoodie/{hoodie.archivelog.folder}`; once one exists, versions are
+/// not counted and a version read is refused.
+#[tokio::test]
+async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    assert!(!history.is_empty());
+    assert!(
+        history.iter().all(|entry| entry.version.is_none()),
+        "{history:?}"
+    );
+    let err = table
+        .read(&ReadOptions::new().with_as_of_version(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Unsupported(_)) && err.to_string().contains("archived commits"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
+/// and an object store can list the folder's marker object as a file named
+/// `history`. Only LSM timeline files mean commits were archived, so versions
+/// stay counted and read.
+#[tokio::test]
+async fn v9_history_folder_without_lsm_files_leaves_versions_counted() -> Result<()> {
+    let path = SampleTable::V9TxnsSimpleOverwrite.path_to_cow_fresh();
+    let history_dir = std::path::Path::new(&path).join(".hoodie/timeline/history");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    std::fs::write(history_dir.join("history"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let history = table.get_history(None).await?;
+    let versions: Vec<Option<usize>> = history.iter().map(|entry| entry.version).collect();
+    assert_eq!(versions, vec![Some(2), Some(1), Some(0)]);
+    for entry in &history {
+        let by_version = table
+            .read(&ReadOptions::new().with_as_of_version(entry.version.unwrap()))
+            .await?;
+        let by_time = table
+            .read(&ReadOptions::new().with_as_of_timestamp(&entry.requested_time))
+            .await?;
+        assert!(!by_version.is_empty());
+        assert_eq!(
+            sorted_keys_and_commit_times(&by_version),
+            sorted_keys_and_commit_times(&by_time)
+        );
+    }
+    Ok(())
+}
+
+/// The `id` column of every row, sorted.
+fn sorted_ids(batches: &[RecordBatch]) -> Vec<String> {
+    let mut ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            ids.iter()
+                .map(|id| id.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Two commits that completed in the same millisecond take consecutive
+/// versions in requested order, and the earlier of those versions leaves the
+/// later commit out even though both completed at its completion time.
+#[tokio::test]
+async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
+    use hudi_core::config::table::TableTypeValue;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        // One file group per append, so no commit rewrites another's rows.
+        .with_option("hoodie.parquet.small.file.limit", "0")
+        .create()
+        .await?;
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "id",
+        arrow_schema::DataType::Utf8,
+        false,
+    )]));
+    for id in ["a", "b", "c"] {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![std::sync::Arc::new(StringArray::from(vec![id]))],
+        )
+        .unwrap();
+        table.append([batch]).await?;
+    }
+
+    // `(requested, completion)` of each commit, in requested order. Complete
+    // the third at its requested time, and the first two together after it.
+    let timeline = dir.path().join(".hoodie/timeline");
+    let mut completed: Vec<(String, String)> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter_map(|name| {
+            let (times, action) = name.split_once('.')?;
+            let (requested, completion) = times.split_once('_')?;
+            (action == "commit").then(|| (requested.to_string(), completion.to_string()))
+        })
+        .collect();
+    completed.sort();
+    assert_eq!(completed.len(), 3, "{completed:?}");
+    let shared = completed[2].1.clone();
+    let renamed = [
+        (&completed[0], shared.clone()),
+        (&completed[1], shared),
+        (&completed[2], completed[2].0.clone()),
+    ];
+    for ((requested, completion), new_completion) in renamed {
+        std::fs::rename(
+            timeline.join(format!("{requested}_{completion}.commit")),
+            timeline.join(format!("{requested}_{new_completion}.commit")),
+        )
+        .unwrap();
+    }
+
+    let table = Table::new(path).await?;
+    let history: Vec<(Option<usize>, String)> = table
+        .get_history(None)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.version, entry.requested_time))
+        .collect();
+    assert_eq!(
+        history,
+        vec![
+            (Some(2), completed[1].0.clone()),
+            (Some(1), completed[0].0.clone()),
+            (Some(0), completed[2].0.clone()),
+        ]
+    );
+    for (version, expected) in [
+        (0, vec!["c"]),
+        (1, vec!["a", "c"]),
+        (2, vec!["a", "b", "c"]),
+    ] {
+        let options = ReadOptions::new().with_as_of_version(version);
+        let file_ids = |slices: Vec<hudi_core::file_group::file_slice::FileSlice>| {
+            let mut ids: Vec<String> = slices.iter().map(|s| s.file_id().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let streamed: Vec<_> =
+            futures::TryStreamExt::try_collect(table.get_file_slices_stream(&options).await?)
+                .await?;
+        let streamed = file_ids(streamed);
+        assert_eq!(streamed, file_ids(table.get_file_slices(&options).await?));
+        assert_eq!(streamed.len(), expected.len(), "version {version}");
+        let batches = table.read(&options).await?;
+        assert_eq!(sorted_ids(&batches), expected, "version {version}");
+    }
+    Ok(())
+}
+
+/// On timeline layout 2 a replacecommit requested before a commit and
+/// completing after it takes the later version: the commit's version still
+/// reads the file groups the replacecommit replaces, and the replacecommit's
+/// version reads its own rows and the commit's, whose file group it did not
+/// replace.
+#[tokio::test]
+async fn a_replacecommit_completing_after_a_later_commit_takes_the_next_version() -> Result<()> {
+    use arrow_schema::{DataType, Field, Schema};
+    use hudi_core::config::table::TableTypeValue;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+    let rows = |rows: &[(&str, &str)]| {
+        let (ids, cities): (Vec<&str>, Vec<&str>) = rows.iter().copied().unzip();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(cities)),
+            ],
+        )
+        .unwrap()
+    };
+    table.append([rows(&[("a", "sf"), ("b", "nyc")])]).await?;
+    let replace = table.overwrite([rows(&[("x", "sf")])]).await?;
+    let later = table.append([rows(&[("c", "la")])]).await?;
+    let (replace_requested, replace_completed) = (
+        replace.requested_time.unwrap(),
+        replace.completion_time.unwrap(),
+    );
+    let (later_requested, later_completed) = (
+        later.requested_time.unwrap(),
+        later.completion_time.unwrap(),
+    );
+
+    // Complete the later commit at its requested time, and the replacecommit
+    // after it.
+    let timeline = dir.path().join(".hoodie/timeline");
+    std::fs::rename(
+        timeline.join(format!("{later_requested}_{later_completed}.commit")),
+        timeline.join(format!("{later_requested}_{later_requested}.commit")),
+    )
+    .unwrap();
+    std::fs::rename(
+        timeline.join(format!(
+            "{replace_requested}_{replace_completed}.replacecommit"
+        )),
+        timeline.join(format!(
+            "{replace_requested}_{later_completed}.replacecommit"
+        )),
+    )
+    .unwrap();
+
+    let table = Table::new(path).await?;
+    let history = table.get_history(None).await?;
+    let entries: Vec<(Option<usize>, &str, &str, u64)> = history
+        .iter()
+        .map(|entry| {
+            (
+                entry.version,
+                entry.requested_time.as_str(),
+                entry.action.as_str(),
+                entry.file_groups_replaced,
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries[..2],
+        [
+            (Some(2), replace_requested.as_str(), "replacecommit", 2),
+            (Some(1), later_requested.as_str(), "commit", 0),
+        ]
+    );
+    for (version, expected) in [
+        (0, vec!["a", "b"]),
+        (1, vec!["a", "b", "c"]),
+        (2, vec!["c", "x"]),
+    ] {
+        let batches = table
+            .read(&ReadOptions::new().with_as_of_version(version))
+            .await?;
+        assert_eq!(sorted_ids(&batches), expected, "version {version}");
+    }
+    Ok(())
+}
+
 /// A path without `.hoodie/hoodie.properties` holds no table; that is told
 /// apart from other storage errors so callers can create the table instead.
 #[tokio::test]
@@ -239,6 +679,131 @@ async fn open_missing_metadata_table_is_not_table_not_found() {
         matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains(".hoodie/metadata"),
         "{err}"
     );
+}
+
+/// A metadata table opened by mistake, whose commits record no schema, fails with an error
+/// naming the table to open instead. The original error is kept, also for a corrupt commit.
+#[tokio::test]
+async fn read_metadata_table_without_schema_names_the_data_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids = std::sync::Arc::new(StringArray::from(vec!["a"]));
+    table
+        .append([RecordBatch::try_from_iter([("id", ids as _)]).unwrap()])
+        .await
+        .unwrap();
+
+    let data_url = table.base_url();
+    let data_url = data_url.as_str().trim_end_matches('/');
+    let hint = format!(
+        "; {data_url}/.hoodie/metadata is the metadata table of the table at {data_url}; \
+         open {data_url} to read the table"
+    );
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    let options = ReadOptions::new();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+        metadata_table.get_file_slices(&options).await.unwrap_err(),
+        metadata_table.read(&options).await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains(&hint), "{err}");
+    }
+
+    let timeline_dir = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let newest_commit = std::fs::read_dir(timeline_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "deltacommit"))
+        .max()
+        .unwrap();
+    std::fs::write(newest_commit, "garbage").unwrap();
+    let metadata_table = Table::new(&format!("{uri}/.hoodie/metadata"))
+        .await
+        .unwrap();
+    for err in [
+        metadata_table.get_schema().await.unwrap_err(),
+        metadata_table.get_schema_in_avro_str().await.unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(err.contains("Failed to create Avro reader"), "{err}");
+        assert!(err.contains(&hint), "{err}");
+    }
+}
+
+/// A metadata table opened as a table, here one written by Spark whose commits record a schema,
+/// refuses to be planned or read, with an error naming the data table and the metadata read on
+/// it. Without its partition field the read returned no rows; with it, the read failed on the
+/// HFile log blocks.
+#[tokio::test]
+async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
+    let data_path = SampleTable::V9TxnsNonpartMeta.path_to_mor_avro();
+    let data_table = Table::new(&data_path).await?;
+    let data_url = data_table.base_url();
+    let data_url = data_url.as_str().trim_end_matches('/');
+    let hint = format!(
+        "; {data_url}/.hoodie/metadata is the metadata table of the table at {data_url}; \
+         open {data_url} to read the table"
+    );
+    let metadata_path = format!("{data_path}/.hoodie/metadata");
+    let options = ReadOptions::new();
+    for table_options in [vec![], vec![("hoodie.table.partition.fields", "partition")]] {
+        let metadata_table = Table::new_with_options(&metadata_path, table_options.clone()).await?;
+        for (entry_point, result) in [
+            (
+                "get_file_slices",
+                metadata_table.get_file_slices(&options).await.map(|_| ()),
+            ),
+            (
+                "get_file_slices_stream",
+                metadata_table
+                    .get_file_slices_stream(&options)
+                    .await
+                    .map(|_| ()),
+            ),
+            ("read", metadata_table.read(&options).await.map(|_| ())),
+            (
+                "read_stream",
+                metadata_table.read_stream(&options).await.map(|_| ()),
+            ),
+            (
+                "create_file_group_reader_with_options",
+                metadata_table
+                    .create_file_group_reader_with_options(
+                        None,
+                        hudi_core::config::util::empty_options(),
+                    )
+                    .await
+                    .map(|_| ()),
+            ),
+        ] {
+            let Err(err) = result else {
+                panic!("{entry_point} with {table_options:?} must refuse a metadata table");
+            };
+            let message = err.to_string();
+            assert!(
+                matches!(err, CoreError::MetadataTable(_))
+                    && message.contains("read_metadata_table_partition_arrow")
+                    && message.contains(&hint),
+                "{entry_point} with {table_options:?}: {message}"
+            );
+        }
+    }
+
+    let files = data_table
+        .read_metadata_table_partition_arrow("files", &[])
+        .await?;
+    assert!(files.num_rows() > 0);
+    Ok(())
 }
 
 /// Test helper module for v6 tables (pre-1.0 spec)
@@ -644,6 +1209,43 @@ mod v6_tables {
                     );
                 }
             }
+            Ok(())
+        }
+
+        /// The pending compaction takes a version below the delta commits
+        /// requested after it once it completes, so those carry no version and
+        /// a read as of one is refused.
+        #[tokio::test]
+        async fn test_delta_commits_after_a_pending_compaction_have_no_version() -> Result<()> {
+            let path = QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro();
+            let table = Table::new(&path).await?;
+            let history: Vec<(Option<usize>, String)> = table
+                .get_history(None)
+                .await?
+                .into_iter()
+                .map(|entry| (entry.version, entry.requested_time))
+                .collect();
+            assert_eq!(
+                history.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+                vec![None, None, Some(1), Some(0)]
+            );
+            assert_eq!(history[1].1, UPDATE_B);
+            assert_eq!(history[2].1, UPDATE_A);
+            assert_eq!(
+                fares(&path, "2", ReadOptions::new().with_as_of_version(1)).await?,
+                rows(&[("a", 11.0), ("b", 20.0), ("c", 30.0), ("d", 40.0)])
+            );
+            let err = table
+                .read(&ReadOptions::new().with_as_of_version(2))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Unsupported(_))
+                    && err.to_string().contains(&format!(
+                        "instant {COMPACTION} is still pending and takes a version at or below it"
+                    )),
+                "{err}"
+            );
             Ok(())
         }
 
@@ -4338,6 +4940,155 @@ mod schema_on_read_evolution {
     }
 }
 
+mod schema_on_write_evolution {
+    use super::*;
+
+    async fn ids(table: &Table, filter: (&str, &str, &str)) -> Result<Vec<String>> {
+        let options = ReadOptions::new().with_filters([filter])?;
+        let mut ids: Vec<String> = table
+            .read(&options)
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column_by_name("id").unwrap();
+                let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
+                ids.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// `v` was an int when the first file group and its column stats were
+    /// written (9, 50, 100) and is a string since (`"7"`); as text, "9" sorts
+    /// after "100", so those stats bound nothing. Pruning reads the metadata
+    /// table's column stats, or the base file footers with it disabled.
+    #[tokio::test]
+    async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/schema_evolution/int_to_string_cow.zip");
+        let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
+        for metadata_enabled in ["true", "false"] {
+            let table = Table::new_with_options(
+                path.to_str().unwrap(),
+                [("hoodie.metadata.enable", metadata_enabled)],
+            )
+            .await?;
+            for (filter, expected) in [
+                (("v", "=", "9"), vec!["k1"]),
+                (("v", "=", "50"), vec!["k2"]),
+                (("v", "=", "100"), vec!["k3"]),
+                (("v", "=", "7"), vec!["k4"]),
+                (("v", ">=", "5"), vec!["k1", "k2", "k4"]),
+                (("v", "<", "2"), vec!["k3"]),
+            ] {
+                let ids = ids(&table, filter).await?;
+                assert_eq!(ids, expected, "{filter:?}, metadata {metadata_enabled}");
+            }
+            // The second file group's stats were written as strings and still prune.
+            let slices = table
+                .get_file_slices(&ReadOptions::new().with_filters([("v", "=", "50")])?)
+                .await?;
+            assert_eq!(slices.len(), 1, "metadata {metadata_enabled}");
+        }
+        Ok(())
+    }
+}
+
+/// Debezium sends a placeholder for a large (TOAST) column that an update did
+/// not change. Hudi Java names that placeholder in the table config, and the
+/// merge keeps the stored value.
+mod postgres_debezium_tables {
+    use super::*;
+    use arrow::compute::concat_batches;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    /// Completion time of the table's first commit, the insert of `a` and `b`.
+    const INSERT_COMPLETED: &str = "20261225070937174";
+
+    fn extract(table: &str) -> String {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../test/data/postgres_debezium/{table}.zip"));
+        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
+        path.to_str().unwrap().to_string()
+    }
+
+    async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
+        let batches = Table::new(uri).await?.read(&options).await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let ids = batch["id"].as_string::<i32>();
+        let ns = batch["n"].as_primitive::<Int32Type>();
+        let bigs = batch["big"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i).into(), ns.value(i), bigs.value(i).into()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Reads the table with and without a projection, before and after `compact()`.
+    /// `a` and `b` are the `n` and `big` that Spark returns for the same table.
+    async fn check_reads_and_compact(
+        table: &str,
+        num_log_files: usize,
+        a: (i32, &str),
+        b: (i32, &str),
+    ) -> Result<()> {
+        let uri = &extract(table);
+        let expected = vec![
+            ("a".to_string(), a.0, a.1.to_string()),
+            ("b".to_string(), b.0, b.1.to_string()),
+        ];
+        let projected = || ReadOptions::new().with_projection(["id", "n", "big"]);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+
+        let result = Table::new(uri).await?.compact().await?;
+        assert_eq!(result.num_log_files, num_log_files);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_read_and_compact() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_mor", 1, (1, "x"), (20, "y")).await
+    }
+
+    /// The placeholder keeps the value of the log update before it, not the base row's.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_value_of_an_earlier_log_update() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_two_updates", 2, (1, "x"), (30, "y2")).await
+    }
+
+    /// The log record holding the placeholder was written before `extra` was added,
+    /// so it has fewer columns than the table.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_a_column_is_added() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_added_column", 2, (10, "x2"), (20, "y")).await
+    }
+
+    /// The window leaves out the insert, so the update has no stored value to
+    /// keep and returns the placeholder, as Spark does.
+    #[tokio::test]
+    async fn test_incremental_read_of_only_the_update_returns_unavailable_value() -> Result<()> {
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(INSERT_COMPLETED)
+            .with_projection(["id", "n", "big"]);
+        assert_eq!(
+            rows(&extract("postgres_debezium_mor"), options).await?,
+            vec![(
+                "b".to_string(),
+                20,
+                "__debezium_unavailable_value".to_string()
+            )]
+        );
+        Ok(())
+    }
+}
+
 /// Time travel to an instant the cleaner has already cleaned.
 ///
 /// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the
@@ -4360,9 +5111,18 @@ mod time_travel_over_cleaned_commits {
     }
 
     async fn rows_as_of(hudi_table: &Table, timestamp: &str) -> Result<Vec<(i32, String, bool)>> {
-        let batches = hudi_table
-            .read(&ReadOptions::new().with_as_of_timestamp(timestamp))
-            .await?;
+        rows_of(
+            hudi_table,
+            &ReadOptions::new().with_as_of_timestamp(timestamp),
+        )
+        .await
+    }
+
+    async fn rows_of(
+        hudi_table: &Table,
+        options: &ReadOptions,
+    ) -> Result<Vec<(i32, String, bool)>> {
+        let batches = hudi_table.read(options).await?;
         let batch = concat_batches(&batches[0].schema(), &batches)?;
         Ok(SampleTable::sample_data_order_by_id(&batch)
             .into_iter()
@@ -4413,6 +5173,21 @@ mod time_travel_over_cleaned_commits {
                 ],
                 "{table:?}"
             );
+            // A version is held to the same bound as its requested time, even
+            // when the clean retains from the very next commit.
+            for version in 0..2 {
+                let options = ReadOptions::new().with_as_of_version(version);
+                assert_refused(
+                    hudi_table.read(&options).await,
+                    CLEANED,
+                    &format!("version {version}"),
+                );
+            }
+            assert_eq!(
+                rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(2)).await?,
+                rows_as_of(&hudi_table, &commits[2]).await?,
+                "{table:?}"
+            );
         }
         Ok(())
     }
@@ -4420,7 +5195,9 @@ mod time_travel_over_cleaned_commits {
     /// File-version cleaning records no earliest commit to retain, so only an
     /// instant before the active timeline's first commit is refused. Hudi admits
     /// the first commit itself and returns only id 2, whose base file from it
-    /// survived the clean.
+    /// survived the clean. A read as of a version is refused instead when it
+    /// leaves out a commit requested before the clean, and reads in full
+    /// otherwise, including a version that leaves out only a later commit.
     #[tokio::test]
     async fn test_time_travel_under_file_version_cleaning_checks_first_active_commit() -> Result<()>
     {
@@ -4438,6 +5215,75 @@ mod time_travel_over_cleaned_commits {
         assert_eq!(
             rows_as_of(&hudi_table, &commits[0]).await?,
             vec![(2, "Bob".to_string(), false)]
+        );
+
+        // A version is not read partially: one that leaves out a commit
+        // requested before the clean is refused, and the latest reads in full.
+        let last = commits.len() - 1;
+        for version in 0..last {
+            assert_refused(
+                hudi_table
+                    .read(&ReadOptions::new().with_as_of_version(version))
+                    .await,
+                "Cleaner may have cleaned up the file versions of interest",
+                &format!("version {version}"),
+            );
+        }
+        let latest = vec![
+            (1, "Alicia".to_string(), false),
+            (2, "Bob".to_string(), false),
+        ];
+        assert_eq!(
+            rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(last)).await?,
+            latest
+        );
+
+        // A commit requested after the clean leaves the version before it
+        // readable, since the clean saw that version's slices as the latest.
+        let path = SampleTable::V9CleanKeepLatestFileVersions.path_to_cow_fresh();
+        let mut writer = Table::new(&path).await?;
+        let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, true),
+            arrow_schema::Field::new("name", arrow_schema::DataType::Utf8, true),
+            arrow_schema::Field::new("isActive", arrow_schema::DataType::Boolean, true),
+            arrow_schema::Field::new("longField", arrow_schema::DataType::Int64, true),
+            arrow_schema::Field::new("byteField", arrow_schema::DataType::Int32, true),
+        ]));
+        let carol = RecordBatch::try_new(
+            schema,
+            vec![
+                std::sync::Arc::new(arrow_array::Int32Array::from(vec![3])),
+                std::sync::Arc::new(StringArray::from(vec!["Carol"])),
+                std::sync::Arc::new(arrow_array::BooleanArray::from(vec![true])),
+                std::sync::Arc::new(Int64Array::from(vec![3000])),
+                std::sync::Arc::new(arrow_array::Int32Array::from(vec![30])),
+            ],
+        )
+        .unwrap();
+        writer.append([carol]).await?;
+        let hudi_table = Table::new(&path).await?;
+        for version in 0..last {
+            assert_refused(
+                hudi_table
+                    .read(&ReadOptions::new().with_as_of_version(version))
+                    .await,
+                "Cleaner may have cleaned up the file versions of interest",
+                &format!("version {version} after an append"),
+            );
+        }
+        assert_eq!(
+            rows_of(&hudi_table, &ReadOptions::new().with_as_of_version(last)).await?,
+            latest
+        );
+        let mut all = latest;
+        all.push((3, "Carol".to_string(), true));
+        assert_eq!(
+            rows_of(
+                &hudi_table,
+                &ReadOptions::new().with_as_of_version(last + 1)
+            )
+            .await?,
+            all
         );
         Ok(())
     }
@@ -4549,6 +5395,56 @@ mod custom_keygen_partition_paths {
         assert_eq!(ids, vec![1]);
         Ok(())
     }
+}
+
+/// A Lance 2.0 base file stores no struct nulls: a null struct reads back as one
+/// whose children are all null. In this Java-written table, whose BLOB fields are
+/// all nullable, the null `reference` of an inline BLOB row is such a struct; it
+/// must read as null.
+#[cfg(feature = "lance")]
+#[tokio::test]
+async fn test_lance_base_file_restores_null_structs() {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/lance_blob/lance_blob_vec_cow.zip");
+    let base = hudi_test::extract_test_table(&zip).join("lance_blob_vec_cow");
+    let table = Table::new(base.to_str().unwrap()).await.unwrap();
+    let batches = table
+        .read(&ReadOptions::new().with_projection(["id", "payload"]))
+        .await
+        .unwrap();
+    let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let order = arrow::compute::sort_to_indices(batch.column(0), None, None).unwrap();
+    let ids = arrow::compute::take(batch.column(0), &order, None).unwrap();
+    let payload = arrow::compute::take(batch.column(1), &order, None).unwrap();
+    let ids: Vec<_> = ids.as_string::<i32>().iter().map(Option::unwrap).collect();
+    assert_eq!(ids, ["k1", "k2", "k3", "k4", "k5", "k6", "k7"]);
+
+    let payload = payload.as_struct();
+    let data = payload.column(1).as_binary::<i32>();
+    let reference = payload.column(2).as_struct();
+    let offsets = reference.column(1).as_primitive::<Int64Type>();
+    let lengths = reference.column(2).as_primitive::<Int64Type>();
+    let inline = |row: usize| {
+        (!reference.is_valid(row) && data.is_valid(row)).then(|| data.value(row).to_vec())
+    };
+    let out_of_line = |row: usize| {
+        reference
+            .is_valid(row)
+            .then(|| (offsets.value(row), lengths.value(row)))
+    };
+    assert_eq!(inline(0), Some(b"hello".to_vec()));
+    assert_eq!(inline(1), Some(vec![]));
+    assert_eq!(out_of_line(2), Some((0, 10)));
+    assert_eq!(out_of_line(3), Some((10, 20)));
+    assert_eq!(
+        inline(4),
+        Some((0..2048).map(|i| (i % 256) as u8).collect())
+    );
+    assert_eq!(inline(5), Some((0..300).map(|i| (i % 7) as u8).collect()));
+    assert_eq!(out_of_line(6), Some((1000, 3000)));
 }
 
 /// An engine's Arrow stream reader can poll a slice's stream again after it

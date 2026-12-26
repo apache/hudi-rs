@@ -64,39 +64,26 @@ pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec
 /// update/delete must rewrite the affected groups, not the whole table).
 ///
 /// Scans slice by slice, so peak memory holds the affected groups plus one
-/// transient slice. `filter` is validated against the first non-empty slice's
-/// schema. Base paths are `None` for log-only MOR groups; COW callers convert
-/// that to an error. Returns `Ok(None)` when no row matches (no commit).
+/// transient slice. A slice whose rows lack `filter`'s column is an error, not a
+/// match on every row. Base paths are `None` for log-only MOR groups. Returns
+/// `Ok(None)` when no row matches (no commit).
 #[allow(clippy::type_complexity)]
 pub(super) async fn data_for_filter_matches(
     table: &Table,
     filter: &Filter,
 ) -> Result<Option<(RecordBatch, Vec<String>, Vec<Option<String>>, Vec<String>)>> {
     let slices = table.plan_file_slices(&ReadOptions::new()).await?;
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     let mut batches = Vec::new();
     let mut kept_ids = Vec::new();
     let mut kept_paths = Vec::new();
     let mut row_file_ids = Vec::new();
-    let mut validated = false;
     for slice in slices {
         let batch = reader.read_file_slice(&slice, &ReadOptions::new()).await?;
         if batch.num_rows() == 0 {
             continue;
         }
-        if !validated {
-            validate_fields_against_schemas(
-                std::slice::from_ref(filter),
-                [batch.schema().as_ref()],
-            )?;
-            validated = true;
-        }
-        let mask = filters_to_row_mask(std::slice::from_ref(filter), &batch)?;
+        let mask = filters_to_row_mask_strict(std::slice::from_ref(filter), &batch)?;
         if !mask.iter().any(|m| m.unwrap_or(false)) {
             continue;
         }
@@ -569,12 +556,7 @@ pub(super) async fn resolve_partial_moves(
     if wanted.is_empty() {
         return Ok((incoming.clone(), route_keys));
     }
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     let mut stored = Vec::new();
     for file_id in moved.keys() {
         let Some(slice) = slices.get(file_id) else {

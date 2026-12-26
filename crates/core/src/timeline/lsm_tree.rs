@@ -17,12 +17,28 @@
  * under the License.
  */
 
+//! The LSM timeline history of timeline layout 2: the published files Java's
+//! `LSMTimeline` reads, and the completion times they record.
+
 use crate::Result;
+use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::{TimelineHistoryPath, TimelinePath};
 use crate::error::CoreError;
+use crate::file_group::base_file::parquet::ObjectStoreReader;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
+use crate::storage::util::join_url_segments;
+use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
+use arrow_array::{Array, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use futures::TryStreamExt;
+use object_store::path::Path as ObjPath;
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::ProjectionMask;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 #[cfg(not(tarpaulin_include))]
@@ -105,5 +121,612 @@ impl LSMTree {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Bytes fetched from the end of a history file to read its footer in one
+/// request: the footer of a file holding a few hundred instants is far smaller.
+const FOOTER_SIZE_HINT: usize = 64 * 1024;
+
+/// The history directory, shared by the reader and the archiver so both
+/// resolve the same folder.
+pub(crate) fn history_dir(hudi_configs: &HudiConfigs) -> String {
+    let timeline_path: String = hudi_configs.get_or_default(TimelinePath).into();
+    let history_path: String = hudi_configs.get_or_default(TimelineHistoryPath).into();
+    format!("{HUDI_METADATA_DIR}/{timeline_path}/{history_path}")
+}
+
+/// Java `HoodieLSMTimelineManifest`: `{"files":[{"fileName":..,"fileLen":..}]}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct LsmManifest {
+    pub files: Vec<LsmFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LsmFileEntry {
+    pub file_name: String,
+    pub file_len: i64,
+}
+
+/// Arrow shape of Java `HoodieLSMTimelineInstant.avsc`.
+pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("instantTime", DataType::Utf8, true),
+        Field::new("completionTime", DataType::Utf8, true),
+        Field::new("action", DataType::Utf8, true),
+        Field::new("metadata", DataType::Binary, true),
+        Field::new("plan", DataType::Binary, true),
+        Field::new("version", DataType::Int32, false),
+    ]))
+}
+
+/// The version `_version_` names, 0 when nothing has been published.
+///
+/// Java's archiver publishes a version by deleting `_version_` and writing it
+/// again, so a `_version_` that cannot be read or parsed falls back to the
+/// latest `manifest_N` listed, as Java's `LSMTimeline.latestSnapshotVersion`
+/// does.
+async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
+    let path = format!("{history_dir}/_version_");
+    match storage.get_file_data(&path).await {
+        Ok(bytes) => match String::from_utf8_lossy(&bytes).trim().parse() {
+            Ok(version) => return Ok(version),
+            Err(error) => log::warn!("Error parsing version file {path}: {error}"),
+        },
+        Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {}
+        Err(error) => log::warn!("Error reading version file {path}: {error}"),
+    }
+    Ok(storage
+        .list_files(Some(history_dir))
+        .await?
+        .iter()
+        .filter_map(|file| file.name.strip_prefix("manifest_")?.parse().ok())
+        .max()
+        .unwrap_or(0))
+}
+
+async fn read_manifest_at(
+    storage: &Storage,
+    history_dir: &str,
+    version: i64,
+) -> Result<LsmManifest> {
+    if version == 0 {
+        return Ok(LsmManifest::default());
+    }
+    let bytes = storage
+        .get_file_data(&format!("{history_dir}/manifest_{version}"))
+        .await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::Timeline(format!("invalid LSM manifest: {e}")))
+}
+
+/// The current version and the manifest it names.
+pub(crate) async fn read_manifest(
+    storage: &Storage,
+    history_dir: &str,
+) -> Result<(i64, LsmManifest)> {
+    let version = read_version(storage, history_dir).await?;
+    Ok((
+        version,
+        read_manifest_at(storage, history_dir, version).await?,
+    ))
+}
+
+/// Completion times, keyed by requested time, of the archived instants in
+/// `requested`, read from the current history files whose name range holds
+/// one of them. An instant the history does not hold, or no history, is left
+/// out.
+///
+/// A manifest or file that the current version names can be gone by the time
+/// it is read, when another writer publishes a newer version and removes what
+/// the old one named. A failed read is therefore retried once if `_version_`
+/// has moved since.
+pub(crate) async fn read_archived_completion_times(
+    storage: &Storage,
+    history_dir: &str,
+    requested: &BTreeSet<String>,
+) -> Result<HashMap<String, String>> {
+    let mut version = read_version(storage, history_dir).await?;
+    let mut retried = false;
+    loop {
+        let read = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            let files: Vec<&LsmFileEntry> = manifest
+                .files
+                .iter()
+                .filter(|entry| {
+                    file_range(entry).is_some_and(|(file_min, file_max)| {
+                        requested
+                            .range::<str, _>((Bound::Included(file_min), Bound::Included(file_max)))
+                            .next()
+                            .is_some()
+                    })
+                })
+                .collect();
+            let mut times = completion_times_in_files(storage, history_dir, &files).await?;
+            times.retain(|instant, _| requested.contains(instant));
+            Ok(times)
+        };
+        match read.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Completion times, keyed by requested time, of the instants held by the
+/// files of `manifest` whose name range (`{min}_{max}_{level}.parquet`)
+/// overlaps `[min, max]`. An instant archived without a completion time maps
+/// to its requested time, as Java's `CompletionTimeQueryViewV2.setCompletionTime`
+/// maps it.
+///
+/// Only the two time columns are fetched, by range, a bounded number of files
+/// at a time.
+pub(crate) async fn archived_completion_times(
+    storage: &Storage,
+    history_dir: &str,
+    manifest: &LsmManifest,
+    min: &str,
+    max: &str,
+) -> Result<HashMap<String, String>> {
+    let files: Vec<&LsmFileEntry> = manifest
+        .files
+        .iter()
+        .filter(|entry| {
+            file_range(entry).is_some_and(|(file_min, file_max)| file_max >= min && file_min <= max)
+        })
+        .collect();
+    completion_times_in_files(storage, history_dir, &files).await
+}
+
+/// The `{min}_{max}` instant range a history file's name gives.
+fn file_range(entry: &LsmFileEntry) -> Option<(&str, &str)> {
+    let mut range = entry.file_name.splitn(3, '_');
+    Some((range.next()?, range.next()?))
+}
+
+async fn completion_times_in_files(
+    storage: &Storage,
+    history_dir: &str,
+    files: &[&LsmFileEntry],
+) -> Result<HashMap<String, String>> {
+    let per_file = bounded_in_order(files, TIMELINE_READ_CONCURRENCY, |entry| {
+        completion_times_in(storage, history_dir, entry)
+    })
+    .await?;
+    Ok(per_file.into_iter().flatten().collect())
+}
+
+async fn completion_times_in(
+    storage: &Storage,
+    history_dir: &str,
+    entry: &LsmFileEntry,
+) -> Result<Vec<(String, String)>> {
+    let read_error = |e: parquet::errors::ParquetError| {
+        CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
+    };
+    let url = join_url_segments(
+        &storage.base_url,
+        &[&format!("{history_dir}/{}", entry.file_name)],
+    )?;
+    let path =
+        ObjPath::from_url_path(url.path()).map_err(|e| CoreError::Timeline(e.to_string()))?;
+    let file_size = match u64::try_from(entry.file_len) {
+        Ok(size) if size > 0 => size,
+        _ => {
+            object_store::ObjectStoreExt::head(storage.object_store.as_ref(), &path)
+                .await
+                .map_err(|e| {
+                    CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
+                })?
+                .size
+        }
+    };
+    let reader = ObjectStoreReader::new(storage.object_store.clone(), path, file_size)
+        .with_footer_size_hint(FOOTER_SIZE_HINT);
+    let builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(read_error)?;
+    let times =
+        ProjectionMask::columns(builder.parquet_schema(), ["instantTime", "completionTime"]);
+    let mut batches = builder.with_projection(times).build().map_err(read_error)?;
+    let mut completion_times = Vec::new();
+    while let Some(batch) = batches.try_next().await.map_err(read_error)? {
+        // A layout this reader does not know fails the read, rather than
+        // reading as if the history held none of its instants.
+        let string_column = |name: &str| -> Result<Option<StringArray>> {
+            let Some(column) = batch.column_by_name(name) else {
+                return Ok(None);
+            };
+            match column.data_type() {
+                DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView => {
+                    // Not the safe cast, which reads invalid UTF-8 as null.
+                    let strict = arrow_cast::CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    };
+                    let strings = arrow_cast::cast_with_options(column, &DataType::Utf8, &strict)
+                        .map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "read LSM file {}: column '{name}': {e}",
+                            entry.file_name
+                        ))
+                    })?;
+                    Ok(strings.as_any().downcast_ref::<StringArray>().cloned())
+                }
+                other => Err(CoreError::Timeline(format!(
+                    "read LSM file {}: column '{name}' is {other}, not a string",
+                    entry.file_name
+                ))),
+            }
+        };
+        let Some(requested_times) = string_column("instantTime")? else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'instantTime' column",
+                entry.file_name
+            )));
+        };
+        let completions = string_column("completionTime")?;
+        for (row, requested) in requested_times.iter().enumerate() {
+            let Some(requested) = requested else {
+                continue;
+            };
+            let completion = completions
+                .as_ref()
+                .filter(|c| c.is_valid(row))
+                .map_or(requested, |c| c.value(row));
+            completion_times.push((requested.to_string(), completion.to_string()));
+        }
+    }
+    Ok(completion_times)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::fault::BeforeRequestStore;
+    use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch};
+    use object_store::ObjectStore;
+    use object_store::local::LocalFileSystem;
+    use std::path::Path;
+
+    const HISTORY: &str = "history";
+
+    fn history_file(rows: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["deltacommit"; rows.len()])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows.len()])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows.len()])),
+                Arc::new(Int32Array::from(vec![1; rows.len()])),
+            ],
+        )
+        .unwrap();
+        let mut parquet = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut parquet, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        parquet
+    }
+
+    /// Write `files` and publish `version` naming the ones in `manifest`.
+    fn publish(base: &Path, version: i64, files: &[(&str, Vec<u8>)], manifest: &[&str]) {
+        let history = base.join(HISTORY);
+        std::fs::create_dir_all(&history).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(history.join(name), bytes).unwrap();
+        }
+        let entries: Vec<LsmFileEntry> = manifest
+            .iter()
+            .map(|name| LsmFileEntry {
+                file_name: name.to_string(),
+                file_len: std::fs::metadata(history.join(name)).unwrap().len() as i64,
+            })
+            .collect();
+        std::fs::write(
+            history.join(format!("manifest_{version}")),
+            serde_json::to_vec(&LsmManifest { files: entries }).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+    }
+
+    fn storage_over(base: &Path, store: Arc<dyn ObjectStore>) -> Arc<Storage> {
+        Storage::new_with_object_store(
+            url::Url::from_directory_path(base).unwrap(),
+            store,
+            Arc::new(HudiConfigs::empty()),
+        )
+    }
+
+    const A: &str = "20260101000000100_20260101000000100_0.parquet";
+    const B: &str = "20260101000000200_20260101000000300_0.parquet";
+
+    fn instants(instants: &[&str]) -> BTreeSet<String> {
+        instants.iter().map(|i| i.to_string()).collect()
+    }
+
+    /// History files Java wrote (`crates/test/data/lsm_history_spark`, by
+    /// Spark 3.5.5 with Hudi 1.1.1) read to the completion times Java's
+    /// archived timeline reads back, delta commits, compactions and cleans
+    /// alike.
+    #[tokio::test]
+    async fn test_read_history_written_by_java() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/data/lsm_history_spark")
+            .canonicalize()
+            .unwrap();
+        let archived = std::fs::read_to_string(fixture.join("archived.txt")).unwrap();
+        let archived: Vec<Vec<&str>> = archived
+            .lines()
+            .map(|line| line.split(' ').collect())
+            .collect();
+        let expected: HashMap<String, String> = archived
+            .iter()
+            .map(|fields| (fields[0].to_string(), fields[1].to_string()))
+            .collect();
+        let delta_commits: BTreeSet<String> = archived
+            .iter()
+            .filter(|fields| fields[2] == "deltacommit")
+            .map(|fields| fields[0].to_string())
+            .collect();
+        assert!(delta_commits.len() > 1);
+
+        let storage = storage_over(&fixture, Arc::new(LocalFileSystem::new()));
+        let (version, manifest) = read_manifest(&storage, HISTORY).await.unwrap();
+        assert_eq!(version, 6);
+        assert_eq!(manifest.files.len(), 6);
+        let all = archived_completion_times(&storage, HISTORY, &manifest, "0", "9")
+            .await
+            .unwrap();
+        assert_eq!(all, expected);
+        let read = read_archived_completion_times(&storage, HISTORY, &delta_commits)
+            .await
+            .unwrap();
+        let expected_delta_commits: HashMap<String, String> = expected
+            .into_iter()
+            .filter(|(instant, _)| delta_commits.contains(instant))
+            .collect();
+        assert_eq!(read, expected_delta_commits);
+    }
+
+    /// A history file whose instant time column is missing or not a string
+    /// fails the read, rather than reading as no archived instants.
+    #[tokio::test]
+    async fn test_read_history_file_of_unknown_layout_fails() {
+        let instant_times = |field: Field, column: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![
+                field,
+                Field::new("completionTime", DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    column,
+                    Arc::new(StringArray::from(vec![Some("20260101000000150")])),
+                ],
+            )
+            .unwrap();
+            let mut parquet = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut parquet, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            parquet
+        };
+        let cases = [
+            (
+                instant_times(
+                    Field::new("instantTime", DataType::Int64, false),
+                    Arc::new(arrow_array::Int64Array::from(vec![20260101000000100])),
+                ),
+                "column 'instantTime' is Int64, not a string",
+            ),
+            (
+                instant_times(
+                    Field::new("requestedTime", DataType::Utf8, false),
+                    Arc::new(StringArray::from(vec!["20260101000000100"])),
+                ),
+                "it has no 'instantTime' column",
+            ),
+        ];
+        for (file, reason) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            publish(dir.path(), 1, &[(A, file)], &[A]);
+            let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+            let error = read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100"]),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Timeline(message) if message.contains(reason)),
+                "{error}"
+            );
+        }
+    }
+
+    /// Completion times come from the files whose range holds an instant
+    /// asked for, and an instant archived without one maps to its requested
+    /// time.
+    #[tokio::test]
+    async fn test_read_archived_completion_times() {
+        let dir = tempfile::tempdir().unwrap();
+        publish(
+            dir.path(),
+            1,
+            &[
+                (
+                    A,
+                    history_file(&[("20260101000000100", Some("20260101000000150"))]),
+                ),
+                (
+                    B,
+                    history_file(&[
+                        ("20260101000000200", None),
+                        ("20260101000000300", Some("20260101000000350")),
+                    ]),
+                ),
+            ],
+            &[A, B],
+        );
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let times = read_archived_completion_times(
+            &storage,
+            HISTORY,
+            &instants(&[
+                "20260101000000200",
+                "20260101000000250",
+                "20260101000000300",
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            times,
+            HashMap::from([
+                (
+                    "20260101000000200".to_string(),
+                    "20260101000000200".to_string()
+                ),
+                (
+                    "20260101000000300".to_string(),
+                    "20260101000000350".to_string()
+                ),
+            ])
+        );
+        assert!(
+            read_archived_completion_times(&storage, "missing", &instants(&["20260101000000100"]))
+                .await
+                .unwrap()
+                .is_empty(),
+            "no history reads as none"
+        );
+
+        assert_eq!(
+            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000200"]))
+                .await
+                .unwrap(),
+            HashMap::from([(
+                "20260101000000200".to_string(),
+                "20260101000000200".to_string()
+            )]),
+            "only the instants asked for"
+        );
+
+        std::fs::remove_file(dir.path().join(HISTORY).join(B)).unwrap();
+        assert_eq!(
+            read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100", "20260101000000400"])
+            )
+            .await
+            .unwrap()
+            .len(),
+            1,
+            "a file whose range holds no instant asked for is not read, though it lies between them"
+        );
+    }
+
+    /// A `_version_` that is missing or does not parse, as a Java archiver can
+    /// leave it while it publishes, reads as the highest `manifest_N` listed.
+    #[tokio::test]
+    async fn test_read_manifest_without_a_readable_version_takes_the_latest_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = history_file(&[("20260101000000100", None)]);
+        for version in [1, 2, 10] {
+            publish(dir.path(), version, &[(A, a.clone())], &[A]);
+        }
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let version_file = dir.path().join(HISTORY).join("_version_");
+        std::fs::write(&version_file, "2").unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 2);
+        std::fs::write(&version_file, "not a version").unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 10);
+        std::fs::remove_file(&version_file).unwrap();
+        assert_eq!(read_manifest(&storage, HISTORY).await.unwrap().0, 10);
+    }
+
+    /// A manifest or file the current version names that another writer
+    /// removes after publishing a newer version is read again from that
+    /// version; one that is gone with no newer version fails the read.
+    #[tokio::test]
+    async fn test_read_archived_completion_times_follows_a_newer_version() {
+        for gone in ["manifest_1", A] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = history_file(&[("20260101000000100", Some("20260101000000150"))]);
+            publish(dir.path(), 1, &[(A, a.clone())], &[A]);
+            let base = dir.path().to_path_buf();
+            let gone_path = base.join(HISTORY).join(gone);
+            let store = BeforeRequestStore::before_get(
+                Arc::new(LocalFileSystem::new()),
+                move |path| path.as_ref().ends_with(gone),
+                Box::pin(async move {
+                    // Version 2 holds A's instant and B's, in a file of its own.
+                    publish(
+                        &base,
+                        2,
+                        &[(
+                            B,
+                            history_file(&[
+                                ("20260101000000100", Some("20260101000000150")),
+                                ("20260101000000200", Some("20260101000000250")),
+                            ]),
+                        )],
+                        &[B],
+                    );
+                    std::fs::remove_file(gone_path).unwrap();
+                }),
+            );
+            let storage = storage_over(dir.path(), store.clone());
+            let times = read_archived_completion_times(
+                &storage,
+                HISTORY,
+                &instants(&["20260101000000100", "20260101000000200"]),
+            )
+            .await
+            .unwrap();
+            assert!(!store.is_armed(), "{gone} was read");
+            assert_eq!(times.len(), 2, "{gone}: {times:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        publish(
+            dir.path(),
+            1,
+            &[(A, history_file(&[("20260101000000100", None)]))],
+            &[A],
+        );
+        std::fs::remove_file(dir.path().join(HISTORY).join(A)).unwrap();
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        assert!(
+            read_archived_completion_times(&storage, HISTORY, &instants(&["20260101000000100"]))
+                .await
+                .is_err()
+        );
     }
 }

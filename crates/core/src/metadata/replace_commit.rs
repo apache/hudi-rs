@@ -92,6 +92,66 @@ impl HoodieRequestedReplaceMetadata {
     }
 }
 
+/// The input groups of Java `HoodieClusteringPlan`: the file groups a
+/// clustering reads and replaces.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClusteringPlanInput {
+    input_groups: Option<Vec<ClusteringGroupInput>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClusteringGroupInput {
+    slices: Option<Vec<ClusteringSliceInput>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClusteringSliceInput {
+    file_id: Option<String>,
+    partition_path: Option<String>,
+}
+
+impl HoodieRequestedReplaceMetadata {
+    /// The (partition path, file id) of every file slice the clustering plan
+    /// reads. Refused when there is no plan or a slice does not name both.
+    pub fn clustering_file_groups(&self) -> Result<Vec<(String, String)>> {
+        let plan = self
+            .clustering_plan
+            .clone()
+            .filter(|plan| !plan.is_null())
+            .ok_or_else(|| CoreError::CommitMetadata("no clustering plan".to_string()))?;
+        let plan: ClusteringPlanInput = serde_json::from_value(plan)
+            .map_err(|e| CoreError::CommitMetadata(format!("unreadable clustering plan: {e}")))?;
+        // Java reads both lists without a null check
+        // (`ClusteringUtils#getFileGroupsFromClusteringPlan`), so a null one
+        // is a plan this crate cannot tell the coverage of either.
+        let missing =
+            |what: &str| CoreError::CommitMetadata(format!("a clustering plan has no {what}"));
+        let mut groups = Vec::new();
+        let mut slices = Vec::new();
+        for group in plan.input_groups.ok_or_else(|| missing("input groups"))? {
+            slices.extend(
+                group
+                    .slices
+                    .ok_or_else(|| missing("slices in an input group"))?,
+            );
+        }
+        for slice in slices {
+            match (slice.partition_path, slice.file_id) {
+                (Some(partition), Some(file_id)) => groups.push((partition, file_id)),
+                _ => {
+                    return Err(CoreError::CommitMetadata(
+                        "a clustering plan slice names no partition path or file id".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(groups)
+    }
+}
+
 impl HoodieReplaceCommitMetadata {
     /// Parse replace commit metadata from a serde_json Map
     pub fn from_json_map(map: &Map<String, Value>) -> Result<Self> {
@@ -163,6 +223,56 @@ impl HoodieReplaceCommitMetadata {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn requested_with_plan(plan: Value) -> HoodieRequestedReplaceMetadata {
+        HoodieRequestedReplaceMetadata {
+            operation_type: Some("CLUSTER".to_string()),
+            clustering_plan: Some(plan),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_clustering_file_groups() {
+        let slice = |partition: &str, file_id: &str| json!({"fileId": file_id, "partitionPath": partition, "dataFilePath": null});
+        let plan = json!({"inputGroups": [
+            {"slices": [slice("p1", "a-0"), slice("p1", "b-0")]},
+            {"slices": [slice("", "c-0")]},
+        ]});
+        assert_eq!(
+            requested_with_plan(plan).clustering_file_groups().unwrap(),
+            [("p1", "a-0"), ("p1", "b-0"), ("", "c-0")]
+                .map(|(p, f)| (p.to_string(), f.to_string()))
+        );
+        assert!(
+            requested_with_plan(json!({"inputGroups": []}))
+                .clustering_file_groups()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_clustering_file_groups_refuses_an_incomplete_plan() {
+        for (case, plan) in [
+            ("no plan", Value::Null),
+            ("null input groups", json!({"inputGroups": null})),
+            ("null slices", json!({"inputGroups": [{"slices": null}]})),
+            (
+                "slice without a file id",
+                json!({"inputGroups": [{"slices": [{"fileId": null, "partitionPath": "p1"}]}]}),
+            ),
+            (
+                "slice without a partition",
+                json!({"inputGroups": [{"slices": [{"fileId": "a-0", "partitionPath": null}]}]}),
+            ),
+        ] {
+            assert!(
+                requested_with_plan(plan).clustering_file_groups().is_err(),
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_replace_commit() {

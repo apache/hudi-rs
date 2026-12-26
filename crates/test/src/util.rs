@@ -21,6 +21,7 @@ use arrow_array::{Array, BooleanArray, Int32Array, StringArray};
 #[cfg(feature = "datafusion")]
 use datafusion::prelude::SessionContext;
 use std::env;
+use std::ffi::OsString;
 
 /// The values of a string array, whether it is `Utf8` or `Utf8View` (which a
 /// DataFusion session with view types produces). Nulls are not expected.
@@ -81,16 +82,84 @@ pub async fn explain_physical_plan(ctx: &SessionContext, sql: &str) -> String {
         .join("\n")
 }
 
-/// Sets a fixed timezone by setting the TZ environment variable.
-pub fn set_fixed_timezone(tz: &str) {
-    // SAFETY: Only used in serial tests
-    unsafe { env::set_var("TZ", tz) };
+/// Runs a test again in a child process whose `TZ` is `tz`, and returns `true` in that child,
+/// where the caller goes on with the test. In the calling process it returns `false` once the
+/// child has passed. `test` is the test's full path in its binary, such as
+/// `timeline::util::tests::test_edge_cases`.
+///
+/// Setting `TZ` in the test process instead would reach every test running beside it: a write
+/// test that mints a local-time instant meanwhile records a time ahead of the real clock, and
+/// every later local mint in the process waits for the clock to pass it.
+pub fn in_child_with_timezone(test: &str, tz: &str) -> bool {
+    const CHILD: &str = "HUDI_TEST_TIMEZONE_CHILD";
+    if env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1"])
+        .env("TZ", tz)
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // "1 passed" also catches a path that matches no test, which would pass with none run.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test} with TZ={tz}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
-/// Resets the timezone to the system default by removing the TZ environment variable.
-pub fn reset_timezone() {
-    // SAFETY: Only used in serial tests
-    unsafe { env::remove_var("TZ") };
+/// Restores environment variables to the values they had when the guard was
+/// created, also when the test panics.
+///
+/// Only for tests in the `serial(env_vars)` group: the process environment is
+/// shared by every test thread.
+#[must_use = "the saved values are restored when the guard is dropped"]
+pub struct EnvVarGuard(Vec<(OsString, Option<OsString>)>);
+
+impl EnvVarGuard {
+    /// Remembers the current value of each of `keys`, set or not.
+    pub fn save<K: Into<OsString>>(keys: impl IntoIterator<Item = K>) -> Self {
+        Self(
+            keys.into_iter()
+                .map(|key| {
+                    let key = key.into();
+                    let value = env::var_os(&key);
+                    (key, value)
+                })
+                .collect(),
+        )
+    }
+
+    /// Remembers and then removes every variable whose name starts with `prefix`.
+    pub fn unset_prefixed(prefix: &str) -> Self {
+        let guard = Self::save(
+            env::vars_os()
+                .map(|(key, _)| key)
+                .filter(|key| key.to_string_lossy().starts_with(prefix)),
+        );
+        for (key, _) in &guard.0 {
+            // SAFETY: Only used in serial tests
+            unsafe { env::remove_var(key) };
+        }
+        guard
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            // SAFETY: Only used in serial tests
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
 }
 
 #[macro_export]

@@ -31,7 +31,9 @@ use crate::Result;
 use crate::config::table::HudiTableConfig::{OrderingFields, RecordMergeStrategy};
 use crate::error::CoreError;
 use crate::expr::ExprOperator;
-use crate::expr::filter::{Filter, filters_to_row_mask, validate_fields_against_schemas};
+use crate::expr::filter::{
+    Filter, filters_to_row_mask, filters_to_row_mask_strict, validate_fields_against_schemas,
+};
 use crate::index::{HoodieIndex, HoodieKey, is_record_index_enabled};
 use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::record_key::{
@@ -49,6 +51,7 @@ use crate::write::append::{
     ensure_copy_on_write, generate_instant_time, is_layout_two, prepare_batch_for_write_with_keys,
     prepare_batches_for_write, timeline_dir,
 };
+use crate::write::clustering::PendingClustering;
 use crate::write::keygen::{hoodie_keys_for_batch, relative_data_path};
 use crate::write::metadata::is_column_stats_enabled;
 
@@ -66,8 +69,8 @@ pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact
 use cow::*;
 use mor::*;
 use rows::*;
-pub(crate) use validate::ensure_writable_table_version;
 use validate::*;
+pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,9 +102,10 @@ enum RewriteKind {
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Critical section 1: request the action. Mints the instant time under the
-/// table lock and returns it with the [`Fencing`] that stores its fencing
-/// files (requested + inflight) and releases the lock; the write's heavy work
-/// runs unlocked.
+/// table lock and returns it with the [`Fencing`] that starts its heartbeat,
+/// stores its fencing files (requested + inflight), releases the lock and
+/// refuses the write when the timeline shows another writer (see
+/// [`crate::write::WriteFence`]); the write's heavy work runs unlocked.
 ///
 /// A caller may read and plan while the instant is fenced, and awaits the
 /// fencing before it stores a marker or a data file. `kind` picks the
@@ -136,32 +140,34 @@ async fn begin_instant(
     requested_bytes: Vec<u8>,
 ) -> Result<(String, Fencing)> {
     let storage = table.file_system_view.storage.clone();
-    let timeline_dir = timeline_dir(table);
     let inflight_bytes =
         crate::write::inflight_commit_metadata_bytes(operation, is_layout_two(table))?;
     let fences_metadata_commit = crate::write::metadata::fences_metadata_commit_with_instant(table);
+    let fence = crate::write::WriteFence::new(table, fences_metadata_commit)?;
     let lock = crate::write::lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
-    let instant = generate_instant_time().await;
+    let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     let fenced = instant.clone();
     let fencing = Box::pin(async move {
-        let _critical_section = critical_section;
-        crate::write::fence_timeline_instant_and(
-            storage.as_ref(),
-            &timeline_dir,
-            &fenced,
-            action,
-            requested_bytes,
-            inflight_bytes,
-            async {
-                if fences_metadata_commit {
-                    crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
-                        .await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+        fence
+            .fence(
+                &fenced,
+                action,
+                requested_bytes,
+                inflight_bytes,
+                critical_section,
+                async {
+                    if fences_metadata_commit {
+                        crate::write::metadata::fence_metadata_commit(storage.as_ref(), &fenced)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
     });
     Ok((instant, fencing))
 }
@@ -199,6 +205,36 @@ async fn abort_begun_instant(table: &Table, instant: &str, action: Action) -> Re
         .await?;
     }
     abort_requested_instant(table, instant, action).await
+}
+
+/// Refuse a fenced write that would write to or replace any of `groups`, given
+/// as (partition path, file id), while a clustering plan reads it. The
+/// instant is aborted first, so the refusal leaves nothing on the timeline.
+async fn refuse_pending_clustering<'a>(
+    table: &Table,
+    instant: &str,
+    action: Action,
+    clustering: &PendingClustering,
+    operation: &str,
+    groups: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if let Err(refused) = clustering.ensure_untouched(operation, groups) {
+        abort_begun_instant(table, instant, action).await?;
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// The guard that refuses a merge worker's rewrite of a planned file group:
+/// a filter-driven update or delete finds its matches only as it merges.
+fn clustering_guard(
+    clustering: &std::sync::Arc<PendingClustering>,
+    operation: &'static str,
+) -> Option<PendingClusteringGuard> {
+    (!clustering.is_empty()).then(|| PendingClusteringGuard {
+        planned: clustering.clone(),
+        operation,
+    })
 }
 
 /// [`begin_rewrite_instant`], fenced before it returns.
@@ -239,6 +275,7 @@ pub async fn upsert_batches(
         return mor_upsert_batches(table, batches, options).await;
     }
     ensure_rewrite_supported(table)?;
+    ensure_cow_upsert_ordering_supported(table)?;
     if batches.is_empty() {
         return Err(CoreError::Write(
             "upsert requires at least one RecordBatch".to_string(),
@@ -275,6 +312,7 @@ pub async fn upsert_batches(
     // Derived before the instant is fenced, so input the key generator
     // refuses leaves no timeline trace.
     let input_keys = hoodie_keys_for_batch(&table.hudi_configs, &input, None)?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let (instant, fencing) = begin_rewrite_instant(table, "UPSERT", RewriteKind::Commit).await?;
     let incoming = prepare_batch_for_write_with_keys(
         &table.hudi_configs,
@@ -326,9 +364,15 @@ pub async fn upsert_batches(
     }
     let mut insert_target_by_row: HashMap<usize, Option<String>> = HashMap::new();
     for (partition, rows) in &insert_rows_by_partition {
+        // A group in pending clustering takes no inserts (Java
+        // `UpsertPartitioner#filterSmallFilesInClustering`).
         let slices: Vec<&crate::file_group::file_slice::FileSlice> = slices_by_partition
             .get(partition)
-            .map(|v| v.iter().collect())
+            .map(|v| {
+                v.iter()
+                    .filter(|slice| clustering.instant_of(partition, slice.file_id()).is_none())
+                    .collect()
+            })
             .unwrap_or_default();
         let small = crate::write::sizing::small_file_groups(&slices, &sizing);
         let assignments = crate::write::sizing::assign_insert_buckets(
@@ -365,6 +409,22 @@ pub async fn upsert_batches(
             );
         }
     }
+    // Every stored copy the input updates, deletes or moves, by the partition
+    // and file id the index located it at. Inserts never reach a planned
+    // group: packing skipped them.
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::Commit,
+        &clustering,
+        "upsert",
+        locations
+            .values()
+            .flatten()
+            .filter(|location| slice_by_file_id.contains_key(&location.file_id))
+            .map(|location| (location.partition_path.as_str(), location.file_id.as_str())),
+    )
+    .await?;
 
     let mut updates = 0usize;
     let mut inserts = 0usize;
@@ -564,45 +624,56 @@ pub async fn upsert_batches(
         }
     }
 
-    let instant_time_millis = crate::write::metadata::instant_millis(&table.hudi_configs, &instant);
+    let instant_time_millis = if is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &instant,
+        )?)
+    } else {
+        None
+    };
     // RLI adds: every input row's final location is known from the plan. A
     // REJECTED cross-partition move keeps the old row, so its index entry
     // must carry the old partition, not the losing incoming value.
-    let rli_entries = incoming_hoodie_keys
-        .iter()
-        .zip(row_target)
-        .enumerate()
-        .filter_map(|(row, (key, target))| {
-            let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
-            let partition_path = if rejected_moves.contains(&key.record_key) {
-                locations
-                    .get(key)
-                    .and_then(Option::as_ref)
-                    .map(|location| location.partition_path.clone())
-                    .unwrap_or_else(|| key.partition_path.clone())
-            } else {
-                route_keys[row].partition_path.clone()
-            };
-            Some(RecordIndexEntry {
-                record_key: key.record_key.clone(),
-                partition_path,
-                file_id,
-                instant_time_millis,
-                is_deleted: false,
-            })
-        })
-        .chain(
-            moved_deletes
-                .into_iter()
-                .map(|(record_key, partition_path)| RecordIndexEntry {
-                    record_key,
+    let rli_entries = if let Some(instant_time_millis) = instant_time_millis {
+        incoming_hoodie_keys
+            .iter()
+            .zip(row_target)
+            .enumerate()
+            .filter_map(|(row, (key, target))| {
+                let file_id = target.or_else(|| new_group_by_row.get(&(row as u32)).cloned())?;
+                let partition_path = if rejected_moves.contains(&key.record_key) {
+                    locations
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .map(|location| location.partition_path.clone())
+                        .unwrap_or_else(|| key.partition_path.clone())
+                } else {
+                    route_keys[row].partition_path.clone()
+                };
+                Some(RecordIndexEntry {
+                    record_key: key.record_key.clone(),
                     partition_path,
-                    file_id: String::new(),
+                    file_id,
                     instant_time_millis,
-                    is_deleted: true,
-                }),
-        )
-        .collect();
+                    is_deleted: false,
+                })
+            })
+            .chain(
+                moved_deletes
+                    .into_iter()
+                    .map(|(record_key, partition_path)| RecordIndexEntry {
+                        record_key,
+                        partition_path,
+                        file_id: String::new(),
+                        instant_time_millis,
+                        is_deleted: true,
+                    }),
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let schema = incoming.schema();
     commit_merge_plans(
@@ -617,6 +688,9 @@ pub async fn upsert_batches(
         inserts,
         MergeCommitOptions {
             variant_shredding: options.variant_shredding,
+            // Rows are routed by file id alone, so when two partitions share
+            // one a row can land in a group other than the one checked above.
+            pending_clustering: clustering_guard(&clustering, "upsert"),
             ..Default::default()
         },
     )
@@ -634,6 +708,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
 
     if table.is_mor() {
         ensure_mor_merge_supported(table)?;
+        ensure_merging_reader_version(table, "predicate delete")?;
         let Some((old, _, _, row_file_ids)) = data_for_filter_matches(table, &filter).await? else {
             return Ok(WriteResult::default());
         };
@@ -662,8 +737,11 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
     // file group's worker evaluates the filter itself; groups without matches
     // write nothing, and a zero-match delete aborts the fenced instant.
     ensure_rewrite_supported(table)?;
-    let schema = table.get_schema_with_meta_fields().await?;
+    // The columns a read returns: a table that does not populate meta fields has
+    // no `_hoodie_*` column to match.
+    let schema = table.data_schema_for_read().await?;
     validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let instant = request_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
         table,
@@ -688,6 +766,7 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            pending_clustering: clustering_guard(&clustering, "delete"),
             ..Default::default()
         },
     )
@@ -713,8 +792,11 @@ pub async fn update_filter(
         return mor_update_filter(table, filter, updates).await;
     }
     ensure_rewrite_supported(table)?;
+    validate_fields_against_schemas(
+        std::slice::from_ref(&filter),
+        [&table.data_schema_for_read().await?],
+    )?;
     let schema = table.get_schema_with_meta_fields().await?;
-    validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
     let meta: HashSet<&str> = MetaField::field_names_with_operation()
         .into_iter()
         .collect();
@@ -743,6 +825,7 @@ pub async fn update_filter(
             "update requires at least one data column to set".to_string(),
         ));
     }
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let instant = request_rewrite_instant(table, "UPSERT", RewriteKind::Commit).await?;
     let plans = merge_plans_for_slices(
         table,
@@ -768,6 +851,7 @@ pub async fn update_filter(
         MergeCommitOptions {
             matched_slot: MatchedSlot::Updates,
             abort_on_noop: true,
+            pending_clustering: clustering_guard(&clustering, "update"),
             ..Default::default()
         },
     )
@@ -788,17 +872,24 @@ pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Resul
 }
 
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
+    ensure_configured_record_key(table)?;
     if delete_keys.is_empty() {
-        return Err(CoreError::Write(
-            "delete requires at least one record key".to_string(),
-        ));
+        // Nothing to write, but a table a delete is refused on still refuses it.
+        table.validate_configs_for_write()?;
+        ensure_parquet_base_file_format(table)?;
+        if table.is_mor() {
+            ensure_mor_merge_supported(table)?;
+        } else {
+            ensure_rewrite_supported(table)?;
+        }
+        return Ok(WriteResult::default());
     }
     table.reload_timeline_for_write().await?;
-    ensure_configured_record_key(table)?;
     if table.is_mor() {
         return mor_delete_keys(table, delete_keys).await;
     }
     ensure_rewrite_supported(table)?;
+    let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let (instant, fencing) = begin_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
     // The instant is fenced while the keys are looked up.
     let index = crate::index::for_table_checked(table).await;
@@ -819,6 +910,18 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         }
     };
     let copies = planned_while_fencing(table, lookup, fencing).await?;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::Commit,
+        &clustering,
+        "delete",
+        copies
+            .values()
+            .flatten()
+            .map(|location| (location.partition_path.as_str(), location.file_id.as_str())),
+    )
+    .await?;
     let affected_file_ids = copies
         .values()
         .flatten()
@@ -870,6 +973,9 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         MergeCommitOptions {
             matched_slot: MatchedSlot::Deletes,
             abort_on_noop: true,
+            // Candidates are picked by file id alone, so when two partitions share
+            // one a group the lookup did not name can match a requested key.
+            pending_clustering: clustering_guard(&clustering, "delete"),
             ..Default::default()
         },
     )
@@ -927,6 +1033,17 @@ async fn replaced_groups_from_listing(
     ))
 }
 
+/// The (partition, file id) of each latest file slice of the table that
+/// [`replaced_groups_from_listing`] lists: the file groups an overwrite of
+/// the whole table replaces.
+pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, String)>> {
+    let (.., slices, _) = replaced_groups_from_listing(table, None).await?;
+    Ok(slices
+        .into_iter()
+        .map(|slice| (slice.partition_path.clone(), slice.file_id().to_string()))
+        .collect())
+}
+
 /// RLI tombstones for keys that a replace commit drops.
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
@@ -949,25 +1066,38 @@ async fn rli_deletes_for_replaced_groups(
     if !is_record_index_enabled(table) || replaced.is_empty() {
         return Ok(Vec::new());
     }
-    let key_field = MetaField::RecordKey.as_ref();
+    let populates_meta_fields = cow::populates_meta_fields(&table.hudi_configs);
     // Record keys only: never materialize a replaced group's data columns.
-    let options = ReadOptions::new().with_projection([key_field]);
-    let reader = table
-        .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
-        .await?;
-    let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant);
+    // Without populated meta fields the keys are derived from the configured
+    // record key fields, as the rows were keyed when they were written.
+    let options = if populates_meta_fields {
+        ReadOptions::new().with_projection([MetaField::RecordKey.as_ref()])
+    } else {
+        ReadOptions::new().with_projection(crate::keygen::record_key::configured_record_key_fields(
+            &table.hudi_configs,
+        )?)
+    };
+    let reader = table.create_file_group_reader_for_write().await?;
+    let millis = crate::write::metadata::instant_millis(&table.hudi_configs, instant)?;
     let mut entries = Vec::new();
     for slice in replaced {
-        let batch = reader.read_file_slice(slice, &options).await?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        // A table without populated meta fields has no record keys to index;
-        // there is nothing to tombstone and nothing to fail over.
-        if batch.column_by_name(key_field).is_none() {
-            continue;
-        }
-        for key in keys(&batch, key_field)? {
+        let keys = if populates_meta_fields {
+            // A slice whose files carry no record keys has nothing to tombstone.
+            let Some(keys) =
+                crate::write::metadata::record_keys_of_slice(&reader, slice, &options).await?
+            else {
+                continue;
+            };
+            keys
+        } else {
+            let batch = reader.read_file_slice(slice, &options).await?;
+            cow::row_record_keys(&table.hudi_configs, &batch)?
+                .iter()
+                .flatten()
+                .map(str::to_string)
+                .collect()
+        };
+        for key in keys {
             if surviving_keys.contains(&key) {
                 continue;
             }
@@ -1038,14 +1168,25 @@ pub async fn overwrite_batches(table: &mut Table, batches: &[RecordBatch]) -> Re
     crate::write::keygen::validate_keygen_inputs(&table.hudi_configs, batches)?;
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, None).await?;
+    // Refused before the instant exists: the replaced groups are known.
+    PendingClustering::of_listed(table)
+        .await?
+        .ensure_untouched(
+            "overwrite",
+            replaced_slices
+                .iter()
+                .map(|slice| (slice.partition_path.as_str(), slice.file_id())),
+        )?;
     let instant =
         request_rewrite_instant(table, "INSERT_OVERWRITE_TABLE", RewriteKind::Replace).await?;
     let file_id = crate::write::new_file_id();
     let file_name = format!("{file_id}_0-0-0_{instant}.parquet");
     let batches = prepare_batches_for_write(&table.hudi_configs, batches, &instant, &file_name)?;
     let replacement = concat(&batches)?;
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;
@@ -1107,13 +1248,32 @@ pub async fn dynamic_partition_overwrite_batches(
                 .to_string(),
         ));
     }
+    let clustering = PendingClustering::of_listed(table).await?;
     let instant = request_rewrite_instant(table, "INSERT_OVERWRITE", RewriteKind::Replace).await?;
     let prepared = prepare_batches_for_write(&table.hudi_configs, batches, &instant, "pending")?;
     let replacement = concat(&prepared)?;
     let (file_ids, old_paths, log_only, replaced_slices, replaced_log_paths) =
         replaced_groups_from_listing(table, Some(&partition_paths)).await?;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::ReplaceCommit,
+        &clustering,
+        "dynamic_partition_overwrite",
+        replaced_slices
+            .iter()
+            .map(|slice| (slice.partition_path.as_str(), slice.file_id())),
+    )
+    .await?;
     let replacement = if !file_ids.is_empty() {
-        let table_schema = std::sync::Arc::new(table.get_schema_with_meta_fields().await?);
+        // A table without populated meta fields writes no meta columns, so the
+        // replacement aligns to the data schema alone.
+        let table_schema =
+            std::sync::Arc::new(if cow::populates_meta_fields(&table.hudi_configs) {
+                table.get_schema_with_meta_fields().await?
+            } else {
+                table.get_schema().await?
+            });
         crate::write::align_batch_to_schema(&replacement, &table_schema).ok_or_else(|| {
             CoreError::Schema(
                 "overwrite batch schema does not match the current table schema".to_string(),
@@ -1122,8 +1282,10 @@ pub async fn dynamic_partition_overwrite_batches(
     } else {
         replacement
     };
-    let surviving: HashSet<String> = keys(&replacement, MetaField::RecordKey.as_ref())?
-        .into_iter()
+    let surviving: HashSet<String> = cow::row_record_keys(&table.hudi_configs, &replacement)?
+        .iter()
+        .flatten()
+        .map(str::to_string)
         .collect();
     let rli_deletes =
         rli_deletes_for_replaced_groups(table, &replaced_slices, &surviving, &instant).await?;

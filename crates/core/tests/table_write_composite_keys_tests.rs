@@ -438,8 +438,9 @@ async fn run_delete_records_by_key_columns(table_type: TableTypeValue, record_in
     assert_eq!(unknown.num_deletes, 0);
     assert!(unknown.requested_time.is_none());
 
-    let err = table.delete_records([key_columns(&[])]).await.unwrap_err();
-    assert!(err.to_string().contains("at least one record key"), "{err}");
+    let empty = table.delete_records([key_columns(&[])]).await.unwrap();
+    assert_eq!(empty.num_deletes, 0);
+    assert!(empty.requested_time.is_none());
     let only_order = RecordBatch::try_from_iter([(
         "wr_order_number",
         Arc::new(Int64Array::from(vec![1])) as ArrayRef,

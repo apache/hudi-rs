@@ -19,10 +19,12 @@
 //! Record-location indexes used by write operations.
 
 mod record;
+mod secondary;
 mod simple;
 
 pub use record::{RecordIndex, is_record_index_enabled};
 pub(crate) use record::{locate_file_groups, record_index_lookup_concurrency};
+pub(crate) use secondary::{locate_file_groups_by_value, secondary_indexes};
 pub use simple::SimpleIndex;
 
 use std::collections::{HashMap, HashSet};
@@ -44,11 +46,28 @@ pub struct HoodieKey {
     pub partition_path: String,
 }
 
-/// Location of a record in the latest visible file slice.
+/// Location of a record in the latest visible file slice, Java
+/// `HoodieRecordGlobalLocation`.
+///
+/// To write to the file group, take the latest slice of `file_id` from the
+/// same `Table` snapshot, [`Table::get_file_slices`], and pass its
+/// [`FileSlice::base_file_relative_path`](crate::file_group::file_slice::FileSlice::base_file_relative_path)
+/// and [`FileSlice::log_file_relative_path`](crate::file_group::file_slice::FileSlice::log_file_relative_path)
+/// paths to the handle's `with_file_slice`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecordLocation {
+    /// The file group holding the record.
     pub file_id: String,
+    /// The simple index reports the base instant of the file group's latest
+    /// slice: the base file's commit time, as Java's simple index reports it,
+    /// or the earliest log's instant for a slice without a base file (Java
+    /// `FileSlice#getBaseInstantTime`). The record index reports the instant it
+    /// recorded when the key was inserted, which is older than the latest slice
+    /// once the file group is rewritten or compacted, so this never selects the
+    /// slice to write to.
     pub instant_time: String,
+    /// The partition holding the file group.
     pub partition_path: String,
 }
 
@@ -111,6 +130,13 @@ impl<'a> CopyGrouper<'a> {
 /// Tags incoming record keys with their latest visible location.
 #[allow(async_fn_in_trait)]
 pub trait HoodieIndex {
+    /// Java `HoodieIndex#tagLocation`: the location of each of `keys`, `None`
+    /// for a key the table does not hold. Both indexes look a key up by its
+    /// record key in every partition. The simple index resolves a key stored in
+    /// several partitions to the copy in the key's own partition, or with no
+    /// copy there to a copy in another partition. The record index is global
+    /// and holds one location per record key, which it returns whatever
+    /// partition the key names.
     async fn tag_location(
         &self,
         table: &Table,
@@ -119,6 +145,7 @@ pub trait HoodieIndex {
 }
 
 /// Selected write-path index: RLI when enabled, otherwise SimpleIndex.
+#[non_exhaustive]
 pub enum TableIndex {
     Record(RecordIndex),
     Simple(SimpleIndex),
@@ -216,6 +243,10 @@ impl TableIndex {
 }
 
 /// Select the write-path index: RLI when enabled, otherwise SimpleIndex.
+#[deprecated(
+    note = "use `for_table_checked`: a record index the table advertises but has not built \
+            answers every key as missing, so its writes would insert duplicates"
+)]
 pub fn for_table(table: &Table) -> TableIndex {
     if is_record_index_enabled(table) {
         TableIndex::Record(RecordIndex)
@@ -228,6 +259,60 @@ pub fn for_table(table: &Table) -> TableIndex {
 /// groups before choosing it — an advertised-but-unpopulated index answers
 /// every lookup with "not found", which turns updates into duplicate inserts.
 /// Java applies the same two-part check before tagging.
+///
+/// This is the index the table's writes tag keys with. A writer that routes
+/// rows to the write handles itself looks keys up the same way, all keys of a
+/// commit in one [`HoodieIndex::tag_location`] call: the simple index reads
+/// every latest file slice once per call, and the record index reads only the
+/// shards the keys hash to.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use arrow::array::{ArrayRef, Int64Array, StringArray};
+/// use arrow::record_batch::RecordBatch;
+/// use hudi_core::index::{HoodieIndex, for_table_checked};
+/// use hudi_core::keygen::{partition_path_column, record_key_column};
+/// use hudi_core::table::Table;
+/// use hudi_core::HoodieKey;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = tempfile::tempdir()?;
+/// # let mut table = Table::create(dir.path().to_str().unwrap())
+/// #     .with_table_name("events")
+/// #     .with_record_key_fields(["id"])
+/// #     .create()
+/// #     .await?;
+/// # table
+/// #     .append([RecordBatch::try_from_iter([
+/// #         ("id", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+/// #         ("value", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+/// #     ])?])
+/// #     .await?;
+/// let batch = RecordBatch::try_from_iter([
+///     ("id", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+///     ("value", Arc::new(Int64Array::from(vec![2, 3])) as ArrayRef),
+/// ])?;
+/// let record_keys = record_key_column(&table.hudi_configs, &batch)?;
+/// let partition_paths = partition_path_column(&table.hudi_configs, &batch)?;
+/// let keys: Vec<HoodieKey> = record_keys
+///     .iter()
+///     .zip(partition_paths.iter())
+///     .map(|(record_key, partition_path)| HoodieKey {
+///         record_key: record_key.unwrap_or_default().to_string(),
+///         partition_path: partition_path.unwrap_or_default().to_string(),
+///     })
+///     .collect();
+/// let locations = for_table_checked(&table).await.tag_location(&table, &keys).await?;
+/// // "a" updates its file group; "b" is an insert.
+/// assert!(locations[&keys[0]].is_some());
+/// assert!(locations[&keys[1]].is_none());
+/// # Ok(())
+/// # }
+/// ```
 pub async fn for_table_checked(table: &Table) -> TableIndex {
     if record::record_index_has_file_groups(table).await {
         TableIndex::Record(RecordIndex)

@@ -22,27 +22,33 @@ on:
     branches:
       - main
       - release/**
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - '.asf.yaml'
-      - '.licenserc.yaml'
-      - '.commitlintrc.yaml'
-      - 'LICENSE'
-      - 'NOTICE'
+    # The Python guide's code blocks run in python-tests, so its Markdown is not skipped.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.asf.yaml'
+      - '!.licenserc.yaml'
+      - '!.commitlintrc.yaml'
+      - '!LICENSE'
+      - '!NOTICE'
+      - 'docs/python/**'
 
 # A pull request keeps only its latest run. A push gets a group per commit, so every commit landed
 # on main or a release branch keeps its own result instead of showing as cancelled.
@@ -255,6 +261,30 @@ jobs:
               exit 1
             fi
           done
+
+  # Peak memory, target dir size and time of the docs.rs builds and of the
+  # default library builds, each from scratch at a fixed job count, against the
+  # baselines in .github/scripts/build-footprint-baselines.sh. A change that
+  # grows one past its tolerance fails here, so the growth is reviewed with the
+  # PR that causes it rather than found by docs.rs or a downstream build.
+  build-footprint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Measure the build footprint against its baselines
+        env:
+          FOOTPRINT_LOCKFILE: ${{ runner.temp }}/footprint-Cargo.lock
+        run: .github/scripts/build-footprint.sh
+      # The dependency versions the numbers were measured with, for telling a
+      # dependency release apart from a change in this repository.
+      - name: Upload the resolved lockfile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-footprint-lockfile
+          path: ${{ runner.temp }}/footprint-Cargo.lock
+          if-no-files-found: ignore
 
   # Every other job builds with the rust-toolchain.toml dev pin; this job
   # compiles with the MSRV that Cargo.toml declares (read at run time so it
@@ -490,7 +520,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release -m python/Cargo.toml --out dist
+          args: --release --strip -m python/Cargo.toml --out dist
           # Pin the image rather than relying on the default, so this job and the
           # release steps are provably the same environment.
           manylinux: '2014'
@@ -502,6 +532,7 @@ jobs:
       # compile time. Each runner installs the wheel it just built.
       - name: Import the built wheel
         run: |
+          ls -l dist/*.whl
           python -m pip install --upgrade pip
           python -m pip install dist/*.whl
           python -c "import hudi; print(hudi.__file__)"

@@ -74,6 +74,7 @@ async fn test_archival_prunes_active_timeline_and_keeps_reads_working() {
         .with_partition_fields(["city"])
         .with_option("hoodie.keep.min.commits", "4")
         .with_option("hoodie.keep.max.commits", "6")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
@@ -154,17 +155,15 @@ async fn test_archival_prunes_active_timeline_and_keeps_reads_working() {
         "only the 5 active commits keep fencing files (requested + inflight each)"
     );
 
-    // The MDT's own timeline must NOT archive (bounded by MDT compaction,
-    // which does not exist yet) — its file slices need every instant since
-    // the bootstrap base files.
+    // The metadata table's own timeline is not archived.
     let mdt_history = dir.path().join(".hoodie/metadata/.hoodie/timeline/history");
     assert!(
         !mdt_history.join("_version_").exists(),
-        "MDT timeline archival must be compaction-gated (i.e. skipped today)"
+        "the metadata timeline must not be archived"
     );
 
     // The MDT files partition still lists every data file even though the
-    // early instants are archived on both timelines.
+    // early instants are archived on the data timeline.
     let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     let partition_schema = reopened.get_partition_schema().await.unwrap();
     let pruner =
@@ -219,6 +218,7 @@ async fn test_stale_write_handle_sees_archived_commits() {
         .with_partition_fields(["city"])
         .with_option("hoodie.keep.min.commits", "4")
         .with_option("hoodie.keep.max.commits", "6")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
@@ -264,6 +264,7 @@ async fn test_archival_honors_configured_history_path() {
         .with_partition_fields(["city"])
         .with_option("hoodie.keep.min.commits", "1")
         .with_option("hoodie.keep.max.commits", "2")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .with_option("hoodie.timeline.history.path", "archived")
         .create()
         .await
@@ -292,6 +293,7 @@ async fn test_reads_do_not_depend_on_archived_history() {
         .with_partition_fields(["city"])
         .with_option("hoodie.keep.min.commits", "4")
         .with_option("hoodie.keep.max.commits", "6")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
@@ -359,6 +361,7 @@ async fn test_repeated_archival_rotates_manifests_and_retains_three() {
         .with_partition_fields(["city"])
         .with_option("hoodie.keep.min.commits", "4")
         .with_option("hoodie.keep.max.commits", "6")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
@@ -560,4 +563,207 @@ async fn test_archival_not_blocked_by_pending_clean() {
         !first_active,
         "a pending clean must not stop archival of {first}"
     );
+}
+
+fn value_for_key(batches: &[RecordBatch], key: &str) -> Option<i64> {
+    for batch in batches {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            if !ids.is_null(row) && ids.value(row) == key {
+                return Some(values.value(row));
+            }
+        }
+    }
+    None
+}
+
+/// An archived deltacommit has no completion time on the active timeline, so
+/// its log must still sort before logs of newer active deltacommits in the same
+/// file slice and merge in instant order, both via the metadata table and via
+/// storage listing.
+#[tokio::test]
+async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
+    for metadata_table_enabled in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata_table_enabled)
+            .with_option("hoodie.keep.min.commits", "2")
+            .with_option("hoodie.keep.max.commits", "3")
+            .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+            .create()
+            .await
+            .unwrap();
+        assert_eq!(table.is_metadata_table_enabled(), metadata_table_enabled);
+        assert_eq!(
+            dir.path().join(".hoodie/metadata").exists(),
+            metadata_table_enabled
+        );
+
+        table.append([batch(vec![("a", "sf", 0)])]).await.unwrap();
+        let archived_instant = table
+            .upsert([batch(vec![("a", "sf", 1)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+
+        for i in 0..4 {
+            let id = format!("k{i}");
+            table
+                .append([batch(vec![(id.as_str(), "sf", i)])])
+                .await
+                .unwrap();
+        }
+
+        let timeline = dir.path().join(".hoodie/timeline");
+        let archived_still_active = std::fs::read_dir(&timeline)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .any(|n| n.starts_with(&format!("{archived_instant}_")));
+        assert!(
+            !archived_still_active,
+            "deltacommit {archived_instant} must have been archived"
+        );
+
+        let active_instant = table
+            .upsert([batch(vec![("a", "sf", 2)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.is_metadata_table_enabled(), metadata_table_enabled);
+        for handle in [&table, &reopened] {
+            let slices = handle
+                .get_file_slices(&hudi_core::table::ReadOptions::new())
+                .await
+                .unwrap();
+            let slice = slices
+                .iter()
+                .find(|s| s.has_log_file())
+                .expect("expected a file slice with log files");
+            let logs: Vec<_> = slice.log_files.iter().collect();
+            assert_eq!(
+                logs.len(),
+                2,
+                "expected archived and active log in one slice (metadata_table_enabled={metadata_table_enabled})"
+            );
+            assert!(
+                logs[0].completion_time.is_none(),
+                "archived deltacommit log has no active completion time"
+            );
+            assert!(
+                logs[1].completion_time.is_some(),
+                "active deltacommit log has a completion time"
+            );
+            assert_eq!(
+                logs.iter()
+                    .map(|l| l.delta_commit_time.as_str())
+                    .collect::<Vec<_>>(),
+                vec![archived_instant.as_str(), active_instant.as_str()],
+                "log files in a slice must be ordered by instant time (metadata_table_enabled={metadata_table_enabled})"
+            );
+
+            for reader_version in ["2", "1"] {
+                let options = hudi_core::table::ReadOptions::new().with_hudi_option(
+                    hudi_core::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                    reader_version,
+                );
+                let rows = handle.read(&options).await.unwrap();
+                assert_eq!(
+                    value_for_key(&rows, "a"),
+                    Some(2),
+                    "reader v{reader_version} must merge newer log after archived log (metadata_table_enabled={metadata_table_enabled})"
+                );
+            }
+        }
+    }
+}
+
+/// Commits stay active until a metadata table compaction holds their changes:
+/// once another engine archives the metadata timeline to match, a reader would
+/// skip the metadata log files of an archived commit.
+#[tokio::test]
+async fn test_archival_waits_for_a_metadata_table_compaction() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_option("hoodie.keep.min.commits", "2")
+        .with_option("hoodie.keep.max.commits", "3")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "10")
+        .create()
+        .await
+        .unwrap();
+    let timeline = dir.path().join(".hoodie/timeline");
+    let metadata_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let mut held_back = 0;
+    for i in 0..12 {
+        let compacted = !completed_commits(&metadata_timeline).is_empty();
+        let id = format!("k{i}");
+        table
+            .append([batch(vec![(id.as_str(), "sf", i)])])
+            .await
+            .unwrap();
+        let active = completed_commits(&timeline).len();
+        if !compacted {
+            assert_eq!(active, i as usize + 1);
+            held_back += usize::from(active > 3);
+        }
+    }
+    assert!(held_back > 0, "compacted before archival was due");
+    assert!(completed_commits(&timeline).len() < 12);
+    assert_eq!(read_row_count(dir.path()).await, 12);
+}
+
+/// Without a metadata table there is no compaction to wait for, also when the
+/// handle enables one that the table never built.
+#[tokio::test]
+async fn test_archival_without_a_metadata_table_does_not_wait() {
+    for enable in [None, Some(("hoodie.metadata.enable", "true"))] {
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        Table::create(uri)
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        let mut options = vec![
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+        ];
+        options.extend(enable);
+        let mut table = Table::new_with_options(uri, options).await.unwrap();
+        for i in 0..5 {
+            let id = format!("k{i}");
+            table
+                .append([batch(vec![(id.as_str(), "sf", i)])])
+                .await
+                .unwrap();
+        }
+        let active = completed_commits(&dir.path().join(".hoodie/timeline"));
+        assert!(active.len() <= 3, "{enable:?}: {active:?}");
+        assert_eq!(read_row_count(dir.path()).await, 5);
+    }
 }
