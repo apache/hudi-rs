@@ -2116,20 +2116,29 @@ impl Table {
             .hudi_configs
             .get_raw(HudiTableConfig::MetadataTableEnabled.as_ref())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+
+        let populates_meta_fields: bool = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::PopulatesMetaFields)
+            .into();
+
         if filters.is_empty()
             || metadata_off
+            || !populates_meta_fields
             || !self.is_metadata_table_enabled()
             || !crate::index::is_record_index_enabled(self)
             || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
         {
             return None;
         }
+
         let version: isize = self
             .hudi_configs
             .try_get(HudiTableConfig::TableVersion)
             .ok()
             .flatten()
             .map(Into::into)?;
+
         (version >= 8).then_some(version)
     }
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 //! Record-level index backed by the metadata table `record_index` partition.
-
+use crate::config::table::HudiTableConfig;
 use apache_avro::Schema as AvroSchema;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -651,12 +651,24 @@ pub(crate) async fn record_index_has_file_groups(table: &Table) -> bool {
     if !is_record_index_enabled(table) {
         return false;
     }
+    let populates_meta_fields: bool = table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::PopulatesMetaFields)
+        .into();
     mdt_partition_latest_slices_for_write(
         table,
         MetadataPartitionType::RecordIndex.partition_name(),
     )
     .await
-    .map(|(slices, _)| !slices.is_empty())
+    .map(|(slices, sizes)| {
+        slices.iter().any(|(_, base, logs)| {
+            base.is_some()
+                || (populates_meta_fields
+                    && logs
+                        .iter()
+                        .any(|log| sizes.get(log).is_some_and(|size| *size > EMPTY_LOG_SIZE)))
+        })
+    })
     .unwrap_or(false)
 }
 

@@ -25,7 +25,7 @@ through them. [generate.py](generate.py) writes them:
 
 ```sh
 pip install pyspark==3.5.8
-python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt cow_rebuilt_async
+python generate.py hudi-spark3.5-bundle_2.12-1.2.1.jar <new directory> cow mor mor_two_indexes cow_rebuilt cow_rebuilt_async no_meta_fields
 python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 ```
 
@@ -37,11 +37,17 @@ python generate.py hudi-spark3.5-bundle_2.12-1.0.2.jar <new directory> v8_cow
 | `v8_cow` | 1.0.2 | 8 | `city`, `note` |
 | `cow_rebuilt` | 1.2.1 | 9 | `city` |
 | `cow_rebuilt_async` | 1.2.1 | 9 | `city` |
+| `no_meta_fields` | 1.2.1 | 9 | none |
 
-Each but the last two has four file groups and the same history: three inserts, `create index`,
-then an update of `b1`'s city, a delete of `c1`, an insert of `d0` and an update of
-`a1`'s note. The metadata table is compacted during it, so the entries are in
-both HFiles and log files.
+`cow`, `mor`, `mor_two_indexes`, and `v8_cow` have four file groups and the same
+history: three inserts, `create index`, then an update of `b1`'s city, a delete
+of `c1`, an insert of `d0` and an update of `a1`'s note. The metadata table is
+compacted during it, so the entries are in both HFiles and log files.
+
+`no_meta_fields` is a copy-on-write table written with
+`hoodie.populate.meta.fields=false` and an enabled record index. It retains
+the initial inserts without subsequent updates or deletes, to test fallback
+behaviour when the record index has no entries.
 
 The index on `note` in `mor_two_indexes` lacks the update of `a1`: Hudi 1.2.1 does
 not see the change when it updates the second index of a merge-on-read table.

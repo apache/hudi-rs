@@ -6715,3 +6715,102 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
         );
     }
 }
+
+fn no_meta_fields_ids(batches: &[RecordBatch]) -> Vec<String> {
+    let mut ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let col = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|row| col.value(row).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn no_meta_fields_row(id: &str, city: &str, note: &str, ts: i64, p: &str) -> RecordBatch {
+    let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Utf8, true),
+        arrow::datatypes::Field::new("city", arrow::datatypes::DataType::Utf8, true),
+        arrow::datatypes::Field::new("note", arrow::datatypes::DataType::Utf8, true),
+        arrow::datatypes::Field::new("ts", arrow::datatypes::DataType::Int64, true),
+        arrow::datatypes::Field::new("p", arrow::datatypes::DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow::array::StringArray::from(vec![id])),
+            Arc::new(arrow::array::StringArray::from(vec![city])),
+            Arc::new(arrow::array::StringArray::from(vec![note])),
+            Arc::new(arrow::array::Int64Array::from(vec![ts])),
+            Arc::new(arrow::array::StringArray::from(vec![p])),
+        ],
+    )
+    .unwrap()
+}
+
+fn fresh_no_meta_fields_table() -> (tempfile::TempDir, std::path::PathBuf) {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/secondary_index/no_meta_fields.zip");
+    let src = hudi_test::extract_test_table(&zip).join("no_meta_fields");
+    let dir = tempdir().unwrap();
+    let dst = dir.path().join("no_meta_fields");
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    copy_dir(&src, &dst);
+    (dir, dst)
+}
+
+#[tokio::test]
+async fn test_delete_then_delete_without_meta_fields() {
+    let (_dir, path) = fresh_no_meta_fields_table();
+    let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+    // First delete writes to the record index.
+    table.delete("id = 'b1'").await.unwrap();
+    let after_first = no_meta_fields_ids(&table.read(&ReadOptions::new()).await.unwrap());
+    assert!(!after_first.contains(&"b1".to_string()));
+    assert!(after_first.contains(&"a1".to_string()));
+
+    // Second delete exercises the record index populated by the first delete.
+    table.delete("id = 'a1'").await.unwrap();
+    let after_second = no_meta_fields_ids(&table.read(&ReadOptions::new()).await.unwrap());
+    assert!(!after_second.contains(&"b1".to_string()));
+    assert!(!after_second.contains(&"a1".to_string()));
+}
+
+#[tokio::test]
+async fn test_append_then_delete_without_meta_fields() {
+    let (_dir, path) = fresh_no_meta_fields_table();
+    let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+    // First write: append a new row.
+    table
+        .append([no_meta_fields_row("d0", "berlin", "n5", 2, "x")])
+        .await
+        .unwrap();
+    let after_append = no_meta_fields_ids(&table.read(&ReadOptions::new()).await.unwrap());
+    assert!(after_append.contains(&"d0".to_string()));
+    assert!(after_append.contains(&"b1".to_string()));
+
+    // Second write: delete an existing row from Spark's initial write.
+    table.delete("id = 'b1'").await.unwrap();
+    let after_delete = no_meta_fields_ids(&table.read(&ReadOptions::new()).await.unwrap());
+    assert!(after_delete.contains(&"d0".to_string()));
+    assert!(!after_delete.contains(&"b1".to_string()));
+}
