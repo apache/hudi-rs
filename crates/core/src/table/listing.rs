@@ -26,6 +26,7 @@ use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::builder::assemble_file_groups;
 use crate::file_group::log_file::LogFile;
+use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
@@ -182,7 +183,10 @@ impl FileLister {
             .list_dirs(None)
             .await?
             .into_iter()
-            .filter(|dir| !LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str()))
+            // `.hoodie` is always Hudi's own directory. `_delta_log` and
+            // `metadata` can also be partition names, so keep them here and
+            // let `partitions_from` require a partition metadata file inside.
+            .filter(|dir| dir != HUDI_METADATA_DIR)
             .collect();
 
         // One limit for the whole walk: the top level and every level below
@@ -201,10 +205,18 @@ impl FileLister {
             stream::iter(top_level_dirs.into_iter().enumerate())
                 .map(|(index, dir)| {
                     let semaphore = semaphore.clone();
+                    let inside_lake_format_metadata_dir =
+                        LAKE_FORMAT_METADATA_DIRS.contains(&dir.as_str());
                     async move {
-                        self.partitions_from(dir, false, semaphore, parallelism)
-                            .await
-                            .map(|paths| (index, paths))
+                        self.partitions_from(
+                            dir,
+                            false,
+                            inside_lake_format_metadata_dir,
+                            semaphore,
+                            parallelism,
+                        )
+                        .await
+                        .map(|paths| (index, paths))
                     }
                 })
                 .buffer_unordered(parallelism)
@@ -228,7 +240,9 @@ impl FileLister {
 
     /// `dir` if it is a partition, and the partitions below it. A directory is
     /// one if it holds a partition metadata file, or if it has no
-    /// subdirectories and is not inside a partition.
+    /// subdirectories and is not inside a partition or a lake-format metadata
+    /// directory. Lake-format metadata directory names (`_delta_log` and
+    /// `metadata`) can still be partitions when they hold that file.
     ///
     /// Java requires that file, and does not look below a partition
     /// (`FileSystemBackedTableMetadata`), so it misses `2024/01` if `2024` is a
@@ -237,6 +251,7 @@ impl FileLister {
         &'a self,
         dir: String,
         inside_partition: bool,
+        inside_lake_format_metadata_dir: bool,
         semaphore: Arc<Semaphore>,
         parallelism: usize,
     ) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -257,7 +272,9 @@ impl FileLister {
                 .iter()
                 .any(|file| file.starts_with(PARTITION_METAFIELD_PREFIX));
             let mut partitions = Vec::new();
-            if has_metadata_file || (child_dirs.is_empty() && !inside_partition) {
+            if has_metadata_file
+                || (child_dirs.is_empty() && !inside_partition && !inside_lake_format_metadata_dir)
+            {
                 partitions.push(dir.clone());
             }
             let inside_partition = inside_partition || has_metadata_file;
@@ -271,9 +288,15 @@ impl FileLister {
                         let child = join_path_segments(&dir, &child);
                         let semaphore = semaphore.clone();
                         async move {
-                            self.partitions_from(child, inside_partition, semaphore, parallelism)
-                                .await
-                                .map(|paths| (index, paths))
+                            self.partitions_from(
+                                child,
+                                inside_partition,
+                                inside_lake_format_metadata_dir,
+                                semaphore,
+                                parallelism,
+                            )
+                            .await
+                            .map(|paths| (index, paths))
                         }
                     })
                     .buffer_unordered(parallelism)
@@ -564,6 +587,31 @@ mod test {
             most, 3,
             "listings must overlap below the top level but never exceed the one limit: {lists:#?}"
         );
+    }
+
+    #[tokio::test]
+    async fn partitions_named_metadata_and_delta_log_are_listed_with_marker() {
+        let temp_dir = tempdir().unwrap();
+        for file in [
+            ".hoodie/entry",
+            "metadata/.hoodie_partition_metadata",
+            "_delta_log/.hoodie_partition_metadata",
+        ] {
+            let file = temp_dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, []).unwrap();
+        }
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (PartitionFields.as_ref(), "partition"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
+        let lister = FileLister::new(configs, storage, PartitionPruner::empty());
+
+        let mut partitions = lister.list_relevant_partition_paths().await.unwrap();
+        partitions.sort();
+        assert_eq!(partitions, ["_delta_log", "metadata"]);
     }
 
     #[tokio::test]
