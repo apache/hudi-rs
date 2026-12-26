@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     /// A key lookup fences log blocks with the valid-instant set the plan built
-    /// for the snapshot, and saves the three timeline listings the set read
+    /// for the snapshot, and saves the two timeline listings the set read
     /// from the timelines in storage takes. With a rolled-back write, a pending
     /// instant, and a commit pending at open that completes, with its metadata
     /// commit, before the lookup, the two sets admit the same instants. They
@@ -1535,7 +1535,7 @@ mod tests {
         };
         assert_eq!(
             lists(&from_storage_requests),
-            lists(&snapshot_requests) + 3,
+            lists(&snapshot_requests) + 2,
             "{from_storage_requests:?}\n{snapshot_requests:?}"
         );
         // Each touched shard's base is a small bootstrap file, read whole in

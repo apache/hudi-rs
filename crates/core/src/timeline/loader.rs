@@ -363,9 +363,7 @@ impl TimelineLoader {
             }
         };
 
-        Ok(Self::pending_instant_times(
-            &self.storage.list_files(Some(&dir)).await?,
-        ))
+        Ok(Self::instant_times(&self.storage.list_files(Some(&dir)).await?).0)
     }
 
     /// Whether instants have been archived out of the active timeline: the
@@ -395,8 +393,8 @@ impl TimelineLoader {
         }
     }
 
-    /// [`Self::list_pending_instant_times`] over a listing already taken.
-    pub(crate) fn pending_instant_times(files: &[FileMetadata]) -> HashSet<String> {
+    /// Pending and completed request times across all actions in one listing.
+    pub(crate) fn instant_times(files: &[FileMetadata]) -> (HashSet<String>, HashSet<String>) {
         let mut pending: HashSet<String> = HashSet::new();
         let mut completed: HashSet<String> = HashSet::new();
         for file_info in files {
@@ -405,7 +403,8 @@ impl TimelineLoader {
             };
             if is_pending {
                 pending.insert(timestamp.to_string());
-            } else {
+            } else if timestamp.bytes().all(|b| b.is_ascii_digit()) {
+                // Layout 1 also lists non-instant files such as hoodie.properties.
                 completed.insert(timestamp.to_string());
             }
         }
@@ -413,10 +412,11 @@ impl TimelineLoader {
         // An instant is listed once per state file it has, so one that completed
         // also has a requested and an inflight file. Pending means it reached no
         // completed state at all.
-        &pending - &completed
+        pending.retain(|time| !completed.contains(time));
+        (pending, completed)
     }
 
-    /// The `pending` instant times, from [`Self::pending_instant_times`], of
+    /// The `pending` instant times, from [`Self::instant_times`], of
     /// the actions that write metadata table index records; `{ts}.inflight`
     /// is a commit's inflight file in both timeline layouts.
     pub(crate) fn pending_write_instant_times(
