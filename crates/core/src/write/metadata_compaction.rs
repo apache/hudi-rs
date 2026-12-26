@@ -25,7 +25,8 @@
 //! HFile. A base record no log block touches is copied as its key and value
 //! bytes, never decoded; a touched record is merged with Java's
 //! `HoodieMetadataPayload` semantics, which for `record_index` is the newer
-//! record's bytes as they are.
+//! record's bytes as they are. A record written with the schema of Hudi 1.0.x
+//! is decoded with it and encoded again; any other schema is refused.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -232,7 +233,7 @@ pub(crate) async fn compact_metadata_table_if_needed(
     }
 
     let slices = slices_to_compact(storage.as_ref()).await?;
-    if slices.is_empty() || !base_schemas_match(storage.as_ref(), &slices).await? {
+    if slices.is_empty() || !base_schemas_convertible(storage.as_ref(), &slices).await? {
         return Ok(None);
     }
     table.timeline.reload_completed_commits().await?;
@@ -343,26 +344,93 @@ async fn slices_to_compact(storage: &Storage) -> Result<Vec<SliceToCompact>> {
     Ok(slices)
 }
 
-/// Whether every slice's base file was written with the output schema, read
-/// from its file info alone. [`compact_slice`] refuses a base written with
-/// another schema (one an older Java release wrote, before `valueType`);
-/// found here, the compaction is skipped before anything is fenced or read
-/// whole, which every write past the threshold would otherwise repeat.
-async fn base_schemas_match(storage: &Storage, slices: &[SliceToCompact]) -> Result<bool> {
+/// Whether every slice's base file was written with a schema compaction
+/// converts, read from its file info alone. [`compact_slice`] refuses a base
+/// written with any other; found here, the compaction is skipped before
+/// anything is fenced or read whole, which every write past the threshold
+/// would otherwise repeat.
+async fn base_schemas_convertible(storage: &Storage, slices: &[SliceToCompact]) -> Result<bool> {
     let hfile_error = |e: crate::hfile::HFileError| CoreError::HFile(e.to_string());
-    let output = metadata_schema()?.canonical_form();
+    let convertible = convertible_schemas()?;
     for path in slices.iter().filter_map(|slice| slice.base_path.as_deref()) {
         let reader = HFileReader::open_ranged(storage, path)
             .await
             .map_err(hfile_error)?;
         if let Some(schema) = reader.get_avro_schema().map_err(hfile_error)?
-            && schema.canonical_form() != output
+            && !convertible.contains(&schema.canonical_form())
         {
             log::debug!("metadata table compaction skipped: {path} has another schema");
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Canonical forms of the metadata record schemas compaction writes under the
+/// output schema without losing anything: the output schema, and those Hudi
+/// 1.0.1 and 1.0.2 write, which lack `valueType` and the `ArrayWrapper` bound,
+/// and Hudi 1.0.0, which also lacks the `LocalDateWrapper` bound. Each carries
+/// the five `_hoodie_*` meta fields, as the files Java writes do.
+///
+/// Every other schema is refused. One a later release extends would lose the
+/// fields it adds, and Hudi 0.15's lacks fields the output schema requires
+/// (`position`, `isTightBound`, `SecondaryIndexMetadata`), which re-encoding a
+/// `record_index` record does not fill in.
+fn convertible_schemas() -> Result<&'static HashSet<String>> {
+    static FORMS: std::sync::OnceLock<std::result::Result<HashSet<String>, String>> =
+        std::sync::OnceLock::new();
+    FORMS
+        .get_or_init(|| {
+            let output = hoodie_metadata_schema_json().map_err(|e| e.to_string())?;
+            let mut forms = HashSet::new();
+            for (fields, branches) in [
+                (&[][..], &[][..]),
+                (&["valueType"][..], &["ArrayWrapper"][..]),
+                (
+                    &["valueType"][..],
+                    &["ArrayWrapper", "LocalDateWrapper"][..],
+                ),
+            ] {
+                let mut schema: serde_json::Value =
+                    serde_json::from_str(output).map_err(|e| e.to_string())?;
+                strip_schema(&mut schema, fields, branches);
+                let parsed =
+                    AvroSchema::parse_str(&schema.to_string()).map_err(|e| e.to_string())?;
+                forms.insert(parsed.canonical_form());
+            }
+            Ok(forms)
+        })
+        .as_ref()
+        .map_err(|e| CoreError::MetadataTable(format!("metadata record schemas: {e}")))
+}
+
+/// Remove the record `fields` and the union `branches`, by name, from a
+/// schema's JSON, wherever they appear.
+fn strip_schema(value: &mut serde_json::Value, fields: &[&str], branches: &[&str]) {
+    let names = |name: &str| {
+        branches
+            .iter()
+            .any(|branch| name == *branch || name.ends_with(&format!(".{branch}")))
+    };
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(record_fields)) = map.get_mut("fields") {
+                record_fields
+                    .retain(|field| !field["name"].as_str().is_some_and(|n| fields.contains(&n)));
+            }
+            map.values_mut()
+                .for_each(|value| strip_schema(value, fields, branches));
+        }
+        serde_json::Value::Array(items) => {
+            items.retain(|item| {
+                !item.as_str().is_some_and(names) && !item["name"].as_str().is_some_and(names)
+            });
+            items
+                .iter_mut()
+                .for_each(|item| strip_schema(item, fields, branches));
+        }
+        _ => {}
+    }
 }
 
 fn compaction_plan(slices: &[SliceToCompact]) -> CompactionPlan {
@@ -510,51 +578,82 @@ enum Merged {
     Stats(ColumnStatsMetadata),
 }
 
-/// Whether bytes written with `schema` read as they are under the output
-/// schema; cached by schema identity, since a slice's blocks share a few.
+/// How bytes written with a schema stand to the output schema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaFit {
+    /// They read as they are.
+    Output,
+    /// They are decoded and encoded again; see [`convertible_schemas`].
+    Convertible,
+    Unknown,
+}
+
+/// The [`SchemaFit`] of each schema, cached by schema identity, since a
+/// slice's blocks share a few.
 struct SchemaCheck {
     output_canonical: String,
-    known: HashMap<*const AvroSchema, bool>,
+    convertible: &'static HashSet<String>,
+    known: HashMap<*const AvroSchema, SchemaFit>,
 }
 
 impl SchemaCheck {
-    fn matches(&mut self, schema: Option<&Arc<AvroSchema>>) -> bool {
+    fn fit(&mut self, schema: Option<&Arc<AvroSchema>>) -> SchemaFit {
         let Some(schema) = schema else {
-            return true;
+            return SchemaFit::Output;
         };
-        let output = &self.output_canonical;
-        *self
-            .known
-            .entry(Arc::as_ptr(schema))
-            .or_insert_with(|| schema.canonical_form() == *output)
+        let (output, convertible) = (&self.output_canonical, self.convertible);
+        *self.known.entry(Arc::as_ptr(schema)).or_insert_with(|| {
+            let canonical = schema.canonical_form();
+            if canonical == *output {
+                SchemaFit::Output
+            } else if convertible.contains(&canonical) {
+                SchemaFit::Convertible
+            } else {
+                SchemaFit::Unknown
+            }
+        })
     }
-}
 
-/// Bytes of `value`, written with `schema`, under the output schema: the
-/// bytes themselves, which requires the schemas to agree.
-///
-/// Records from another schema are refused rather than resolved: the
-/// metadata schema's stats unions hold several wrappers of one shape (date and
-/// int, timestamp-micros and long), and generic resolution picks the first,
-/// which would retype every such bound.
-fn output_bytes(
-    check: &mut SchemaCheck,
-    value: Vec<u8>,
-    schema: Option<&Arc<AvroSchema>>,
-) -> Result<Vec<u8>> {
-    if check.matches(schema) {
-        Ok(value)
-    } else {
-        Err(schema_mismatch())
+    fn matches(&mut self, schema: Option<&Arc<AvroSchema>>) -> bool {
+        self.fit(schema) == SchemaFit::Output
     }
 }
 
 fn schema_mismatch() -> CoreError {
     CoreError::Unsupported(
         "metadata table compaction requires records written with the metadata schema this \
-         writer uses"
+         writer uses or one it converts"
             .to_string(),
     )
+}
+
+/// A record written with one of the [`convertible_schemas`] other than the
+/// output schema, decoded with that schema so it can be encoded under the
+/// output schema.
+///
+/// Stats records go through their typed decoder rather than generic Avro
+/// resolution: the stats unions hold several wrappers of one shape (date and
+/// int, timestamp-micros and long), and resolution picks the first, which
+/// would retype every such bound. A `record_index` record keeps every union
+/// branch as written.
+fn rewrite(kind: MergeKind, key: &str, value: &[u8], schema: &AvroSchema) -> Result<Merged> {
+    match kind {
+        MergeKind::Files => Ok(Merged::Files(decode_files(key, value, schema)?)),
+        MergeKind::Stats { .. } => decode_column_stats_entry(value, Some(schema))?
+            .map(Merged::Stats)
+            .ok_or_else(|| {
+                CoreError::MetadataTable(format!(
+                    "metadata stats record '{key}' carries no column stats"
+                ))
+            }),
+        MergeKind::NewerWins => {
+            let record = apache_avro::from_avro_datum(schema, &mut &value[..], None)?;
+            Ok(Merged::Raw {
+                value: apache_avro::to_avro_datum(metadata_schema()?, record)?,
+                schema: None,
+            })
+        }
+    }
 }
 
 fn decode_files(key: &str, value: &[u8], schema: &AvroSchema) -> Result<FilesPartitionRecord> {
@@ -626,7 +725,13 @@ fn encode_merged(
 ) -> Result<Option<Vec<u8>>> {
     Ok(match merged {
         Merged::Deleted => None,
-        Merged::Raw { value, schema } => Some(output_bytes(check, value, schema.as_ref())?),
+        Merged::Raw { value, schema } => match schema {
+            Some(schema) if !check.matches(Some(&schema)) => {
+                let rewritten = rewrite(kind, key, &value, &schema)?;
+                return encode_merged(kind, key, rewritten, check, version);
+            }
+            _ => Some(value),
+        },
         Merged::Files(record) => {
             let is_all_partitions = record.record_type == MetadataRecordType::AllPartitions;
             let entries = record.files.into_values().map(|info| FilesMetadataEntry {
@@ -664,6 +769,7 @@ fn compact_slice(
     let output = metadata_schema()?;
     let mut check = SchemaCheck {
         output_canonical: output.canonical_form(),
+        convertible: convertible_schemas()?,
         known: HashMap::new(),
     };
     let mut base = base
@@ -678,9 +784,13 @@ fn compact_slice(
             .map(Arc::new),
         None => None,
     };
-    if !check.matches(base_schema.as_ref()) {
+    if std::iter::once(base_schema.as_ref())
+        .chain(groups.iter().map(|group| group.schema.as_ref()))
+        .any(|schema| check.fit(schema) == SchemaFit::Unknown)
+    {
         return Err(schema_mismatch());
     }
+    let base_matches = check.matches(base_schema.as_ref());
 
     // Keys the logs touch, merged in log order onto their base record where
     // the partition's combine rule reads it.
@@ -746,7 +856,20 @@ fn compact_slice(
                 out.push_merged(kind, next, merged, &mut check, version)?;
                 continue;
             }
-            out.push(key, kv.value())?;
+            if base_matches {
+                out.push(key, kv.value())?;
+            } else {
+                let key = std::str::from_utf8(key)
+                    .map_err(|_| {
+                        CoreError::MetadataTable("metadata record key is not UTF-8".to_string())
+                    })?
+                    .to_string();
+                let value = Merged::Raw {
+                    value: kv.value().to_vec(),
+                    schema: base_schema.clone(),
+                };
+                out.push_merged(kind, key, value, &mut check, version)?;
+            }
         }
     }
     for (key, merged) in touched {
@@ -823,10 +946,13 @@ impl CompactedFile {
 mod tests {
     use super::*;
     use crate::config::table::TableTypeValue;
-    use crate::metadata::table::encode::encode_all_partitions;
+    use crate::metadata::table::encode::{
+        ColumnStatValue, RecordIndexEntry, encode_all_partitions, encode_record_index_entry,
+    };
     use crate::metadata::table::records::{decode_avro_value, extract_filesystem_metadata};
     use crate::table::ReadOptions;
     use crate::write::metadata::{DEFAULT_METADATA_HFILE_CODEC, HFILE_COMPRESSION_ALGORITHM};
+    use apache_avro::types::Value as AvroValue;
     use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::path::Path;
@@ -902,53 +1028,348 @@ mod tests {
         );
     }
 
-    /// Records written with another schema are refused rather than resolved
-    /// into the metadata schema, whether they sit in the base or in a log.
-    #[test]
-    fn test_compact_slice_refuses_another_schema() {
-        let other = r#"{"type":"record","name":"HoodieMetadataRecord","fields":[{"name":"key","type":"string"}]}"#;
-        let base = crate::hfile::HFileWriter::write(
-            &[("k".to_string(), b"v".to_vec())],
-            BTreeMap::from([("schema".to_string(), other.as_bytes().to_vec())]),
-        )
-        .unwrap();
-        let error = compact_slice(
-            MergeKind::NewerWins,
-            Some(base),
-            vec![group(&[("j", b"w")])],
-            StatsIndexVersion::V2,
-            DEFAULT_METADATA_HFILE_CODEC,
-        )
-        .unwrap_err();
-        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
-        let foreign = HFileRecordGroup {
-            schema: Some(Arc::new(AvroSchema::parse_str(other).unwrap())),
-            records: vec![HFileRecord::from_str_key("j", b"w".to_vec())],
-        };
-        let error = compact_slice(
-            MergeKind::NewerWins,
-            Some(hfile(&[("k", b"v")])),
-            vec![foreign],
-            StatsIndexVersion::V2,
-            DEFAULT_METADATA_HFILE_CODEC,
-        )
-        .unwrap_err();
-        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+    /// The `HoodieMetadataRecord` schema of Hudi 1.0.1 and 1.0.2: the current
+    /// one without `valueType` and the `ArrayWrapper` bound, which is all 1.1
+    /// added.
+    fn schema_1_0() -> String {
+        schema_without(&["ArrayWrapper"])
     }
 
-    /// A base file written with another schema is found from its file info,
-    /// before any compaction is fenced.
+    /// The schema of Hudi 1.0.0, which also lacks the `LocalDateWrapper` bound.
+    fn schema_1_0_0() -> String {
+        schema_without(&["ArrayWrapper", "LocalDateWrapper"])
+    }
+
+    fn schema_without(branches: &[&str]) -> String {
+        let mut schema: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        strip_schema(&mut schema, &["valueType"], branches);
+        schema.to_string()
+    }
+
+    /// The current schema with a field a later release might add to the
+    /// column stats record.
+    fn schema_with_a_later_field() -> String {
+        let mut schema: serde_json::Value =
+            serde_json::from_str(hoodie_metadata_schema_json().unwrap()).unwrap();
+        fn add(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("name").and_then(|n| n.as_str()) == Some("HoodieMetadataColumnStats")
+                        && let Some(serde_json::Value::Array(fields)) = map.get_mut("fields")
+                    {
+                        fields.push(serde_json::json!(
+                            {"name": "laterField", "type": ["null", "long"], "default": null}
+                        ));
+                    }
+                    map.values_mut().for_each(add);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(add),
+                _ => {}
+            }
+        }
+        add(&mut schema);
+        let json = schema.to_string();
+        assert!(json.contains("laterField"));
+        json
+    }
+
+    /// A current-schema record as a 1.0.x writer would have written it.
+    fn encode_1_0(bytes: &[u8], old: &AvroSchema) -> Vec<u8> {
+        fn strip(value: AvroValue) -> AvroValue {
+            match value {
+                AvroValue::Record(fields) => AvroValue::Record(
+                    fields
+                        .into_iter()
+                        .filter(|(name, _)| name != "valueType")
+                        .map(|(name, value)| (name, strip(value)))
+                        .collect(),
+                ),
+                AvroValue::Union(branch, value) => {
+                    AvroValue::Union(branch, Box::new(strip(*value)))
+                }
+                AvroValue::Map(entries) => AvroValue::Map(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key, strip(value)))
+                        .collect(),
+                ),
+                AvroValue::Array(items) => AvroValue::Array(items.into_iter().map(strip).collect()),
+                other => other,
+            }
+        }
+        let value = decode_avro_value(bytes, metadata_schema().unwrap()).unwrap();
+        apache_avro::to_avro_datum(old, strip(value)).unwrap()
+    }
+
+    /// Records written with a 1.0.x schema, in the base or in a log, come
+    /// out as the current encoders write them. A date bound stays a date,
+    /// though its wrapper has the same shape as an int's.
+    #[test]
+    fn test_compact_slice_rewrites_records_of_the_1_0_schema() {
+        for schema in [schema_1_0(), schema_1_0_0()] {
+            compact_slice_rewrites_records_of(&schema);
+        }
+    }
+
+    fn compact_slice_rewrites_records_of(schema: &str) {
+        let old = AvroSchema::parse_str(schema).unwrap();
+        let old_base = |entries: &[(&str, &[u8])]| {
+            let entries: Vec<(String, Vec<u8>)> = entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), encode_1_0(value, &old)))
+                .collect();
+            crate::hfile::HFileWriter::write(
+                &entries,
+                BTreeMap::from([("schema".to_string(), schema.as_bytes().to_vec())]),
+            )
+            .unwrap()
+        };
+        let old_group = |records: &[(&str, &[u8])]| HFileRecordGroup {
+            schema: Some(Arc::new(old.clone())),
+            records: records
+                .iter()
+                .map(|(key, value)| HFileRecord::from_str_key(key, encode_1_0(value, &old)))
+                .collect(),
+        };
+        let compact = |kind, base, groups| {
+            let (bytes, _) = compact_slice(
+                kind,
+                Some(base),
+                groups,
+                StatsIndexVersion::V1,
+                DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .unwrap();
+            cells(bytes)
+        };
+
+        let files = |key: &str, name: &str| {
+            let entry = FilesMetadataEntry {
+                name: name.to_string(),
+                size: 100,
+                is_deleted: false,
+            };
+            encode_files_record(key, MetadataRecordType::Files, [entry]).unwrap()
+        };
+        let (p, q) = (files("p", "f1"), files("q", "f2"));
+        assert_eq!(
+            compact(
+                MergeKind::Files,
+                old_base(&[("p", &p)]),
+                vec![old_group(&[("q", &q)])]
+            ),
+            vec![("p".to_string(), p), ("q".to_string(), q)]
+        );
+
+        let date = |file: &str, day: i32| {
+            encode_column_stats(
+                &ColumnStatsMetadata {
+                    file_name: file.to_string(),
+                    column_name: "d".to_string(),
+                    min_value: Some(ColumnStatValue::Date(day)),
+                    max_value: Some(ColumnStatValue::Date(day + 1)),
+                    value_count: 2,
+                    null_count: 0,
+                    total_size: 1,
+                    total_uncompressed_size: 1,
+                    is_deleted: false,
+                    is_tight_bound: false,
+                    decoded_value_type_ordinal: None,
+                },
+                StatsIndexVersion::V1,
+            )
+            .unwrap()
+        };
+        let (a, c) = (date("a", 10), date("c", 20));
+        assert_ne!(encode_1_0(&a, &old), a);
+        assert_eq!(
+            compact(
+                MergeKind::Stats {
+                    partition_stats: false
+                },
+                old_base(&[("a", &a)]),
+                vec![old_group(&[("c", &c)])]
+            ),
+            vec![("a".to_string(), a), ("c".to_string(), c)]
+        );
+
+        let location = |file_id: &str| {
+            encode_record_index_entry(&RecordIndexEntry {
+                record_key: String::new(),
+                partition_path: "sf".to_string(),
+                file_id: file_id.to_string(),
+                instant_time_millis: 1,
+                is_deleted: false,
+            })
+            .unwrap()
+        };
+        let (j, k) = (location("f-0"), location("f-1"));
+        assert_eq!(
+            compact(
+                MergeKind::NewerWins,
+                old_base(&[("j", &j)]),
+                vec![old_group(&[("k", &k)])]
+            ),
+            vec![("j".to_string(), j), ("k".to_string(), k)]
+        );
+    }
+
+    /// A column stats key in both the base file and a log block of a slice
+    /// reads merged whichever of the two a 1.0.x writer wrote, also when the
+    /// older record's bound wins: the log block is read at the current schema,
+    /// as the base file is, so both records' bound unions are of one type.
     #[tokio::test]
-    async fn test_base_schemas_match_reads_the_file_info() {
+    async fn test_a_stats_key_in_a_1_0_base_and_log_block_reads_merged() {
+        use crate::file_group::FileGroup;
+        use crate::metadata::table::test_support::{hfile_log_block, metadata_table_configs};
+        use crate::metadata::table::v2_reader::MetadataTableV2Reader;
+        use arrow::array::{Int32Array, StructArray, UnionArray};
+
+        let current = hoodie_metadata_schema_json().unwrap().to_string();
+        let old = schema_1_0();
+        let stats_hfile = |schema: &str, min: i32, max: i32| {
+            let stats = ColumnStatsMetadata {
+                file_name: "f1.parquet".to_string(),
+                column_name: "n".to_string(),
+                min_value: Some(ColumnStatValue::Int(min)),
+                max_value: Some(ColumnStatValue::Int(max)),
+                value_count: 2,
+                null_count: 0,
+                total_size: 1,
+                total_uncompressed_size: 1,
+                is_deleted: false,
+                is_tight_bound: false,
+                decoded_value_type_ordinal: None,
+            };
+            let mut value = encode_column_stats(&stats, StatsIndexVersion::V1).unwrap();
+            if schema != current {
+                value = encode_1_0(&value, &AvroSchema::parse_str(schema).unwrap());
+            }
+            crate::hfile::HFileWriter::write(
+                &[("k".to_string(), value)],
+                BTreeMap::from([("schema".to_string(), schema.as_bytes().to_vec())]),
+            )
+            .unwrap()
+        };
+        let bound = |stats: &StructArray, name: &str| {
+            let union = stats
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UnionArray>()
+                .unwrap()
+                .value(0);
+            let wrapper = union.as_any().downcast_ref::<StructArray>().unwrap();
+            let value = wrapper.column_by_name("value").unwrap();
+            value
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0)
+        };
+
+        for (base_schema, log_schema) in [(&old, &old), (&current, &old), (&old, &current)] {
+            let case = format!(
+                "base 1.0={}, log 1.0={}",
+                base_schema == &old,
+                log_schema == &old
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let part = tmp.path().join("column_stats");
+            std::fs::create_dir_all(&part).unwrap();
+            let base_name = "col-stats-0000-0_0-1-1_00000000000000000.hfile";
+            let log_name = ".col-stats-0000-0_00000000000000000.log.1_0-2-2";
+            std::fs::write(part.join(base_name), stats_hfile(base_schema, 1, 5)).unwrap();
+            std::fs::write(
+                part.join(log_name),
+                hfile_log_block(
+                    &stats_hfile(log_schema, 3, 9),
+                    log_schema,
+                    "20250101000000000",
+                ),
+            )
+            .unwrap();
+            let base_url =
+                url::Url::from_directory_path(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+            let configs = metadata_table_configs(base_url.as_str());
+            let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
+            let mut group =
+                FileGroup::new("col-stats-0000-0".to_string(), "column_stats".to_string());
+            group.add_base_file_from_name(base_name).unwrap();
+            group.add_log_files_from_names(vec![log_name]).unwrap();
+            let slice = group
+                .get_file_slice_as_of(crate::file_group::reader_v2::MAX_INSTANT_TIME)
+                .unwrap()
+                .clone();
+
+            let batch = MetadataTableV2Reader::new(configs, storage)
+                .read_partition_batch(&slice, &[], "column_stats")
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(batch.num_rows(), 1, "{case}");
+            let stats = batch
+                .column_by_name("ColumnStatsMetadata")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            assert_eq!(bound(stats, "minValue"), 1, "{case}");
+            assert_eq!(bound(stats, "maxValue"), 9, "{case}");
+            let counts = stats.column_by_name("valueCount").unwrap();
+            let counts = counts.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(counts.value(0), 4, "{case}");
+        }
+    }
+
+    /// A base or a log block written with a schema compaction does not know
+    /// is refused before anything merges: one the metadata schema cannot
+    /// hold, and one a later release extends, whose added field the rewrite
+    /// would drop.
+    #[test]
+    fn test_compact_slice_refuses_a_schema_it_does_not_convert() {
+        let other = r#"{"type":"record","name":"HoodieMetadataRecord","fields":[{"name":"key","type":"string"}]}"#;
+        for schema in [other.to_string(), schema_with_a_later_field()] {
+            let parsed = Arc::new(AvroSchema::parse_str(&schema).unwrap());
+            let foreign = HFileRecordGroup {
+                schema: Some(parsed),
+                records: vec![HFileRecord::from_str_key("j", b"\x02w".to_vec())],
+            };
+            let error = compact_slice(
+                MergeKind::NewerWins,
+                Some(hfile(&[("k", b"v")])),
+                vec![foreign],
+                StatsIndexVersion::V2,
+                DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .unwrap_err();
+            assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+            let base = crate::hfile::HFileWriter::write(
+                &[("k".to_string(), b"v".to_vec())],
+                BTreeMap::from([("schema".to_string(), schema.into_bytes())]),
+            )
+            .unwrap();
+            let error = compact_slice(
+                MergeKind::NewerWins,
+                Some(base),
+                vec![group(&[("j", b"w")])],
+                StatsIndexVersion::V2,
+                DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .unwrap_err();
+            assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+        }
+    }
+
+    /// A base file written with a schema compaction does not convert is found
+    /// from its file info, before any compaction is fenced; the current and
+    /// 1.0.x schemas pass.
+    #[tokio::test]
+    async fn test_base_schemas_convertible_reads_the_file_info() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
         let other = r#"{"type":"record","name":"HoodieMetadataRecord","fields":[{"name":"key","type":"string"}]}"#;
-        let foreign = crate::hfile::HFileWriter::write(
-            &[("k".to_string(), b"v".to_vec())],
-            BTreeMap::from([("schema".to_string(), other.as_bytes().to_vec())]),
-        )
-        .unwrap();
         let slice = |file_id: &str, base: Option<&str>| SliceToCompact {
             partition: "record_index".to_string(),
             file_id: file_id.to_string(),
@@ -958,18 +1379,36 @@ mod tests {
                 "{METADATA_BASE}/record_index/.{file_id}_2.log.1_0-0-0"
             )],
         };
-        let ours = format!("{METADATA_BASE}/record_index/a_0-0-0_1.hfile");
-        let theirs = format!("{METADATA_BASE}/record_index/b_0-0-0_1.hfile");
-        storage
-            .put_file(&ours, hfile(&[("k", b"v")]))
-            .await
+        let mut bases = Vec::new();
+        for (file_id, schema) in [
+            ("a", hoodie_metadata_schema_json().unwrap().to_string()),
+            ("b", schema_1_0()),
+            ("c", schema_1_0_0()),
+            ("d", other.to_string()),
+            ("e", schema_with_a_later_field()),
+        ] {
+            let path = format!("{METADATA_BASE}/record_index/{file_id}_0-0-0_1.hfile");
+            let bytes = crate::hfile::HFileWriter::write(
+                &[("k".to_string(), b"v".to_vec())],
+                BTreeMap::from([("schema".to_string(), schema.into_bytes())]),
+            )
             .unwrap();
-        storage.put_file(&theirs, foreign).await.unwrap();
-
-        let matching = [slice("a", Some(&ours)), slice("c", None)];
-        assert!(base_schemas_match(&storage, &matching).await.unwrap());
-        let mixed = [slice("a", Some(&ours)), slice("b", Some(&theirs))];
-        assert!(!base_schemas_match(&storage, &mixed).await.unwrap());
+            storage.put_file(&path, bytes).await.unwrap();
+            bases.push((file_id, path));
+        }
+        let known: Vec<SliceToCompact> = bases[..3]
+            .iter()
+            .map(|(file_id, path)| slice(file_id, Some(path)))
+            .chain([slice("f", None)])
+            .collect();
+        assert!(base_schemas_convertible(&storage, &known).await.unwrap());
+        for (file_id, path) in &bases[3..] {
+            let mixed = [slice("a", Some(&bases[0].1)), slice(file_id, Some(path))];
+            assert!(
+                !base_schemas_convertible(&storage, &mixed).await.unwrap(),
+                "{file_id}"
+            );
+        }
     }
 
     /// A log-only slice and a slice whose every key is deleted both compact.
@@ -1408,6 +1847,110 @@ mod tests {
             "{:?}",
             metadata_timeline_files(dir.path())
         );
+    }
+
+    /// Rewrite every metadata base file under the 1.0.x schema, as a table
+    /// Hudi 1.0.x wrote carries until a newer writer compacts it. Returns how
+    /// many records were rewritten.
+    fn relabel_bases_with_schema_1_0(path: &Path) -> usize {
+        let old = AvroSchema::parse_str(&schema_1_0()).unwrap();
+        let mut records = 0;
+        for partition in std::fs::read_dir(path.join(METADATA_BASE)).unwrap() {
+            let dir = partition.unwrap().path();
+            if !dir.is_dir() || dir.ends_with(".hoodie") {
+                continue;
+            }
+            for file in std::fs::read_dir(&dir).unwrap() {
+                let file = file.unwrap().path();
+                if file
+                    .extension()
+                    .is_none_or(|extension| extension != "hfile")
+                {
+                    continue;
+                }
+                let mut reader = HFileReader::new(std::fs::read(&file).unwrap()).unwrap();
+                let mut info = BTreeMap::from([("schema".to_string(), schema_1_0().into_bytes())]);
+                for key in [MIN_RECORD_KEY, MAX_RECORD_KEY] {
+                    if let Some(value) = reader.get_file_info(key) {
+                        info.insert(key.to_string(), value.to_vec());
+                    }
+                }
+                let entries: Vec<(String, Vec<u8>)> = reader
+                    .collect_records()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.key_as_str().unwrap().to_string(),
+                            encode_1_0(&r.value, &old),
+                        )
+                    })
+                    .collect();
+                records += entries.len();
+                let bytes = crate::hfile::HFileWriter::write(&entries, info).unwrap();
+                std::fs::write(&file, bytes).unwrap();
+            }
+        }
+        records
+    }
+
+    /// Base files with the 1.0.x schema read together with the log blocks a
+    /// current writer appends, and the next compaction rewrites them with the
+    /// current schema, leaving every partition's view as it was.
+    #[tokio::test]
+    async fn test_metadata_bases_with_the_1_0_schema_read_and_compact() {
+        for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = indexed_table(path, table_type.clone(), "1000").await;
+            write_history(&mut table).await;
+            let before = metadata_views(path).await;
+            let rows = data_rows(path).await;
+            assert!(relabel_bases_with_schema_1_0(path) > 0);
+            assert_eq!(metadata_views(path).await, before, "[{table_type:?}]");
+            assert_eq!(data_rows(path).await, rows);
+
+            let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+            table.upsert([batch(&[("f", "sf", 4, 60)])]).await.unwrap();
+            let before = metadata_views(path).await;
+            let rows = data_rows(path).await;
+            assert!(rows.iter().any(|row| row.0 == "f"));
+
+            let mut handle =
+                Table::new_with_options(path.to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+            let instant =
+                compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                    .await
+                    .unwrap()
+                    .expect("a 1.0.x base does not hold the compaction back");
+            let storage = handle.file_system_view.storage.clone();
+            let mut compacted = 0;
+            for partition in handle.get_metadata_table_partitions() {
+                let slices = crate::write::metadata::mdt_partition_latest_slices(
+                    storage.as_ref(),
+                    &partition,
+                )
+                .await
+                .unwrap();
+                for base in slices.into_iter().filter_map(|(_, base, _)| base) {
+                    if base.ends_with(&format!("_{instant}.hfile")) {
+                        let bytes = storage.get_file_data(&base).await.unwrap().to_vec();
+                        let reader = HFileReader::new(bytes).unwrap();
+                        assert_eq!(
+                            reader.avro_schema_json().unwrap(),
+                            Some(hoodie_metadata_schema_json().unwrap()),
+                            "{base}"
+                        );
+                        compacted += 1;
+                    }
+                }
+            }
+            assert!(compacted > 0);
+            assert_eq!(metadata_views(path).await, before, "[{table_type:?}]");
+            assert_eq!(data_rows(path).await, rows);
+        }
     }
 
     /// A pending data instant holds compaction back; a compaction a crash

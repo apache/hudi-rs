@@ -278,9 +278,11 @@ impl Table {
     /// `column_stats`, `partition_stats`, `bloom_filters`, `record_index`, or a
     /// `secondary_index_<name>` value (see
     /// [`Self::get_metadata_table_partitions`]). `files` is the only partition
-    /// with a decoded record type; the others come back as raw Arrow in their
-    /// stored schema, so callers that want them should consume the batch
-    /// directly.
+    /// with a decoded record type; the others come back as raw Arrow, so
+    /// callers that want them should consume the batch directly. Every batch
+    /// has the metadata record schema this crate writes, whatever schema each
+    /// file was written with: a file an older Hudi release wrote (1.0.x has no
+    /// `valueType`) is converted to it.
     ///
     /// `keys` empty reads every record; otherwise only those keys, matched
     /// **as stored**.
@@ -1128,6 +1130,7 @@ mod tests {
     use hudi_test::{QuickstartTripsTable, SampleTable};
     use records::{FilesPartitionRecord, MetadataRecordType};
     use std::collections::HashSet;
+    use test_support::hfile_log_block;
 
     async fn get_data_table() -> Table {
         let table_path = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
@@ -1177,35 +1180,6 @@ mod tests {
             ])
         );
         assert!(chennai.total_size() > 0);
-    }
-
-    /// An HFile block inside a Hudi log file. Framing mirrors `memory_bench`'s
-    /// `build_block`, with the block type set to HFile and the content being the
-    /// HFile's own bytes rather than length-prefixed Avro data. Built here rather
-    /// than committed, so the framing the tests below depend on stays readable.
-    fn hfile_log_block(hfile: &[u8], schema: &str, instant: &str) -> Vec<u8> {
-        const MAGIC: &[u8] = b"#HUDI#";
-        let mut header = Vec::new();
-        header.extend_from_slice(&2u32.to_be_bytes());
-        for (key, value) in [(0u32, instant), (2u32, schema)] {
-            header.extend_from_slice(&key.to_be_bytes());
-            header.extend_from_slice(&(value.len() as u32).to_be_bytes());
-            header.extend_from_slice(value.as_bytes());
-        }
-        let mut body = Vec::new();
-        body.extend_from_slice(&1u32.to_be_bytes()); // log format version
-        body.extend_from_slice(&4u32.to_be_bytes()); // BlockType::HfileData
-        body.extend_from_slice(&header);
-        body.extend_from_slice(&(hfile.len() as u64).to_be_bytes());
-        body.extend_from_slice(hfile);
-        body.extend_from_slice(&0u32.to_be_bytes()); // empty footer
-        let block_length = (body.len() + 8) as u64;
-        let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&block_length.to_be_bytes());
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&(block_length + MAGIC.len() as u64).to_be_bytes());
-        out
     }
 
     /// The committed HFiles under `tests/data/metadata_slices`, whose contents and

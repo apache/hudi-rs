@@ -794,11 +794,15 @@ impl HoodieFileGroupReader {
     /// ```
     /// Whether the base file is opened after the log scan rather than alongside it:
     /// a merging read with a known merge schema, so the scan can say which
-    /// base columns the merge doesn't need.
+    /// base columns the merge doesn't need. Parquet only: an HFile decodes
+    /// whole records whichever columns are read, so it opens alongside the scan.
     fn defers_base_open(&self) -> bool {
         self.input_split.has_log_files()
             && self.input_split.base_file_path.is_some()
             && self.schema_handler.required_schema.is_some()
+            && crate::file_group::reader_v2::buffer::loader::base_file_is_parquet(
+                &self.reader_context.base_file_format,
+            )
     }
 
     async fn init_record_iterators(
@@ -1307,6 +1311,7 @@ impl HoodieFileGroupReader {
         // kept whole and returned as itself once the open gives up.
         let choose_error: Arc<std::sync::Mutex<Option<CoreError>>> = Arc::default();
         let choose_error_slot = choose_error.clone();
+        let open_key_predicate = key_predicate.clone();
         let fail = move |e: CoreError| {
             let message = e.to_string();
             *choose_error_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -1427,6 +1432,9 @@ impl HoodieFileGroupReader {
         }
         if let Some(size) = self.input_split.base_file_size {
             open_options = open_options.with_known_file_size(size);
+        }
+        if let Some(predicate) = open_key_predicate {
+            open_options = open_options.with_key_predicate(predicate);
         }
         let opened = match prefetched {
             // Only a parquet base file is prefetched, and its reader takes the

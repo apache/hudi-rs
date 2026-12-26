@@ -2677,6 +2677,81 @@ mod tests {
         );
     }
 
+    /// A data file that lacks a field the schema says can't be null is refused, at
+    /// the top level and in a struct: no value is made up for it.
+    #[tokio::test]
+    async fn test_a_missing_required_field_fails_a_file_slice_read() -> Result<()> {
+        use crate::table::Table;
+        use arrow_array::{Int32Array, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use futures::TryStreamExt;
+
+        let a = Field::new("a", DataType::Int32, true);
+        let info = |children: Vec<Field>| {
+            Field::new("info", DataType::Struct(Fields::from(children)), true)
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                info(vec![a.clone()]),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["k1"])),
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(a.clone()),
+                    Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+                )])),
+            ],
+        )?;
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = Url::from_file_path(dir.path()).unwrap().to_string();
+        let base_uri = base_uri.as_str();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await?;
+        table.append([batch]).await?;
+        let slices = table.get_file_slices(&ReadOptions::new()).await?;
+        let base_file = slices[0].base_file_relative_path()?.unwrap();
+        let current = table.get_schema_with_meta_fields().await?;
+        let read = async |replaced: Field, added: Option<Field>| {
+            let fields = current
+                .fields()
+                .iter()
+                .map(|f| match f.name() == replaced.name() {
+                    true => Arc::new(replaced.clone()),
+                    false => f.clone(),
+                })
+                .chain(added.map(Arc::new));
+            let schema = Arc::new(Schema::new(fields.collect::<Fields>()));
+            let options = table_properties_of(base_uri);
+            FileGroupReader::new_with_resolved_options(base_uri, options.iter(), empty_options())?
+                .with_data_schema(schema)
+                .read_file_slice_from_paths_stream(
+                    &base_file,
+                    Vec::<String>::new(),
+                    &ReadOptions::new(),
+                )
+                .await?
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+        };
+
+        let flag = Field::new("flag", DataType::Boolean, false);
+        let info_now = info(vec![a.clone()]);
+        let rows = read(info_now.clone(), None).await?;
+        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        for (replaced, added) in [
+            (info(vec![a.clone(), flag.clone()]), None),
+            (info_now, Some(flag)),
+        ] {
+            let error = read(replaced, added).await.unwrap_err().to_string();
+            assert!(error.contains("flag"), "{error}");
+        }
+        Ok(())
+    }
+
     /// A reader built from shipped properties reads an evolved table the way a
     /// table-built one does once it is handed the table's schema: a column added
     /// after the base file is null-filled for rows from the base file and present
