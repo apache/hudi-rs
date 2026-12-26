@@ -146,7 +146,7 @@ pub struct KeyBasedFileGroupRecordBuffer {
     /// TOAST: `__debezium_unavailable_value`): a winning log column equal to `v`
     /// is replaced with the prior base value during merge. `None` disables the
     /// rule (the common case) so non-partial-update reads pay nothing. Read from
-    /// `hoodie.record.merge.property.partial.update.unavailable.value`.
+    /// `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value`.
     unavailable_value: Option<String>,
 
     /// Partial-update `IGNORE_DEFAULTS` flag. `true` when the table's
@@ -204,9 +204,9 @@ enum DefaultRetain {
 /// Reader-config key carrying the Debezium-style partial-update "unavailable
 /// value" sentinel (set by Hudi's `HoodieTableConfig` for payloads like
 /// `PostgresDebeziumAvroPayload`). Mirrors Java's
-/// `RECORD_MERGE_PROPERTY_PREFIX + "partial.update.unavailable.value"`.
+/// `RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE`.
 const PARTIAL_UPDATE_UNAVAILABLE_VALUE: &str =
-    "hoodie.record.merge.property.partial.update.unavailable.value";
+    "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value";
 
 /// Table-config key carrying the partial-update mode
 /// (`hoodie.table.partial.update.mode`; set by Hudi's `HoodieTableConfig`, e.g.
@@ -826,8 +826,6 @@ impl KeyBasedFileGroupRecordBuffer {
                             // that carries only a subset of columns overlays its present
                             // columns onto this base row, keeping the base value for every
                             // column it omits. Detected by the record's narrow schema.
-                            // Falls through to FILL_UNAVAILABLE (below) for full-schema
-                            // records carrying the toasted/unavailable sentinel.
                             //
                             // Partiality is a property of the record's source batch,
                             // shared by every record from that block, so it is read
@@ -845,6 +843,22 @@ impl KeyBasedFileGroupRecordBuffer {
                                         .1
                                 }
                                 None => false,
+                            };
+                            // FILL_UNAVAILABLE: a column equal to the toasted/unavailable
+                            // sentinel keeps the prior base value (Postgres-Debezium). A
+                            // partial record can carry it too, so fill before the overlay.
+                            let log_rec = match unavailable_value.as_deref() {
+                                Some(sentinel) => {
+                                    fill_unavailable_from_base(
+                                        log_rec,
+                                        base,
+                                        idx,
+                                        sentinel,
+                                        &key_field_names,
+                                    )?
+                                    .0
+                                }
+                                None => log_rec,
                             };
                             // Only a partial record is read as a row here; slicing a
                             // full one out of its block batch would cost one `Arc`
@@ -867,14 +881,10 @@ impl KeyBasedFileGroupRecordBuffer {
                                         log_rec.ordering_value,
                                     )
                                 }
-                                // Full-schema winning log record — apply the table's
-                                // partial-update blend against the base row, if any. A
-                                // table configures at most one mode, so these are mutually
-                                // exclusive; IGNORE_DEFAULTS is checked first.
-                                //
-                                // IGNORE_DEFAULTS: a column whose value is the field default
-                                // (null for the common nullable columns) keeps the prior base
-                                // value (PartialUpdateAvroPayload).
+                                // IGNORE_DEFAULTS, on a full-schema record: a column whose
+                                // value is the field default (null for the common nullable
+                                // columns) keeps the prior base value
+                                // (PartialUpdateAvroPayload).
                                 _ if ignore_defaults => {
                                     reconcile_defaults_from_prior(
                                         log_rec,
@@ -885,21 +895,7 @@ impl KeyBasedFileGroupRecordBuffer {
                                     )?
                                     .0
                                 }
-                                // FILL_UNAVAILABLE: a column equal to the toasted/unavailable
-                                // sentinel keeps the prior base value (Postgres-Debezium).
-                                _ => match unavailable_value.as_deref() {
-                                    Some(sentinel) => {
-                                        fill_unavailable_from_base(
-                                            log_rec,
-                                            base,
-                                            idx,
-                                            sentinel,
-                                            &key_field_names,
-                                        )?
-                                        .0
-                                    }
-                                    None => log_rec,
-                                },
+                                _ => log_rec,
                             };
                             if self.emit_delete {
                                 // A log winner replaces the base row.
@@ -1003,10 +999,9 @@ impl KeyBasedFileGroupRecordBuffer {
     ) -> Result<()> {
         self.base.total_log_records += 1;
 
-        // Two mutually-exclusive log-vs-log fix-ups can rewrite the incoming record
-        // before the merge — a record is either a narrow KEEP_VALUES record or a
-        // full-schema FILL_UNAVAILABLE one, so partial is checked first and toasted
-        // is the `else`:
+        // Two log-vs-log fix-ups can rewrite the incoming record before the merge.
+        // Partial is checked first; it also fills a toasted column, which a narrow
+        // record can carry (a projected read, or a block older than an added column):
         //
         // Partial-update (IS_PARTIAL / KEEP_VALUES): the incoming record carries only
         // a subset of columns; fold it together with the prior buffered record for
@@ -1028,6 +1023,8 @@ impl KeyBasedFileGroupRecordBuffer {
             // deferred to spill only).
             let merger = &self.base.buffered_record_merger;
             let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
+            let sentinel = self.unavailable_value.as_deref();
+            let key_field_names = &self.record_context.record_key_fields;
             self.base.records.merge_in_place_owned(key, |existing| {
                 // Folding needs columns on both sides. With no prior, or a prior that
                 // is a delete tombstone, the ordering comparison alone decides.
@@ -1043,12 +1040,21 @@ impl KeyBasedFileGroupRecordBuffer {
                 } else {
                     (&prior_batch, &ib, prior.ordering_value.clone())
                 };
-                let combined = overlay_partial_over_prior(winner, loser, &union)?;
-                Ok(Some(BufferedRecord::new_data(
+                let merged = BufferedRecord::new_data(
                     record.record_key.clone(),
-                    copy_row(&combined)?,
+                    overlay_partial_over_prior(winner, loser, &union)?,
                     ordering_value,
-                )))
+                );
+                // FILL_UNAVAILABLE: a sentinel here came from the winner, unless the
+                // loser holds it too, so filling from the loser fills the winner.
+                let merged = match sentinel {
+                    Some(sentinel) => {
+                        fill_unavailable_from_base(merged, loser, 0, sentinel, key_field_names)?.0
+                    }
+                    None => merged,
+                };
+                // Copied last, because the fill takes columns from the loser's batch.
+                Ok(Some(copy_record(merged)?))
             })?;
         } else if self.ignore_defaults || self.unavailable_value.is_some() {
             // Full-schema partial-update (IGNORE_DEFAULTS or FILL_UNAVAILABLE),
@@ -1071,14 +1077,11 @@ impl KeyBasedFileGroupRecordBuffer {
             // keeps the incoming (new) as the winner, matching `should_keep_newer_record`.
             let fill = |winner, loser: &RecordBatch| -> Result<BufferedRecord> {
                 let (filled, changed) = self.fill_partial(winner, loser, 0)?;
-                if changed && let Some(row) = filled.get_record() {
-                    return Ok(BufferedRecord::new_data(
-                        filled.record_key,
-                        copy_row(&row)?,
-                        filled.ordering_value,
-                    ));
+                if changed {
+                    copy_record(filled)
+                } else {
+                    Ok(filled)
                 }
-                Ok(filled)
             };
             let stored = match self.base.records.get(&key)? {
                 None => record, // no prior: nothing to fill from; store as-is.
@@ -1244,67 +1247,6 @@ fn array_value_equals_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
             .is_some_and(|a| a.value(0) == sentinel.as_bytes()),
         _ => false,
     }
-}
-
-/// Whole-column variant of [`array_value_equals_sentinel`] (which inspects row 0
-/// only): returns true if ANY row of `arr` equals the toasted `sentinel`. Same
-/// STRING/BYTES type coverage; short-circuits on the first match.
-fn column_contains_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
-    match arr.data_type() {
-        DataType::Utf8 => arr
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel))),
-        DataType::LargeUtf8 => arr
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel))),
-        DataType::Binary => arr
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel.as_bytes()))),
-        DataType::LargeBinary => arr
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .is_some_and(|a| a.iter().any(|v| v == Some(sentinel.as_bytes()))),
-        _ => false,
-    }
-}
-
-/// Fail-closed guard against harm H7 (CDC unavailable-placeholder leakage): a
-/// `FILL_UNAVAILABLE` sentinel must never survive into a log-only-insert output
-/// batch. Such a record had no base row and no prior log record to fill from
-/// (the base-vs-log kernel and the log-vs-log blend in `process_next_data_record`
-/// both fill only against a *present* prior), so the toasted placeholder would
-/// otherwise be emitted as a real column value.
-///
-/// On the snapshot read path this is unreachable — a Debezium `op=u` (the only op
-/// that carries the sentinel) always has a reachable prior in the same file slice
-/// (base or an earlier log block). This guard turns a silent leak into a loud
-/// error if a future reader (incremental / skip_merge over a partial log range)
-/// makes the no-prior path reachable without adding explicit toasted-insert
-/// handling. Callers invoke it only when a sentinel is configured, so
-/// non-Debezium tables pay nothing.
-fn guard_no_unavailable_sentinel(
-    batch: &RecordBatch,
-    sentinel: &str,
-    key_field_names: &[String],
-) -> Result<()> {
-    for (i, field) in batch.schema().fields().iter().enumerate() {
-        if is_key_or_meta_column(field.name(), key_field_names) {
-            continue;
-        }
-        if column_contains_sentinel(batch.column(i).as_ref(), sentinel) {
-            return Err(crate::error::CoreError::ReadFileSliceError(format!(
-                "FILL_UNAVAILABLE sentinel leaked into a log-only insert (column '{}'): a toasted \
-                 record reached output with no prior value to fill from (harm H7). Unreachable on \
-                 the snapshot read path; if hit, a reader made the no-prior path reachable and needs \
-                 explicit toasted-insert handling.",
-                field.name()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Partial-update (`FILL_UNAVAILABLE`) blend for the merge WINNER: each
@@ -1774,6 +1716,18 @@ fn copy_row(row: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(row.schema(), columns)?)
 }
 
+/// `record` with its row replaced by a [`copy_row`] of it.
+fn copy_record(record: BufferedRecord) -> Result<BufferedRecord> {
+    match record.get_record() {
+        Some(row) => Ok(BufferedRecord::new_data(
+            record.record_key,
+            copy_row(&row)?,
+            record.ordering_value,
+        )),
+        None => Ok(record),
+    }
+}
+
 /// Schema union of a partial `incoming` record over a `prior` record: the
 /// prior's fields followed by any incoming field the prior lacks. Used for the
 /// log-vs-log partial merge so the buffered result carries the columns from BOTH
@@ -2234,17 +2188,6 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             return Ok(None);
         }
         let batch = records_to_batch(records, target_schema.clone())?;
-        // A FILL_UNAVAILABLE sentinel must never survive into a
-        // log-only insert (a record with no base row and no prior to fill from).
-        // Debezium-only — gated on a configured sentinel, so non-Debezium tables
-        // pay nothing; one scan of this (log-only) batch when it is set.
-        if let Some(sentinel) = self.unavailable_value.as_deref() {
-            guard_no_unavailable_sentinel(
-                &batch,
-                sentinel,
-                &self.record_context.record_key_fields,
-            )?;
-        }
         if batch.num_rows() == 0 {
             Ok(None)
         } else {
@@ -7183,37 +7126,46 @@ mod tests {
     }
 
     /// Full rows updated by a later block of partial updates are charged for their
-    /// own rows, not each for the whole of both blocks.
+    /// own rows, not each for the whole of both blocks, whether an update omits a
+    /// column or carries the placeholder for it.
     #[test]
     fn test_full_rows_updated_by_partial_updates_hold_only_their_rows() {
         const ROWS: usize = 1024;
         let keys: Vec<String> = (0..ROWS).map(|i| format!("k{i}")).collect();
         let note = "x".repeat(1024);
-        let full = |ts: i64| {
+        let full = |ts: i64, a: i32, note: &str| {
             RecordBatch::try_new(
                 pu_event_schema(),
                 vec![
                     Arc::new(StringArray::from_iter_values(&keys)) as _,
                     Arc::new(Int64Array::from(vec![ts; ROWS])) as _,
-                    Arc::new(Int32Array::from(vec![ts as i32; ROWS])) as _,
-                    Arc::new(StringArray::from(vec![note.as_str(); ROWS])) as _,
+                    Arc::new(Int32Array::from(vec![a; ROWS])) as _,
+                    Arc::new(StringArray::from(vec![note; ROWS])) as _,
                 ],
             )
             .unwrap()
         };
-        let partial = full(9).project(&[0, 1, 2]).unwrap();
-
-        let mut buffer = build_pu_event_buffer();
-        for (batch, instant) in [(full(7), "i1"), (partial, "i2")] {
-            buffer
-                .process_data_block(&mut make_data_block(batch, instant))
-                .unwrap();
+        // Both updates take `note` from the full row; the second also takes `a`.
+        for (update, columns, updated) in [
+            (full(9, 9, &note), [0, 1, 2], full(9, 9, &note)),
+            (full(9, 9, TOASTED_SENTINEL), [0, 1, 3], full(9, 7, &note)),
+        ] {
+            let mut buffer = build_pu_event_buffer();
+            buffer.unavailable_value = Some(TOASTED_SENTINEL.to_string());
+            let partial = update.project(&columns).unwrap();
+            for (batch, instant) in [(full(7, 7, &note), "i1"), (partial, "i2")] {
+                buffer
+                    .process_data_block(&mut make_data_block(batch, instant))
+                    .unwrap();
+            }
+            let stored = buffer.base.records.get("k1").unwrap().unwrap();
+            assert_eq!(stored.get_record().unwrap(), updated.slice(1, 1));
+            let peak = buffer.merge_map_peak_in_memory_bytes();
+            assert!(
+                peak < 16 << 20,
+                "{peak} bytes for about 1 MiB of rows, updating columns {columns:?}"
+            );
         }
-        // `note` comes from the full row, and every other column from the update.
-        let updated = buffer.base.records.get("k1").unwrap().unwrap();
-        assert_eq!(updated.get_record().unwrap(), full(9).slice(1, 1));
-        let peak = buffer.merge_map_peak_in_memory_bytes();
-        assert!(peak < 16 << 20, "{peak} bytes for about 1 MiB of rows");
     }
 
     /// Rows whose default or placeholder column is filled from another log record
@@ -8485,7 +8437,7 @@ mod tests {
     //      (base) value for that column (Postgres TOAST / FILL_UNAVAILABLE).
     //
     // Rule 3 is implemented via `fill_unavailable_from_base` (gated on the
-    // `hoodie.record.merge.property.partial.update.unavailable.value` config):
+    // `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value` config):
     // when a winning log column equals the sentinel, the prior base value is
     // kept. This test asserts that Postgres semantics: without the rule the log
     // wins wholesale and the sentinel string leaks into the output.
@@ -8508,7 +8460,8 @@ mod tests {
         // HoodieTableConfig auto-derives it): toasted columns carrying this
         // sentinel keep the prior base value.
         ctx.hoodie_reader_config.insert(
-            "hoodie.record.merge.property.partial.update.unavailable.value".to_string(),
+            "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value"
+                .to_string(),
             "__debezium_unavailable_value".to_string(),
         );
         ctx.rebuild_record_context(String::new());
@@ -8625,16 +8578,11 @@ mod tests {
         );
     }
 
-    /// H7 (PR #95 re-review, harm catalog): a FILL_UNAVAILABLE toasted record
-    /// that is a LOG-ONLY insert — no base row and no earlier log record to fill
-    /// the sentinel from — must FAIL LOUDLY, never emit the
-    /// `__debezium_unavailable_value` placeholder as a real column value. On the
-    /// snapshot path this is unreachable (a Debezium `op=u` always has a reachable
-    /// prior), so the guard protects a future reader (incremental / skip_merge)
-    /// that makes the no-prior path reachable. Discriminating: pre-guard code
-    /// emitted `k_new` with `val` = sentinel (silent leak) instead of erroring.
+    /// A toasted log record with no base row and no earlier log record has
+    /// nothing to fill the sentinel from, so it keeps it, as in Hudi Java. An
+    /// incremental read of only the update's commit reaches this.
     #[test]
-    fn h7_toasted_log_only_insert_with_no_prior_fails_loudly() {
+    fn test_toasted_log_only_insert_with_no_prior_keeps_sentinel() {
         const SENTINEL: &str = "__debezium_unavailable_value";
         let debz_schema: Arc<Schema> = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -8642,7 +8590,6 @@ mod tests {
             Field::new("_event_lsn", DataType::Int64, false),
         ]));
 
-        // Leak case: toasted log-only insert over an EMPTY base → no prior.
         let mut buffer = build_debezium_event_time_buffer();
         buffer
             .process_data_block(&mut make_data_block_inline(
@@ -8668,48 +8615,11 @@ mod tests {
             .unwrap();
         let conv = buffer.reader_context.schema_handler.get_output_converter();
         let iter = new_buffered_test(buffer, required, requested, conv, DEFAULT_BATCH_SIZE);
-        let collected: Result<Vec<RecordBatch>> = drain(iter).into_iter().collect();
-        let err = collected.expect_err(
-            "toasted log-only insert with no prior must fail loudly, not leak sentinel",
-        );
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("sentinel leaked") && msg.contains("val"),
-            "expected the H7 guard error naming the leaked column, got: {msg}"
-        );
-
-        // Control: a real (non-sentinel) log-only insert drains cleanly.
-        let mut buffer2 = build_debezium_event_time_buffer();
-        buffer2
-            .process_data_block(&mut make_data_block_inline(
-                debezium_batch(&[("k_new", "real_value", 20)]),
-                "i1",
-            ))
-            .unwrap();
-        buffer2.set_base_file_source(Box::new(arrow_array::RecordBatchIterator::new(
-            std::iter::empty(),
-            debz_schema.clone(),
-        )));
-        let required2 = buffer2
-            .reader_context
-            .schema_handler
-            .required_schema
-            .clone()
-            .unwrap();
-        let requested2 = buffer2
-            .reader_context
-            .schema_handler
-            .requested_schema
-            .clone()
-            .unwrap();
-        let conv2 = buffer2.reader_context.schema_handler.get_output_converter();
-        let iter2 = new_buffered_test(buffer2, required2, requested2, conv2, DEFAULT_BATCH_SIZE);
-        let batches: Vec<RecordBatch> = drain(iter2)
+        let batches: Vec<RecordBatch> = drain(iter)
             .into_iter()
             .collect::<Result<Vec<RecordBatch>>>()
-            .expect("a clean (non-sentinel) log-only insert must drain without error");
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 1, "the real-value insert should emit exactly one row");
+            .unwrap();
+        assert_eq!(batches, vec![debezium_batch(&[("k_new", SENTINEL, 20)])]);
     }
 
     // =========================================================================

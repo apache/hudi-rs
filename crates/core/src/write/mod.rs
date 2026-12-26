@@ -34,6 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
+pub(crate) mod clustering;
 mod create;
 mod file;
 pub(crate) mod heartbeat;
@@ -49,6 +50,7 @@ mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
+pub(crate) mod savepoint;
 pub(crate) mod sizing;
 pub(crate) mod transaction;
 
@@ -71,6 +73,7 @@ pub(crate) use rewrite::{
     upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use savepoint::Savepoint;
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
@@ -82,6 +85,7 @@ use crate::error::CoreError;
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::records::MetadataPartitionType;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
@@ -946,25 +950,27 @@ pub(crate) async fn post_complete_bookkeeping(
     if listed_at_start && table.timeline.completed_commits.len() < max_keep {
         return Ok(());
     }
-    // Not held behind the latest MDT compaction as Java's archiver is: an
-    // archived instant's MDT log blocks stay valid through its MDT
-    // deltacommit, which the MDT keeps active until a compaction covers it.
     // `hoodie.archive.automatic=false` skips archival on write (Java's
     // `autoArchiveOnCommit` early return), right next to the archival call
     // so the check moves with it if the call is relocated.
     if archival::archive_automatic_enabled(&table.hudi_configs) {
+        // A handle can enable the metadata table of a table that never built one.
+        let files = MetadataPartitionType::Files.partition_name().to_string();
+        let metadata_timeline = (table.is_metadata_table_enabled()
+            && table.get_metadata_table_partitions().contains(&files))
+        .then_some(metadata_compaction::MDT_TIMELINE);
         archival::archive_timeline_if_needed(
             storage,
             &crate::write::append::timeline_dir(table),
             &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
+            metadata_timeline,
             min_keep,
             max_keep,
         )
         .await?;
     }
-    // The MDT's own timeline is NOT archived: like Java, MDT archival is
-    // bounded by the latest MDT compaction (file slices need every instant
-    // since the last base file), and we do not compact the MDT yet.
+    // The metadata table's own timeline is not archived. Java's writers archive
+    // it as far as the data table's active timeline.
     Ok(())
 }
 

@@ -64,6 +64,10 @@ pub enum Action {
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
+    /// A savepoint, which pins the file slices of the completed commit it
+    /// shares its requested time with. Not a commit, so it is loaded only by a
+    /// caller that names it.
+    Savepoint,
 }
 
 impl FromStr for Action {
@@ -78,6 +82,7 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -93,6 +98,7 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Savepoint => "savepoint",
         }
     }
 }
@@ -441,7 +447,6 @@ impl Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
     fn test_action_methods() {
@@ -500,6 +505,21 @@ mod tests {
         let instant = Instant::from_str("20240103153000123.replacecommit.inflight")?;
         assert_eq!(instant.requested_time, "20240103153000123");
         assert_eq!(instant.action, Action::ReplaceCommit);
+        assert_eq!(instant.state, State::Inflight);
+
+        // Savepoint, in the layout 1 and layout 2 completed forms and inflight.
+        let instant = Instant::from_str("20240103153000123.savepoint")?;
+        assert_eq!(instant.action, Action::Savepoint);
+        assert_eq!(instant.state, State::Completed);
+        let instant = Instant::from_str("20240103153000123_20240103153001456.savepoint")?;
+        assert_eq!(instant.requested_time, "20240103153000123");
+        assert_eq!(
+            instant.completion_time.as_deref(),
+            Some("20240103153001456")
+        );
+        assert_eq!(instant.action, Action::Savepoint);
+        let instant = Instant::from_str("20240103153000123.savepoint.inflight")?;
+        assert_eq!(instant.action, Action::Savepoint);
         assert_eq!(instant.state, State::Inflight);
 
         Ok(())
@@ -569,12 +589,13 @@ mod tests {
     // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
     #[cfg(not(windows))]
     #[test]
-    #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {
-        // Set a fixed timezone for consistent testing
-        let original_tz = std::env::var("TZ").ok();
-        unsafe {
-            std::env::set_var("TZ", "Etc/GMT+5"); // UTC-5 fixed timezone with no DST
+        // A fixed zone with no daylight saving time, UTC-5.
+        if !hudi_test::util::in_child_with_timezone(
+            "timeline::instant::tests::test_create_instant_using_local_timezone",
+            "Etc/GMT+5",
+        ) {
+            return;
         }
 
         let file_name = "20240103153000.commit";
@@ -584,14 +605,6 @@ mod tests {
 
         // Expected: In UTC+5, the offset should be exactly 5 hours
         assert_eq!(offset_seconds, 5 * 3600);
-
-        // Restore original TZ
-        unsafe {
-            match original_tz {
-                Some(tz) => std::env::set_var("TZ", tz),
-                None => std::env::remove_var("TZ"),
-            }
-        }
     }
 
     #[test]
@@ -821,6 +834,7 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Savepoint,
         ] {
             let suffix = action.as_ref();
             assert_eq!(
