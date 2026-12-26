@@ -98,6 +98,14 @@ impl FileGroupReader {
         slice: &FileSlicePaths,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        crate::util::boxed(self.read_changelog_stream_inner(slice, options)).await
+    }
+
+    async fn read_changelog_stream_inner(
+        &self,
+        slice: &FileSlicePaths,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
         let mut reader = self.clone();
         let mut configs = reader.hudi_configs.as_options();
         for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {

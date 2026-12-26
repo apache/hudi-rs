@@ -143,6 +143,7 @@ async fn mor_upsert_rows(
     } else {
         deduplicate_and_key(table, &incoming, &ordering_fields)?
     };
+    let clustering = PendingClustering::of_listed(table).await?;
     let (instant, fencing) = begin_deltacommit(table, "UPSERT").await?;
     let instant_time_millis = if is_record_index_enabled(table) {
         Some(crate::write::metadata::instant_millis(
@@ -346,6 +347,18 @@ async fn mor_upsert_rows(
     }
     // Log-append targets: tagged updates, per file group.
     let log_tasks: HashMap<(String, String), Vec<u32>> = update_indices;
+    refuse_pending_clustering(
+        table,
+        &instant,
+        Action::DeltaCommit,
+        &clustering,
+        "upsert",
+        log_tasks
+            .keys()
+            .chain(moved_tombstones.keys())
+            .map(|(partition, file_id)| (partition.as_str(), file_id.as_str())),
+    )
+    .await?;
     // (partition, file_id) -> (base file name, base instant) from latest slices.
     let mut base_by_group: HashMap<(String, String), (String, String)> = HashMap::new();
     for (partition, slices) in &slices_by_partition {
@@ -776,6 +789,7 @@ pub(super) async fn mor_update_filter(
 ) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     ensure_mor_merge_supported(table)?;
+    ensure_merging_reader_version(table, "predicate update")?;
     ensure_configured_record_key(table)?;
     let Some((old, _, _, row_file_ids)) = data_for_filter_matches(table, &filter).await? else {
         return Ok(WriteResult::default());
@@ -899,6 +913,14 @@ async fn mor_delete_copies(
     if grouped.is_empty() {
         return Ok(WriteResult::default());
     }
+    PendingClustering::of_listed(table)
+        .await?
+        .ensure_untouched(
+            "delete",
+            grouped
+                .iter()
+                .map(|(location, _)| (location.partition_path.as_str(), location.file_id.as_str())),
+        )?;
 
     let instant = request_deltacommit(table, "DELETE").await?;
     let storage = table.file_system_view.storage.clone();
@@ -1203,12 +1225,7 @@ async fn rows_rejected_by_event_time(
     let Some(ordering_field) = ordering_fields.first() else {
         return Ok(rejected);
     };
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     for (file_id, rows_by_key) in rows_by_group {
         let Some(slice) = slices.get(file_id) else {
             continue;
