@@ -72,7 +72,9 @@ pub(crate) use rewrite::{
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
     upsert_batches,
 };
-pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub(crate) use rewrite::{
+    ensure_keeps_partition_columns, ensure_parquet_base_file_format, ensure_writable_table_version,
+};
 pub use savepoint::Savepoint;
 pub use transaction::{CommitOptions, StartCommitOptions};
 

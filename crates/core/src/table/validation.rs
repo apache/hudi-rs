@@ -20,9 +20,7 @@ use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig::SkipConfigValidation;
 use crate::config::plan::HudiPlanConfig;
 use crate::config::table::HudiTableConfig;
-use crate::config::table::HudiTableConfig::{
-    DropsPartitionFields, TableVersion, TimelineLayoutVersion,
-};
+use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
 use crate::error::CoreError;
 use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
@@ -55,14 +53,6 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
     if timeline_layout_version != expected_layout_version {
         return Err(CoreError::Unsupported(format!(
             "Table version {table_version} expects timeline layout version {expected_layout_version}. Found: {timeline_layout_version}"
-        )));
-    }
-
-    let drops_partition_cols = hudi_configs.get_or_default(DropsPartitionFields).into();
-    if drops_partition_cols {
-        return Err(CoreError::Unsupported(format!(
-            "Only support when `{}` is disabled",
-            DropsPartitionFields.as_ref()
         )));
     }
 

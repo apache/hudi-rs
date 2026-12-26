@@ -847,6 +847,7 @@ impl Table {
         crate::write::lock::ensure_supported_concurrency(&self.hudi_configs)?;
         crate::write::heartbeat::HeartbeatSettings::from_configs(&self.hudi_configs)?;
         crate::write::ensure_writable_table_version(self)?;
+        crate::write::ensure_keeps_partition_columns(self)?;
         crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
@@ -2892,11 +2893,12 @@ impl Table {
     /// Build the [`ReadOptions`] passed to `FileGroupReader` for a per-slice read,
     /// stripping filters that target a partition column dropped from data files.
     ///
-    /// `FileGroupReader` validates filter columns strictly against the read batch
-    /// schema; when `hoodie.datasource.write.drop.partition.columns` is enabled,
-    /// partition columns aren't in parquet, so a partition filter would surface as
-    /// an error there. The partition pruner has already used those filters at
-    /// table level, so dropping them here is safe and avoids the false-positive.
+    /// When `hoodie.datasource.write.drop.partition.columns` is enabled, partition
+    /// columns aren't in parquet: `FileGroupReader` fills each from the partition
+    /// path, so every row of a slice has the one value the partition pruner has
+    /// already compared at table level. Evaluating the filter again per row would
+    /// also compare a key generator's formatted path value with a literal meant
+    /// for the source column, so the filters are dropped here.
     fn options_for_file_group(&self, options: &ReadOptions) -> ReadOptions {
         let drops: bool = self
             .hudi_configs

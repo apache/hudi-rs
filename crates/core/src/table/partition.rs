@@ -97,6 +97,80 @@ pub fn is_table_partitioned(hudi_configs: &HudiConfigs) -> Result<bool> {
     Ok(has_partition_fields && !uses_non_partitioned_key_gen && !uses_non_partitioned_type)
 }
 
+/// The partition fields a table leaves out of its data files
+/// (`hoodie.datasource.write.drop.partition.columns`), in the order of
+/// `hoodie.table.partition.fields`. Empty for a table that keeps them, or that
+/// is not partitioned.
+pub(crate) fn dropped_partition_fields(hudi_configs: &HudiConfigs) -> Result<Vec<String>> {
+    let drops: bool = hudi_configs
+        .get_or_default(HudiTableConfig::DropsPartitionFields)
+        .into();
+    if !drops || !is_table_partitioned(hudi_configs)? {
+        return Ok(Vec::new());
+    }
+    Ok(hudi_configs.get_or_default(PartitionFields).into())
+}
+
+/// The value each of `partition_fields` takes in `partition_path`, as the text
+/// the path holds, for a table that leaves these columns out of its data files.
+/// `None` is a null: the default partition path stands for one.
+///
+/// A table with one partition field takes the whole path as its value, as Spark
+/// does, so a value with a `/` in it (a date written as `yyyy/MM/dd`) is not
+/// split.
+pub(crate) fn partition_values_from_path(
+    hudi_configs: &HudiConfigs,
+    partition_fields: &[String],
+    partition_path: &str,
+) -> Result<Vec<Option<String>>> {
+    let is_hive_style: bool = hudi_configs
+        .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
+        .into();
+    let is_url_encoded: bool = hudi_configs
+        .get_or_default(HudiTableConfig::IsPartitionPathUrlencoded)
+        .into();
+    let segments: Vec<&str> = if partition_fields.len() == 1 {
+        vec![partition_path]
+    } else {
+        partition_path.split('/').collect()
+    };
+    if segments.len() != partition_fields.len() {
+        return Err(InvalidPartitionPath(format!(
+            "Partition path should have {} part(s) but got {}",
+            partition_fields.len(),
+            segments.len()
+        )));
+    }
+    partition_fields
+        .iter()
+        .zip(segments)
+        .map(|(field, segment)| -> Result<Option<String>> {
+            let value = if is_hive_style {
+                segment
+                    .strip_prefix(field.as_str())
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .ok_or_else(|| {
+                        InvalidPartitionPath(format!(
+                            "Partition path should contain {field} but got {segment}"
+                        ))
+                    })?
+            } else {
+                segment
+            };
+            if value == DEFAULT_PARTITION_PATH {
+                return Ok(None);
+            }
+            Ok(Some(if is_url_encoded {
+                percent_encoding::percent_decode(value.as_bytes())
+                    .decode_utf8()?
+                    .into_owned()
+            } else {
+                value.to_string()
+            }))
+        })
+        .collect()
+}
+
 /// A partition pruner that filters partitions based on the partition path and its filters.
 #[derive(Debug, Clone)]
 pub struct PartitionPruner {
@@ -486,6 +560,95 @@ mod tests {
         let table_schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
         let projected = project_partition_schema(&table_schema, &[]).unwrap();
         assert_eq!(projected.fields().len(), 0);
+    }
+
+    fn dropping_configs(fields: &str, is_hive_style: bool, is_url_encoded: bool) -> HudiConfigs {
+        HudiConfigs::new([
+            (HudiTableConfig::DropsPartitionFields, "true".to_string()),
+            (HudiTableConfig::PartitionFields, fields.to_string()),
+            (
+                HudiTableConfig::IsHiveStylePartitioning,
+                is_hive_style.to_string(),
+            ),
+            (
+                HudiTableConfig::IsPartitionPathUrlencoded,
+                is_url_encoded.to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn dropped_partition_fields_only_for_a_partitioned_table_that_drops_them() {
+        let dropping = dropping_configs("city,zone", false, false);
+        assert_eq!(
+            dropped_partition_fields(&dropping).unwrap(),
+            vec!["city".to_string(), "zone".to_string()]
+        );
+
+        let keeping = HudiConfigs::new([(HudiTableConfig::PartitionFields, "city")]);
+        assert!(dropped_partition_fields(&keeping).unwrap().is_empty());
+
+        let unpartitioned = HudiConfigs::new([(HudiTableConfig::DropsPartitionFields, "true")]);
+        assert!(dropped_partition_fields(&unpartitioned).unwrap().is_empty());
+    }
+
+    #[test]
+    fn partition_values_from_path_reads_each_field() {
+        let fields = vec!["city".to_string(), "zone".to_string()];
+        let values = |configs: &HudiConfigs, path: &str| {
+            partition_values_from_path(configs, &fields, path).unwrap()
+        };
+        let some = |value: &str| Some(value.to_string());
+
+        let plain = dropping_configs("city,zone", false, false);
+        assert_eq!(values(&plain, "sf/west"), vec![some("sf"), some("west")]);
+
+        let hive_style = dropping_configs("city,zone", true, false);
+        assert_eq!(
+            values(&hive_style, "city=sf/zone=west"),
+            vec![some("sf"), some("west")]
+        );
+        // The default partition path stands for a null.
+        assert_eq!(
+            values(&hive_style, "city=__HIVE_DEFAULT_PARTITION__/zone=west"),
+            vec![None, some("west")]
+        );
+
+        let url_encoded = dropping_configs("city,zone", true, true);
+        assert_eq!(
+            values(&url_encoded, "city=san%20francisco/zone=a%2Fb"),
+            vec![some("san francisco"), some("a/b")]
+        );
+    }
+
+    #[test]
+    fn partition_values_from_path_takes_the_whole_path_for_one_field() {
+        let fields = vec!["day".to_string()];
+        let plain = dropping_configs("day", false, false);
+        assert_eq!(
+            partition_values_from_path(&plain, &fields, "2024/03/01").unwrap(),
+            vec![Some("2024/03/01".to_string())]
+        );
+        let hive_style = dropping_configs("day", true, false);
+        assert_eq!(
+            partition_values_from_path(&hive_style, &fields, "day=2024/03/01").unwrap(),
+            vec![Some("2024/03/01".to_string())]
+        );
+    }
+
+    #[test]
+    fn partition_values_from_path_rejects_a_path_that_does_not_match_the_fields() {
+        let fields = vec!["city".to_string(), "zone".to_string()];
+        let plain = dropping_configs("city,zone", false, false);
+        assert!(matches!(
+            partition_values_from_path(&plain, &fields, "sf"),
+            Err(InvalidPartitionPath(_))
+        ));
+        let hive_style = dropping_configs("city,zone", true, false);
+        assert!(matches!(
+            partition_values_from_path(&hive_style, &fields, "town=sf/zone=west"),
+            Err(InvalidPartitionPath(_))
+        ));
     }
 
     #[test]

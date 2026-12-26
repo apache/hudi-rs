@@ -525,21 +525,24 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
         ]
     );
 
-    let err = match ctx
+    // The base files hold no `byteField`: the read fills it from the partition
+    // path.
+    let projected = ctx
         .sql(r#"SELECT "byteField" FROM sample WHERE "byteField" = 10"#)
         .await
         .unwrap()
         .collect()
         .await
-    {
-        Ok(_) => panic!("projecting a dropped partition column should fail"),
-        Err(err) => err,
-    };
-    let err_message = err.to_string();
-    assert!(
-        err_message.contains("byteField"),
-        "dropped partition projection error should name byteField, got: {err_message}"
-    );
+        .unwrap();
+    let byte_fields: Vec<i64> = projected
+        .iter()
+        .flat_map(|batch| {
+            let values = arrow_cast::cast(batch.column(0), &DataType::Int64).unwrap();
+            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            values.iter().map(Option::unwrap).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(byte_fields, [10, 10]);
 
     // A read-optimized scan goes through the parquet source, whose files hold
     // no `byteField`; the filter is answered by partition pruning alone.

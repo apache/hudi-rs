@@ -790,8 +790,9 @@ impl TableSnapshot {
     /// Build the [`ReadOptions`] passed to `HudiScanExec` for per-slice reads.
     ///
     /// Hudi table-level planning has already applied partition filters. When
-    /// partition fields are dropped from data files, passing those filters to
-    /// `FileGroupReader` would fail its strict batch-schema validation.
+    /// partition fields are dropped from data files, `FileGroupReader` fills them
+    /// from the partition path, so every row of a slice has the one value the
+    /// planning already compared, and the filters are not passed on.
     fn read_options_for_hudi_exec(
         hudi_configs: &HudiConfigs,
         options: &ReadOptions,
