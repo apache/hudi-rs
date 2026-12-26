@@ -339,8 +339,13 @@ impl Table {
         partition_pruner: &PartitionPruner,
         valid_instants: &HashSet<String>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        boxed(self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None))
-            .await
+        boxed(self.fetch_files_partition_records_listed(
+            partition_pruner,
+            valid_instants,
+            None,
+            None,
+        ))
+        .await
     }
 
     /// [`Self::fetch_files_partition_records`] from a listing of the `files`
@@ -350,7 +355,12 @@ impl Table {
         partition_pruner: &PartitionPruner,
         valid_instants: &HashSet<String>,
         listed: Option<Vec<FileMetadata>>,
+        touched_partitions: Option<&[&str]>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
+        // An empty key list means a full scan to read_files_partition.
+        if matches!(touched_partitions, Some([])) {
+            return Ok(HashMap::new());
+        }
         let Some((reader, file_slices)) = self.files_partition_reader(listed).await? else {
             return Ok(HashMap::new());
         };
@@ -365,6 +375,10 @@ impl Table {
                     &[FilesPartitionRecord::NON_PARTITIONED_NAME],
                 )
                 .await;
+        }
+
+        if let Some(keys) = touched_partitions {
+            return self.read_files_partition(&reader, &file_slices, keys).await;
         }
 
         // Partitioned table without filters: read all records

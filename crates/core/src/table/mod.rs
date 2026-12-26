@@ -85,7 +85,7 @@ use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -447,6 +447,7 @@ impl Table {
         partition_pruner: &PartitionPruner,
         file_pruner: &FilePruner,
         whole_table: bool,
+        touched_partitions: Option<&[&str]>,
     ) -> Result<Option<MetadataRead>> {
         // Checked here rather than inside the view: it needs the data table's
         // timeline as well as the metadata table's, and only this scope holds
@@ -490,6 +491,7 @@ impl Table {
                 partition_pruner,
                 &valid_instants,
                 files_listing,
+                touched_partitions,
             ),
             column_stats,
         )
@@ -500,7 +502,7 @@ impl Table {
             valid_instants,
             files,
         });
-        if whole_table {
+        if whole_table && touched_partitions.is_none() {
             let replaced = self
                 .cached_metadata_snapshot
                 .lock()
@@ -1711,8 +1713,9 @@ impl Table {
     ///   pruning and file-level stats pruning (when min/max stats are available).
     /// - [`QueryType::Incremental`]: returns slices changed in
     ///   (`options.start_timestamp`, `options.end_timestamp`], defaulting to earliest
-    ///   and latest respectively. `options.filters` drive partition pruning only;
-    ///   data-column filters do not prune files at planning time.
+    ///   and latest respectively. Filters prune partitions and, for COW tables
+    ///   and MOR read-optimized reads, can use min/max statistics to prune files
+    ///   within changed file groups.
     ///
     /// Slices are returned in (partition path, file id) order. Returns an empty
     /// vector when the table has no commits.
@@ -1782,7 +1785,8 @@ impl Table {
     /// Dropping the stream drops outstanding partition futures.
     /// Metadata-backed reads and reads as of a version use the same materialized plan
     /// as [`Self::get_file_slices`], to preserve index semantics and the version's
-    /// commits. Incremental reads retain the touched file IDs.
+    /// commits. Storage-backed incremental reads list only the partitions
+    /// touched by the window that pass the partition filters.
     ///
     /// # Example
     /// ```ignore
@@ -1829,23 +1833,15 @@ impl Table {
         }
         self.ensure_readable_schema_history().await?;
         let estimator = self.get_or_init_estimator(timestamp).await;
-        let (timeline_view, touched) = if incremental {
-            let timeline = self
-                .timeline
-                .as_of_completion_time(Self::incremental_window_end(&prepared)?)?;
-            let groups = timeline
-                .get_file_groups_between(prepared.start_timestamp(), Some(timestamp), estimator)
-                .await?;
-            let mut touched: HashMap<String, HashSet<String>> = HashMap::new();
-            for group in groups {
-                touched
-                    .entry(group.partition_path)
-                    .or_default()
-                    .insert(group.file_id);
-            }
-            (timeline.create_view_as_of(timestamp).await?, Some(touched))
+        let timeline_view = if incremental {
+            self.incremental_view(
+                prepared.start_timestamp(),
+                timestamp,
+                Self::incremental_window_end(&prepared)?,
+            )
+            .await?
         } else {
-            (self.timeline.create_view_as_of(timestamp).await?, None)
+            self.timeline.create_view_as_of(timestamp).await?
         };
         let filters = &prepared.filters;
         let schema_instants = self.schema_instants(&prepared)?;
@@ -1879,14 +1875,7 @@ impl Table {
         let configs = self.hudi_configs.clone();
         Ok(slices
             .try_filter(move |slice| {
-                futures::future::ready(
-                    (!base_file_only || slice.base_file.is_some())
-                        && touched.as_ref().is_none_or(|groups| {
-                            groups
-                                .get(&slice.partition_path)
-                                .is_some_and(|ids| ids.contains(slice.file_id()))
-                        }),
-                )
+                futures::future::ready(!base_file_only || slice.base_file.is_some())
             })
             .and_then(move |mut slice| {
                 if base_file_only {
@@ -2020,10 +2009,10 @@ impl Table {
     /// a caller awaiting it inside its own async code exceeds rustc's default
     /// recursion limit when computing the future's layout.
     #[allow(clippy::too_many_arguments)]
-    async fn get_file_slices_in_view<V: Borrow<TimelineView>>(
+    async fn get_file_slices_in_view(
         &self,
         timestamp: &str,
-        timeline_view: impl Future<Output = Result<V>>,
+        timeline_view: impl Future<Output = Result<TimelineView>>,
         filters: &[Filter],
         base_file_only: bool,
         key_lookup: KeyLookup,
@@ -2105,12 +2094,22 @@ impl Table {
             let metadata = match (cached, metadata_table) {
                 (Some(snapshot), _) if whole_table => Some((snapshot, None)),
                 (_, Some(mdt)) => {
+                    // A full listing can serve later windows and snapshots. Restrict
+                    // file groups when building slices, after caching the listing.
+                    let touched = match &timeline_view.touched_file_groups {
+                        Some(groups) if groups.is_empty() => Some(Vec::new()),
+                        _ if whole_table => None,
+                        _ => partition_pruner
+                            .touched_partitions(&timeline_view)
+                            .map(|paths| paths.collect::<Vec<_>>()),
+                    };
                     self.read_metadata_snapshot(
                         mdt,
                         listings,
                         &partition_pruner,
                         &file_pruner,
                         whole_table,
+                        touched.as_deref(),
                     )
                     .await?
                 }
@@ -2150,7 +2149,7 @@ impl Table {
                 &partition_pruner,
                 &file_pruner,
                 &table_schema,
-                timeline_view.borrow(),
+                &timeline_view,
                 metadata_listing,
                 estimator,
                 base_file_only,
@@ -2214,7 +2213,7 @@ impl Table {
                     && !file_pruner.is_empty()
                     && metadata.as_ref().is_some_and(|(snapshot, _)| {
                         self.file_system_view
-                            .lists_file_groups(&snapshot.files, timeline_view.borrow(), &missing)
+                            .lists_file_groups(&snapshot.files, &timeline_view, &missing)
                             .unwrap_or(false)
                     }));
             if agrees {
@@ -2392,11 +2391,25 @@ impl Table {
         base_file_only: bool,
     ) -> Result<Vec<FileSlice>> {
         self.ensure_readable_schema_history().await?;
-        // Seed the cached estimator from a sample base file at or before
-        // end_timestamp so the file group builder can populate FileMetadata
-        // (size, byte_size, num_records) on each base file.
-        let estimator = self.get_or_init_estimator(end_timestamp).await;
+        Box::pin(self.get_file_slices_in_view(
+            end_timestamp,
+            self.incremental_view(Some(start_timestamp), end_timestamp, window_end),
+            filters,
+            base_file_only,
+            KeyLookup::Skip,
+            FileStats::Estimate,
+            &[],
+        ))
+        .await
+    }
 
+    /// Both planners use the same window and the same file group identities.
+    async fn incremental_view(
+        &self,
+        start_timestamp: Option<&str>,
+        end_timestamp: &str,
+        window_end: &str,
+    ) -> Result<TimelineView> {
         // The table as it stood when the window ended. A commit requested before
         // `end_timestamp` may complete after the window; the mask drops its
         // rows, so a slice built from its files loses the rows it rewrote, and
@@ -2404,7 +2417,7 @@ impl Table {
         let timeline = self.timeline.as_of_completion_time(window_end)?;
 
         let file_groups = timeline
-            .get_file_groups_between(Some(start_timestamp), Some(end_timestamp), estimator)
+            .get_file_groups_between(start_timestamp, Some(end_timestamp))
             .await?;
 
         // The commits in range say *which* file groups changed; they are not a
@@ -2416,37 +2429,10 @@ impl Table {
         // Read the slice that is live at the end of the range instead, exactly
         // as a snapshot read of `timeline` at `end_timestamp` would. The
         // commit-time mask then narrows its rows back to the window.
-        let touched: HashSet<(&str, &str)> = file_groups
-            .iter()
-            .map(|file_group| {
-                (
-                    file_group.partition_path.as_str(),
-                    file_group.file_id.as_str(),
-                )
-            })
-            .collect();
-
-        let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
-        let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
-            end_timestamp,
-            async { Ok(&timeline_view) },
-            filters,
-            base_file_only,
-            KeyLookup::Skip,
-            FileStats::Estimate,
-            &[],
-        ))
-        .await?
-        .into_iter()
-        .filter(|slice| touched.contains(&(slice.partition_path.as_str(), slice.file_id())))
-        .collect();
-
-        if base_file_only {
-            for fs in &mut file_slices {
-                fs.log_files.clear();
-            }
-        }
-        Ok(file_slices)
+        Ok(timeline
+            .create_view_as_of(end_timestamp)
+            .await?
+            .with_touched_file_groups(file_groups))
     }
 
     /// Create a [FileGroupReader] using the [Table]'s Hudi configs.
@@ -5514,6 +5500,291 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(streamed, eager);
+        Ok(())
+    }
+
+    /// The second commit adds a file group to an existing partition. The
+    /// first commit's file there also matches the data filter.
+    async fn incremental_plan_table(path: &str, metadata: bool) -> Result<ReadOptions> {
+        use arrow_array::{Int64Array, StringArray};
+
+        let mut table = Table::create(path)
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata)
+            .create()
+            .await?;
+        let batch = |ids: Vec<&str>, cities: Vec<&str>| {
+            let rows = ids.len();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(StringArray::from(cities)),
+                    Arc::new(Int64Array::from(vec![1; rows])),
+                ],
+            )
+        };
+        let first = table
+            .append([batch(vec!["a", "b"], vec!["sf", "ny"])?])
+            .await?;
+        let second = table.append([batch(vec!["c"], vec!["sf"])?]).await?;
+        Ok(ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(first.completion_time.unwrap())
+            .with_end_timestamp(second.completion_time.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_lists_only_touched_partitions_and_reads_only_touched_footers()
+    -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let options = incremental_plan_table(path, false)
+            .await?
+            .with_filters([("value", ">=", "1")])?;
+        for streaming in [false, true] {
+            let recording = record_storage_requests(std::time::Duration::ZERO, false);
+            let table = Table::new(path).await?;
+            let slices = if streaming {
+                table
+                    .get_file_slices_stream(&options)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?
+            } else {
+                table.get_file_slices(&options).await?
+            };
+            assert_eq!(slices.len(), 1);
+            assert_eq!(
+                slices[0].base_instant_time(),
+                table.timeline.get_latest_commit_time()?
+            );
+            let file = slices[0].base_file_relative_path()?.unwrap();
+            assert!(file.starts_with("city=sf/"), "{file}");
+            let requests = recording.log.requests();
+            let listings: Vec<_> = requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::List && !r.path.contains("/.hoodie"))
+                .map(|r| r.path.as_str())
+                .collect();
+            assert_eq!(listings.len(), 1, "{listings:?}");
+            assert!(listings[0].ends_with("/city=sf"));
+            for request in &requests {
+                if request.kind == RequestKind::Get && request.path.ends_with(".parquet") {
+                    assert!(request.path.ends_with(&file), "{}", request.path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_skips_partitions_excluded_by_filters() -> Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use futures::TryStreamExt;
+
+        for metadata in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let options = incremental_plan_table(path, metadata)
+                .await?
+                .with_filters([("city", "=", "ny")])?;
+            let recording = record_storage_requests(std::time::Duration::ZERO, false);
+            let table = Table::new(path).await?;
+            assert!(table.get_file_slices(&options).await?.is_empty());
+            let mut stream = table.get_file_slices_stream(&options).await?;
+            assert!(stream.try_next().await?.is_none());
+            assert!(
+                recording
+                    .log
+                    .requests()
+                    .iter()
+                    .all(|r| { r.kind != RequestKind::List || r.path.contains("/.hoodie") })
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_propagates_touched_partition_listing_errors() -> Result<()> {
+        use crate::storage::recording::record_storage_requests_failing_first_list_of;
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let options = incremental_plan_table(path, false).await?;
+        for streaming in [false, true] {
+            let _recording =
+                record_storage_requests_failing_first_list_of(std::time::Duration::ZERO, "city=sf");
+            let table = Table::new(path).await?;
+            let err = if streaming {
+                table
+                    .get_file_slices_stream(&options)
+                    .await?
+                    .try_next()
+                    .await
+                    .unwrap_err()
+            } else {
+                table.get_file_slices(&options).await.unwrap_err()
+            };
+            assert!(err.to_string().contains("injected LIST failure"), "{err}");
+        }
+        Ok(())
+    }
+
+    async fn non_partitioned_incremental_plan_table(path: &str) -> Result<ReadOptions> {
+        let mut writer = Table::create(path)
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_metadata_table_enabled(true)
+            .create()
+            .await?;
+        let first = writer.append([id_value_batch("a")]).await?;
+        let second = writer.append([id_value_batch("b")]).await?;
+        Ok(ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(first.completion_time.unwrap())
+            .with_end_timestamp(second.completion_time.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_non_partitioned_cow_with_metadata_override() -> Result<()> {
+        use futures::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let window = non_partitioned_incremental_plan_table(path).await?;
+        let table = Table::new(path).await?;
+        assert!(table.is_metadata_table_enabled());
+        for enabled in ["true", "false"] {
+            let options = window
+                .clone()
+                .with_hudi_option(HudiTableConfig::MetadataTableEnabled.as_ref(), enabled);
+            let changed = table.get_file_slices(&options).await?;
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].partition_path.is_empty());
+            assert_eq!(
+                changed[0].base_instant_time(),
+                table.timeline.get_latest_commit_time()?
+            );
+            let streamed = table
+                .get_file_slices_stream(&options)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(streamed, changed);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_preserves_mor_history_before_the_window() -> Result<()> {
+        use futures::TryStreamExt;
+
+        for metadata in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let mut writer = Table::create(path)
+                .with_table_name("trips")
+                .with_table_type(crate::config::table::TableTypeValue::MergeOnRead)
+                .with_record_key_fields(["id"])
+                .with_metadata_table_enabled(metadata)
+                .create()
+                .await?;
+            writer.append([id_value_batch("a")]).await?;
+            writer.append([id_value_batch("b")]).await?;
+            writer.upsert([id_value_batch("b")]).await?;
+            let start = writer.upsert([id_value_batch("a")]).await?;
+            let end = writer.upsert([id_value_batch("a")]).await?;
+            let options = ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(start.completion_time.unwrap())
+                .with_end_timestamp(end.completion_time.unwrap());
+            let table = Table::new(path).await?;
+            let changed = table.get_file_slices(&options).await?;
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].base_file.is_some());
+            assert_eq!(changed[0].log_files.len(), 2);
+            let streamed = table
+                .get_file_slices_stream(&options)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(streamed, changed);
+            let all = table.get_file_slices(&ReadOptions::new()).await?;
+            assert_eq!(all.len(), 2);
+            assert!(all.contains(&changed[0]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filtered_incremental_plan_does_not_cache_partial_listing() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let options = incremental_plan_table(path, true)
+            .await?
+            .with_filters([("city", "=", "sf")])?;
+        let table = Table::new(path).await?;
+        let changed = table.get_file_slices(&options).await?;
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].partition_path, "city=sf");
+        assert!(table.cached_metadata_snapshot().is_none());
+        let all = table.get_file_slices(&ReadOptions::new()).await?;
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|slice| slice.partition_path == "city=ny"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_plan_reuses_metadata_for_later_plans() -> Result<()> {
+        use crate::storage::recording::record_storage_requests;
+
+        for partitioned in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let options = if partitioned {
+                incremental_plan_table(path, true).await?
+            } else {
+                non_partitioned_incremental_plan_table(path).await?
+            };
+            let recording = record_storage_requests(std::time::Duration::ZERO, false);
+            let table = Table::new(path).await?;
+            let (changed, first) = requests_of(&recording, table.get_file_slices(&options)).await?;
+            assert_eq!(changed.len(), 1);
+            assert_eq!(
+                changed[0].partition_path,
+                if partitioned { "city=sf" } else { "" }
+            );
+            assert!(first.iter().any(|r| r.path.contains("/.hoodie/metadata/")));
+            for plan in [&options, &ReadOptions::new(), &options] {
+                let (slices, requests) =
+                    requests_of(&recording, table.get_file_slices(plan)).await?;
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|r| r.path.contains("/.hoodie/metadata/"))
+                        .count(),
+                    0,
+                    "partitioned={partitioned}: {requests:#?}"
+                );
+                if plan.start_timestamp().is_some() {
+                    assert_eq!(slices, changed);
+                } else {
+                    assert_eq!(slices.len(), if partitioned { 3 } else { 2 });
+                    assert!(slices.contains(&changed[0]));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -8599,6 +8870,7 @@ mod tests {
                 &partition_pruner,
                 &valid_instants,
                 Some(Vec::new()),
+                None,
             )
             .await?;
         assert!(!files_of(&expected).is_empty());

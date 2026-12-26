@@ -41,7 +41,6 @@ use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
     resolve_data_schema_of_commit,
 };
-use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
@@ -947,7 +946,6 @@ impl Timeline {
         &self,
         start_timestamp: Option<&str>,
         end_timestamp: Option<&str>,
-        estimator: Option<&FileStatsEstimator>,
     ) -> Result<HashSet<FileGroup>> {
         use crate::file_group::builder::{
             FileGroupMerger, file_groups_from_commit_metadata_with_estimator,
@@ -985,10 +983,12 @@ impl Timeline {
 
         for commit in commits {
             let commit_metadata = self.get_instant_metadata(&commit).await?;
+            // The planner only needs identities here. Statistics are estimated
+            // on the live slices once the window has been applied.
             let contribution = file_groups_from_commit_metadata_with_estimator(
                 &commit_metadata,
                 &completion_time_view,
-                estimator,
+                None,
             )?;
             file_groups.merge(contribution.file_groups)?;
 
@@ -1009,10 +1009,8 @@ impl Timeline {
             }
         }
 
-        Ok(file_groups
-            .difference(&replaced_file_groups)
-            .cloned()
-            .collect())
+        file_groups.retain(|group| !replaced_file_groups.contains(group));
+        Ok(file_groups)
     }
 }
 

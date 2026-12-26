@@ -1518,7 +1518,9 @@ impl HudiTable {
     ///   When footer stats are loaded for pruning, exact ``num_records``,
     ///   ``byte_size``, and column stats are attached to the returned slices.
     /// - Incremental: slices changed in ``(options.start_timestamp,
-    ///   options.end_timestamp]``. ``options.filters`` drive partition pruning only.
+    ///   options.end_timestamp]``. Filters prune partitions and can use file
+    ///   statistics to prune files within changed file groups for COW tables
+    ///   and MOR read-optimized reads.
     /// - When ``UseReadOptimizedMode`` is enabled (via options or table config),
     ///   log files are stripped from all returned slices.
     #[pyo3(signature = (options=None))]
