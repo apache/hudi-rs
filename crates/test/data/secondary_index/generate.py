@@ -87,6 +87,7 @@ for name in sys.argv[3:]:
         'hoodie.metadata.record.index.enable' = 'true',
         'hoodie.metadata.global.record.level.index.enable' = 'true',
         'hoodie.populate.meta.fields' = '{meta_fields}',
+        'hoodie.table.timeline.timezone' = 'UTC',
         'hoodie.metadata.compact.max.delta.commits' = '3',
         'hoodie.parquet.small.file.limit' = '0',
         'hoodie.compact.inline' = 'false')"""
