@@ -194,7 +194,8 @@ impl TimelineView {
     /// compactions after it decide first, read in order until one does
     /// ([`slice_by_compaction_plans`]). The LSM history is read only for the
     /// completion times of the log files the plans cannot place, and only the
-    /// history files that hold those instants.
+    /// history files whose names cover those instants (and every file whose
+    /// name lists the newer instant first).
     pub(crate) async fn place_archived_log_files<'a>(
         &self,
         file_groups: impl IntoIterator<Item = &'a mut FileGroup>,

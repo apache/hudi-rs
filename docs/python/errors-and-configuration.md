@@ -48,7 +48,7 @@ The binding raises built-in exceptions for invalid Python arguments:
 | Exception | Raised for |
 |---|---|
 | `ValueError` | an unknown `table_type`; an `update` dict whose key is not a column or whose value does not fit the column |
-| `TypeError` | an argument of the wrong Python type, such as a list as an `IN` filter value |
+| `TypeError` | an argument of the wrong Python type, such as a number in an `IN` filter list |
 | `RuntimeError` | a call on a `HudiTable` another thread is writing through (see [Concurrency](concurrency.md#threads)) |
 
 Some kinds of failure raise a subclass of `HudiCoreError`, such as `HudiWriteConflictError` when
