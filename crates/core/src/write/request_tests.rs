@@ -585,10 +585,11 @@ async fn test_create_puts_metadata_partition_base_files_together() {
     }
 }
 
-/// A write that finds a failed write lists the timeline again after it reads
-/// the failed write's heartbeat, since a write that completed meanwhile has
-/// deleted its heartbeat, and again once it has rolled the failed write back,
-/// since the listing it searched no longer holds.
+/// A write that finds a failed write lists the timeline again under the table
+/// lock before rolling back, again after it reads the failed write's
+/// heartbeat (since a write that completed meanwhile has deleted its heartbeat),
+/// and again once it has rolled the failed write back (since the listing it
+/// searched no longer holds).
 #[tokio::test]
 async fn test_write_after_failed_write_lists_the_timeline_again() {
     let timeline_lists = |requests: &[Request]| {
@@ -623,7 +624,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
             .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
         "{after_failure:?}"
     );
-    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 2);
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 3);
 }
 
 /// After its commit a write lists the data timeline once, to reload its
@@ -679,6 +680,58 @@ async fn test_write_lists_for_metadata_compaction_only_when_due() {
 
     delete(&mut table).await;
     assert_eq!(completed(".commit"), 1);
+}
+
+/// A due metadata compaction lists the metadata partitions together to plan
+/// what it compacts, not one after another.
+#[tokio::test]
+async fn test_metadata_compaction_lists_partitions_together() {
+    let (instant, requests) = requests_on(
+        async |dir| {
+            drop(written_table(dir, TableTypeValue::MergeOnRead).await);
+            Table::new_with_options(
+                dir.to_str().unwrap(),
+                [("hoodie.metadata.compact.max.delta.commits", "1")],
+            )
+            .await
+            .unwrap()
+        },
+        async |table| {
+            crate::write::metadata_compaction::compact_metadata_table_if_needed(
+                table,
+                crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .await
+            .unwrap()
+            .expect("the compaction is due")
+        },
+    )
+    .await;
+
+    let report = report("metadata compaction", &requests);
+    let plan = requests
+        .iter()
+        .find(|r| {
+            r.kind == RequestKind::Put
+                && r.path
+                    .ends_with(&format!("/{instant}.compaction.requested"))
+        })
+        .expect("the compaction plan");
+    let partitions = [
+        "metadata column_stats",
+        "metadata files",
+        "metadata record_index",
+    ];
+    let lists: Vec<Request> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::List && r.end <= plan.start)
+        .filter(|r| partitions.contains(&target(&r.path)))
+        .cloned()
+        .collect();
+    let mut listed: Vec<&str> = lists.iter().map(|r| target(&r.path)).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, partitions, "{report}");
+    assert_eq!(serial_round_trips(&lists), 1, "{report}");
 }
 
 /// With no write in progress nothing keeps a metadata partition's listing: a
