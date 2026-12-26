@@ -64,6 +64,10 @@ pub enum Action {
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
+    /// A savepoint, which pins the file slices of the completed commit it
+    /// shares its requested time with. Not a commit, so it is loaded only by a
+    /// caller that names it.
+    Savepoint,
 }
 
 impl FromStr for Action {
@@ -78,6 +82,7 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -93,6 +98,7 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Savepoint => "savepoint",
         }
     }
 }
@@ -501,6 +507,21 @@ mod tests {
         assert_eq!(instant.action, Action::ReplaceCommit);
         assert_eq!(instant.state, State::Inflight);
 
+        // Savepoint, in the layout 1 and layout 2 completed forms and inflight.
+        let instant = Instant::from_str("20240103153000123.savepoint")?;
+        assert_eq!(instant.action, Action::Savepoint);
+        assert_eq!(instant.state, State::Completed);
+        let instant = Instant::from_str("20240103153000123_20240103153001456.savepoint")?;
+        assert_eq!(instant.requested_time, "20240103153000123");
+        assert_eq!(
+            instant.completion_time.as_deref(),
+            Some("20240103153001456")
+        );
+        assert_eq!(instant.action, Action::Savepoint);
+        let instant = Instant::from_str("20240103153000123.savepoint.inflight")?;
+        assert_eq!(instant.action, Action::Savepoint);
+        assert_eq!(instant.state, State::Inflight);
+
         Ok(())
     }
 
@@ -813,6 +834,7 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Savepoint,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

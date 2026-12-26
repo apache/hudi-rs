@@ -4995,6 +4995,100 @@ mod schema_on_write_evolution {
     }
 }
 
+/// Debezium sends a placeholder for a large (TOAST) column that an update did
+/// not change. Hudi Java names that placeholder in the table config, and the
+/// merge keeps the stored value.
+mod postgres_debezium_tables {
+    use super::*;
+    use arrow::compute::concat_batches;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    /// Completion time of the table's first commit, the insert of `a` and `b`.
+    const INSERT_COMPLETED: &str = "20261225070937174";
+
+    fn extract(table: &str) -> String {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../test/data/postgres_debezium/{table}.zip"));
+        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
+        path.to_str().unwrap().to_string()
+    }
+
+    async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
+        let batches = Table::new(uri).await?.read(&options).await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let ids = batch["id"].as_string::<i32>();
+        let ns = batch["n"].as_primitive::<Int32Type>();
+        let bigs = batch["big"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i).into(), ns.value(i), bigs.value(i).into()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Reads the table with and without a projection, before and after `compact()`.
+    /// `a` and `b` are the `n` and `big` that Spark returns for the same table.
+    async fn check_reads_and_compact(
+        table: &str,
+        num_log_files: usize,
+        a: (i32, &str),
+        b: (i32, &str),
+    ) -> Result<()> {
+        let uri = &extract(table);
+        let expected = vec![
+            ("a".to_string(), a.0, a.1.to_string()),
+            ("b".to_string(), b.0, b.1.to_string()),
+        ];
+        let projected = || ReadOptions::new().with_projection(["id", "n", "big"]);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+
+        let result = Table::new(uri).await?.compact().await?;
+        assert_eq!(result.num_log_files, num_log_files);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_read_and_compact() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_mor", 1, (1, "x"), (20, "y")).await
+    }
+
+    /// The placeholder keeps the value of the log update before it, not the base row's.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_value_of_an_earlier_log_update() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_two_updates", 2, (1, "x"), (30, "y2")).await
+    }
+
+    /// The log record holding the placeholder was written before `extra` was added,
+    /// so it has fewer columns than the table.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_a_column_is_added() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_added_column", 2, (10, "x2"), (20, "y")).await
+    }
+
+    /// The window leaves out the insert, so the update has no stored value to
+    /// keep and returns the placeholder, as Spark does.
+    #[tokio::test]
+    async fn test_incremental_read_of_only_the_update_returns_unavailable_value() -> Result<()> {
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(INSERT_COMPLETED)
+            .with_projection(["id", "n", "big"]);
+        assert_eq!(
+            rows(&extract("postgres_debezium_mor"), options).await?,
+            vec![(
+                "b".to_string(),
+                20,
+                "__debezium_unavailable_value".to_string()
+            )]
+        );
+        Ok(())
+    }
+}
+
 /// Time travel to an instant the cleaner has already cleaned.
 ///
 /// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the

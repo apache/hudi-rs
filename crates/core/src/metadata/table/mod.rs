@@ -140,6 +140,9 @@ impl Table {
     /// The metadata table is considered active when partitions are configured,
     /// even without explicit `hoodie.metadata.enable=true`. When metadata table
     /// is enabled, it must have at least the `files` partition enabled.
+    ///
+    /// An explicit `hoodie.metadata.enable=false` does not change this: it only
+    /// makes reads list storage, while writes keep the metadata table up to date.
     pub fn is_metadata_table_enabled(&self) -> bool {
         // TODO: drop v6 support then no need to check table version here
         let table_version: isize = self
@@ -2097,6 +2100,36 @@ mod tests {
             live_rows,
             "a full scan holds one entry per live record"
         );
+        Ok(())
+    }
+
+    /// Hudi 0.15 names the event-time merge strategy beside the metadata payload
+    /// class. The payload decides how the records of its metadata table merge.
+    #[tokio::test]
+    async fn reads_the_files_partition_of_a_table_written_by_hudi_0_15() -> Result<()> {
+        let table_path = SampleTable::V6MetadataTable.path_to_cow();
+        let table = Table::new(&table_path).await?;
+
+        let batch = table
+            .read_metadata_table_partition_arrow("files", &[])
+            .await?;
+        assert_eq!(batch.num_rows(), 3, "two partitions and the list of them");
+
+        let partition_schema = table.get_partition_schema().await?;
+        let pruner = PartitionPruner::new(&[], &partition_schema, table.hudi_configs.as_ref())?;
+        let records = table.read_metadata_table_files_partition(&pruner).await?;
+        for partition in ["city=nyc", "city=sf"] {
+            let mut on_disk: Vec<String> = std::fs::read_dir(format!("{table_path}/{partition}"))?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<_>>()?;
+            on_disk.retain(|name| name.ends_with(".parquet"));
+            on_disk.sort();
+            assert_eq!(on_disk.len(), 2, "each partition was written twice");
+
+            let mut listed = records[partition].active_file_names();
+            listed.sort();
+            assert_eq!(listed, on_disk, "{partition}");
+        }
         Ok(())
     }
 

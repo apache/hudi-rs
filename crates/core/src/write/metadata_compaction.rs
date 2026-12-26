@@ -52,6 +52,7 @@ use crate::storage::Storage;
 use crate::table::Table;
 use crate::timeline::instant::Action;
 use crate::timeline::selector::InstantRange;
+use crate::util::concurrency::bounded_in_order;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 pub(crate) const MDT_TIMELINE: &str = ".hoodie/metadata/.hoodie/timeline";
@@ -65,6 +66,8 @@ const HFILE_BLOCK_SIZE: usize = 1024 * 1024;
 /// memory, so this keeps the peak near two record index shards however many
 /// cores the writer has.
 const MAX_CONCURRENT_SLICES: usize = 2;
+/// Metadata partitions listed at once to plan a compaction.
+const MAX_CONCURRENT_LISTS: usize = 16;
 /// Java `HoodieAvroHFileWriter` records a base file's key range in its file info.
 const MIN_RECORD_KEY: &str = "minRecordKey";
 const MAX_RECORD_KEY: &str = "maxRecordKey";
@@ -314,14 +317,17 @@ async fn list_metadata_partitions(storage: &Storage) -> Result<Vec<String>> {
 async fn slices_to_compact(storage: &Storage) -> Result<Vec<SliceToCompact>> {
     let mut partitions = list_metadata_partitions(storage).await?;
     partitions.sort();
+    let partitions: Vec<(String, MergeKind)> = partitions
+        .into_iter()
+        .filter_map(|partition| MergeKind::of(&partition).map(|kind| (partition, kind)))
+        .collect();
+    let latest_slices = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |(partition, _)| {
+        crate::write::metadata::mdt_partition_latest_slices(storage, partition)
+    })
+    .await?;
     let mut slices = Vec::new();
-    for partition in partitions {
-        let Some(kind) = MergeKind::of(&partition) else {
-            continue;
-        };
-        for (file_id, base_path, log_paths) in
-            crate::write::metadata::mdt_partition_latest_slices(storage, &partition).await?
-        {
+    for ((partition, kind), latest) in partitions.into_iter().zip(latest_slices) {
+        for (file_id, base_path, log_paths) in latest {
             if log_paths.is_empty() {
                 continue;
             }

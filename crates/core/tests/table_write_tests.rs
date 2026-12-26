@@ -1612,6 +1612,96 @@ async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite()
     );
 }
 
+/// File group reader version 1 returns rows marked deleted, so merge-on-read
+/// writes that persist what the reader merged refuse it before they touch the
+/// timeline. Keyed writes, which only append to the logs, still run.
+#[tokio::test]
+async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_flagged_batch(vec![
+            ("a", 1, 1, false),
+            ("b", 2, 1, false),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_flagged_batch(vec![("b", 2, 2, true)])])
+        .await
+        .unwrap();
+
+    let open = async |version: &str| {
+        let options = [(HudiReadConfig::FileGroupReaderVersion.as_ref(), version)];
+        Table::new_with_options(base_uri, options).await.unwrap()
+    };
+    let timeline = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let set_value = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(Int64Array::from(vec![9])) as arrow::array::ArrayRef,
+    )])
+    .unwrap();
+
+    let before = timeline();
+    let mut version_one = open("1").await;
+    for (operation, error) in [
+        ("compaction", version_one.compact().await.unwrap_err()),
+        (
+            "predicate delete",
+            version_one.delete("value = 2").await.unwrap_err(),
+        ),
+        (
+            "predicate update",
+            version_one
+                .update("value = 2", set_value)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(&error, CoreError::Unsupported(message)
+                if message.starts_with(operation)
+                    && message.contains("hoodie.read.file.group.reader.version=1")),
+            "{operation}: {error}"
+        );
+    }
+    assert_eq!(timeline(), before);
+
+    version_one
+        .upsert([ordered_flagged_batch(vec![("a", 5, 1, false)])])
+        .await
+        .unwrap();
+    let mut version_two = open("2").await;
+    assert!(
+        version_two
+            .compact()
+            .await
+            .unwrap()
+            .requested_time
+            .is_some()
+    );
+    let rows = version_two.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        ordered_flagged_rows(&rows),
+        [("a".to_string(), 5, 1, false)]
+    );
+}
+
 #[tokio::test]
 async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
     let dir = tempdir().unwrap();
@@ -2688,6 +2778,86 @@ async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String)
     assert_eq!(slices.len(), 2);
     assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
     (table, shared_id)
+}
+
+/// A pending clustering plan protects only its partition's copy of a file id.
+#[tokio::test]
+async fn test_cow_shared_file_id_pending_clustering_is_partition_scoped() {
+    use hudi_core::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+    use hudi_core::schema::avsc::encode_with_schema;
+
+    let dir = tempdir().unwrap();
+    let (table, shared_id) = cow_table_with_shared_file_id(dir.path()).await;
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    let planned = slices
+        .iter()
+        .find(|s| s.partition_path == "city=sf")
+        .unwrap();
+
+    // Reuse the Java writer schema from the real Spark clustering fixture.
+    let fixture = hudi_test::pending_clustering_table_fresh(false);
+    let plan_path = std::fs::read_dir(fixture.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".clustering.requested"))
+        .unwrap();
+    let bytes = std::fs::read(plan_path).unwrap();
+    let reader = apache_avro::Reader::new(bytes.as_slice()).unwrap();
+    let mut metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).unwrap();
+    let plan = metadata.clustering_plan.as_mut().unwrap();
+    let slice = &mut plan["inputGroups"][0]["slices"][0];
+    slice["fileId"] = serde_json::json!(shared_id);
+    slice["partitionPath"] = serde_json::json!(planned.partition_path);
+    slice["dataFilePath"] = serde_json::json!(
+        dir.path()
+            .join(planned.base_file_relative_path().unwrap().unwrap())
+    );
+    assert_eq!(
+        metadata.clustering_file_groups().unwrap(),
+        vec![("city=sf".to_string(), shared_id.clone())]
+    );
+    let latest = table.timeline.get_latest_completion_time().unwrap();
+    let instant = (chrono::NaiveDateTime::parse_from_str(&latest, "%Y%m%d%H%M%S%3f").unwrap()
+        + chrono::Duration::milliseconds(1))
+    .format("%Y%m%d%H%M%S%3f")
+    .to_string();
+    std::fs::write(
+        dir.path()
+            .join(format!(".hoodie/timeline/{instant}.clustering.requested")),
+        encode_with_schema(&metadata, reader.writer_schema()).unwrap(),
+    )
+    .unwrap();
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let timeline_before = files_under(dir.path(), ".hoodie/timeline");
+    let planned_before = files_under(dir.path(), "city=sf");
+    let error = table
+        .upsert([city_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&shared_id) && error.contains("partition 'city=sf'"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("pending clustering {instant}")),
+        "{error}"
+    );
+    assert_eq!(files_under(dir.path(), ".hoodie/timeline"), timeline_before);
+    assert_eq!(files_under(dir.path(), "city=sf"), planned_before);
+
+    // Same id, different partition: the other group is writable.
+    let result = table
+        .upsert([city_batch(vec![("b", "nyc", 20)])])
+        .await
+        .unwrap();
+    assert_eq!(result.num_updates, 1);
+    assert_eq!(files_under(dir.path(), "city=sf"), planned_before);
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 1), ("b".to_string(), 20)]
+    );
 }
 
 #[tokio::test]
@@ -6255,6 +6425,47 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
         rows_by_id(&rows),
         vec![("a".to_string(), 10), ("b".to_string(), 2)]
     );
+
+    // Append dispatches a version 6 table to its own path before the checks
+    // every other write takes, so it must refuse half a marker there too,
+    // before writing any file or pending commit.
+    for (key, value) in [
+        ("hoodie.payload.delete.field", "op"),
+        ("hoodie.payload.delete.marker", "D"),
+    ] {
+        let v6_dir = tempdir().unwrap();
+        std::fs::create_dir_all(v6_dir.path().join(".hoodie")).unwrap();
+        std::fs::write(
+            v6_dir.path().join(".hoodie/hoodie.properties"),
+            [
+                "hoodie.table.name=t",
+                "hoodie.table.type=COPY_ON_WRITE",
+                "hoodie.table.version=6",
+                "hoodie.timeline.layout.version=1",
+                "hoodie.populate.meta.fields=false",
+                "hoodie.base.file.format=parquet",
+                &format!("{key}={value}"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut v6_table = Table::new(v6_dir.path().to_str().unwrap()).await.unwrap();
+        let err = v6_table
+            .append([ordered_op_batch(vec![("a", 1, 100, "I")])])
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("a version 6 append must refuse half a custom delete marker")
+            });
+        assert_refused(err, &format!("{key}={value}"));
+        let mut listed: Vec<String> = std::fs::read_dir(v6_dir.path())
+            .unwrap()
+            .chain(std::fs::read_dir(v6_dir.path().join(".hoodie")).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [".hoodie", "hoodie.properties"]);
+    }
 }
 
 /// `(id, city, v, meta{ts})` rows, for tables ordered by the nested `meta.ts`.

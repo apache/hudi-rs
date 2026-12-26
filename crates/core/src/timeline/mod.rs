@@ -120,6 +120,8 @@ pub(crate) struct ListedInstants {
     /// metadata table index records: commits, delta commits, replace commits,
     /// compactions, clusterings and log compactions.
     pub pending_writes: HashSet<String>,
+    /// Request times of [`Self::pending`] clustering instants, ascending.
+    pub pending_clusterings: Vec<String>,
     /// Completed rollback and restore instants.
     pub rollbacks_and_restores: Vec<Instant>,
     /// The greatest requested or completion time listed, across every action.
@@ -131,6 +133,8 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
+    /// Completed savepoints, in requested-time order.
+    pub savepoints: Vec<Instant>,
     /// The latest completed commit in this listing, which is also the last of
     /// [`Timeline::completed_commits`] unless a timeline narrowed that set
     /// while sharing the listing.
@@ -240,10 +244,18 @@ impl Timeline {
             None,
             None,
         )?;
+        let savepoints = TimelineSelector::actions_in_range(
+            &[Action::Savepoint],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
         let pending = TimelineLoader::pending_instant_times(&files);
         self.listed = Arc::new(ListedInstants {
             pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
+            pending_clusterings: TimelineLoader::pending_clustering_instant_times(&files, &pending),
             pending,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
@@ -255,6 +267,7 @@ impl Timeline {
                 .into_iter()
                 .next(),
             retained_by_latest_clean: Arc::default(),
+            savepoints: TimelineLoader::instants_from_files(&files, &savepoints, false),
             // The same instant `set_active_instants` ends `completed_commits` with.
             latest_commit: admitted
                 .iter()
