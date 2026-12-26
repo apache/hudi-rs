@@ -1431,7 +1431,7 @@ impl Table {
         let time_travel = options.query_type()? == QueryType::Snapshot
             && (options.as_of_timestamp().is_some() || options.as_of_version.is_some());
         let schema_instants = if time_travel {
-            self.schema_instants(&self.prepare_reader_options(options).await?)?
+            self.schema_instants(&boxed(self.prepare_reader_options(options)).await?)?
         } else {
             Vec::new()
         };
