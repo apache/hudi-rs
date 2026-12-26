@@ -162,21 +162,12 @@ pub(crate) async fn rollback_failed_writes(
     let initial_completed_refs: std::collections::HashSet<&str> =
         initial_completed.iter().map(String::as_str).collect();
     let completed_changed = relisted_completed != initial_completed_refs;
-    let rolled_back = rollback_failed_writes_locked(table, relisted).await?;
+    let rolled_back =
+        rollback_pending_instants(table, PendingKind::DataWrite, relisted, None).await?;
     // When a commit completed while waiting for the lock, the caller's initial
     // timeline listing is stale; signal true so `reload_timeline_for_write`
     // reloads from storage instead of reusing it.
     Ok(rolled_back || completed_changed)
-}
-
-/// Roll back failed data writes using a listing taken while the caller holds
-/// the table lock. The legacy append already holds this lock while validating
-/// its input; acquiring it again would deadlock on a pending instant.
-pub(crate) async fn rollback_failed_writes_locked(
-    table: &Table,
-    listing: TimelineListing,
-) -> Result<bool> {
-    rollback_pending_instants(table, PendingKind::DataWrite, listing, None).await
 }
 
 /// [`rollback_failed_writes`] for the one pending data instant `instant`,

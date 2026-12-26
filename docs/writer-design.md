@@ -138,13 +138,17 @@ target, and how many of them wait for each other.
 
 `LockProvider` (`write/lock.rs`) abstracts locking with a single
 implementation, `InProcessLockProvider` (a per-base-path async mutex
-registry). Two short critical sections per write:
+registry). Two critical sections per write:
 
 1. **Request**: `lock → generate_instant_time → request_<action> → unlock`.
 2. **Complete**: `lock → generate_completion_time → complete_<action> →
    marker cleanup + timeline archival → unlock`.
 
-The data-writing work between the two sections runs outside any lock.
+Data-writing work between the two sections normally runs outside any lock.
+Supported version 6 appends put their single base file in the complete
+section instead, keeping the lock and heartbeat across the data and commit
+PUTs even if the caller stops waiting. They do not update a metadata table
+or run timeline archival.
 
 A table supports one writer handle at a time, including across `Table`
 handles in the same process. A write refuses `hoodie.write.concurrency.mode`
@@ -194,7 +198,8 @@ snapshot taken before the request section; a second writer is refused instead:
   commit wrote it. The check narrows the window rather than closing it:
   completion and rollback in different processes are not mutually excluded.
 
-This covers the data writes of the verbs above on table version 8 and later.
+This covers the data writes of the verbs above on table version 8 and later,
+and appends to supported version 6 tables.
 An instant started with `Table::start_commit` keeps a heartbeat the same way,
 from before its requested file until it is committed or rolled back, so the
 verbs refuse to roll it back while its heartbeat is live. `start_commit` applies
