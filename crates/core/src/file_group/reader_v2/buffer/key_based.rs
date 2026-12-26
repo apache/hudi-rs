@@ -67,7 +67,7 @@ use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray, UInt32Array,
+    LargeStringArray, RecordBatch, StringArray,
 };
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType;
@@ -1696,16 +1696,15 @@ pub(crate) fn pad_partial_to_target(
 
 /// A copy of a one-row batch that holds only the row. A slice holds the whole of
 /// the batch it was taken from, and the merge map charges each record for all it
-/// holds. `take` alone reserves a list the length of the source batch's values,
-/// and shares the buffers of a string or binary view.
+/// holds. `interleave` sizes a list or map by the row, where `take` sizes it by
+/// the values of the whole batch, but it shares the buffers of a string or binary
+/// view.
 fn copy_row(row: &RecordBatch) -> Result<RecordBatch> {
-    let first = UInt32Array::from(vec![0]);
     let columns = row
         .columns()
         .iter()
         .map(|column| {
-            let mut column = arrow::compute::take(column, &first, None)?;
-            column.shrink_to_fit();
+            let column = arrow::compute::interleave(&[column.as_ref()], &[(0, 0)])?;
             Ok(match column.data_type() {
                 DataType::Utf8View => Arc::new(column.as_string_view().gc()) as ArrayRef,
                 DataType::BinaryView => Arc::new(column.as_binary_view().gc()) as ArrayRef,
@@ -7219,13 +7218,20 @@ mod tests {
     }
 
     /// A copied row keeps its values and lets go of the batch it was sliced from,
-    /// whether its columns are lists, views or structs.
+    /// whether its columns are lists, maps, views or structs. Each list and map has
+    /// a null, because a copy can size the null buffer by the values of the batch.
     #[test]
     fn test_copy_row_holds_only_the_row() {
         const ROWS: i32 = 1024;
         let ints = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>(
-            (0..ROWS).map(|row| Some((0..256).map(move |i| Some(row + i)))),
+            (0..ROWS).map(|row| Some((0..256).map(move |i| (i != 7).then_some(row + i)))),
         );
+        let map = arrow_array::MapArray::new_from_strings(
+            (0..ROWS * 256).map(|_| "k"),
+            ints.values(),
+            &(0..=ROWS as u32).map(|row| row * 256).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let strings =
             StringArray::from_iter_values((0..ROWS).map(|row| row.to_string().repeat(100)));
         let string_views = arrow_array::StringViewArray::from_iter_values(
@@ -7238,6 +7244,7 @@ mod tests {
         )]);
         let batch = RecordBatch::try_from_iter([
             ("ints", Arc::new(ints) as ArrayRef),
+            ("map", Arc::new(map) as ArrayRef),
             ("strings", Arc::new(strings) as ArrayRef),
             ("string_views", Arc::new(string_views) as ArrayRef),
             ("binary_views", Arc::new(binary_views) as ArrayRef),
@@ -7248,7 +7255,7 @@ mod tests {
         let copy = copy_row(&row).unwrap();
         assert_eq!(copy, row);
         let held = copy.get_array_memory_size();
-        assert!(held < 8 << 10, "{held} bytes for about 2 KiB of values");
+        assert!(held < 8 << 10, "{held} bytes for about 5 KiB of values");
     }
 
     /// Whether two log records fold does not depend on the projection. `k1`'s
