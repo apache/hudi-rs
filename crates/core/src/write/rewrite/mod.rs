@@ -706,7 +706,12 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
         if matched_rows.is_empty() {
             return Ok(WriteResult::default());
         }
-        let stored_twice = keys_stored_twice(&record_keys, &partitions, &row_file_ids);
+        // Only the entries of a record index depend on it.
+        let stored_twice = if is_record_index_enabled(table) {
+            keys_stored_twice(&record_keys, &partitions, &row_file_ids)
+        } else {
+            HashSet::new()
+        };
         return mor_delete_rows(table, &matched_rows, &stored_twice).await;
     }
 

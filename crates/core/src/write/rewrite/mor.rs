@@ -107,7 +107,7 @@ pub(super) async fn mor_upsert_batches(
 struct RowGroups {
     /// The (partition path, file id) of each row.
     of_rows: Vec<(String, String)>,
-    /// The [`keys_stored_twice`] of those file groups.
+    /// The [`keys_stored_twice`] of those file groups, empty without a record index.
     stored_twice: HashSet<(String, String, String)>,
 }
 
@@ -796,13 +796,19 @@ pub(super) async fn mor_update_filter(
         .zip(&matched_indices)
         .map(|(partition_path, &row)| (partition_path, row_file_ids[row as usize].clone()))
         .collect();
-    let row_groups = RowGroups {
-        of_rows,
-        stored_twice: keys_stored_twice(
+    // Only the entries of a record index depend on it.
+    let stored_twice = if is_record_index_enabled(table) {
+        keys_stored_twice(
             &batch_record_keys(table, &old)?,
             &partition_paths_for_batch(&old),
             &row_file_ids,
-        ),
+        )
+    } else {
+        HashSet::new()
+    };
+    let row_groups = RowGroups {
+        of_rows,
+        stored_twice,
     };
     // Drop meta so prepare_batches_for_write stamps the new commit instant.
     let data_only = crate::write::strip_meta_columns(&updated_rows)?;
