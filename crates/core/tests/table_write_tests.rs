@@ -4300,6 +4300,84 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
     }
 }
 
+/// Two versions of a key merge the same way in one upsert as in two, also when
+/// the ordering value is null: a delete marker then always applies, and a live
+/// row compares as zero.
+#[tokio::test]
+async fn test_upsert_merges_two_versions_of_a_key_as_two_upserts_do() {
+    type Version = (Option<i64>, bool);
+    let cases: [(&[Version], Option<Option<i64>>); 7] = [
+        (&[(Some(10), false), (None, true)], None),
+        (&[(None, true), (Some(10), false)], Some(Some(10))),
+        (&[(Some(10), false), (Some(0), true)], Some(Some(10))),
+        (&[(Some(10), false), (Some(10), true)], None),
+        (&[(Some(10), false), (None, false)], Some(Some(10))),
+        (&[(Some(-5), false), (None, false)], Some(None)),
+        (&[(None, false), (Some(-5), false)], Some(None)),
+    ];
+    let to_batch = |versions: &[Version]| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, true),
+            Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["k"; versions.len()])),
+                Arc::new(Int64Array::from_iter(versions.iter().map(|v| v.0))),
+                Arc::new(BooleanArray::from_iter(versions.iter().map(|v| Some(v.1)))),
+            ],
+        )
+        .unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for (versions, expected) in cases {
+            let together = vec![to_batch(versions)];
+            let one_by_one = versions
+                .iter()
+                .map(|version| to_batch(std::slice::from_ref(version)))
+                .collect::<Vec<_>>();
+            for upserts in [together, one_by_one] {
+                let dir = tempdir().unwrap();
+                let mut table = Table::create(dir.path().to_str().unwrap())
+                    .with_table_name("t")
+                    .with_table_type(table_type.clone())
+                    .with_record_key_fields(["id"])
+                    .with_ordering_fields(["value"])
+                    .create()
+                    .await
+                    .unwrap();
+                let num_upserts = upserts.len();
+                for upsert in upserts {
+                    table.upsert([upsert]).await.unwrap();
+                }
+                let values: Vec<Option<i64>> = table
+                    .read(&ReadOptions::new())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column_by_name("value")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .iter()
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(
+                    values,
+                    Vec::from_iter(expected),
+                    "{table_type:?}, {versions:?} in {num_upserts} upserts"
+                );
+            }
+        }
+    }
+}
+
 /// An update that sets `_hoodie_is_deleted = true` deletes the matched rows
 /// on either table type, as Java's merge handle does.
 #[tokio::test]

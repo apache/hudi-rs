@@ -124,7 +124,7 @@ A table whose schema has a boolean `_hoodie_is_deleted` column treats an input r
 - The column must be part of the table schema from the first write; an upsert that adds it is
   refused as a schema change.
 - A delete marker with a lower ordering value than the stored row is dropped, like any other
-  older row.
+  older row. One whose ordering value is null always applies.
 - The result counts a deleted row in `num_updates`.
 
 ```python

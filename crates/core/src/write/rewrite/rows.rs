@@ -382,12 +382,11 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
     string_values(batch, field)
 }
 
-/// Keep the final occurrence of each key, in original relative order.
-/// Deduplicate a write batch by record key.
+/// Deduplicate a write batch by record key, keeping the original row order.
 ///
-/// The row with the highest value across `ordering_fields` wins (ties: later
-/// occurrence), matching Java precombine; with no ordering fields the last
-/// occurrence wins.
+/// Rows of one key are merged in input order by [`should_keep_newer_ordering`],
+/// the rule that merges them with the stored rows, as Java's precombine uses
+/// its event-time merger. With no ordering fields the last occurrence wins.
 pub(super) fn deduplicate_last_by_key<'a>(
     batch: &RecordBatch,
     keys: impl Iterator<Item = &'a str>,
@@ -406,23 +405,12 @@ fn winner_rows<'a>(
     keys: impl Iterator<Item = &'a str>,
     ordering_fields: &[String],
 ) -> Result<Option<Vec<u32>>> {
-    // One comparator per ordering field, hoisted out of the duplicate loop;
-    // fields compare lexicographically (first field breaks ties via the next).
-    let columns = ordering_fields
-        .iter()
-        .map(|name| nested_column(batch, name))
-        .collect::<Result<Vec<_>>>()?;
-    let comparators = columns
-        .iter()
-        .flatten()
-        .map(|column| {
-            arrow_ord::ord::make_comparator(
-                column.as_ref(),
-                column.as_ref(),
-                arrow_schema::SortOptions::default(),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let markers = delete_marker_rows(batch);
+    let ctx = RecordContext {
+        ordering_field_names: ordering_fields.to_vec(),
+        ..Default::default()
+    };
+    let orderings = ctx.ordering_accessor(batch)?;
     let mut winners: HashMap<&str, u32> = HashMap::with_capacity(batch.num_rows());
     for (index, key) in keys.enumerate() {
         let index = index as u32;
@@ -431,13 +419,12 @@ fn winner_rows<'a>(
                 winner.insert(index);
             }
             std::collections::hash_map::Entry::Occupied(mut winner) => {
-                let existing = *winner.get();
-                let keep_new = comparators
-                    .iter()
-                    .map(|cmp| cmp(index as usize, existing as usize))
-                    .find(|ordering| *ordering != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Greater)
-                    != std::cmp::Ordering::Less;
+                let existing = *winner.get() as usize;
+                let row = index as usize;
+                let keep_new = should_keep_newer_ordering(
+                    (markers[existing], orderings.value_at(existing).as_ref()),
+                    (markers[row], orderings.value_at(row).as_ref()),
+                );
                 if keep_new {
                     winner.insert(index);
                 }
