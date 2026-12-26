@@ -4370,6 +4370,8 @@ mod incremental_over_append_only_delta_commits {
 /// than against its own incumbent reader.
 mod incremental_windows_match_hudi {
     use super::*;
+    use hudi_core::cdc::CdcFileSplit;
+    use hudi_core::file_group::file_slice::FileSlicePaths;
 
     /// Both reader versions, so the comparison covers the reader being shipped
     /// as well as the one it replaces.
@@ -4419,6 +4421,50 @@ mod incremental_windows_match_hudi {
                     "window '{window}', reader version '{reader_version}': {e}"
                 ))
             })?;
+        }
+        Ok(())
+    }
+
+    /// These used to be ignored, so the read returned the whole table.
+    #[tokio::test]
+    async fn a_window_given_with_the_keys_spark_uses_is_refused() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.path()).await?;
+        let slice = &table.get_file_slices(&ReadOptions::new()).await?[0];
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?;
+        let paths = FileSlicePaths {
+            base_file: slice.base_file_relative_path()?,
+            log_files: vec![],
+        };
+        let split = CdcFileSplit::ReplaceCommit(paths.clone());
+        for (key, value) in [
+            ("hoodie.datasource.query.type", "incremental"),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "20260807223524868",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "20260807223530767",
+            ),
+        ] {
+            let options = ReadOptions::new().with_hudi_option(key, value);
+            for error in [
+                table.read(&options).await.err(),
+                table.read_stream(&options).await.err(),
+                reader.read_file_slice(slice, &options).await.err(),
+                reader.read_file_slice_stream(slice, &options).await.err(),
+                reader.read_changelog_stream(&paths, &options).await.err(),
+                reader
+                    .read_cdc_file_split_stream("20260807223524868", &split, &options)
+                    .await
+                    .err(),
+            ] {
+                let error = error.unwrap().to_string();
+                assert!(error.contains(key), "{error}");
+            }
         }
         Ok(())
     }

@@ -27,6 +27,7 @@ use crate::config::HudiConfigs;
 use crate::config::error::ConfigError;
 use crate::config::read::HudiReadConfig;
 pub use crate::config::read::QueryType;
+use crate::error::CoreError;
 use crate::expr::filter::{Filter, from_str_tuples};
 
 /// Options for all Hudi read APIs (snapshot, time-travel, incremental, etc).
@@ -262,12 +263,53 @@ impl ReadOptions {
     // ---- typed accessors (read from hudi_options) ----
 
     /// The query type (defaults to [`QueryType::Snapshot`] when unset). Errors if
-    /// the stored string is not a recognized variant.
+    /// the stored string is not a recognized variant, or if the options hold a key
+    /// that only Hudi's Spark or Flink connector reads, such as
+    /// `hoodie.datasource.query.type`.
     pub fn query_type(&self) -> crate::Result<QueryType> {
+        self.refuse_connector_keys()?;
         match self.hudi_options.get(HudiReadConfig::QueryType.as_ref()) {
             Some(s) => Ok(QueryType::from_str(s)?),
             None => Ok(QueryType::default()),
         }
+    }
+
+    pub(crate) fn refuse_connector_keys(&self) -> crate::Result<()> {
+        let connector_query_type = "hoodie.datasource.query.type";
+        let read_optimized = self
+            .hudi_options
+            .get(connector_query_type)
+            .is_some_and(|v| v.eq_ignore_ascii_case("read_optimized"));
+        let query_type = if read_optimized {
+            HudiReadConfig::UseReadOptimizedMode
+        } else {
+            HudiReadConfig::QueryType
+        };
+        for (key, connectors, config) in [
+            (
+                connector_query_type,
+                "Spark and Flink connectors",
+                query_type,
+            ),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "Spark connector",
+                HudiReadConfig::StartTimestamp,
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "Spark connector",
+                HudiReadConfig::EndTimestamp,
+            ),
+        ] {
+            if self.hudi_options.contains_key(key) {
+                return Err(CoreError::Unsupported(format!(
+                    "'{key}' is an option of Hudi's {connectors}; use '{}' instead",
+                    config.as_ref()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The as-of timestamp for snapshot/time-travel queries, if set.
@@ -499,6 +541,38 @@ mod tests {
             ReadOptions::new().with_hudi_option(HudiReadConfig::QueryType.as_ref(), "garbage");
         let err = opts.query_type().unwrap_err();
         assert!(err.to_string().contains("garbage"));
+    }
+
+    #[test]
+    fn test_connector_keys_are_refused() {
+        for (key, value, setting) in [
+            (
+                "hoodie.datasource.query.type",
+                "incremental",
+                "'hoodie.read.query.type'",
+            ),
+            (
+                "hoodie.datasource.query.type",
+                "read_optimized",
+                "'hoodie.read.use.read_optimized.mode'",
+            ),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "1",
+                "'hoodie.read.start.timestamp'",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "2",
+                "'hoodie.read.end.timestamp'",
+            ),
+        ] {
+            let options = ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_hudi_option(key, value);
+            let error = options.query_type().unwrap_err().to_string();
+            assert!(error.contains(key) && error.contains(setting), "{error}");
+        }
     }
 
     #[test]
