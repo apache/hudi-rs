@@ -114,8 +114,8 @@ class HudiWriteConflictError(HudiCoreError):
     do not recommit it: finish a pending rollback with ``rollback`` and write again
     under a new instant.
     ``"conflicting_write"``: the instant is still the caller's, but another
-    writer's commit changed a file group it writes, so roll it back and write again
-    against the table's current state, or give up.
+    writer's commit changed a file group it writes or the table's schema, so roll it
+    back and write again against the table's current state, or give up.
     """
 
     reason: Literal["instant_lost", "conflicting_write"]

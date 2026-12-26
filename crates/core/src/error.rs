@@ -174,10 +174,11 @@ pub enum WriteConflictReason {
     /// completed commit conflicts with it: a file group it merges into has a
     /// latest base file other than the one it merged from, or a replacecommit
     /// retired it; another commit wrote a file group it creates; a commit
-    /// wrote or replaced a file group this replacecommit replaces; or a file
-    /// was merged from a base file a later instant wrote. The caller decides
-    /// whether to roll the instant back and write again from the table's
-    /// current state.
+    /// wrote or replaced a file group this replacecommit replaces; a file was
+    /// merged from a base file a later instant wrote; or a commit changed the
+    /// table's schema so that this commit's schema no longer holds. The caller
+    /// decides whether to roll the instant back and write again from the
+    /// table's current state.
     ConflictingWrite,
 }
 
