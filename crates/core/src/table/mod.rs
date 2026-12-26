@@ -64,7 +64,8 @@ use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::records::FilesPartitionRecord;
 use crate::schema::prepend_meta_fields;
 use crate::schema::resolver::{
-    resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema, resolve_schema,
+    resolve_avro_schema, resolve_avro_schema_with_meta_fields, resolve_data_schema,
+    resolve_data_schema_from_create_schema, resolve_schema,
 };
 use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
@@ -84,7 +85,7 @@ use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use crate::write::{CommitOptions, StartCommitOptions, WriteOperationType, WriteStatus};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -365,6 +366,36 @@ impl Table {
             mdt.timeline.reload_completed_commits().await?;
         }
         Ok(mdt)
+    }
+
+    /// Whether a read with `options` uses the metadata table: not with
+    /// `hoodie.metadata.enable=false`, in the options or, when they do not set
+    /// it, on the table. Writes do not ask this: they keep the metadata table up
+    /// to date whatever the config says.
+    fn reads_metadata_table(&self, options: &ReadOptions) -> Result<bool> {
+        let config = HudiTableConfig::MetadataTableEnabled;
+        let enabled = if options.hudi_options.contains_key(config.as_ref()) {
+            config.parse_value(&options.hudi_options)?.into()
+        } else {
+            self.hudi_configs.get(config).map_or(true, bool::from)
+        };
+        Ok(enabled && self.is_metadata_table_enabled())
+    }
+
+    /// The table a read with `options` plans on: this handle, or a copy of it
+    /// without its metadata table when the read does not use that, so the read
+    /// lists storage and uses no index or stats kept there.
+    fn for_read(&self, options: &ReadOptions) -> Result<Cow<'_, Self>> {
+        if self.reads_metadata_table(options)? || !self.is_metadata_table_enabled() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut configs = self.hudi_configs.as_options();
+        configs.remove(HudiTableConfig::MetadataTableEnabled.as_ref());
+        configs.remove(HudiTableConfig::MetadataTablePartitions.as_ref());
+        let mut table = self.clone();
+        table.hudi_configs = Arc::new(HudiConfigs::new(configs));
+        table.cached_metadata_snapshot = Default::default();
+        Ok(Cow::Owned(table))
     }
 
     /// The metadata table a plan lists through, or `None` when the plan lists
@@ -887,6 +918,7 @@ impl Table {
                 &[],
                 false,
                 FileStats::Skip,
+                &[],
             )
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)
@@ -1377,8 +1409,10 @@ impl Table {
     /// The schema of the batches [`Self::read`] and [`Self::read_stream`] return for
     /// `options`, known before any row is read.
     ///
-    /// It is the table's current schema, with the `_hoodie_*` meta fields in front when
-    /// the table populates them, narrowed to `options.projection` in its order. A read
+    /// It is the table's current schema, or for a snapshot read as of a timestamp or
+    /// version the schema of the last commit that read includes, with the `_hoodie_*`
+    /// meta fields in front when the table populates them, narrowed to
+    /// `options.projection` in its order. A read
     /// that matches no rows returns no batches, so this is where its caller finds the
     /// columns. A table with no completed commit and no create schema has no columns
     /// yet, and its read schema is empty whatever the projection, as its read returns
@@ -1393,7 +1427,14 @@ impl Table {
     /// Returns [`CoreError::Schema`] when `options.projection` names a column the
     /// table's schema does not have, as the read itself does.
     pub async fn get_read_schema(&self, options: &ReadOptions) -> Result<Schema> {
-        let schema = match boxed(self.data_schema_for_read()).await {
+        let time_travel = options.query_type()? == QueryType::Snapshot
+            && (options.as_of_timestamp().is_some() || options.as_of_version.is_some());
+        let schema_instants = if time_travel {
+            self.schema_instants(&self.prepare_reader_options(options).await?)?
+        } else {
+            Vec::new()
+        };
+        let schema = match boxed(self.data_schema_for_read_at(&schema_instants)).await {
             Ok(schema) => schema,
             Err(CoreError::SchemaNotFound(_))
                 if self.timeline.get_latest_commit_time_as_option().is_none() =>
@@ -1418,6 +1459,78 @@ impl Table {
             .get_or_default(HudiTableConfig::PopulatesMetaFields)
             .into();
         self.get_schema_inner(populates_meta_fields).await
+    }
+
+    /// The commits a time-travel read takes its schema from: those `prepared`
+    /// includes, oldest first. The last one that has a schema gives it, see
+    /// [`Self::data_schema_at`].
+    ///
+    /// Empty means the table's current schema: for a read that is not a time-travel
+    /// snapshot, one that includes the latest commit, and one from before the active
+    /// timeline, whose commits are archived.
+    fn schema_instants(&self, prepared: &ReadOptions) -> Result<Vec<Instant>> {
+        if prepared.query_type()? != QueryType::Snapshot || prepared.as_of_timestamp().is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(timestamp) = prepared.end_timestamp() else {
+            return Ok(Vec::new());
+        };
+        let instants = match prepared
+            .hudi_options
+            .get(HudiInternalConfig::AsOfVersion.as_ref())
+        {
+            Some(version) => self
+                .timeline_as_of_version(version)?
+                .1
+                .get_completed_instants_at_or_before(timestamp)?,
+            None => self
+                .timeline
+                .get_completed_instants_at_or_before(timestamp)?,
+        };
+        if instants.last() == self.timeline.completed_commits.last() {
+            return Ok(Vec::new());
+        }
+        Ok(instants)
+    }
+
+    /// The table's data schema as of the last of `instants`, or its current one
+    /// when there are none, without Hudi meta fields.
+    ///
+    /// A commit can record no schema and have no data file to take it from, as
+    /// one that only drops partitions. The commits before it are then tried,
+    /// latest first, then the create schema, then the current schema. A commit
+    /// whose metadata cannot be read is an error.
+    async fn data_schema_at(&self, instants: &[Instant]) -> Result<Schema> {
+        if instants.is_empty() {
+            return self.get_schema().await;
+        }
+        for instant in instants.iter().rev() {
+            if let Some(schema) = self.timeline.get_schema_at(instant).await? {
+                return Ok(schema.as_ref().clone());
+            }
+        }
+        match resolve_data_schema_from_create_schema(self) {
+            Err(CoreError::SchemaNotFound(_)) => self.get_schema().await,
+            resolved => resolved,
+        }
+    }
+
+    /// [`Self::data_schema_for_read`] as of the last of `instants`, or the current one
+    /// when there are none.
+    async fn data_schema_for_read_at(&self, instants: &[Instant]) -> Result<Schema> {
+        if instants.is_empty() {
+            return self.data_schema_for_read().await;
+        }
+        let schema = self.data_schema_at(instants).await?;
+        let populates_meta_fields: bool = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::PopulatesMetaFields)
+            .into();
+        if populates_meta_fields {
+            prepend_meta_fields(Arc::new(schema))
+        } else {
+            Ok(schema)
+        }
     }
 
     async fn get_schema_inner(&self, includes_meta_fields: bool) -> Result<Schema> {
@@ -1612,7 +1725,8 @@ impl Table {
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn get_file_slices(&self, options: &ReadOptions) -> Result<Vec<FileSlice>> {
-        let file_slices = boxed(self.plan_file_slices_with(options, FileStats::Estimate)).await?;
+        let table = self.for_read(options)?;
+        let file_slices = boxed(table.plan_file_slices_with(options, FileStats::Estimate)).await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
         Ok(file_slices)
     }
@@ -1681,7 +1795,8 @@ impl Table {
         &self,
         options: &ReadOptions,
     ) -> Result<futures::stream::BoxStream<'static, Result<FileSlice>>> {
-        boxed(self.get_file_slices_stream_inner(options)).await
+        let table = self.for_read(options)?;
+        boxed(table.get_file_slices_stream_inner(options)).await
     }
 
     async fn get_file_slices_stream_inner(
@@ -1730,7 +1845,8 @@ impl Table {
             (self.timeline.create_view_as_of(timestamp).await?, None)
         };
         let filters = &prepared.filters;
-        let data_schema = self.get_schema().await?;
+        let schema_instants = self.schema_instants(&prepared)?;
+        let data_schema = self.data_schema_at(&schema_instants).await?;
         let partition_schema = match self.partition_path_schema()? {
             Some(schema) => schema,
             None => project_partition_schema(&data_schema, &self.partition_field_names()?)?,
@@ -1847,6 +1963,7 @@ impl Table {
                 secondary: self.uses_secondary_index(prepared)?,
             },
         };
+        let schema_instants = self.schema_instants(prepared)?;
         self.get_file_slices_inner(
             planning.as_ref().unwrap_or(&self.timeline),
             key_lookup,
@@ -1854,10 +1971,12 @@ impl Table {
             &prepared.filters,
             base_file_only,
             file_stats,
+            &schema_instants,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_file_slices_inner(
         &self,
         timeline: &Timeline,
@@ -1866,6 +1985,7 @@ impl Table {
         filters: &[Filter],
         base_file_only: bool,
         file_stats: FileStats,
+        schema_instants: &[Instant],
     ) -> Result<Vec<FileSlice>> {
         // The schema history check lists storage on its own, so it runs while
         // the plan reads. Its refusal names the real reason a plan of such a
@@ -1879,6 +1999,7 @@ impl Table {
                 base_file_only,
                 key_lookup,
                 file_stats,
+                schema_instants,
             ))
             .await)
         })?;
@@ -1895,6 +2016,7 @@ impl Table {
     /// Callers box this future: inlined, a read's future nests deep enough that
     /// a caller awaiting it inside its own async code exceeds rustc's default
     /// recursion limit when computing the future's layout.
+    #[allow(clippy::too_many_arguments)]
     async fn get_file_slices_in_view<V: Borrow<TimelineView>>(
         &self,
         timestamp: &str,
@@ -1903,6 +2025,7 @@ impl Table {
         base_file_only: bool,
         key_lookup: KeyLookup,
         file_stats: FileStats,
+        schema_instants: &[Instant],
     ) -> Result<Vec<FileSlice>> {
         // A plan of the whole table that an earlier plan of this snapshot read
         // the metadata table for reuses what it read.
@@ -1937,7 +2060,7 @@ impl Table {
                 let schemas = async {
                     let path_schema = self.partition_path_schema()?;
                     // Both planning schemas come from one read of the commit metadata.
-                    let data_schema = self.get_schema().await?;
+                    let data_schema = self.data_schema_at(schema_instants).await?;
                     let partition_schema = match path_schema {
                         Some(schema) => schema,
                         None => {
@@ -2112,12 +2235,7 @@ impl Table {
     /// record index: the latest commit on table version 8 or later, whose
     /// metadata table this reader can list.
     fn record_index_version_for_read(&self, filters: &[Filter], timestamp: &str) -> Option<isize> {
-        let metadata_off = self
-            .hudi_configs
-            .get_raw(HudiTableConfig::MetadataTableEnabled.as_ref())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
         if filters.is_empty()
-            || metadata_off
             || !self.is_metadata_table_enabled()
             || !crate::index::is_record_index_enabled(self)
             || self.timeline.get_latest_commit_time_as_option() != Some(timestamp)
@@ -2313,6 +2431,7 @@ impl Table {
             base_file_only,
             KeyLookup::Skip,
             FileStats::Estimate,
+            &[],
         ))
         .await?
         .into_iter()
@@ -2340,7 +2459,8 @@ impl Table {
     /// log-scan bounds and commit-time filtering — the same normalization
     /// that [`Table::read`] performs internally.
     ///
-    /// The returned reader also carries the table's current data schema, which is
+    /// The returned reader also carries the table's data schema, current or as of
+    /// the instant a time-travel snapshot reads, which is
     /// why this is async: resolving it reads the timeline. Without it a reader
     /// falls back to whatever schema the base file happens to carry, and a base
     /// file written before a column was widened or added would force newer
@@ -2371,12 +2491,16 @@ impl Table {
             .collect();
         boxed(async move {
             self.ensure_readable_schema_history().await?;
-            let hudi_opts: HashMap<String, String> = match read_options {
-                Some(opts) => self.prepare_reader_options(opts).await?.hudi_options,
-                None => HashMap::new(),
+            let (hudi_opts, schema_instants) = match read_options {
+                Some(opts) => {
+                    let prepared = self.prepare_reader_options(opts).await?;
+                    let schema_instants = self.schema_instants(&prepared)?;
+                    (prepared.hudi_options, schema_instants)
+                }
+                None => (HashMap::new(), Vec::new()),
             };
             let reader = self.build_file_group_reader(hudi_opts, extra_storage_overrides)?;
-            self.finish_reader(reader).await
+            self.finish_reader(reader, &schema_instants).await
         })
         .await
     }
@@ -2404,8 +2528,14 @@ impl Table {
     /// evolved table reads against the base file's, and without the gate inputs
     /// the log scan admits uncommitted blocks. Both return plausible rows. So the
     /// steps live here and each path calls this rather than repeating them.
-    async fn finish_reader(&self, mut reader: FileGroupReader) -> Result<FileGroupReader> {
-        match self.data_schema_for_read().await {
+    ///
+    /// `schema_instants` is what [`Self::schema_instants`] gives for the read.
+    async fn finish_reader(
+        &self,
+        mut reader: FileGroupReader,
+        schema_instants: &[Instant],
+    ) -> Result<FileGroupReader> {
+        match self.data_schema_for_read_at(schema_instants).await {
             Ok(schema) => reader.set_data_schema(std::sync::Arc::new(schema)),
             // A table with no completed commit and no create schema has no
             // columns yet, and no file slice for the reader to read.
@@ -2453,7 +2583,7 @@ impl Table {
     }
 
     /// Build a reader for one of this table's own read paths, carrying the
-    /// table's current data schema.
+    /// table's data schema for the read, see [`Self::schema_instants`].
     ///
     /// The three read paths all need the same two steps, and a path that
     /// performed only the first would read an evolved table with a stale schema —
@@ -2463,12 +2593,18 @@ impl Table {
             prepared.hudi_options.clone(),
             std::iter::empty::<(&str, &str)>(),
         )?;
-        self.finish_reader(reader).await
+        let schema_instants = self.schema_instants(prepared)?;
+        self.finish_reader(reader, &schema_instants).await
     }
 
-    async fn validate_variant_fields(&self, scan: &VariantScan) -> Result<()> {
+    async fn validate_variant_fields(
+        &self,
+        prepared: &ReadOptions,
+        scan: &VariantScan,
+    ) -> Result<()> {
         if scan.scalar.is_some() || !scan.predicates.is_empty() {
-            let schema = self.get_schema().await?;
+            let schema_instants = self.schema_instants(prepared)?;
+            let schema = self.data_schema_at(&schema_instants).await?;
             if let Some((column, _)) = scan.projection() {
                 schema
                     .field_with_name(column)?
@@ -2819,11 +2955,12 @@ impl Table {
         scan: VariantScan,
     ) -> Result<Vec<RecordBatch>> {
         boxed(async move {
-            self.validate_variant_fields(&scan).await?;
-            let prepared = self.prepare_reader_options(options).await?;
+            let table = self.for_read(options)?;
+            let prepared = table.prepare_reader_options(options).await?;
+            table.validate_variant_fields(&prepared, &scan).await?;
             match prepared.query_type()? {
-                QueryType::Snapshot => self.read_snapshot_inner(&prepared, scan).await,
-                QueryType::Incremental => self.read_incremental_inner(&prepared, scan).await,
+                QueryType::Snapshot => table.read_snapshot_inner(&prepared, scan).await,
+                QueryType::Incremental => table.read_incremental_inner(&prepared, scan).await,
             }
         })
         .await
@@ -2842,9 +2979,9 @@ impl Table {
             .get_snapshot_file_slices(prepared, timestamp, base_file_only, FileStats::Estimate)
             .await?;
         refuse_bootstrap_skeletons(&self.hudi_configs, &file_slices)?;
-        // The table's current schema, not the base file's: a base file written
-        // before a column was widened or added would otherwise force the newer
-        // records back into its own narrower shape.
+        // The table's schema for this read, not the base file's: a base file
+        // written before a column was widened or added would otherwise force the
+        // newer records back into its own narrower shape.
         let fg_reader = self
             .reader_for_read_path(prepared)
             .await?
@@ -3062,10 +3199,11 @@ impl Table {
         scan: VariantScan,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
         boxed(async move {
-            self.validate_variant_fields(&scan).await?;
-            let prepared = self.prepare_reader_options(options).await?;
+            let table = self.for_read(options)?;
+            let prepared = table.prepare_reader_options(options).await?;
+            table.validate_variant_fields(&prepared, &scan).await?;
             match prepared.query_type()? {
-                QueryType::Snapshot => self.read_snapshot_stream_inner(&prepared, scan).await,
+                QueryType::Snapshot => table.read_snapshot_stream_inner(&prepared, scan).await,
                 QueryType::Incremental => Err(CoreError::Unsupported(
                     "Streaming for incremental queries is not yet supported".to_string(),
                 )),
@@ -3095,9 +3233,9 @@ impl Table {
             return Ok(Box::pin(stream::empty()));
         }
 
-        // The table's current schema, not the base file's: a base file written
-        // before a column was widened or added would otherwise force the newer
-        // records back into its own narrower shape.
+        // The table's schema for this read, not the base file's: a base file
+        // written before a column was widened or added would otherwise force the
+        // newer records back into its own narrower shape.
         let fg_reader = self
             .reader_for_read_path(prepared)
             .await?
@@ -3561,7 +3699,10 @@ impl Table {
             }
         }
 
-        if !self.is_metadata_table_enabled() {
+        if !self
+            .reads_metadata_table(options.unwrap_or(&ReadOptions::new()))
+            .ok()?
+        {
             return None;
         }
 
@@ -3619,7 +3760,7 @@ impl Table {
     pub fn base_file_column_stats_configured(&self) -> Result<bool> {
         use crate::metadata::table::records::MetadataPartitionType;
 
-        if !self.is_metadata_table_enabled()
+        if !self.reads_metadata_table(&ReadOptions::new())?
             || !self
                 .get_metadata_table_partitions()
                 .iter()

@@ -41,7 +41,7 @@ use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
 use crate::table::Table;
-use crate::timeline::instant::{Action, Instant};
+use crate::timeline::instant::Action;
 use crate::write::file::{
     DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
     max_parquet_file_size, parquet_writer_props,
@@ -587,26 +587,6 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
     Ok(num_rows)
 }
 
-/// The legacy append owns its heartbeat through a submitted commit PUT, even
-/// when the caller stops waiting. Before submission, dropping the guard makes
-/// the pending instant available to eager rollback.
-struct LegacyAppendHeartbeat {
-    client: Arc<super::heartbeat::HeartbeatClient>,
-    instant: String,
-}
-
-impl LegacyAppendHeartbeat {
-    async fn stop(&self) {
-        self.client.stop(&self.instant).await;
-    }
-}
-
-impl Drop for LegacyAppendHeartbeat {
-    fn drop(&mut self) {
-        self.client.abandon(&self.instant);
-    }
-}
-
 /// The narrow path for tables below version 8: one base file for an
 /// unpartitioned append-only table with `hoodie.populate.meta.fields=false`
 /// and no metadata table, in the layout 0.x readers expect. It fences and
@@ -639,7 +619,11 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     .await?;
 
     let listed = table.timeline.list_active_timeline().await?;
-    let rolled_back = super::rollback::rollback_failed_writes(table, &listed.files).await?;
+    let rolled_back = super::rollback::rollback_failed_writes_locked(
+        table,
+        super::rollback::timeline_listing(&listed.files),
+    )
+    .await?;
     table
         .timeline
         .reload_completed_commits_from((!rolled_back).then_some(listed))
@@ -676,71 +660,31 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
         partition_to_replace_file_ids: None,
     };
     let commit_bytes = commit.to_json_bytes()?;
-    let commit_path = Instant::new_completed(instant.clone(), Action::Commit, None)?
-        .relative_path_with_base(HUDI_METADATA_DIR)?;
     let inflight = super::inflight_commit_metadata_bytes("BULK_INSERT", false)?;
-    let heartbeat = LegacyAppendHeartbeat {
-        client: table.heartbeats.clone(),
-        instant: instant.clone(),
-    };
-    let prepared = async {
-        fence
-            .fence(&instant, Action::Commit, Vec::new(), inflight, cs1, async {
-                Ok(())
-            })
-            .await?;
-        super::markers::write_markers(
-            storage.as_ref(),
-            &instant,
-            &[super::markers::Marker::create("", &base_file_path)],
-        )
+    fence
+        .fence(&instant, Action::Commit, Vec::new(), inflight, cs1, async {
+            Ok(())
+        })
         .await?;
-        lock.lock().await
-    }
-    .await;
-    let critical_section = match prepared {
-        Ok(lease) => lease,
-        Err(error) => {
-            heartbeat.stop().await;
-            return Err(error);
-        }
-    };
-
-    // A PUT can land after its caller stops waiting. Keep the lock and
-    // heartbeat until both data and commit PUTs finish, in a task that
-    // continues even if the append future is dropped.
-    let writer = table.clone();
-    let completed = tokio::spawn(async move {
-        let result = async {
-            storage.put_file(&base_file_path, encoded.bytes).await?;
-            super::transaction::ensure_not_rolled_back(
-                &writer,
-                &heartbeat.instant,
-                &Action::Commit,
-                std::slice::from_ref(&base_file_path),
-            )
-            .await?;
-            let put = storage.put_file_if_absent(&commit_path, commit_bytes).await;
-            if put.is_ok() {
-                super::markers::delete_written_markers(storage.as_ref(), &heartbeat.instant).await;
-            } else if let Ok(false) = storage.exists(&commit_path).await {
-                // Preserve the original best-effort cleanup. If it fails, the
-                // requested/inflight instant and marker remain for eager rollback.
-                let _ = storage.delete_file(&base_file_path).await;
-            }
-            put.map_err(CoreError::from)
-        }
-        .await;
-        heartbeat.stop().await;
-        drop(critical_section);
-        result
-    })
-    .await
-    .map_err(|error| CoreError::Write(format!("legacy commit task failed: {error}")))?;
-    completed?;
-    // The commit is durable; a failed refresh must not turn it into an error.
-    let _ = table.timeline.reload_completed_commits().await;
-    table.clear_read_caches();
+    super::markers::write_markers(
+        storage.as_ref(),
+        &instant,
+        &[super::markers::Marker::create("", &base_file_path)],
+    )
+    .await?;
+    super::complete_updated_write(
+        table,
+        &instant,
+        Action::Commit,
+        commit_bytes,
+        super::UpdatedMetadataTable::default(),
+        std::slice::from_ref(&base_file_path),
+        super::WriteCompletion::LegacyAppend {
+            path: base_file_path.clone(),
+            bytes: encoded.bytes,
+        },
+    )
+    .await?;
     Ok(WriteResult {
         requested_time: Some(instant),
         num_writes: num_rows,
@@ -2468,9 +2412,54 @@ mod version_6_tests {
             release_tx.send(()).unwrap();
             wait_for_heartbeat_to_stop(dir.path()).await;
             assert_eq!(read_ids(uri).await, [1, 2]);
+            let committed = Table::new(uri)
+                .await
+                .unwrap()
+                .timeline
+                .get_latest_commit_time()
+                .unwrap();
+            let markers = dir.path().join(".hoodie/.temp").join(committed);
+            assert!(!markers.join("MARKERS0").exists());
+            assert!(!markers.join("MARKERS.type").exists());
             other.append([id_batch(vec![3])]).await.unwrap();
             assert_eq!(read_ids(uri).await, [1, 2, 3]);
         }
+    }
+
+    /// Shared completion must not start layout-2 archival or metadata work
+    /// for the legacy append, even past the configured retention threshold.
+    #[tokio::test]
+    async fn test_version_6_append_does_not_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        version_6_table(dir.path()).await;
+        let properties = dir.path().join(".hoodie/hoodie.properties");
+        let mut contents = std::fs::read_to_string(&properties).unwrap();
+        contents.push_str("\nhoodie.keep.min.commits=1\nhoodie.keep.max.commits=1\n");
+        std::fs::write(&properties, contents).unwrap();
+        let mut table = Table::new(uri).await.unwrap();
+        assert_eq!(
+            crate::write::archival::validated_keep_range(&table.hudi_configs).unwrap(),
+            (1, 1)
+        );
+        for id in 1..=3 {
+            table.append([id_batch(vec![id])]).await.unwrap();
+        }
+        let commits = std::fs::read_dir(dir.path().join(".hoodie"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".commit")
+            })
+            .count();
+        assert_eq!(commits, 3);
+        assert!(!dir.path().join(".hoodie/timeline/history").exists());
+        assert!(!dir.path().join(".hoodie/metadata").exists());
+        assert_eq!(read_ids(uri).await, [1, 2, 3]);
     }
 
     #[tokio::test]

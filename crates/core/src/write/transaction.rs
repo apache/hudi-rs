@@ -667,8 +667,16 @@ pub(crate) async fn commit(
         partition_to_replace_file_ids: partition_to_replace_file_ids.as_ref(),
         marker_files: &marker_files,
     };
-    let completed =
-        complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
+    let completed = complete_updated_write(
+        table,
+        instant,
+        action,
+        bytes,
+        updated,
+        &[],
+        super::WriteCompletion::Staged(staged),
+    )
+    .await?;
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result

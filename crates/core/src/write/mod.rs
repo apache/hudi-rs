@@ -595,11 +595,10 @@ impl WriteFence {
         })
     }
 
-    /// The legacy append transfers its heartbeat to its completion task, so
-    /// it is not owned by the caller's write scope.
+    /// The legacy append uses a scoped heartbeat like other write verbs, but
+    /// its pending clustering plans are represented as replacecommits.
     pub(crate) fn for_legacy_append(table: &crate::table::Table) -> Result<Self> {
         Ok(Self {
-            scope: None,
             commit_is_compaction: false,
             legacy_append: true,
             ..Self::new(table, false)?
@@ -1341,12 +1340,13 @@ pub(crate) async fn complete_write(
         commit_bytes,
         updated,
         written_paths,
-        None,
+        WriteCompletion::Direct,
     )
     .await
 }
 
 /// The metadata table partitions a write has updated, for its delta commit.
+#[derive(Default)]
 pub(crate) struct UpdatedMetadataTable {
     stats: HashMap<String, Vec<crate::metadata::commit::HoodieWriteStat>>,
     index_definitions: Option<metadata::IndexDefinitionsUpdate>,
@@ -1477,11 +1477,20 @@ pub(crate) async fn update_metadata_table(
     })
 }
 
+/// A staged commit carries its direct markers and committability checks.
+/// A legacy append carries its still-unwritten base file: its data PUT must
+/// finish under the same lock and heartbeat as its commit PUT.
+pub(crate) enum WriteCompletion<'a> {
+    Direct,
+    Staged(transaction::StagedCommit<'a>),
+    LegacyAppend { path: String, bytes: Vec<u8> },
+}
+
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged` is a staged commit's, checked under the
-/// lock before anything completes; its markers are direct.
+/// handle's timeline. Legacy appends also write their base file in the
+/// completion task, and do not archive or update a metadata table.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -1489,8 +1498,14 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged: Option<transaction::StagedCommit<'_>>,
+    mode: WriteCompletion<'_>,
 ) -> Result<CompletedWrite> {
+    let (staged, legacy_file) = match mode {
+        WriteCompletion::Direct => (None, None),
+        WriteCompletion::Staged(staged) => (Some(staged), None),
+        WriteCompletion::LegacyAppend { path, bytes } => (None, Some((path, bytes))),
+    };
+    let is_legacy = legacy_file.is_some();
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
         stats: mdt_stats,
@@ -1512,45 +1527,129 @@ pub(crate) async fn complete_updated_write(
     table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
+    let is_staged = staged.is_some();
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
-    let metadata_commit = async {
-        if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
-                .await
-        } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
-        } else {
-            Ok(())
-        }
-    };
-    if let Err(error) = metadata_commit.await {
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
-        return Err(error);
-    }
-    let completion = if append::is_layout_two(table) {
-        Some(append::generate_instant_time(&timezone).await)
-    } else {
-        None
-    };
-    transaction::ensure_not_rolled_back(table, instant, &action, written_paths).await?;
-    let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
-    let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
+    let timeline_dir = append::timeline_dir(table);
     let commit_bytes = bytes::Bytes::from(commit_bytes);
-    // Counted before the put, which can land and still report a failure, and
-    // again after it, so a write that read the count while the put was under
-    // way, and may have listed without this commit, finds it moved on.
     let completed_writes = lock::completed_write_count(table);
-    let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let put = storage
-        .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
+    // Keep the heartbeat running in the client if the caller stops waiting once
+    // completion starts, so one spawned task holds the table lock across the
+    // legacy base file put (if any), metadata delta commit, rollback check,
+    // and data commit put.
+    table.heartbeats.mark_completing(instant);
+    let task_table = table.clone();
+    let task_storage = storage.clone();
+    let instant_owned = instant.to_string();
+    let written_paths_owned = written_paths.to_vec();
+    let commit_bytes_for_put = commit_bytes.clone();
+    let completion_task = tokio::spawn(async move {
+        let result = async {
+            if let Some((path, bytes)) = legacy_file {
+                task_storage.put_file(&path, bytes).await?;
+            }
+            let metadata_commit = if is_legacy {
+                Ok(())
+            } else if fences_metadata_commit || fenced_with_instant {
+                metadata::complete_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else if task_table.is_metadata_table_enabled() {
+                metadata::write_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = metadata_commit {
+                for path in &written_paths_owned {
+                    let _ = task_storage.delete_file(path).await;
+                }
+                return Err(error);
+            }
+            let completion = if append::is_layout_two(&task_table) {
+                Some(append::generate_instant_time(&timezone).await)
+            } else {
+                None
+            };
+            transaction::ensure_not_rolled_back(
+                &task_table,
+                &instant_owned,
+                &action,
+                &written_paths_owned,
+            )
+            .await?;
+            let completed =
+                Instant::new_completed(instant_owned.clone(), action, completion.clone())?;
+            let commit_relative_path = completed.relative_path_with_base(&timeline_dir)?;
+            // Counted before the put, which can land and still report a failure, and
+            // again after it, so a write that read the count while the put was under
+            // way, and may have listed without this commit, finds it moved on.
+            let completed_before =
+                completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let put = task_storage
+                .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
+                .await;
+            completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Err(error) = put {
+                // The legacy path has always removed its base file on a
+                // definite failed commit PUT, but not when the PUT may have
+                // landed. Keep its markers for rollback if cleanup fails.
+                if is_legacy
+                    && matches!(task_storage.exists(&commit_relative_path).await, Ok(false))
+                {
+                    for path in &written_paths_owned {
+                        let _ = task_storage.delete_file(path).await;
+                    }
+                }
+                return Err(error.into());
+            }
+            if is_legacy {
+                // The caller may have dropped the append future; preserve
+                // its prior guarantee of cleaning markers once committed.
+                markers::delete_written_markers(task_storage.as_ref(), &instant_owned).await;
+            }
+            Ok((completed, completed_before))
+        }
         .await;
-    completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    put?;
+        match result {
+            Ok((completed, completed_before)) => {
+                let heartbeats = task_table.heartbeats.clone();
+                let stop_heartbeat = tokio::spawn(async move {
+                    heartbeats.stop(&instant_owned).await;
+                });
+                Ok((
+                    completed,
+                    completed_before,
+                    critical_section,
+                    stop_heartbeat,
+                ))
+            }
+            Err(error) => {
+                // A staged commit stays open for recommit when a step fails,
+                // so keep its heartbeat running even if the caller stopped waiting.
+                if !is_staged {
+                    task_table.heartbeats.stop(&instant_owned).await;
+                }
+                Err(error)
+            }
+        }
+    });
+    let (completed, completed_before, critical_section, stop_heartbeat) =
+        completion_task
+            .await
+            .map_err(|e| CoreError::Write(format!("commit task failed: {e}")))??;
+    let completion = completed.completion_time.clone();
     // The commit is durable, so nothing from here on fails the write. The
     // next plan reads this commit for the table schema.
     if let Err(error) = table
@@ -1568,22 +1667,24 @@ pub(crate) async fn complete_updated_write(
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
     // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
-    // goes once the commit is durable, so a writer that finds it gone and
-    // lists the timeline after that finds the instant completed.
-    let heartbeats = table.heartbeats.clone();
+    // was spawned once the commit was durable, and keeps running even if the
+    // caller stops waiting.
     let bookkeeping = async {
-        if let Err(error) =
-            post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
-        {
-            log::warn!("post-commit bookkeeping for {instant} failed: {error}");
-        }
-        // Under the lock: a compaction instant minted here sorts above every
-        // metadata log block written so far and below every one written later.
-        if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
-            && let Err(error) =
-                metadata_compaction::compact_metadata_table_if_needed(table, codec).await
-        {
-            log::warn!("metadata table compaction after {instant} failed: {error}");
+        // Legacy appends support neither layout-2 archival nor an MDT.
+        if !is_legacy {
+            if let Err(error) =
+                post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
+            {
+                log::warn!("post-commit bookkeeping for {instant} failed: {error}");
+            }
+            // Under the lock: a compaction instant minted here sorts above every
+            // metadata log block written so far and below every one written later.
+            if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
+                && let Err(error) =
+                    metadata_compaction::compact_metadata_table_if_needed(table, codec).await
+            {
+                log::warn!("metadata table compaction after {instant} failed: {error}");
+            }
         }
         drop(critical_section);
 
@@ -1592,11 +1693,14 @@ pub(crate) async fn complete_updated_write(
     let delete_markers = async {
         if let Some(staged) = staged {
             markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
-        } else {
+        } else if !is_legacy {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, heartbeats.stop(instant), bookkeeping);
+    let stop_heartbeat = async {
+        let _ = stop_heartbeat.await;
+    };
+    futures::join!(delete_markers, stop_heartbeat, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
