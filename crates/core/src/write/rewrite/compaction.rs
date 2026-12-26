@@ -208,12 +208,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     if !inline && !background {
         return;
     }
-    let max_delta_commits = options
-        .get(COMPACT_NUM_DELTA_COMMITS)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_COMPACT_NUM_DELTA_COMMITS);
-    if delta_commits_since_last_compaction(table) < max_delta_commits {
+    if delta_commits_since_last_compaction(table) < max_delta_commits(&options) {
         return;
     }
     if inline {
@@ -281,6 +276,16 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
             Err(error) => log::warn!("background compaction failed: {error}"),
         }
     }
+}
+
+/// The delta commits that trigger a compaction,
+/// `hoodie.compact.inline.max.delta.commits`.
+pub(crate) fn max_delta_commits(options: &HashMap<String, String>) -> usize {
+    options
+        .get(COMPACT_NUM_DELTA_COMMITS)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_COMPACT_NUM_DELTA_COMMITS)
 }
 
 /// Completed delta commits after the latest completed compaction, which on
@@ -1628,14 +1633,17 @@ mod tests {
     }
 
     /// Archival down to two commits once more than four are active.
-    const ARCHIVING: [(&str, &str); 2] = [
+    /// Archival past the latest compaction; commit counts would keep its
+    /// delta commits otherwise.
+    const ARCHIVING: [(&str, &str); 3] = [
         ("hoodie.keep.min.commits", "2"),
         ("hoodie.keep.max.commits", "4"),
+        ("hoodie.compact.inline.trigger.strategy", "TIME_ELAPSED"),
     ];
 
     /// A merge-on-read table that archives under `options` and keeps no
     /// metadata table, so plans list the files that tests rename.
-    async fn archiving_mor_table(path: &Path, options: [(&str, &str); 2]) -> Table {
+    async fn archiving_mor_table(path: &Path, options: &[(&str, &str)]) -> Table {
         let mut builder = Table::create(path.to_str().unwrap())
             .with_table_name("t")
             .with_table_type(TableTypeValue::MergeOnRead)
@@ -1644,7 +1652,7 @@ mod tests {
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false);
         for (key, value) in options {
-            builder = builder.with_option(key, value);
+            builder = builder.with_option(*key, *value);
         }
         builder.create().await.unwrap()
     }
@@ -1768,7 +1776,7 @@ mod tests {
     async fn table_with_archived_delta_commit_completed_after_compaction(
         path: &Path,
     ) -> (String, String, String) {
-        let mut table = archiving_mor_table(path, ARCHIVING).await;
+        let mut table = archiving_mor_table(path, &ARCHIVING).await;
         table
             .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
             .await
@@ -2178,7 +2186,7 @@ mod tests {
             ("hoodie.keep.min.commits", "3"),
             ("hoodie.keep.max.commits", "5"),
         ];
-        let mut table = archiving_mor_table(path, options).await;
+        let mut table = archiving_mor_table(path, &options).await;
         table
             .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
             .await
@@ -2305,7 +2313,7 @@ mod tests {
     #[tokio::test]
     async fn test_archived_logs_without_a_later_slice_read_no_history() {
         let dir = tempfile::tempdir().unwrap();
-        let mut table = archiving_mor_table(dir.path(), ARCHIVING).await;
+        let mut table = archiving_mor_table(dir.path(), &ARCHIVING).await;
         table
             .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
             .await

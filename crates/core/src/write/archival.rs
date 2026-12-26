@@ -88,6 +88,54 @@ pub(crate) fn archive_automatic_enabled(hudi_configs: &crate::config::HudiConfig
     }
 }
 
+/// The delta commits a merge-on-read table's compaction counts, when commit
+/// counts trigger it (Java `hoodie.compact.inline.trigger.strategy`
+/// NUM_COMMITS, the default, or NUM_AND_TIME); archival keeps them.
+pub(crate) fn compaction_delta_commits(table: &crate::table::Table) -> Option<usize> {
+    if !table.is_mor() {
+        return None;
+    }
+    let options = table.hudi_configs.as_options();
+    let strategy = options
+        .get("hoodie.compact.inline.trigger.strategy")
+        .map(|value| value.trim().to_ascii_uppercase());
+    match strategy.as_deref() {
+        None | Some("NUM_COMMITS") | Some("NUM_AND_TIME") => {
+            Some(crate::write::max_delta_commits(&options))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The earliest instant archival keeps so compaction still sees its delta
+/// commits (Java `CompactionUtils.getEarliestInstantToRetainForCompaction`):
+/// the latest compaction, or the first delta commit without one, while fewer
+/// than `max_delta_commits` follow it; otherwise the oldest of the last
+/// `max_delta_commits` delta commits.
+fn earliest_instant_to_retain_for_compaction(
+    completed: &[CompletedInstant],
+    max_delta_commits: usize,
+) -> Option<String> {
+    let latest_compaction = completed.iter().rfind(|c| c.action == "commit");
+    let delta_commits: Vec<&CompletedInstant> = completed
+        .iter()
+        .filter(|c| {
+            c.action == "deltacommit"
+                && latest_compaction.is_none_or(|compaction| c.completion > compaction.requested)
+        })
+        .collect();
+    let anchor = latest_compaction.or(delta_commits.first().copied())?;
+    if delta_commits.len() < max_delta_commits {
+        Some(anchor.requested.clone())
+    } else {
+        Some(
+            delta_commits[delta_commits.len() - max_delta_commits]
+                .requested
+                .clone(),
+        )
+    }
+}
+
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
 
@@ -102,12 +150,14 @@ struct CompletedInstant {
 /// Archive the timeline at `timeline_dir` into `history_dir` if it exceeds
 /// `max_keep` completed commits, retaining the newest `min_keep`.
 /// `metadata_timeline_dir` is the metadata table's active timeline, when the
-/// table has one.
+/// table has one. `compaction_delta_commits` is the delta commit count that
+/// triggers compaction, when archival must keep those delta commits.
 pub(crate) async fn archive_timeline_if_needed(
     storage: &Storage,
     timeline_dir: &str,
     history_dir: &str,
     metadata_timeline_dir: Option<&str>,
+    compaction_delta_commits: Option<usize>,
     min_keep: usize,
     max_keep: usize,
 ) -> Result<()> {
@@ -241,8 +291,11 @@ pub(crate) async fn archive_timeline_if_needed(
         }
         None => None,
     };
+    let retain_from_compaction = compaction_delta_commits
+        .and_then(|max| earliest_instant_to_retain_for_compaction(&completed, max));
     let retain_from = [
         retain_from_pending,
+        retain_from_compaction,
         earliest_replace,
         earliest_savepoint,
         retain_from_metadata,
@@ -561,6 +614,48 @@ mod lifecycle_tests {
         .unwrap()
     }
 
+    /// Compaction counts the delta commits since the latest compaction, so
+    /// archival keeps them even when it may keep fewer commits than the
+    /// compaction threshold.
+    #[tokio::test]
+    async fn test_archival_keeps_the_delta_commits_compaction_counts() {
+        use crate::config::table::TableTypeValue;
+        let compactions_in = |keep_min: &'static str, keep_max: &'static str| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_table_type(TableTypeValue::MergeOnRead)
+                .with_option("hoodie.compact.inline", "true")
+                .with_option("hoodie.compact.inline.max.delta.commits", "8")
+                .with_option("hoodie.keep.min.commits", keep_min)
+                .with_option("hoodie.keep.max.commits", keep_max)
+                .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+                .create()
+                .await
+                .unwrap();
+            let timeline = dir.path().join(".hoodie/timeline");
+            let mut compactions = std::collections::HashSet::new();
+            for i in 0..24 {
+                table.upsert([batch("a", i)]).await.unwrap();
+                compactions.extend(
+                    std::fs::read_dir(&timeline)
+                        .unwrap()
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .filter(|n| n.ends_with(".commit")),
+                );
+            }
+            compactions.len()
+        };
+        assert_eq!(compactions_in("30", "40").await, 3);
+        assert_eq!(
+            compactions_in("2", "3").await,
+            3,
+            "archival kept too few delta commits for compaction to start"
+        );
+    }
+
     /// A savepoint pins its commit: archival must not cross it, and must not
     /// sweep the `.savepoint` instant off the active timeline.
     #[tokio::test]
@@ -830,6 +925,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             2,
         )
@@ -919,6 +1015,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             3,
         )
@@ -1001,6 +1098,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             2,
             3,
         )
@@ -1066,6 +1164,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             2,
         )
@@ -1082,6 +1181,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             None,
             1,
             2,
@@ -1138,6 +1238,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             2,
         )
@@ -1158,6 +1259,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             None,
             1,
             2,
@@ -1204,6 +1306,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             2,
         )
@@ -1219,6 +1322,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             None,
             1,
             2,
@@ -1253,6 +1357,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             2,
         )
@@ -1274,6 +1379,7 @@ mod delete_failure_tests {
             storage.as_ref(),
             ".hoodie/timeline",
             ".hoodie/timeline/history",
+            None,
             None,
             1,
             2,
@@ -1318,6 +1424,7 @@ mod delete_failure_tests {
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             compactions.map(|_| ".hoodie/metadata/.hoodie/timeline"),
+            None,
             1,
             2,
         )
@@ -1350,5 +1457,64 @@ mod delete_failure_tests {
             ["10", "20", "30", "40", "50"]
         );
         assert_eq!(active_after_archival(None).await, ["50"]);
+    }
+}
+
+#[cfg(test)]
+mod compaction_retention_tests {
+    use super::{CompletedInstant, earliest_instant_to_retain_for_compaction};
+
+    fn instant(requested: &str, completion: &str, action: &str) -> CompletedInstant {
+        CompletedInstant {
+            requested: requested.to_string(),
+            completion: completion.to_string(),
+            action: action.to_string(),
+            file_name: String::new(),
+        }
+    }
+
+    fn deltas(times: &[&str]) -> Vec<CompletedInstant> {
+        times.iter().map(|t| instant(t, t, "deltacommit")).collect()
+    }
+
+    #[test]
+    fn test_without_compaction_keeps_from_the_first_delta_commit_below_the_threshold() {
+        let completed = deltas(&["01", "02", "03"]);
+        assert_eq!(
+            earliest_instant_to_retain_for_compaction(&completed, 5).as_deref(),
+            Some("01")
+        );
+    }
+
+    #[test]
+    fn test_keeps_the_last_threshold_delta_commits_once_reached() {
+        let completed = deltas(&["01", "02", "03", "04", "05", "06"]);
+        assert_eq!(
+            earliest_instant_to_retain_for_compaction(&completed, 4).as_deref(),
+            Some("03")
+        );
+    }
+
+    #[test]
+    fn test_keeps_the_latest_compaction_while_below_the_threshold() {
+        let mut completed = deltas(&["01"]);
+        // A delta commit requested before the compaction but completed after
+        // it still counts towards the next one.
+        completed.push(instant("02", "06", "deltacommit"));
+        completed.push(instant("03", "05", "commit"));
+        completed.extend(deltas(&["07"]));
+        assert_eq!(
+            earliest_instant_to_retain_for_compaction(&completed, 3).as_deref(),
+            Some("03")
+        );
+        assert_eq!(
+            earliest_instant_to_retain_for_compaction(&completed, 2).as_deref(),
+            Some("02")
+        );
+    }
+
+    #[test]
+    fn test_nothing_to_keep_without_delta_commits_or_compactions() {
+        assert_eq!(earliest_instant_to_retain_for_compaction(&[], 5), None);
     }
 }

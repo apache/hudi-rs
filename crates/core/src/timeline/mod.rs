@@ -1177,6 +1177,8 @@ mod tests {
             .with_metadata_table_enabled(false)
             .with_option("hoodie.keep.min.commits", "3")
             .with_option("hoodie.keep.max.commits", "4")
+            // Lets archival pass the compaction.
+            .with_option("hoodie.compact.inline.trigger.strategy", "TIME_ELAPSED")
             .create()
             .await
             .unwrap();
