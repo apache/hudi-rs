@@ -1621,8 +1621,10 @@ impl HudiTable {
 
     /// The schema of the batches a read with ``options`` returns, known before reading.
     ///
-    /// It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
-    /// the table populates them, narrowed to ``options.projection`` in its order. A table
+    /// It is the table's current schema, or for a snapshot read as of a timestamp or
+    /// version the schema of the last commit that read includes, with the ``_hoodie_*``
+    /// meta fields in front when the table populates them, narrowed to
+    /// ``options.projection`` in its order. A table
     /// with no commit and no create schema has an empty read schema whatever the
     /// projection. Otherwise, raises ``HudiCoreError`` when the projection names a
     /// column the table does not have.

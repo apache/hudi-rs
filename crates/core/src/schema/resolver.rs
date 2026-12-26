@@ -27,6 +27,7 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::schema::avro_names::resolve_null_namespace_references;
 use crate::schema::{prepend_meta_fields, prepend_meta_fields_to_avro_schema_str};
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::storage::util::join_path_segments;
 use crate::table::Table;
 use apache_avro::schema::Schema as AvroSchema;
@@ -92,7 +93,7 @@ fn name_metadata_table(table: &Table, err: CoreError) -> CoreError {
     }
 }
 
-fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {
+pub(crate) fn resolve_data_schema_from_create_schema(table: &Table) -> Result<Schema> {
     if let Some(create_schema) = table.hudi_configs.try_get(HudiTableConfig::CreateSchema)? {
         let avro_schema_str: String = create_schema.into();
         arrow_schema_from_avro_schema_str(&avro_schema_str)
@@ -127,6 +128,37 @@ pub(crate) async fn resolve_data_schema_from_commit_metadata(
     };
 
     arrow_schema_from_avro_schema_str(&avro_schema_str)
+}
+
+/// The data schema an earlier commit wrote with: the one it recorded, or that of
+/// the first data file it wrote that is still there. `None` when it has neither.
+///
+/// Metadata that cannot be parsed is an error, not a commit without a schema.
+pub(crate) async fn resolve_data_schema_of_commit(
+    commit_metadata: &Map<String, Value>,
+    storage: Arc<Storage>,
+) -> Result<Option<Schema>> {
+    if let Some(avro_schema_str) = extract_avro_schema_from_commit_metadata(commit_metadata) {
+        return arrow_schema_from_avro_schema_str(&avro_schema_str).map(Some);
+    }
+    let metadata = HoodieCommitMetadata::from_json_map(commit_metadata)?;
+    // `baseFile` is not tried: a merge-on-read update names there the file an
+    // earlier commit wrote, which can miss a column this commit added.
+    for path in metadata
+        .iter_write_stats()
+        .filter_map(|(_, stat)| stat.path.as_ref())
+    {
+        match read_schema_by_extension(path, &storage).await {
+            Ok(Some(schema)) => return Ok(Some(schema)),
+            // Not a data file, or one that a clean removed since.
+            Ok(None) => {}
+            Err(CoreError::Storage(StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. },
+            ))) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn resolve_avro_schema_from_commit_metadata(
@@ -231,6 +263,8 @@ fn extract_avro_schema_from_commit_metadata(
         .and_then(|obj| {
             obj.get("schema")
                 .and_then(|v| v.as_str())
+                // Writers record an empty schema for a commit that has none.
+                .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
         })
 }
