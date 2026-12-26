@@ -587,6 +587,7 @@ mod tests {
     use crate::config::read::QueryType;
     use crate::config::table::TableTypeValue;
     use crate::metadata::commit::HoodieCommitMetadata;
+    use crate::timeline::instant::INSTANT_TIME_FORMAT;
     use arrow::array::{Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::path::Path;
@@ -1270,7 +1271,7 @@ mod tests {
         let after = crate::timeline::instant::Instant::parse_datetime(&latest, "UTC").unwrap();
         let at = |seconds| {
             (after + chrono::TimeDelta::seconds(seconds))
-                .format("%Y%m%d%H%M%S%3f")
+                .format(INSTANT_TIME_FORMAT)
                 .to_string()
         };
         let rows = vec![
@@ -1716,10 +1717,9 @@ mod tests {
     }
 
     fn plus_millis(instant: &str, millis: i64) -> String {
-        const FORMAT: &str = "%Y%m%d%H%M%S%3f";
-        let time = chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap();
+        let time = chrono::NaiveDateTime::parse_from_str(instant, INSTANT_TIME_FORMAT).unwrap();
         (time + chrono::Duration::milliseconds(millis))
-            .format(FORMAT)
+            .format(INSTANT_TIME_FORMAT)
             .to_string()
     }
 

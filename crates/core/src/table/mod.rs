@@ -75,7 +75,7 @@ use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
-use crate::timeline::instant::Instant;
+use crate::timeline::instant::{Instant, previous_instant_time};
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -244,22 +244,8 @@ impl Clone for Table {
 /// integer decrement. Zero and unparseable values are returned unchanged, which
 /// keeps the bound no narrower than it was.
 fn instant_time_minus_one(instant_time: &str) -> String {
-    // Round-tripping is what tells a date-formatted instant from an epoch-millis
-    // one: both parse, only the former renders back to itself.
-    const FORMATS: [&str; 2] = ["%Y%m%d%H%M%S%3f", "%Y%m%d%H%M%S"];
-    if let Ok(dt) = crate::timeline::instant::Instant::parse_datetime(instant_time, "UTC") {
-        for format in FORMATS {
-            if dt.format(format).to_string() == instant_time
-                && let Some(stepped) = dt.checked_sub_signed(chrono::TimeDelta::milliseconds(1))
-            {
-                let rendered = stepped.format(format).to_string();
-                // A step that changes the string's width would change how it
-                // sorts; leave those to the integer path.
-                if rendered.len() == instant_time.len() {
-                    return rendered;
-                }
-            }
-        }
+    if let Some(previous) = previous_instant_time(instant_time) {
+        return previous;
     }
     match instant_time.parse::<u64>() {
         Ok(0) | Err(_) => instant_time.to_string(),

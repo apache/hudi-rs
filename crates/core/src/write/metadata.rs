@@ -2778,18 +2778,18 @@ pub(crate) fn instant_millis(
 /// `timezone`, the inverse of [`instant_to_epoch_millis_in`].
 pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
     use crate::config::table::TimelineTimezoneValue;
+    use crate::timeline::instant::INSTANT_TIME_FORMAT;
     use chrono::{Local, TimeZone, Utc};
     use std::str::FromStr;
-    const FORMAT: &str = "%Y%m%d%H%M%S%3f";
     let formatted = match TimelineTimezoneValue::from_str(timezone) {
         Ok(TimelineTimezoneValue::Local) => Local
             .timestamp_millis_opt(millis)
             .single()
-            .map(|dt| dt.format(FORMAT).to_string()),
+            .map(|dt| dt.format(INSTANT_TIME_FORMAT).to_string()),
         _ => Utc
             .timestamp_millis_opt(millis)
             .single()
-            .map(|dt| dt.format(FORMAT).to_string()),
+            .map(|dt| dt.format(INSTANT_TIME_FORMAT).to_string()),
     };
     formatted.unwrap_or_else(|| format!("{millis:017}"))
 }

@@ -48,6 +48,7 @@ use crate::file_group::reader_v2::record_merger::BufferedRecordMergerFactory;
 use crate::file_group::reader_v2::resolver::resolve_reader_context;
 use crate::schema::batch_evolution::project_batch_to_schema;
 use crate::table::ReadOptions;
+use crate::timeline::instant::{instant_time_sort_key, previous_instant_time};
 use crate::timeline::selector::InstantRange;
 use crate::timeline::util::parse_timeline_format;
 
@@ -423,20 +424,8 @@ impl FileGroupReader {
 // V6 logs can be appended in place, so a before slice can name a file
 // that now also holds the CDC instant's blocks.
 fn previous_instant(instant: &str) -> Result<String> {
-    let format = if instant.len() == 14 {
-        "%Y%m%d%H%M%S"
-    } else {
-        "%Y%m%d%H%M%S%3f"
-    };
-    let time = chrono::NaiveDateTime::parse_from_str(instant, format).map_err(|err| {
-        CoreError::TimestampParsingError(format!("invalid CDC instant '{instant}': {err}"))
-    })?;
-    let previous = time
-        .checked_sub_signed(chrono::TimeDelta::milliseconds(1))
-        .ok_or_else(|| {
-            CoreError::TimestampParsingError(format!("no instant precedes '{instant}'"))
-        })?;
-    Ok(previous.format("%Y%m%d%H%M%S%3f").to_string())
+    previous_instant_time(&instant_time_sort_key(instant))
+        .ok_or_else(|| CoreError::TimestampParsingError(format!("invalid CDC instant '{instant}'")))
 }
 
 fn with_kind(
@@ -646,5 +635,26 @@ fn same_image(left: &BufferedRecord, right: &BufferedRecord) -> bool {
             .zip(b.columns())
             .all(|(a, b)| Arc::ptr_eq(a, b)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_previous_instant_of_14_digits_has_17_digits() {
+        assert_eq!(
+            previous_instant("20250101000000").unwrap(),
+            "20241231235959999"
+        );
+    }
+
+    #[test]
+    fn test_previous_instant_rejects_a_time_that_is_not_a_date() {
+        assert!(matches!(
+            previous_instant("00000000000001"),
+            Err(CoreError::TimestampParsingError(_))
+        ));
     }
 }
