@@ -85,6 +85,9 @@ there, and one added later is not. The exception is a timestamp before the activ
 timeline: the commits of that time are archived, so its rows have the current columns and
 types.
 
+Filters use the same columns and types as the rows, so a filter on a column added later is
+an error.
+
 ## What the timestamp is compared with
 
 Each commit has a requested time (when it started, the `requested_time` of a write result or
