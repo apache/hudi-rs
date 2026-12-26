@@ -1420,6 +1420,30 @@ async fn test_pending_clustering_plan_requests() {
             let ((), requests) = requests_on(
                 async |_| {
                     let path = hudi_test::pending_clustering_table_fresh(mor);
+                    // ZIP extraction timestamps depend on when the copy is
+                    // made. Make both metadata timelines newer than their
+                    // properties so both opens can reuse the first LIST.
+                    let metadata = path.join(".hoodie/metadata/.hoodie");
+                    let now = std::time::SystemTime::now();
+                    let timeline_time = now - Duration::from_secs(3_600);
+                    let properties_time = now - Duration::from_secs(86_400);
+                    std::fs::File::options()
+                        .write(true)
+                        .open(metadata.join("hoodie.properties"))
+                        .unwrap()
+                        .set_modified(properties_time)
+                        .unwrap();
+                    for entry in std::fs::read_dir(metadata.join("timeline")).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_type().unwrap().is_file() {
+                            std::fs::File::options()
+                                .write(true)
+                                .open(entry.path())
+                                .unwrap()
+                                .set_modified(timeline_time)
+                                .unwrap();
+                        }
+                    }
                     if !planned {
                         let timeline = path.join(".hoodie/timeline");
                         for entry in std::fs::read_dir(&timeline).unwrap() {
