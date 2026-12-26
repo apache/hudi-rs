@@ -440,9 +440,7 @@ pub async fn append_batches(
     let record_index_stats = match (first_error, record_index_stats) {
         (None, Ok(stats)) => stats,
         (Some(error), _) | (None, Err(error)) => {
-            for path in &written_paths {
-                let _ = storage.delete_file(path).await;
-            }
+            let _ = storage.delete_files(written_paths.clone()).await;
             return Err(error);
         }
     };
