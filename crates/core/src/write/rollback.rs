@@ -818,19 +818,17 @@ fn refuse_rollback_folded_into_compaction(
     else {
         return Ok(());
     };
-    let Some(compaction) = timeline_names
-        .iter()
-        .filter_map(|name| completed(name, ".commit"))
-        .map(|(requested, _)| requested)
-        .max()
-    else {
+    let Some(compaction) = crate::write::archival::latest_completed_compaction(
+        timeline_names.iter().map(String::as_str),
+    ) else {
         return Ok(());
     };
     if completion <= compaction {
         return Err(CoreError::Write(format!(
             "cannot roll back {failed_ts}: its metadata table deltacommit completed at \
              {completion}, so the latest metadata table compaction {compaction} includes it; \
-             restore the table to an instant before {failed_ts} instead"
+             restore the table with Spark to an instant before {failed_ts}, as hudi-rs has no \
+             restore yet"
         )));
     }
     Ok(())
@@ -893,30 +891,39 @@ mod tests {
         action_from_fencing_name, refuse_rollback_folded_into_compaction, relative_to_base,
     };
 
-    fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
-    }
-
     /// A completed MDT deltacommit is refused once a compaction requested at or
     /// after its completion folded it in, and allowed otherwise.
     #[test]
     fn test_rollback_refused_once_the_latest_mdt_compaction_includes_it() {
-        let folded = names(&["002_003.deltacommit", "004_005.commit"]);
-        let error = refuse_rollback_folded_into_compaction(&folded, "002").unwrap_err();
-        assert!(error.to_string().contains("restore"), "{error}");
-        let at_completion = names(&["002_004.deltacommit", "004_005.commit"]);
-        assert!(refuse_rollback_folded_into_compaction(&at_completion, "002").is_err());
+        // Instant `n` of a timeline whose instants are one millisecond apart.
+        let t = |n: u32| format!("2026010100000{n:04}");
+        let refuse = |names: &[String], failed: u32| {
+            refuse_rollback_folded_into_compaction(names, &t(failed))
+        };
+        let completed = |requested: u32, completion: u32, action: &str| {
+            format!("{}_{}.{action}", t(requested), t(completion))
+        };
+
+        let folded = vec![completed(2, 3, "deltacommit"), completed(4, 5, "commit")];
+        let error = refuse(&folded, 2).unwrap_err();
+        assert!(
+            error.to_string().contains("restore the table with Spark"),
+            "{error}"
+        );
+        let at_request = vec![completed(2, 4, "deltacommit"), completed(4, 5, "commit")];
+        assert!(refuse(&at_request, 2).is_err());
 
         // Completed after the compaction was requested: not in its base file.
-        let after = names(&["001_002.commit", "002_003.deltacommit", "004_005.commit"]);
-        assert!(refuse_rollback_folded_into_compaction(&after, "003").is_ok());
-        let later = names(&["001_002.commit", "002_005.deltacommit"]);
-        assert!(refuse_rollback_folded_into_compaction(&later, "002").is_ok());
+        let after = vec![completed(2, 5, "deltacommit"), completed(4, 6, "commit")];
+        assert!(refuse(&after, 2).is_ok());
         // Not completed, or no compaction: nothing was folded in.
-        let pending = names(&["002.deltacommit.inflight", "004_005.commit"]);
-        assert!(refuse_rollback_folded_into_compaction(&pending, "002").is_ok());
-        let uncompacted = names(&["002_003.deltacommit"]);
-        assert!(refuse_rollback_folded_into_compaction(&uncompacted, "002").is_ok());
+        let pending = vec![
+            format!("{}.deltacommit.inflight", t(2)),
+            completed(4, 5, "commit"),
+        ];
+        assert!(refuse(&pending, 2).is_ok());
+        let uncompacted = vec![completed(2, 3, "deltacommit")];
+        assert!(refuse(&uncompacted, 2).is_ok());
     }
 
     /// Plan paths written by either engine resolve to the same table-relative
