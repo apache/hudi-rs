@@ -326,14 +326,36 @@ impl PartitionPruner {
         Ok((filters.to_vec(), false))
     }
 
+    /// Rewrites each filter through the key generator.
+    ///
+    /// A filter whose literal the generator cannot parse is kept as it was rather than
+    /// turned into an error: pruning is an optimization, and being unable to compute it is
+    /// no reason to refuse the query here. The untransformed filter still names the source
+    /// data column, which is absent from the partition schema, so it fails to bind, prunes
+    /// nothing, is reported through [`PartitionPruner::unapplied_filters`], and is left to
+    /// the caller's row-level evaluation. Whether that accepts the literal is up to the
+    /// caller: DataFusion compares it against the column, while `Table::read` casts it to a
+    /// typed column's type and still fails on a literal it cannot cast. Any other error,
+    /// such as a filter without a value, is returned.
     fn apply_transformer_to_filters(
         filters: &[Filter],
         transformer: &dyn KeyGeneratorFilterTransformer,
     ) -> Result<Vec<Filter>> {
         let mut transformed = Vec::new();
         for filter in filters {
-            let partition_filters = transformer.transform_filter(filter)?;
-            transformed.extend(partition_filters);
+            match transformer.transform_filter(filter) {
+                Ok(partition_filters) => transformed.extend(partition_filters),
+                Err(CoreError::TimestampParsingError(e)) => {
+                    log::warn!(
+                        "Filter on `{}` could not be rewritten into a partition-path \
+                         predicate ({e}); it will not prune any partition and is enforced \
+                         per row instead.",
+                        filter.field
+                    );
+                    transformed.push(filter.clone());
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(transformed)
     }
@@ -1209,6 +1231,54 @@ mod tests {
         }
     }
 
+    /// Under `EPOCHMICROSECONDS` a datetime literal prunes partitions only when the table
+    /// records the writer's output timezone. This checks the pruner alone: a table-level
+    /// read also drops files by column statistics, which hides a partition left unpruned.
+    #[test]
+    fn epoch_micros_datetime_literal_prunes_only_with_a_recorded_timezone() {
+        let filters = [
+            ts_filter(ExprOperator::Gte, "2024-03-01T00:00:00Z"),
+            ts_filter(ExprOperator::Lt, "2024-03-03T00:00:00Z"),
+        ];
+        let pruner_for = |timezone: Option<&str>| {
+            let mut options = vec![
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.table.keygenerator.class",
+                    "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+                ),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+                ("hoodie.datasource.write.hive_style_partitioning", "true"),
+            ];
+            options.extend(timezone.map(|tz| ("hoodie.keygen.timebased.timezone", tz)));
+            PartitionPruner::new(
+                &filters,
+                &partition_path_schema(),
+                &HudiConfigs::new(options),
+            )
+            .unwrap()
+        };
+
+        let pruner = pruner_for(Some("UTC"));
+        assert!(pruner.unapplied_filters().is_empty());
+        for included in ["ts=2024-03-01", "ts=2024-03-02", "ts=2024-03-03"] {
+            assert!(pruner.should_include(included), "{included}");
+        }
+        for excluded in ["ts=2024-02-29", "ts=2024-03-04"] {
+            assert!(!pruner.should_include(excluded), "{excluded}");
+        }
+
+        let pruner = pruner_for(None);
+        assert_eq!(pruner.unapplied_filters().len(), filters.len());
+        for path in ["ts=2024-02-29", "ts=2024-03-01", "ts=2024-03-04"] {
+            assert!(pruner.should_include(path), "{path}");
+        }
+    }
+
     #[test]
     fn day_granularity_range_selects_only_days_in_range() {
         let pruner = PartitionPruner::new(
@@ -1458,5 +1528,125 @@ mod tests {
 
         assert!(pruner.unapplied_filters().is_empty());
         assert!(!pruner.is_keygen_config_unavailable());
+    }
+
+    /// Under `EPOCHMILLISECONDS` the declared unit may not be the one the column holds
+    /// (Hudi 0.15 formats a `TIMESTAMP` column's microseconds as milliseconds), so a
+    /// datetime literal must prune nothing, while an epoch integer in the declared unit
+    /// still prunes.
+    #[test]
+    fn epoch_millis_datetime_literal_prunes_nothing() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+            ),
+            (
+                "hoodie.keygen.timebased.timestamp.type",
+                "EPOCHMILLISECONDS",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timezone", "UTC"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "2024-03-01T00:00:00Z")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        for path in ["ts=2024-03-01", "ts=56134-08-20", "ts=1970-01-01"] {
+            assert!(pruner.should_include(path), "{path} must be kept");
+        }
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert!(!pruner.is_keygen_config_unavailable());
+
+        // 2024-03-01T00:00:00Z in the declared unit still prunes.
+        let pruner = PartitionPruner::new(
+            &[ts_filter(ExprOperator::Lte, "1709251200000")],
+            &partition_path_schema(),
+            &configs,
+        )
+        .unwrap();
+        assert!(pruner.should_include("ts=2024-03-01"));
+        assert!(!pruner.should_include("ts=56134-08-20"));
+    }
+
+    /// Pruning is an optimization. A literal the key generator cannot turn into a
+    /// partition path is no reason to fail pruning: the filter is left untransformed,
+    /// fails to bind to the partition schema, prunes nothing, and is reported — the same
+    /// route an unbuildable key generator takes — for the caller's row-level evaluation.
+    #[test]
+    fn unparseable_literal_is_reported_as_unapplied_instead_of_failing_the_read() {
+        let pruner = PartitionPruner::new(
+            &[
+                ts_filter(ExprOperator::Eq, "yesterday"),
+                ts_filter(ExprOperator::Gte, "2024-03-01T00:00:00Z"),
+            ],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy-MM-dd"),
+        )
+        .expect("an unparseable literal must not fail construction");
+
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert_eq!(pruner.unapplied_filters()[0].field, "ts");
+        assert_eq!(pruner.unapplied_filters()[0].values, vec!["yesterday"]);
+        assert!(
+            !pruner.is_keygen_config_unavailable(),
+            "the key generator was built; only this literal was unusable"
+        );
+
+        // The filter that could be rewritten still prunes.
+        assert!(pruner.should_include("ts=2024-03-01"));
+        assert!(!pruner.should_include("ts=2024-02-29"));
+    }
+
+    /// A filter that names no value is malformed, not an unparseable literal, so it is
+    /// still an error.
+    #[test]
+    fn filter_without_a_value_fails_construction() {
+        let filter = Filter {
+            field: "ts".to_string(),
+            operator: ExprOperator::Eq,
+            values: vec![],
+        };
+        let err = PartitionPruner::new(
+            &[filter],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy-MM-dd"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("requires exactly one value"),
+            "{err}"
+        );
+    }
+
+    /// Every filter on the source column that prunes nothing is reported, whichever the
+    /// reason: an excluded timestamp cannot exclude its partition, and a range cannot be
+    /// compared under an output format that does not sort chronologically.
+    #[test]
+    fn source_filters_that_cannot_prune_are_reported_as_unapplied() {
+        let literal = "2024-03-01T08:00:00Z";
+        for (operator, output_format) in [
+            (ExprOperator::Ne, "yyyy-MM-dd"),
+            (ExprOperator::NotIn, "yyyy-MM-dd"),
+            (ExprOperator::Gte, "dd-MM-yyyy"),
+        ] {
+            let pruner = PartitionPruner::new(
+                &[ts_filter(operator, literal)],
+                &partition_path_schema(),
+                &hive_style_ts_configs(output_format),
+            )
+            .unwrap();
+            let unapplied = pruner.unapplied_filters();
+            assert_eq!(unapplied.len(), 1, "{operator:?}");
+            assert_eq!(unapplied[0].field, "ts");
+            assert_eq!(unapplied[0].operator, operator);
+            assert!(pruner.is_empty(), "{operator:?}");
+            assert!(!pruner.is_keygen_config_unavailable());
+        }
     }
 }
