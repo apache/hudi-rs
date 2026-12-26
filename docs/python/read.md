@@ -107,8 +107,9 @@ print(batches[0].schema.names)
 
 ## Filter rows
 
-`filters` is a list of `(column, operator, value)` tuples of strings, combined with AND. The
-value is converted to the column's type. Filters on partition columns skip whole partitions;
+`filters` is a list of `(column, operator, value)` tuples, combined with AND. The column and
+operator are strings, and so is the value, except that `IN` and `NOT IN` also take a list or
+tuple of strings. The value is converted to the column's type. Filters on partition columns skip whole partitions;
 on a copy-on-write table, or a read-optimized read, filters on other columns also skip files
 whose column statistics rule them out; and every filter is applied to the rows returned.
 
@@ -124,9 +125,21 @@ print(sorted(pa.Table.from_batches(batches).column("uuid").to_pylist()))
 Operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `NOT IN` (case-insensitive). There is no
 OR between tuples, no `LIKE` and no null test.
 
-`IN` and `NOT IN` take their values as one comma-separated string, not a Python list. Each
-value is trimmed of surrounding whitespace, so a value with leading or trailing spaces cannot
-be matched with `IN` (use `=` for it); write a comma inside a value as `\,`.
+`IN` and `NOT IN` take a list or tuple of strings. Each item is matched exactly, with no
+trimming and no escaping, so `["a", "c,d"]` matches the values `a` and `c,d`.
+
+```python
+batches = table.read(HudiReadOptions(filters=[("city", "IN", ["sf", "la"])]))
+print(sorted(pa.Table.from_batches(batches).column("uuid").to_pylist()))
+```
+
+```text
+['a', 'b', 'd']
+```
+
+They also take one comma-separated string. Each value in it is trimmed of surrounding
+whitespace, so a value with leading or trailing spaces cannot be matched this way (use a list
+for it); write a comma inside a value as `\,`.
 
 ```python
 batches = table.read(HudiReadOptions(filters=[("city", "IN", "sf, la")]))
