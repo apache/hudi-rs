@@ -17,11 +17,10 @@ outright with the whole suite still green.
 
 ## Why the test also turns meta fields off
 
-With `hoodie.populate.meta.fields` at its default, `create_commit_time_filter_mask`
-filters the same rows at row level *after* the merge, so both mechanisms agree
-and neither can be isolated. Setting it false makes that mask a no-op — which is
-also the real configuration where this gate is the only enforcement of an
-instant window.
+With `hoodie.populate.meta.fields=false` nothing says which commit wrote a row,
+so a read with a start timestamp is refused. This slice is the one the gate
+alone would get right: it drops the base file and the 40 log inserts remain.
+The test checks that the read is refused all the same.
 
 ## How it was generated
 
