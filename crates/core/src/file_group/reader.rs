@@ -2150,6 +2150,46 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_variant_projection_reads_fewer_bytes_with_and_without_logs() -> Result<()> {
+        use crate::expr::variant::TypedVariantPath;
+        use crate::table::Table;
+        use futures::TryStreamExt;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for fixture in ["variant_shredded_cow", "variant_shredded_mor"] {
+            let path = hudi_test::variant::variant_table_path(fixture);
+            let table = Table::new(path.to_str().unwrap()).await?;
+            let options = ReadOptions::new().with_projection(["v"]);
+            let slice = table
+                .get_file_slices(&options)
+                .await?
+                .into_iter()
+                .find(|s| s.partition_path == "part=p1")
+                .unwrap();
+            assert_eq!(slice.has_log_file(), fixture == "variant_shredded_mor");
+            let read_bytes = async |scan| -> Result<u64> {
+                let reader = table
+                    .create_file_group_reader_with_options(Some(&options), empty_options())
+                    .await?
+                    .with_variant_scan(scan);
+                let volume = reader.storage.read_volume();
+                let before = volume.bytes_read.load(Relaxed);
+                let mut stream = reader.read_file_slice_stream(&slice, &options).await?;
+                while stream.try_next().await?.is_some() {}
+                Ok(volume.bytes_read.load(Relaxed) - before)
+            };
+            let full = read_bytes(VariantScan::default()).await?;
+            let path = TypedVariantPath::new("a", DataType::Int32)?;
+            let projected = read_bytes(VariantScan::default().with_projection("v", path)).await?;
+            assert!(
+                0 < projected && projected < full,
+                "{fixture}: read {projected} bytes for v.a and {full} for v"
+            );
+        }
+        Ok(())
+    }
+
     /// A filtered slice read reaches the parquet reader: with two rows per
     /// row group, a key filter fetches one row group of the file.
     #[tokio::test]

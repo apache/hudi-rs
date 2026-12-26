@@ -948,11 +948,17 @@ impl ParquetBaseFileReader {
         Ok((metadata, file_size))
     }
 
+    fn variant_mask(&self, metadata: &ParquetMetaData) -> Option<parquet::arrow::ProjectionMask> {
+        self.variant
+            .as_ref()?
+            .parquet_mask(metadata.file_metadata().schema_descr())
+    }
+
     /// Fetches the column chunks of `columns` in the first row group of the file
     /// `metadata` describes, for a read that will certainly decode them, so the
     /// fetch can run alongside other work (a merge's log scan) instead of after
-    /// it. Columns are matched by top-level field name; a nested field brings
-    /// all its leaves. `None` when the file has no rows, no column matches, or
+    /// it. Match top-level names and apply the same Variant leaf projection
+    /// as the stream. `None` when the file has no rows, no column matches, or
     /// the fetch fails: the read then fetches the chunks itself as without a
     /// seed, so a failure here only costs the overlap.
     ///
@@ -982,16 +988,20 @@ impl ParquetBaseFileReader {
             .filter_map(chunk_range)
             .map(|r| r.end)
             .max()?;
+        let mask = self.variant_mask(metadata);
         let ranges: Vec<Range<u64>> = row_group
             .columns()
             .iter()
-            .filter(|c| {
-                c.column_path()
-                    .parts()
-                    .first()
-                    .is_some_and(|top| columns.iter().any(|name| name == top))
+            .enumerate()
+            .filter(|(i, column)| {
+                mask.as_ref().is_none_or(|mask| mask.leaf_included(*i))
+                    && column
+                        .column_path()
+                        .parts()
+                        .first()
+                        .is_some_and(|top| columns.iter().any(|name| name == top))
             })
-            .filter_map(chunk_range)
+            .filter_map(|(_, column)| chunk_range(column))
             .collect();
         if ranges.is_empty() {
             return None;
@@ -1406,10 +1416,7 @@ impl ParquetBaseFileReader {
         }
 
         // Handle projection: convert column names to indices using builder's schema.
-        let mut mask = self
-            .variant
-            .as_ref()
-            .and_then(|v| v.parquet_mask(builder.parquet_schema()));
+        let mut mask = self.variant_mask(builder.metadata());
         if let Some(ref column_names) = options.projection {
             let arrow_schema = builder.schema();
             let projection: Vec<usize> = column_names
