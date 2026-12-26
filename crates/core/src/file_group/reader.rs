@@ -3571,18 +3571,8 @@ mod tests {
         (base_url.as_str().to_string(), first)
     }
 
-    /// A start timestamp is refused on a merge-on-read slice when the table does
-    /// not populate meta fields.
-    ///
-    /// This slice is the one case such a read could answer: the base file's
-    /// commit is before the start timestamp, so `base_file_in_instant_range`
-    /// drops the whole file, and the log scan keeps the blocks inside the window,
-    /// whose records insert under keys the base does not hold. It used to return
-    /// those 40 records. A base file rewritten inside the window is kept whole
-    /// instead, and without `_hoodie_commit_time` nothing tells the rows that
-    /// commit changed from the ones it carried over. The reader cannot tell the
-    /// two cases apart from the options it is given, so it refuses both, as
-    /// `Table` does.
+    /// Without meta fields a start timestamp is refused, even on this slice,
+    /// where the file gate and the log scan alone would give the right 40 rows.
     #[tokio::test]
     async fn a_start_timestamp_is_refused_on_a_log_slice_without_meta_fields() -> Result<()> {
         const BASE: &str =
