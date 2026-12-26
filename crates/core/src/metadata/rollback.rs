@@ -80,6 +80,21 @@ impl RollbackMetadata {
             CoreError::CommitMetadata(format!("Failed to deserialize rollback metadata: {e}"))
         })
     }
+
+    /// Decode a bare Avro `HoodieRollbackMetadata` record (no container header).
+    ///
+    /// Hudi 1.0.2 upgrades from table version 6 copy older rollback metadata
+    /// into LSM history files as a raw Avro datum without the `Obj\x01` header.
+    pub(crate) fn from_bare_avro_bytes(bytes: &[u8]) -> Result<Self> {
+        let schema = crate::schema::avsc::hoodie_rollback_metadata_schema()?;
+        let value =
+            apache_avro::from_avro_datum(schema, &mut Cursor::new(bytes), None).map_err(|e| {
+                CoreError::CommitMetadata(format!("Failed to read bare rollback record: {e}"))
+            })?;
+        from_value::<Self>(&value).map_err(|e| {
+            CoreError::CommitMetadata(format!("Failed to deserialize bare rollback metadata: {e}"))
+        })
+    }
 }
 
 /// The fields of `HoodieRestoreMetadata` this crate reads.

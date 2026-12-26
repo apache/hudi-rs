@@ -564,7 +564,14 @@ async fn rolled_back_clustering_in(
             if !metadatas.is_valid(row) || metadatas.value(row).is_empty() {
                 continue;
             }
-            let meta = RollbackMetadata::from_avro_bytes(metadatas.value(row))?;
+            let bytes = metadatas.value(row);
+            // Hudi 1.0.2 upgrades from table version 6 store archived rollback
+            // metadata as a bare Avro record without the `Obj\x01` container header.
+            let meta = if bytes.starts_with(b"Obj\x01") {
+                RollbackMetadata::from_avro_bytes(bytes)?
+            } else {
+                RollbackMetadata::from_bare_avro_bytes(bytes)?
+            };
             instants.extend(meta.rolled_back_clustering_instants().map(str::to_string));
         }
     }
@@ -905,5 +912,71 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_archived_rolled_back_clustering_instants_reads_bare_avro_record() {
+        use crate::schema::avsc::hoodie_rollback_metadata_schema;
+        use apache_avro::types::Value;
+
+        let target = "20260101000000100";
+        let schema = hoodie_rollback_metadata_schema().unwrap();
+        let record = Value::Record(vec![
+            (
+                "startRollbackTime".to_string(),
+                Value::String("20260101000000200".to_string()),
+            ),
+            ("timeTakenInMillis".to_string(), Value::Long(10)),
+            ("totalFilesDeleted".to_string(), Value::Int(1)),
+            (
+                "commitsRollback".to_string(),
+                Value::Array(vec![Value::String(target.to_string())]),
+            ),
+            ("partitionMetadata".to_string(), Value::Map(HashMap::new())),
+            (
+                "version".to_string(),
+                Value::Union(0, Box::new(Value::Int(1))),
+            ),
+            (
+                "instantsRollback".to_string(),
+                Value::Array(vec![Value::Record(vec![
+                    ("commitTime".to_string(), Value::String(target.to_string())),
+                    (
+                        "action".to_string(),
+                        Value::String("clustering".to_string()),
+                    ),
+                ])]),
+            ),
+        ]);
+        let bare = apache_avro::to_avro_datum(schema, record).unwrap();
+        assert!(!bare.starts_with(b"Obj\x01"));
+
+        let lsm_schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            lsm_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["20260101000000200"])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("20260101000000250")])),
+                Arc::new(StringArray::from(vec!["rollback"])),
+                Arc::new(BinaryArray::from(vec![Some(bare.as_slice())])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let mut parquet = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut parquet, lsm_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        publish(dir.path(), 1, &[(A, parquet)], &[A]);
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let targets = HashSet::from([target.to_string()]);
+        let found = read_archived_rolled_back_clustering_instants(&storage, HISTORY, 1, &targets)
+            .await
+            .unwrap();
+        assert_eq!(found, targets);
     }
 }
