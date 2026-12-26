@@ -689,8 +689,8 @@ pub async fn upsert_batches(
         inserts,
         MergeCommitOptions {
             variant_shredding: options.variant_shredding,
-            // Rows are routed by file id alone, so when two partitions share
-            // one a row can land in a group other than the one checked above.
+            // Check the actual merge group as well as the indexed locations.
+            // Both checks use the partition path and file id together.
             pending_clustering: clustering_guard(&clustering, "upsert"),
             ..Default::default()
         },
