@@ -151,10 +151,12 @@ impl TableBuilder {
     /// per-reader storage overrides then do not change where I/O goes.
     ///
     /// The base URI may use any scheme, including one `object_store` does not
-    /// recognise. For each object, `store` receives the object URL's path as
-    /// `ObjPath::from_url_path(url.path())` gives it, that is the full URL path
-    /// without its leading `/`: `a/b/.hoodie/hoodie.properties` for a table at
-    /// `s3://bucket/a/b`, and `container/t/...` for a path-style URL such as
+    /// recognise. On Windows the scheme needs two or more characters, because
+    /// one letter and a colon start a local path. For each object, `store`
+    /// receives the object URL's path as `ObjPath::from_url_path(url.path())`
+    /// gives it, that is the full URL path without its leading `/`:
+    /// `a/b/.hoodie/hoodie.properties` for a table at `s3://bucket/a/b`, and
+    /// `container/t/...` for a path-style URL such as
     /// `https://acct.blob.core.windows.net/container/t`. `hudi-defaults.conf`
     /// (under `HUDI_CONF_DIR`, or `/etc/hudi/conf`) is a local file, so opening
     /// the table reads it from the local filesystem, not through `store`.
