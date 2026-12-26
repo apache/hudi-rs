@@ -388,7 +388,7 @@ impl OptionResolver {
     /// Resolve all options by combining the ones from hoodie.properties, user-provided options,
     /// env vars, and global Hudi configs. The precedence order is as follows:
     ///
-    /// 1. hoodie.properties
+    /// 1. hoodie.properties, except a base path stored there, which is ignored
     /// 2. User-provided options
     ///    - Explicit Hudi options provided by the user
     ///    - Generic options provided by the user
@@ -557,9 +557,13 @@ impl OptionResolver {
 
     fn merge_table_properties(
         options: &mut HashMap<String, String>,
-        table_properties: HashMap<String, String>,
+        mut table_properties: HashMap<String, String>,
         conflict_check: ConflictCheck,
     ) -> Result<()> {
+        // The path the caller opened is the base path. A stored one would send
+        // every later read and write to whatever table it names.
+        table_properties.remove(HudiTableConfig::BasePath.as_ref());
+
         if conflict_check == ConflictCheck::Enforce {
             Self::validate_no_conflicts_with_table_properties(options, &table_properties)?;
         }
@@ -1105,13 +1109,20 @@ mod tests {
 
     #[test]
     fn test_merge_skip_lets_table_properties_win_without_error() {
-        let mut options = map(&[("hoodie.table.type", "MERGE_ON_READ")]);
-        let table_properties = map(&[("hoodie.table.type", "COPY_ON_WRITE")]);
+        let mut options = map(&[
+            ("hoodie.table.type", "MERGE_ON_READ"),
+            ("hoodie.base.path", "/opened"),
+        ]);
+        let table_properties = map(&[
+            ("hoodie.table.type", "COPY_ON_WRITE"),
+            ("hoodie.base.path", "/stored"),
+        ]);
 
         OptionResolver::merge_table_properties(&mut options, table_properties, ConflictCheck::Skip)
             .unwrap();
 
         assert_eq!(options["hoodie.table.type"], "COPY_ON_WRITE");
+        assert_eq!(options["hoodie.base.path"], "/opened");
     }
 
     #[test]
