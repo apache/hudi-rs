@@ -20,9 +20,9 @@
 
 use std::collections::HashMap;
 
-use arrow::array::{ArrayRef, AsArray};
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::{ArrowColumnChunk, ArrowColumnWriter, compute_leaves};
 use parquet::file::metadata::KeyValue;
@@ -314,9 +314,118 @@ fn parquet_compression(codec: Option<&str>) -> parquet::basic::Compression {
     }
 }
 
-/// Parquet `WriterProperties` resolved from `hoodie.parquet.*` configs.
+/// Parquet `WriterProperties` resolved from `hoodie.parquet.*` configs, for a
+/// writer that does not have its rows yet: row groups are cut at the row count
+/// that fits `hoodie.parquet.block.size` at the record size estimate.
 pub(crate) fn parquet_writer_props(
     configs: &HudiConfigs,
+) -> parquet::file::properties::WriterProperties {
+    writer_props_at_row_size(configs, DEFAULT_RECORD_SIZE_ESTIMATE as usize)
+}
+
+/// [`parquet_writer_props`] for a file of `batches`: row groups are cut at the
+/// row count that fits `hoodie.parquet.block.size` at the average size of these
+/// rows. `hoodie.copyonwrite.record.size.estimate` replaces the average when it
+/// is set.
+///
+/// A row count rather than parquet's own byte limit, since the columns of a
+/// file with a byte limit cannot be encoded side by side (see
+/// [`encodes_in_one_job`]).
+pub(crate) fn parquet_writer_props_for(
+    configs: &HudiConfigs,
+    batches: &[RecordBatch],
+) -> parquet::file::properties::WriterProperties {
+    let row_size = average_row_size(batches, is_dictionary_enabled(configs));
+    writer_props_at_row_size(configs, row_size)
+}
+
+/// Whether base files are written with dictionary encoding
+/// (`hoodie.parquet.dictionary.enabled`), which is the default.
+fn is_dictionary_enabled(configs: &HudiConfigs) -> bool {
+    configs
+        .get_raw("hoodie.parquet.dictionary.enabled")
+        .is_none_or(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// The average size of a row of `batches` in bytes, at least 1. With
+/// dictionary encoding, leaves out the meta columns that hold one value in a
+/// whole file, which then take next to no space. Without it every row stores
+/// them in full.
+fn average_row_size(batches: &[RecordBatch], dictionary_enabled: bool) -> usize {
+    let one_value_per_file = [
+        MetaField::CommitTime,
+        MetaField::PartitionPath,
+        MetaField::FileName,
+    ];
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let bytes: usize = batches
+        .iter()
+        .flat_map(|batch| batch.schema_ref().fields().iter().zip(batch.columns()))
+        .filter(|(field, _)| {
+            !dictionary_enabled
+                || !one_value_per_file
+                    .iter()
+                    .any(|meta| meta.as_ref() == field.name())
+        })
+        .map(|(_, column)| array_size(column.as_ref()))
+        .sum();
+    (bytes / rows.max(1)).max(1)
+}
+
+/// The bytes an array's own rows take, where it may be a slice of a larger one.
+/// Arrow's `get_slice_memory_size` counts all the values of a sliced list, and
+/// none of the bytes a view points to.
+fn array_size(array: &dyn Array) -> usize {
+    let list_size = |values: &ArrayRef, start: usize, end: usize| {
+        array_size(values.slice(start, end - start).as_ref())
+    };
+    let offsets_size = size_of::<i32>() * array.len();
+    match array.data_type() {
+        DataType::Utf8View => {
+            let values = array.as_string_view().iter().flatten();
+            offsets_size + values.map(str::len).sum::<usize>()
+        }
+        DataType::BinaryView => {
+            let values = array.as_binary_view().iter().flatten();
+            offsets_size + values.map(<[u8]>::len).sum::<usize>()
+        }
+        DataType::Struct(_) => {
+            let columns = array.as_struct().columns();
+            columns.iter().map(|c| array_size(c.as_ref())).sum()
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.offsets();
+            let (start, end) = (offsets[0] as usize, offsets[list.len()] as usize);
+            offsets_size + list_size(list.values(), start, end)
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.offsets();
+            let (start, end) = (offsets[0] as usize, offsets[list.len()] as usize);
+            offsets_size + list_size(list.values(), start, end)
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.offsets();
+            let (start, end) = (offsets[0] as usize, offsets[map.len()] as usize);
+            let entries: ArrayRef = std::sync::Arc::new(map.entries().clone());
+            offsets_size + list_size(&entries, start, end)
+        }
+        DataType::FixedSizeList(_, _) => array_size(array.as_fixed_size_list().values().as_ref()),
+        _ => array
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| array.get_array_memory_size()),
+    }
+}
+
+/// The writer properties with row groups of `hoodie.parquet.block.size` bytes
+/// at `row_size` bytes a row, or at `hoodie.copyonwrite.record.size.estimate`
+/// when it is set.
+fn writer_props_at_row_size(
+    configs: &HudiConfigs,
+    row_size: usize,
 ) -> parquet::file::properties::WriterProperties {
     use parquet::file::properties::WriterProperties;
 
@@ -334,14 +443,9 @@ pub(crate) fn parquet_writer_props(
     let record_size = options
         .get("hoodie.copyonwrite.record.size.estimate")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(DEFAULT_RECORD_SIZE_ESTIMATE)
+        .unwrap_or(row_size as i64)
         .max(1);
-    // parquet-rs row-group limit is row-count; approximate Java's byte block size.
     let max_row_group_rows = ((block_size / record_size) as usize).max(1);
-    let dictionary_enabled = options
-        .get("hoodie.parquet.dictionary.enabled")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
     let compression = parquet_compression(
         options
             .get("hoodie.parquet.compression.codec")
@@ -350,7 +454,7 @@ pub(crate) fn parquet_writer_props(
 
     let builder = WriterProperties::builder()
         .set_compression(compression)
-        .set_dictionary_enabled(dictionary_enabled)
+        .set_dictionary_enabled(is_dictionary_enabled(configs))
         .set_data_page_size_limit(page_size)
         .set_dictionary_page_size_limit(page_size)
         .set_max_row_group_row_count(Some(max_row_group_rows));
@@ -433,6 +537,10 @@ const PARALLEL_ENCODE_MIN_CELLS: usize = 1 << 16;
 /// handing it out.
 const PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP: usize = 8192;
 
+/// Full row groups of at least this many bytes are encoded column by column
+/// however few rows they hold: wide rows make up for their number.
+const PARALLEL_ENCODE_MIN_BYTES_PER_ROW_GROUP: usize = 8 * 1024 * 1024;
+
 /// At most this many leaf column writers are live at once in a file encoded
 /// column by column. Each holds its column's encoded pages until its row
 /// group is appended, so a schema with many leaves gets fewer row groups in
@@ -447,12 +555,15 @@ fn encodes_in_one_job(
     props: &parquet::file::properties::WriterProperties,
     rows: usize,
     fields: usize,
+    row_size: usize,
 ) -> bool {
     let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
+    let row_group_rows = rows.min(max_rows);
     props.max_row_group_bytes().is_some()
         || props.content_defined_chunking().is_some()
         || rows * fields < PARALLEL_ENCODE_MIN_CELLS
-        || rows.min(max_rows) < PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP
+        || (row_group_rows < PARALLEL_ENCODE_MIN_ROWS_PER_ROW_GROUP
+            && row_group_rows.saturating_mul(row_size) < PARALLEL_ENCODE_MIN_BYTES_PER_ROW_GROUP)
 }
 
 /// How many row groups may be encoding or waiting to be appended at once:
@@ -488,7 +599,9 @@ pub(crate) async fn encode_parquet(
     let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
     let num_fields = schema.fields().len();
     let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-    if encodes_in_one_job(&props, rows, num_fields) {
+    let meta_column = parquet::schema::types::ColumnPath::from(MetaField::FileName.as_ref());
+    let row_size = average_row_size(&batches, props.dictionary_enabled(&meta_column));
+    if encodes_in_one_job(&props, rows, num_fields, row_size) {
         let encode = move || {
             let mut writer = ParquetFileWriter::with_bloom(schema, props, bloom, collect_ranges)?;
             for batch in &batches {
@@ -665,10 +778,11 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{Int32Array, StringArray};
-    use arrow_schema::{DataType, Field, TimeUnit};
+    use arrow_schema::{Field, TimeUnit};
     use bytes::Bytes;
     use object_store::memory::InMemory;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
     use url::Url;
 
     use super::*;
@@ -1032,7 +1146,7 @@ mod tests {
             let props = parquet::file::properties::WriterProperties::builder()
                 .set_max_row_group_row_count(Some(rows_per_group))
                 .build();
-            assert_eq!(encodes_in_one_job(&props, rows, columns + 1), one_job);
+            assert_eq!(encodes_in_one_job(&props, rows, columns + 1, 64), one_job);
             let bloom = Some(BloomFilterConfig::default());
             let written = assert_encodes_like_arrow_writer(&props, vec![batch], bloom).await?;
             assert_eq!(written, row_groups);
@@ -1048,7 +1162,7 @@ mod tests {
         use parquet::file::properties::{CdcOptions, WriterProperties};
         let rows = 64 * 8192;
         let by_rows = WriterProperties::builder().set_max_row_group_row_count(Some(8192));
-        assert!(!encodes_in_one_job(&by_rows.clone().build(), rows, 9));
+        assert!(!encodes_in_one_job(&by_rows.clone().build(), rows, 9, 64));
         let by_bytes = by_rows
             .clone()
             .set_max_row_group_bytes(Some(256 * 1024))
@@ -1057,7 +1171,7 @@ mod tests {
             .set_content_defined_chunking(Some(CdcOptions::default()))
             .build();
         for props in [by_bytes, chunked] {
-            assert!(encodes_in_one_job(&props, rows, 9));
+            assert!(encodes_in_one_job(&props, rows, 9, 64));
             let batch = record_key_batch(8, rows)?;
             assert_encodes_like_arrow_writer(&props, vec![batch], None).await?;
         }
@@ -1071,7 +1185,7 @@ mod tests {
             let props = parquet::file::properties::WriterProperties::builder()
                 .set_max_row_group_row_count(max_rows)
                 .build();
-            encodes_in_one_job(&props, rows, fields)
+            encodes_in_one_job(&props, rows, fields, 64)
         };
         // Few cells in the whole file.
         assert!(one_job(1000, 4, None));
@@ -1086,6 +1200,150 @@ mod tests {
         // A short last row group does not count against full ones.
         assert!(!one_job(min_rows * 100 + 1, 32, Some(min_rows)));
         assert!(!one_job(min_rows * 2 + 1, 32, Some(min_rows * 2)));
+    }
+
+    /// Row groups hold about `hoodie.parquet.block.size` bytes whatever the row
+    /// width, and wide rows are still encoded column by column.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_row_groups_are_cut_at_the_rows_average_size() -> Result<()> {
+        let strings = |rows: usize, width: usize| -> Result<RecordBatch> {
+            // Distinct values, so the encoded size is that of the data.
+            let column = |c: usize| -> ArrayRef {
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("{:0width$}", i * 10 + c)),
+                ))
+            };
+            Ok(RecordBatch::try_from_iter(
+                (0..4).map(|c| (format!("c{c}"), column(c))),
+            )?)
+        };
+        const BLOCK_SIZE: usize = 12 * 1024 * 1024;
+        let configs = HudiConfigs::new([
+            ("hoodie.parquet.block.size", BLOCK_SIZE.to_string()),
+            ("hoodie.parquet.dictionary.enabled", "false".to_string()),
+        ]);
+        for (rows, width) in [(400_000, 12), (20_000, 400), (4_000, 4_000)] {
+            let batch = strings(rows, width)?;
+            // Sliced, as an append slices its input into files.
+            let batches = vec![
+                batch.slice(0, rows / 2),
+                batch.slice(rows / 2, rows - rows / 2),
+            ];
+            let props = parquet_writer_props_for(&configs, &batches);
+            assert!(!encodes_in_one_job(
+                &props,
+                rows * 10,
+                4,
+                average_row_size(&batches, false)
+            ));
+            let encoded = encode_parquet(props, None, batches, false).await?;
+            let reader = SerializedFileReader::new(Bytes::from(encoded.into_bytes()))?;
+            let sizes: Vec<usize> = reader
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|group| group.total_byte_size() as usize)
+                .collect();
+            assert!(sizes.len() > 1, "{width}: {sizes:?}");
+            for size in &sizes[..sizes.len() - 1] {
+                assert!(
+                    (BLOCK_SIZE * 9 / 10..=BLOCK_SIZE * 11 / 10).contains(size),
+                    "{width}: {sizes:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_configured_record_size_replaces_the_rows_average_size() -> Result<()> {
+        let batches = [record_key_batch(2, 100)?];
+        let configured = HudiConfigs::new([
+            ("hoodie.parquet.block.size", "2048"),
+            ("hoodie.copyonwrite.record.size.estimate", "1024"),
+        ]);
+        let props = parquet_writer_props_for(&configured, &batches);
+        assert_eq!(props.max_row_group_row_count(), Some(2));
+        let unset = HudiConfigs::new([("hoodie.parquet.block.size", "2048")]);
+        let props = parquet_writer_props_for(&unset, &batches);
+        assert_eq!(
+            props.max_row_group_row_count(),
+            Some(2048 / average_row_size(&batches, true))
+        );
+        Ok(())
+    }
+
+    /// Each slice of an array is sized by its own rows, nested and view arrays
+    /// included, so a file's row size does not depend on the batch it was cut
+    /// from.
+    #[test]
+    fn test_array_size_counts_only_the_rows_of_a_slice() {
+        use arrow::array::{
+            BinaryViewArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
+            StringViewArray, StructArray,
+        };
+        use arrow::buffer::OffsetBuffer;
+        let rows = 100;
+        let ints = || -> ArrayRef { Arc::new(Int64Array::from_iter_values(0..rows * 4)) };
+        let item = || Arc::new(Field::new("item", DataType::Int64, false));
+        let texts = || (0..rows).map(|i| format!("{i:040}"));
+        let entries = StructArray::from(vec![
+            (Arc::new(Field::new("key", DataType::Int64, false)), ints()),
+            (
+                Arc::new(Field::new("value", DataType::Int64, false)),
+                ints(),
+            ),
+        ]);
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let lengths = || std::iter::repeat_n(4, rows as usize);
+        let arrays: Vec<(usize, ArrayRef)> = vec![
+            (44, Arc::new(StringArray::from_iter_values(texts()))),
+            (44, Arc::new(StringViewArray::from_iter_values(texts()))),
+            (44, Arc::new(BinaryViewArray::from_iter_values(texts()))),
+            (
+                36,
+                Arc::new(ListArray::new(
+                    item(),
+                    OffsetBuffer::from_lengths(lengths()),
+                    ints(),
+                    None,
+                )),
+            ),
+            (
+                36,
+                Arc::new(LargeListArray::new(
+                    item(),
+                    OffsetBuffer::from_lengths(lengths()),
+                    ints(),
+                    None,
+                )),
+            ),
+            (
+                32,
+                Arc::new(FixedSizeListArray::new(item(), 4, ints(), None)),
+            ),
+            (
+                68,
+                Arc::new(MapArray::new(
+                    entries_field,
+                    OffsetBuffer::from_lengths(lengths()),
+                    entries,
+                    None,
+                    false,
+                )),
+            ),
+        ];
+        for (row_size, array) in arrays {
+            for (offset, len) in [(0, 100), (30, 10)] {
+                let size = array_size(array.slice(offset, len).as_ref());
+                // Arrow counts one offset more than there are rows.
+                assert!(
+                    (row_size * len..=row_size * len + 8).contains(&size),
+                    "{}: {size} bytes for {len} rows of {row_size}",
+                    array.data_type()
+                );
+            }
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::write::file::{
     DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
-    max_parquet_file_size, parquet_writer_props,
+    max_parquet_file_size, parquet_writer_props_for,
 };
 use crate::write::keygen::{
     VALIDATION_INSTANT, hoodie_keys_for_batch, hoodie_keys_for_batch_with_offset,
@@ -335,7 +335,6 @@ pub async fn append_batches(
     }
 
     // Phase 2 (parallel): encode + put each file on the write task pool.
-    let props = parquet_writer_props(&table.hudi_configs);
     let bloom = base_file_bloom_filter_config(&table.hudi_configs);
     let collect_ranges = is_column_stats_enabled(table);
     let tasks = chunk_plans
@@ -344,7 +343,7 @@ pub async fn append_batches(
             let batches = plan.prepared.clone();
             crate::write::parquet_file_task(
                 storage.clone(),
-                props.clone(),
+                parquet_writer_props_for(&table.hudi_configs, &batches),
                 bloom,
                 move || Ok(batches),
                 plan.base_file_path.clone(),
@@ -617,7 +616,7 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     let base_file_path = format!("{file_id}_0-0-0_{instant}.parquet");
     let storage = table.file_system_view.storage.clone();
     let encoded = encode_parquet(
-        parquet_writer_props(&table.hudi_configs),
+        parquet_writer_props_for(&table.hudi_configs, batches),
         base_file_bloom_filter_config(&table.hudi_configs),
         batches.to_vec(),
         false,
@@ -1760,6 +1759,56 @@ mod tests {
             .map(arrow_array::RecordBatch::num_rows)
             .sum();
         assert_eq!(rows, 64);
+    }
+
+    /// The row groups an append writes hold about `hoodie.parquet.block.size`
+    /// bytes, whether its rows are narrow or wide, and with or without
+    /// dictionary encoding.
+    #[tokio::test]
+    async fn test_append_sizes_row_groups_in_bytes_for_narrow_and_wide_rows() {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        const BLOCK_SIZE: i64 = 256 * 1024;
+        for (rows, width, dictionary) in
+            [(20_000, 8, true), (20_000, 8, false), (2_000, 4096, true)]
+        {
+            let label = format!("{width}, dictionary={dictionary}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = crate::table::Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_option("hoodie.parquet.block.size", BLOCK_SIZE.to_string())
+                .with_option("hoodie.parquet.dictionary.enabled", dictionary.to_string())
+                .create()
+                .await
+                .unwrap();
+            let ids = StringArray::from_iter_values((0..rows).map(|i| format!("k{i}")));
+            let payloads = StringArray::from_iter_values((0..rows).map(|i| format!("{i:0width$}")));
+            let batch = RecordBatch::try_from_iter([
+                ("id", std::sync::Arc::new(ids) as ArrayRef),
+                ("payload", std::sync::Arc::new(payloads) as ArrayRef),
+            ])
+            .unwrap();
+            table.append([batch]).await.unwrap();
+
+            let files: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "parquet"))
+                .collect();
+            assert_eq!(files.len(), 1, "{label}");
+            let reader = SerializedFileReader::new(std::fs::File::open(&files[0]).unwrap());
+            let row_groups = reader.unwrap().metadata().row_groups().to_vec();
+            assert!(row_groups.len() > 2, "{label}");
+            for group in &row_groups[..row_groups.len() - 1] {
+                let size = group.total_byte_size();
+                assert!(
+                    (BLOCK_SIZE / 2..=BLOCK_SIZE * 3 / 2).contains(&size),
+                    "{label}: {size} bytes in {} rows",
+                    group.num_rows()
+                );
+            }
+        }
     }
 
     /// Append with a batch whose schema does not match the table's: rejected.
