@@ -232,9 +232,10 @@ writer fences the data instant before touching the MDT, a crash between the
 MDT deltacommit and the data commit leaves a pending data instant, and that MDT
 commit stays invisible until rollback removes it. The valid set has the same
 sources as Java's and never reads the archived timeline: an archived data
-instant is never pending, and the MDT keeps its deltacommit active until MDT
-compaction folds the instant's log blocks into a base file, so the MDT
-deltacommit source already admits it.
+instant is never pending, and this writer never archives the MDT timeline, so
+the MDT deltacommit source already admits it. If another writer archives that
+deltacommit too, readers skip its log blocks until an MDT compaction merges
+them (§5.1).
 
 ### 3.4 Markers and rollback
 
@@ -445,20 +446,53 @@ each file's trailer, so files of different codecs can coexist in a file slice.
 After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
-commits since its latest compaction, and only while no data instant is pending:
-the compaction leaves out a pending instant's metadata log blocks, and when
-that instant's metadata delta commit has already completed, its logs also stay
-on the superseded slice, since a log belongs to the slice of the last
-compaction before its delta commit completed. Java instead schedules the
-compaction 1 ms below the earliest pending data instant whose metadata delta
-commit completed and leaves out logs that completed later; that rule is not
-yet implemented here. Every slice of the
-`files`, `column_stats`, `partition_stats` and `record_index` partitions with
-log files gets a new base HFile (1 MiB data blocks), under a `compaction`
-instant with a `HoodieCompactionPlan` that completes as a `commit`.
+commits since its latest compaction. It skips the compaction while a data
+instant is pending whose metadata delta commit has completed: merging its logs
+would put a write that can still fail into a base file, while leaving them out
+would lose them, since a log belongs to the slice of the last compaction before
+its delta commit completed. Any other pending data instant holds the compaction
+back too, since it is about to complete a metadata delta commit or, as a rollback
+or a restore, may still take one back. Java cannot finish a rollback of a completed
+commit that a metadata compaction has merged (`validateRollback` in
+`HoodieBackedTableMetadataWriter`). The exceptions are a savepoint, a clean and an
+index build that was only scheduled. A clean that is never finished therefore stops
+neither the compaction nor archival, unless it had started to update the metadata
+table. Java instead schedules the compaction 1 ms below the earliest pending data
+instant whose metadata delta commit completed; that rule is not yet implemented
+here.
 
-Log blocks are admitted with the reader's valid-instant set. A base record no
-log block touches is copied as its key and value bytes without being decoded.
+The compaction takes its instant before it lists the metadata timeline, checks for
+pending data instants and lists the slices. A write from another process that
+stores its requested file after the check then completes after that instant, so
+its logs belong to the new slice. So do those of a pending clean that starts to
+update the metadata table after its timeline was listed. This relies on timeline
+times that are comparable between the two hosts: their clocks differ by less than
+such a write takes until it reads the clock for its metadata commit's completion
+time, they use the same time zone, and local time does not go back, as it does
+when daylight saving ends.
+
+After the listing the compaction looks for pending data instants of every action
+and does not run if it would merge the logs of one.
+
+The plan and the merge take exactly the logs whose delta commit completed before
+the instant, as in Java's planner. The completion time comes from the active
+metadata timeline or else from its history. A commit can be archived from both
+active timelines before a compaction has merged it, when a writer archives it
+from the data timeline without waiting for one: Java archives the metadata
+timeline up to the first active data commit. A log whose instant is in neither
+stays out. A history entry that has no completion time counts as completed at
+its requested time, as in Java. Java 1.2.1 also leaves out an archived log that
+sorts above its first active instant, which the instant of a partition build can
+hold back, because it does not look such a log up in the history. The set of
+instants whose blocks a reader accepts does not apply here: it comes from the
+active timelines, and a block that the compaction leaves out is lost with the
+slice. Every slice of the `files`, `column_stats`, `partition_stats` and
+`record_index` partitions with such log files gets a new base HFile (1 MiB data
+blocks), under a `compaction` instant with a `HoodieCompactionPlan` that
+completes as a `commit`.
+
+A base record no log block touches is copied as its key and value bytes
+without being decoded.
 A touched record merges with `HoodieMetadataPayload` semantics; for
 `record_index` that is the newest record's bytes, so a record index compaction
 decodes nothing. A key whose last record is a delete-block tombstone is
