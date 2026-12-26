@@ -1448,11 +1448,9 @@ async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
         instant.clone(),
         statuses.clone(),
     );
-    // Spelled as a file URL, the other handle does not share this one's lock.
+    // Opened as another process opens it, the other handle does not share this one's lock.
     let task = async move {
-        let mut other = Table::new(&format!("file://{}", other_dir.display()))
-            .await
-            .unwrap();
+        let mut other = other_process(&other_dir).await;
         other
             .commit(
                 &other_instant,
@@ -5127,13 +5125,23 @@ fn age_heartbeat(dir: &Path, instant: &str) -> std::time::SystemTime {
     aged
 }
 
-/// A handle on `dir` as another process opens it: spelled as a file URL, it
-/// shares neither the in-process lock nor the heartbeats of handles opened on
-/// the bare path.
+/// A handle on `dir` as another process opens it: through a symlink, which this
+/// process takes for another table, so the handle shares neither the in-process
+/// lock nor the completed write count with handles opened on `dir`.
 async fn other_process(dir: &Path) -> Table {
-    Table::new(&format!("file://{}", dir.display()))
-        .await
-        .unwrap()
+    Table::new(&other_process_uri(dir)).await.unwrap()
+}
+
+/// The symlink is under `.hoodie`, where it is no partition of the table.
+fn other_process_uri(dir: &Path) -> String {
+    let link = dir.join(".hoodie/other-process");
+    if !link.exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &link).unwrap();
+    }
+    link.to_str().unwrap().to_string()
 }
 
 /// An instant keeps its heartbeat from before its requested file is stored
@@ -5224,7 +5232,7 @@ async fn test_has_live_heartbeat() {
         |hours: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
     // Each handle judges the age by its own settings: ten minutes by default,
     // ten hours with the slow interval.
-    let slow_other = Table::new_with_options(&format!("file://{uri}"), [SLOW_HEARTBEAT])
+    let slow_other = Table::new_with_options(&other_process_uri(dir.path()), [SLOW_HEARTBEAT])
         .await
         .unwrap();
     set_stored(hours_ago(1));
@@ -6502,9 +6510,7 @@ async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
     };
     // Opened as another process opens it, sharing neither the lock nor the
     // heartbeats of the handle that started the instant.
-    let mut table = Table::new(&format!("file://{}", dir.path().display()))
-        .await
-        .unwrap();
+    let mut table = other_process(dir.path()).await;
     let heartbeat_path = format!(".hoodie/.heartbeat/{instant}");
     let store = BeforeRequestStore::before_head(
         table.file_system_view.storage.object_store.clone(),
@@ -6538,8 +6544,8 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
     for metadata in [false, true] {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
-        let uri = format!("file://{}", dir.path().display());
         let mut table = create_table(dir.path(), metadata).await;
+        let uri = other_process_uri(dir.path());
         commit_base(&mut table).await;
         let heartbeats = dir.path().join(".hoodie/.heartbeat");
         let task = async move {
