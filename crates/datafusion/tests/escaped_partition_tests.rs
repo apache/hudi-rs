@@ -54,8 +54,13 @@ async fn copy_on_write_partitions_with_spaces_and_percent_signs() {
         Field::new("city", DataType::Utf8, false),
     ]));
     let columns: Vec<ArrayRef> = vec![
-        Arc::new(Int64Array::from(vec![1, 2, 3])),
-        Arc::new(StringArray::from(vec!["sf", "san francisco", "100%"])),
+        Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+        Arc::new(StringArray::from(vec![
+            "sf",
+            "san francisco",
+            "100%",
+            "10%3A30",
+        ])),
     ];
     table
         .append([RecordBatch::try_new(schema, columns).unwrap()])
@@ -66,8 +71,10 @@ async fn copy_on_write_partitions_with_spaces_and_percent_signs() {
     let provider = HudiDataSource::new(base_uri).await.unwrap();
     ctx.register_table("t", Arc::new(provider)).unwrap();
 
-    assert_eq!(ids(&ctx, "SELECT id FROM t ORDER BY id").await, [1, 2, 3]);
+    assert_eq!(ids(&ctx, "SELECT id FROM t ORDER BY id").await, [1, 2, 3, 4]);
     let spaced = "SELECT id FROM t WHERE city = 'san francisco'";
     assert_eq!(ids(&ctx, spaced).await, [2]);
     assert_eq!(ids(&ctx, "SELECT id FROM t WHERE city = '100%'").await, [3]);
+    let encoded = "SELECT id FROM t WHERE city = '10%3A30'";
+    assert_eq!(ids(&ctx, encoded).await, [4]);
 }
