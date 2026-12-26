@@ -149,6 +149,13 @@ pub enum HudiTableConfig {
     MetadataTablePartitions,
 }
 
+/// Values of [`HudiTableConfig::TableVersion`] that can be read.
+pub(crate) const READABLE_TABLE_VERSIONS: [isize; 3] = [6, 8, 9];
+
+/// Values of [`HudiTableConfig::TableVersion`] that can be written or created.
+/// Appends to table version 6 have their own checks.
+pub(crate) const WRITABLE_TABLE_VERSIONS: [isize; 2] = [8, 9];
+
 impl AsRef<str> for HudiTableConfig {
     fn as_ref(&self) -> &str {
         match self {
