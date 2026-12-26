@@ -2550,6 +2550,126 @@ mod tests {
         );
     }
 
+    /// Insert the given rows of `src` as `BatchRef`s and return the data they
+    /// resolve to, sorted.
+    fn insert_rows(
+        map: &mut SpillableRecordMap,
+        src: &Arc<RecordBatch>,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> Vec<(String, i32)> {
+        let mut expected = Vec::new();
+        for row in rows {
+            let (key, v) = row_data(0, row);
+            map.insert(
+                key.clone(),
+                BufferedRecord::new_batch_ref(key.clone(), src.clone(), row, None),
+            )
+            .unwrap();
+            expected.push((key, v));
+        }
+        expected.sort();
+        expected
+    }
+
+    fn sorted_data(map: &SpillableRecordMap) -> Vec<(String, i32)> {
+        let mut data: Vec<_> = map.in_memory.values().map(tuple).collect();
+        data.sort();
+        data
+    }
+
+    /// The one source batch every `BatchRef` in the map points at.
+    fn only_pinned_batch(map: &SpillableRecordMap) -> Arc<RecordBatch> {
+        assert_eq!(map.pinned_batch_count(), 1);
+        map.in_memory
+            .values()
+            .find_map(|r| match &r.payload {
+                RecordPayload::BatchRef { batch, .. } => Some(batch.clone()),
+                _ => None,
+            })
+            .expect("a BatchRef entry")
+    }
+
+    #[test]
+    fn compact_sparse_batches_rewrites_a_sparse_batch() {
+        let mut map = SpillableRecordMap::with_config(mem_only_config());
+        let src = wide_batch(512);
+        let expected = insert_rows(&mut map, &src, (0..512).step_by(32));
+        drop(src);
+        let before = map.true_retained_bytes();
+
+        map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+
+        assert_eq!(only_pinned_batch(&map).num_rows(), expected.len());
+        assert_eq!(sorted_data(&map), expected);
+        assert!(map.true_retained_bytes() < before);
+        assert_eq!(map.true_retained_bytes(), true_retained_from_scratch(&map));
+    }
+
+    #[test]
+    fn compact_sparse_batches_leaves_a_batch_at_or_above_the_ratio() {
+        for live_rows in [5, 8] {
+            let mut map = SpillableRecordMap::with_config(mem_only_config());
+            let src = wide_batch(10);
+            let expected = insert_rows(&mut map, &src, 0..live_rows);
+
+            map.compact_sparse_batches(0.5).unwrap();
+
+            assert!(
+                Arc::ptr_eq(&only_pinned_batch(&map), &src),
+                "{live_rows} of 10 rows live"
+            );
+            assert_eq!(sorted_data(&map), expected);
+        }
+    }
+
+    #[test]
+    fn compact_sparse_batches_second_pass_changes_nothing() {
+        let mut map = SpillableRecordMap::with_config(mem_only_config());
+        let expected = insert_rows(&mut map, &wide_batch(256), (0..256).step_by(64));
+
+        map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+        let compacted = only_pinned_batch(&map);
+        let retained = map.true_retained_bytes();
+        map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+
+        assert!(Arc::ptr_eq(&only_pinned_batch(&map), &compacted));
+        assert_eq!(map.true_retained_bytes(), retained);
+        assert_eq!(sorted_data(&map), expected);
+    }
+
+    #[test]
+    fn compact_sparse_batches_keeps_deletes_and_owned_records() {
+        let mut map = SpillableRecordMap::with_config(mem_only_config());
+        insert_rows(&mut map, &wide_batch(128), [0, 64]);
+        map.insert("del".into(), BufferedRecord::new_delete("del".into(), None))
+            .unwrap();
+        map.insert("own".into(), record("own", 7)).unwrap();
+
+        map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+
+        assert_eq!(only_pinned_batch(&map).num_rows(), 2);
+        assert!(map.in_memory["del"].is_delete());
+        let own = &map.in_memory["own"];
+        assert!(matches!(own.payload, RecordPayload::Owned(_)));
+        assert_eq!(tuple(own), ("own".to_string(), 7));
+        assert_eq!(map.true_retained_bytes(), true_retained_from_scratch(&map));
+    }
+
+    #[test]
+    fn compact_sparse_batches_does_not_change_the_drained_records() {
+        let drain = |compact: bool| {
+            let mut map = SpillableRecordMap::with_config(mem_only_config());
+            insert_rows(&mut map, &wide_batch(512), (0..512).step_by(32));
+            if compact {
+                map.compact_sparse_batches(COMPACTION_LIVE_RATIO).unwrap();
+            }
+            map.drain_iter()
+                .map(|r| tuple(&r.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drain(true), drain(false));
+    }
+
     /// Over a tight budget, a DENSE pinned batch is SPILLED (frees the whole Arc):
     /// spill fires, the tracked heap is bounded, and the data round-trips exactly.
     // Exercises the on-disk spill tier, which only exists with the backend.
