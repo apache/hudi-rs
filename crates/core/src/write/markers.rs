@@ -198,13 +198,27 @@ pub(crate) async fn create_direct_marker(
 /// Best-effort like [`delete_marker_dir`], which lists the directory first
 /// and so also removes markers another writer laid out differently.
 pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
+    delete_markers(
+        storage,
+        instant,
+        &[
+            MARKER_TYPE_FILENAME.to_string(),
+            format!("{MARKERS_FILENAME_PREFIX}0"),
+        ],
+    )
+    .await;
+}
+
+/// Delete an instant's markers, named relative to its marker dir, in one
+/// delete stream, which a store with a bulk delete sends in batches.
+/// Best-effort: a marker whose delete fails stays, which is harmless once the
+/// instant has completed or rolled back.
+pub(crate) async fn delete_markers(storage: &Storage, instant: &str, names: &[String]) {
     let dir = marker_dir(instant);
-    let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
-    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
-    let _ = futures::join!(
-        storage.delete_file(&type_file),
-        storage.delete_file(&markers_file),
-    );
+    let paths = names.iter().map(|name| format!("{dir}/{name}")).collect();
+    if let Err(error) = storage.delete_files(paths).await {
+        log::debug!("leaving markers of {instant}: {error}");
+    }
 }
 
 /// Read all marker names for an instant (relative to the marker dir).
@@ -213,22 +227,26 @@ pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
 /// files (timeline-server-based) when present, otherwise individual
 /// `*.marker.*` files (direct).
 pub(crate) async fn read_markers(storage: &Storage, instant: &str) -> Result<Vec<String>> {
+    Ok(list_markers(storage, instant).await?.0)
+}
+
+/// [`read_markers`], with every file the instant's marker dir held, relative
+/// to it, for [`delete_markers`] once the instant completes.
+pub(crate) async fn list_markers(
+    storage: &Storage,
+    instant: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
     let dir = marker_dir(instant);
-    let listed = match storage.list_files(Some(&dir)).await {
-        Ok(files) => files,
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let listed = list_files_recursive(storage, &dir).await?;
     let mut markers = Vec::new();
     let mut has_markers_files = false;
-    for file in &listed {
-        if file.name.starts_with(MARKERS_FILENAME_PREFIX) && file.name != MARKER_TYPE_FILENAME {
+    for name in &listed {
+        if !name.contains('/')
+            && name.starts_with(MARKERS_FILENAME_PREFIX)
+            && name != MARKER_TYPE_FILENAME
+        {
             has_markers_files = true;
-            let bytes = storage
-                .get_file_data(&format!("{dir}/{}", file.name))
-                .await?;
+            let bytes = storage.get_file_data(&format!("{dir}/{name}")).await?;
             let text = String::from_utf8_lossy(&bytes);
             markers.extend(
                 text.lines()
@@ -239,74 +257,52 @@ pub(crate) async fn read_markers(storage: &Storage, instant: &str) -> Result<Vec
         }
     }
     if has_markers_files {
-        return Ok(markers);
+        return Ok((markers, listed));
     }
     // Direct markers: one `*.marker.*` file per data file, possibly nested in
     // partition sub-dirs (crashed Spark writers with direct markers).
-    let mut markers: Vec<String> = list_files_recursive(storage, &dir)
-        .await?
-        .into_iter()
+    let mut markers: Vec<String> = listed
+        .iter()
         .filter(|name| name.contains(MARKER_EXTENSION))
+        .cloned()
         .collect();
     markers.sort();
     markers.dedup();
-    Ok(markers)
+    Ok((markers, listed))
 }
 
-/// List all files under `dir` recursively, as paths relative to `dir`.
+/// List all files under `dir` recursively, as paths relative to `dir`, in
+/// one listing however many partition dirs it holds.
 async fn list_files_recursive(storage: &Storage, dir: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut stack = vec![String::new()];
-    while let Some(rel) = stack.pop() {
-        let full = if rel.is_empty() {
-            dir.to_string()
-        } else {
-            format!("{dir}/{rel}")
-        };
-        match storage.list_files(Some(&full)).await {
-            Ok(files) => {
-                for file in files {
-                    out.push(if rel.is_empty() {
-                        file.name
-                    } else {
-                        format!("{rel}/{}", file.name)
-                    });
-                }
-            }
+    use futures::StreamExt;
+    let prefix = format!("{dir}/");
+    let mut stream = storage.list_relative_paths_stream(Some(dir))?;
+    let mut listed = Vec::new();
+    while let Some(path) = stream.next().await {
+        match path {
+            Ok(path) => listed.push(path),
+            // A missing dir holds no markers, but a listing cut short holds
+            // only some of them.
             Err(crate::storage::error::StorageError::ObjectStoreError(
                 object_store::Error::NotFound { .. },
-            )) => {}
-            Err(error) => return Err(error.into()),
-        }
-        match storage.list_dirs(Some(&full)).await {
-            Ok(dirs) => {
-                for child in dirs {
-                    stack.push(if rel.is_empty() {
-                        child
-                    } else {
-                        format!("{rel}/{child}")
-                    });
-                }
-            }
-            Err(crate::storage::error::StorageError::ObjectStoreError(
-                object_store::Error::NotFound { .. },
-            )) => {}
+            )) if listed.is_empty() => return Ok(Vec::new()),
             // A partition we cannot list is a partition we cannot roll back;
             // surfacing beats silently skipping it.
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(out)
+    Ok(listed
+        .into_iter()
+        .filter_map(|path| path.strip_prefix(&prefix).map(str::to_string))
+        .filter(|name| !name.ends_with(".crc"))
+        .collect())
 }
 
 /// Delete the marker dir for an instant (after successful commit or rollback).
-/// Best-effort: failures are ignored — a stale empty dir is harmless.
+/// Best-effort: failures are ignored, as a stale empty dir is harmless.
 pub(crate) async fn delete_marker_dir(storage: &Storage, instant: &str) {
-    let dir = marker_dir(instant);
-    if let Ok(names) = list_files_recursive(storage, &dir).await {
-        for name in names {
-            let _ = storage.delete_file(&format!("{dir}/{name}")).await;
-        }
+    if let Ok(names) = list_files_recursive(storage, &marker_dir(instant)).await {
+        delete_markers(storage, instant, &names).await;
     }
 }
 
@@ -318,4 +314,64 @@ pub(crate) fn parse_marker_name(marker: &str) -> Option<(String, String)> {
     let file_path = marker[..idx].to_string();
     let io_type = marker[idx + MARKER_EXTENSION.len()..].to_string();
     Some((file_path, io_type))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::counting::CountingObjectStore;
+    use std::sync::Arc;
+
+    /// Markers under two levels of partition dirs are read with one LIST and
+    /// deleted with one more LIST and one delete stream.
+    #[tokio::test]
+    async fn test_nested_partition_markers_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let (storage, counts) = CountingObjectStore::local_storage(base_url);
+        let instant = "20260101000000000";
+        let partitions = [
+            "date=2026-01-01/hour=00",
+            "date=2026-01-01/hour=01",
+            "date=2026-01-02/hour=00",
+        ];
+        for partition in partitions {
+            create_direct_marker(&storage, instant, &Marker::create(partition, "f.parquet"))
+                .await
+                .unwrap();
+        }
+        let lists = counts.lists();
+        let expected: Vec<String> = partitions
+            .iter()
+            .map(|partition| format!("{partition}/f.parquet.marker.CREATE"))
+            .collect();
+        assert_eq!(read_markers(&storage, instant).await.unwrap(), expected);
+        assert_eq!(counts.lists() - lists, 1);
+        delete_marker_dir(&storage, instant).await;
+        assert_eq!(counts.lists() - lists, 2);
+        assert_eq!(counts.delete_streams(), 1);
+        assert!(read_markers(&storage, instant).await.unwrap().is_empty());
+    }
+
+    /// A marker listing cut short by NotFound after its first object fails
+    /// rather than reading as no markers.
+    #[tokio::test]
+    async fn test_marker_listing_cut_short_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = crate::storage::Storage::new_with_object_store(
+            base_url,
+            Arc::new(crate::storage::fault::ListNotFoundAfterFirst(Arc::new(
+                object_store::local::LocalFileSystem::new(),
+            ))),
+            Arc::new(crate::config::HudiConfigs::empty()),
+        );
+        let instant = "20260101000000000";
+        for file in ["a.parquet", "b.parquet"] {
+            create_direct_marker(&storage, instant, &Marker::create("p=1", file))
+                .await
+                .unwrap();
+        }
+        assert!(read_markers(&storage, instant).await.is_err());
+    }
 }

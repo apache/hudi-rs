@@ -131,3 +131,12 @@ zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 # build with `--config 'profile.dev.package."*".debug=true'`.
 [profile.dev.package."*"]
 debug = false
+
+# The published Python wheels: cross-crate optimization gives a smaller extension module at the
+# cost of a longer build, so only the release workflow uses it and `--release` keeps the faster
+# default. Fat LTO is a little smaller still, but its link nearly exhausts the memory of the
+# Linux aarch64 release runner.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

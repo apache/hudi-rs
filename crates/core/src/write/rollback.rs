@@ -111,13 +111,38 @@ pub(crate) async fn rollback_failed_writes(
     table: &Table,
     active_files: &[FileMetadata],
 ) -> Result<bool> {
-    rollback_pending_instants(
-        table,
-        PendingKind::DataWrite,
-        timeline_listing(active_files),
-        None,
+    let listing = timeline_listing(active_files);
+    let (initial_pending, initial_rollbacks, initial_completed) = find_pending_instants(listing);
+    let has_candidates = !initial_rollbacks.is_empty()
+        || initial_pending
+            .iter()
+            .any(|instant| PendingKind::DataWrite.matches(&instant.action));
+    if !has_candidates {
+        return Ok(false);
+    }
+    // Wait for any in-flight commit completion task to finish and release the
+    // table lock, then re-list so we never delete files of an instant that just
+    // completed.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
+    let relisted = list_timeline(
+        table.file_system_view.storage.as_ref(),
+        &timeline_dir(table),
     )
-    .await
+    .await?;
+    let relisted_completed: std::collections::HashSet<&str> = relisted
+        .completed
+        .iter()
+        .map(|(timestamp, _)| timestamp.as_str())
+        .collect();
+    let initial_completed_refs: std::collections::HashSet<&str> =
+        initial_completed.iter().map(String::as_str).collect();
+    let completed_changed = relisted_completed != initial_completed_refs;
+    let rolled_back =
+        rollback_pending_instants(table, PendingKind::DataWrite, relisted, None).await?;
+    // When a commit completed while waiting for the lock, the caller's initial
+    // timeline listing is stale; signal true so `reload_timeline_for_write`
+    // reloads from storage instead of reusing it.
+    Ok(rolled_back || completed_changed)
 }
 
 /// [`rollback_failed_writes`] for the one pending data instant `instant`,
@@ -147,6 +172,11 @@ pub(crate) async fn rollback_pending_write(
 /// since. A plan another engine scheduled is left alone and fails the call:
 /// that engine may be executing it, and expects to find it.
 pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
+    // Wait for any cancelled compaction's commit task to finish and release
+    // the table lock before listing, so we never roll back a compaction whose
+    // commit file is still being stored. Released on return before
+    // `request_compaction` takes the lock.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let listing = list_timeline(storage.as_ref(), &timeline).await?;

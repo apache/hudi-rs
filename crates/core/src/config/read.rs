@@ -170,7 +170,7 @@ pub enum HudiReadConfig {
     /// [`Self::FileGroupReaderVersion`].
     MergeUseRecordPositions,
 
-    /// Skip file groups with the table's secondary indexes. Defaults to `false`.
+    /// (experimental) Skip file groups with the table's secondary indexes. Defaults to `false`.
     ///
     /// With `true`, an `=` or `IN` filter on a string column with a secondary
     /// index reads only the file groups the index names, in a snapshot read of

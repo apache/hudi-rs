@@ -916,7 +916,11 @@ async fn test_failed_metadata_update_leaves_no_put_in_flight() {
         assert!(
             mdt_files(dir.path())
                 .iter()
-                .any(|path| !before.contains(path) && lands_late(&path.to_string_lossy())),
+                .filter(|path| !before.contains(path))
+                .any(|path| {
+                    let key = object_store::path::Path::from_absolute_path(path).unwrap();
+                    lands_late(key.as_ref())
+                }),
             "{case}: the write failed before the late put landed"
         );
 
@@ -1168,7 +1172,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let mut table = Table::create(&uri)
+    Table::create(&uri)
         .with_table_name("t")
         .with_table_type(TableTypeValue::MergeOnRead)
         .with_record_key_fields(["id"])
@@ -1179,6 +1183,9 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
         .create()
         .await
         .unwrap();
+    // Archival needs a metadata compaction to have run after a commit.
+    let compact = [("hoodie.metadata.compact.max.delta.commits", "1")];
+    let mut table = Table::new_with_options(&uri, compact).await.unwrap();
     table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
     table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
 
@@ -1654,13 +1661,23 @@ async fn seeded_table_with(
     table
 }
 
-/// A handle on `dir` as another process opens it: the base path is spelled
-/// as a file URL, so the handle shares neither the in-process lock nor the
-/// completed write count with handles opened on the bare path.
+/// A handle on `dir` as another process opens it: through a symlink, which this
+/// process takes for another table, so the handle shares neither the in-process
+/// lock nor the completed write count with handles opened on `dir`.
 async fn other_process(dir: &std::path::Path) -> Table {
-    Table::new(&format!("file://{}", dir.display()))
-        .await
-        .unwrap()
+    Table::new(&other_process_uri(dir)).await.unwrap()
+}
+
+/// The symlink is under `.hoodie`, where it is no partition of the table.
+fn other_process_uri(dir: &std::path::Path) -> String {
+    let link = dir.join(".hoodie/other-process");
+    if !link.exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &link).unwrap();
+    }
+    link.to_str().unwrap().to_string()
 }
 
 /// Rows written by writer `prefix`.
@@ -2528,4 +2545,406 @@ async fn test_single_writer_refuses_unsupported_settings() {
         "{error}"
     );
     assert_eq!(timeline(), before);
+}
+
+/// `(id, city, ts, v)` of every merged row, whatever read settings the table holds.
+async fn merged_rows(path: &std::path::Path) -> Vec<(String, String, i64, i64)> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+    let options = ReadOptions::new()
+        .with_hudi_option("hoodie.read.use.read_optimized.mode", "false")
+        .with_hudi_option("hoodie.datasource.merge.type", "payload_combine");
+    let table = Table::new(path.to_str().unwrap()).await.unwrap();
+    let mut out = Vec::new();
+    for batch in table.read(&options).await.unwrap() {
+        let column = |name: &str| batch.column_by_name(name).unwrap().clone();
+        let (ids, cities, ts, v) = (column("id"), column("city"), column("ts"), column("v"));
+        for row in 0..batch.num_rows() {
+            out.push((
+                ids.as_string::<i32>().value(row).to_string(),
+                cities.as_string::<i32>().value(row).to_string(),
+                ts.as_primitive::<Int64Type>().value(row),
+                v.as_primitive::<Int64Type>().value(row),
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A write on a merge-on-read table starts from the merged rows. Read settings
+/// on the table or the handle that skip log files or leave them unmerged do not
+/// change which rows it keeps.
+#[tokio::test]
+async fn test_mor_writes_ignore_read_settings() {
+    const SETTINGS: [(&str, &str); 2] = [
+        ("hoodie.read.use.read_optimized.mode", "true"),
+        ("hoodie.datasource.merge.type", "skip_merge"),
+    ];
+    type Row = (&'static str, &'static str, i64, i64);
+    // Before each write: `a` was updated and `b` deleted in log files, `c` is
+    // only in a base file, and `d` is only in a log file.
+    let cases: [(&str, bool, &[Row]); 6] = [
+        (
+            "compact",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        ("delete", true, &[("c", "ny", 1, 30), ("d", "sf", 1, 40)]),
+        (
+            "update",
+            true,
+            &[("a", "sf", 5, 12), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        (
+            "update deleted",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        (
+            "stale move",
+            true,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 1, 40)],
+        ),
+        // Without the metadata table the index reads the file slices.
+        (
+            "upsert log-only",
+            false,
+            &[("a", "sf", 5, 11), ("c", "ny", 1, 30), ("d", "sf", 2, 41)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (key, value) in SETTINGS {
+        for on_table in [false, true] {
+            for (write, metadata_table, expected) in cases {
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut setup = Table::create(uri)
+                    .with_table_name("t")
+                    .with_table_type(TableTypeValue::MergeOnRead)
+                    .with_record_key_fields(["id"])
+                    .with_partition_fields(["city"])
+                    .with_ordering_fields(["ts"])
+                    .with_metadata_table_enabled(metadata_table)
+                    .create()
+                    .await
+                    .unwrap();
+                let first = [("a", "sf", 1, 10), ("b", "sf", 1, 20), ("c", "ny", 1, 30)];
+                setup.append([batch(&first)]).await.unwrap();
+                setup.upsert([batch(&[("a", "sf", 5, 11)])]).await.unwrap();
+                setup.delete("id = 'b'").await.unwrap();
+                fabricate_log_only_slice(&mut setup, "city=sf", batch(&[("d", "sf", 1, 40)])).await;
+
+                let mut table = if on_table {
+                    let properties = dir.path().join(".hoodie/hoodie.properties");
+                    let mut text = std::fs::read_to_string(&properties).unwrap();
+                    text.push_str(&format!("{key}={value}\n"));
+                    std::fs::write(&properties, text).unwrap();
+                    Table::new(uri).await.unwrap()
+                } else {
+                    Table::new_with_options(uri, [(key, value)]).await.unwrap()
+                };
+                let set_v = |v: i64| {
+                    let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                    let column = Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+                    RecordBatch::try_new(Arc::new(schema), vec![column]).unwrap()
+                };
+                let result = match write {
+                    "compact" => table
+                        .compact()
+                        .await
+                        .map(|result| assert_eq!(result.num_file_groups, 2)),
+                    "delete" => table.delete("v = 11").await.map(|_| ()),
+                    "update" => table.update("v = 11", set_v(12)).await.map(|_| ()),
+                    "update deleted" => table.update("v = 20", set_v(21)).await.map(|_| ()),
+                    "stale move" => table
+                        .upsert([batch(&[("a", "ny", 3, 99)])])
+                        .await
+                        .map(|_| ()),
+                    "upsert log-only" => table
+                        .upsert([batch(&[("d", "sf", 2, 41)])])
+                        .await
+                        .map(|_| ()),
+                    other => panic!("unknown write {other}"),
+                };
+                let place = if on_table { "table" } else { "handle" };
+                let case = format!("{write} with {key}={value} on the {place}");
+                if let Err(error) = result {
+                    wrong.push(format!("{case}: {error}"));
+                    continue;
+                }
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(id, city, ts, v)| (id.to_string(), city.to_string(), *ts, *v))
+                    .collect();
+                let rows = merged_rows(dir.path()).await;
+                if rows != expected {
+                    wrong.push(format!("{case}: {rows:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows after:\n{}", wrong.join("\n"));
+}
+
+/// Replacing a log-only file group removes its keys from the record index also
+/// when the handle reads base files only.
+#[tokio::test]
+async fn test_replaced_log_only_group_keys_ignore_read_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut setup = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    setup.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    fabricate_log_only_slice(&mut setup, "city=sf", batch(&[("b", "sf", 1, 20)])).await;
+
+    let table = Table::new_with_options(uri, [("hoodie.read.use.read_optimized.mode", "true")])
+        .await
+        .unwrap();
+    let slices = table.plan_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    let instant = crate::write::append::generate_instant_time("local").await;
+    let mut keys: Vec<_> = super::rli_deletes_for_replaced_groups(
+        &table,
+        &slices,
+        &std::collections::HashSet::new(),
+        &instant,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|entry| entry.record_key)
+    .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["a", "b"],
+        "wrong rows after replacing a log-only group"
+    );
+}
+
+#[tokio::test]
+async fn dropped_write_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    // The store has received the put of the commit file when the caller stops waiting.
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.append([batch(&[("b", "sf", 2, 20)])]) => panic!("the write finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    tokio::time::sleep(late * 2).await;
+    let mut timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    timeline.sort();
+    let files = data_files(dir.path());
+    println!("timeline: {timeline:#?}");
+    println!("data files: {files:#?}");
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        let count = files.iter().filter(|file| file.contains(ts)).count();
+        assert!(
+            count > 0,
+            "completed commit {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert!(
+        rollbacks.is_empty(),
+        "commit that completed should not also be rolled back; timeline={timeline:?}"
+    );
+    table.reload_timeline_for_write().await.unwrap();
+    assert_eq!(rows(&table).await, 3, "all three rows should be readable");
+}
+
+#[tokio::test]
+async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let store = FaultyPutStore::new(storage.object_store.clone(), PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        path.ends_with(".commit") && !path.contains("/metadata/")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    assert!(table.append([batch(&[("b", "sf", 2, 20)])]).await.is_err());
+    let heartbeat_dir = dir.path().join(".hoodie/.heartbeat");
+    let remaining_heartbeats: Vec<_> = if heartbeat_dir.exists() {
+        std::fs::read_dir(&heartbeat_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        remaining_heartbeats.is_empty(),
+        "heartbeat should be removed after failed commit put: {remaining_heartbeats:?}"
+    );
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits = timeline.iter().filter(|n| n.ends_with(".commit")).count();
+    let rollbacks = timeline.iter().filter(|n| n.ends_with(".rollback")).count();
+    assert_eq!(commits, 2, "timeline={timeline:?}");
+    assert_eq!(rollbacks, 1, "timeline={timeline:?}");
+    assert_eq!(data_files(dir.path()).len(), 2);
+    assert_eq!(rows(&table).await, 2);
+}
+
+#[tokio::test]
+async fn dropped_compaction_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    table.upsert([batch(&[("a", "sf", 2, 20)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let delayed_commit = Arc::new(std::sync::Mutex::new(None::<String>));
+    let delayed_commit_slot = delayed_commit.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            if let Some(name) = path.rsplit('/').next() {
+                *delayed_commit_slot.lock().unwrap() = Some(name.to_string());
+            }
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.compact() => panic!("the compaction finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    let _ = table.compact().await.unwrap();
+    tokio::time::sleep(late * 2).await;
+
+    let delayed = delayed_commit
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("delayed compaction commit was not sent");
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    assert!(
+        commits.iter().any(|name| name.as_str() == delayed),
+        "delayed compaction commit {delayed} missing; timeline={timeline:?}"
+    );
+    assert!(
+        rollbacks.is_empty(),
+        "compaction that completed should not also be rolled back; timeline={timeline:?}"
+    );
+    let files = data_files(dir.path());
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        assert!(
+            files.iter().any(|file| file.contains(ts)),
+            "completed compaction {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert_eq!(rows(&table).await, 1);
+    assert_eq!(value_of(&table, "a").await, 20);
 }

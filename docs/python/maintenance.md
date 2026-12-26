@@ -23,7 +23,7 @@
 |---|---|---|
 | Compact a merge-on-read table | `compact()`, or automatic after N delta commits | 0.6.0 |
 | Archive old timeline instants | automatic on every write | 0.6.0 |
-| Roll back a failed write | automatic on the next write | 0.6.0 |
+| Roll back a failed write | automatic on a [later write](#failed-writes) | 0.6.0 |
 | Compact the metadata table | automatic | 0.6.0 |
 | Clean old file versions | not yet | |
 | Savepoints | not yet | |
@@ -32,11 +32,16 @@
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
 does not have yet (cleaning, clustering) on them.
 
+While a clustering Spark scheduled is pending, an upsert, update, delete or overwrite that would
+change a file group in its plan is refused, as Spark refuses it: running the clustering would drop
+the change. The error names the file group and the clustering instant; run or cancel that
+clustering, then retry. New inserts and `compact()` go around the planned file groups.
+
 ## Compact a merge-on-read table
 
 On a merge-on-read table, upserts, updates and deletes write log files beside the Parquet base
 files, and every read merges them. `compact()` folds the log files of every file group into a
-new base file, as one compaction commit. Rows keep their commit time, so compaction adds
+new base file, as one compaction commit, leaving out file groups a pending clustering plans. Rows keep their commit time, so compaction adds
 nothing to [incremental reads](incremental-reads.md). The compaction API is marked
 experimental.
 
@@ -66,6 +71,10 @@ print([len(s.log_file_names) for s in table.get_file_slices()])
 When no file group has log files, `compact()` writes nothing and returns a result whose
 `requested_time` is `None`. A copy-on-write table has nothing to compact, and `compact()`
 raises `HudiCoreError` there.
+
+Do not call `compact()` while another process writes to the table or compacts it. To compact beside
+writes, use background compaction, described below; see
+[Compaction beside writes](concurrency.md#compaction-beside-writes).
 
 ## Compact automatically
 
@@ -118,7 +127,7 @@ On table version 8 and later, every write ends by archiving the oldest completed
 the active timeline holds more than `hoodie.keep.max.commits` (default 30) completed commits,
 down to the newest `hoodie.keep.min.commits` (default 20). Appends to a version 6 table do not
 archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write entirely, leaving
-completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in three cases:
+completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in four cases:
 
 - At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
   Spark clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
@@ -126,6 +135,8 @@ completed commits on the active timeline past `hoodie.keep.max.commits`. Archiva
   the table.
 - Before a write that is still pending, keeping the last completed commit before it.
 - At a savepoint.
+- With a metadata table, at the first commit that completed after that table's latest completed
+  compaction was requested. Nothing is archived before its first compaction.
 
 Archived instants move to the timeline history under
 `.hoodie/timeline/history`, in the format Spark writes. Archival keeps the active timeline,
@@ -139,9 +150,14 @@ own timeline is not archived yet.
 
 ## Failed writes
 
-On table version 8 and later, a write that crashes leaves an unfinished commit. The next write
+On table version 8 and later, a write that crashes leaves an unfinished commit. A later write
 on the table rolls it back from its marker files, deleting the partial files, before it starts.
 Readers never see the partial data, since a commit is visible only once it completes.
+
+If the process was killed in the middle of a write, that write's last heartbeat still looks live for
+10 minutes by default. Until it expires, new writes raise `HudiWriteConflictError`, because they
+cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
+after that time.
 
 An append to a version 6 table writes no markers and rolls nothing back. If it crashes after
 storing its data file, the file stays on storage without a commit, and it reads as committed
