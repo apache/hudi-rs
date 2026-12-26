@@ -40,7 +40,9 @@ use crate::timeline::util::parse_timeline_format;
 use crate::write::file::max_parquet_file_size;
 use crate::write::keygen::relative_data_path;
 use crate::write::markers::MarkerIoType;
-use crate::write::rewrite::validate::{event_time_ordering_fields, validate_merge_options};
+use crate::write::rewrite::validate::{
+    event_time_ordering_fields, is_cdc_enabled, validate_merge_options,
+};
 use crate::write::{normalize_write_schema, write_cast_error};
 
 /// Configures a write handle over a caller-assigned Hudi file group.
@@ -236,11 +238,7 @@ impl<H> WriteHandleBuilder<H> {
                 "staged writes do not support hoodie.table.partial.update.mode".into(),
             ));
         }
-        if self
-            .options
-            .get("hoodie.table.cdc.enabled")
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        {
+        if is_cdc_enabled(&self.options) {
             return Err(CoreError::Unsupported(
                 "staged writes do not generate supplemental CDC logs".into(),
             ));

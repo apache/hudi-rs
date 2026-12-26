@@ -31,6 +31,11 @@ Four methods change or remove stored rows without an input of full rows:
 Each is one commit. When nothing matches, no commit is made and the result's `requested_time`
 and `completion_time` are `None`.
 
+On a copy-on-write table with `hoodie.table.cdc.enabled=true`, these methods and `upsert` raise
+`HudiUnsupportedError`, since they do not write the CDC logs that change queries read. `append`,
+`overwrite` and `dynamic_partition_overwrite` need no such logs and are accepted. The property is read
+when the table is opened.
+
 ```python
 import tempfile
 

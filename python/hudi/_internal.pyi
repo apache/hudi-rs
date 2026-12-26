@@ -1024,7 +1024,8 @@ class HudiTable:
 
         Raises:
             HudiSchemaMismatchError: If ``data`` does not match the table schema.
-            HudiUnsupportedError: If ``update_columns`` is set on a merge-on-read table.
+            HudiUnsupportedError: On a copy-on-write table with ``hoodie.table.cdc.enabled=true``,
+                or if ``update_columns`` is set on a merge-on-read table.
         """
         ...
     def update(
@@ -1060,6 +1061,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1073,6 +1076,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: No commit is created when nothing matches.
+
+        Raises:
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":
@@ -1088,6 +1095,10 @@ class HudiTable:
         Returns:
             HudiWriteResult: No commit is created when no key exists, including when
             ``keys`` is empty.
+
+        Raises:
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def delete_records(self, data: WriteData) -> "HudiWriteResult":
@@ -1107,6 +1118,10 @@ class HudiTable:
         Returns:
             HudiWriteResult: No commit is created when no key exists, including when
             ``data`` holds no rows.
+
+        Raises:
+            HudiUnsupportedError: Among other cases, on a copy-on-write table with
+                ``hoodie.table.cdc.enabled=true``.
         """
         ...
     def overwrite(self, data: WriteData) -> "HudiWriteResult":
