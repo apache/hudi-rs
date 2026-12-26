@@ -109,14 +109,17 @@ pub(crate) fn dropped_partition_fields(hudi_configs: &HudiConfigs) -> Result<Vec
     Ok(hudi_configs.get_or_default(PartitionFields).into())
 }
 
-/// The text `partition_path` holds for each of `fields`; `None` for the default
+/// The value `partition_path` holds for each of `fields`; `None` for the default
 /// partition. One field takes the whole path, so its value may contain a `/`.
 pub(crate) fn partition_values_from_path<S: AsRef<str>>(
     fields: &[S],
     partition_path: &str,
     is_hive_style: bool,
     is_url_encoded: bool,
+    is_slash_separated_date: bool,
 ) -> Result<Vec<Option<String>>> {
+    // Such a table writes `2024-01-10` as the path `2024/01/10`.
+    let dashes_for_slashes = is_slash_separated_date && !is_hive_style && fields.len() == 1;
     let segments: Vec<&str> = if fields.len() == 1 {
         vec![partition_path]
     } else {
@@ -149,12 +152,17 @@ pub(crate) fn partition_values_from_path<S: AsRef<str>>(
             if value == DEFAULT_PARTITION_PATH {
                 return Ok(None);
             }
-            Ok(Some(if is_url_encoded {
+            let value = if is_url_encoded {
                 percent_encoding::percent_decode(value.as_bytes())
                     .decode_utf8()?
                     .into_owned()
             } else {
                 value.to_string()
+            };
+            Ok(Some(if dashes_for_slashes {
+                value.replace('/', "-")
+            } else {
+                value
             }))
         })
         .collect()
@@ -167,7 +175,8 @@ pub struct PartitionPruner {
     is_hive_style: bool,
     is_url_encoded: bool,
     is_partitioned: bool,
-    /// The table drops its partition columns, so a column's value is its path text.
+    is_slash_separated_date: bool,
+    /// The table drops its partition columns, so a column's value comes from its path.
     reads_path_text: bool,
     and_filters: Vec<SchemableFilter>,
     /// Filters that reached the pruner but could not be bound to the partition schema, and
@@ -252,11 +261,15 @@ impl PartitionPruner {
         let is_url_encoded: bool = hudi_configs
             .get_or_default(HudiTableConfig::IsPartitionPathUrlencoded)
             .into();
+        let is_slash_separated_date: bool = hudi_configs
+            .get_or_default(HudiTableConfig::IsSlashSeparatedDatePartitioning)
+            .into();
         let is_partitioned = is_table_partitioned(hudi_configs)?;
         Ok(PartitionPruner {
             schema,
             is_hive_style,
             is_url_encoded,
+            is_slash_separated_date,
             is_partitioned,
             reads_path_text,
             and_filters,
@@ -271,6 +284,7 @@ impl PartitionPruner {
             schema: Arc::new(Schema::empty()),
             is_hive_style: false,
             is_url_encoded: false,
+            is_slash_separated_date: false,
             is_partitioned: false,
             reads_path_text: false,
             and_filters: Vec::new(),
@@ -461,6 +475,7 @@ impl PartitionPruner {
             partition_path,
             self.is_hive_style,
             self.is_url_encoded,
+            self.is_slash_separated_date,
         )?;
         self.schema
             .fields()
@@ -593,7 +608,7 @@ mod tests {
         let fields = ["city", "zone"];
         let some = |value: &str| Some(value.to_string());
         assert_eq!(
-            partition_values_from_path(&fields, "sf/west", false, false).unwrap(),
+            partition_values_from_path(&fields, "sf/west", false, false, false).unwrap(),
             vec![some("sf"), some("west")]
         );
         // The default partition path stands for a null.
@@ -602,14 +617,21 @@ mod tests {
                 &fields,
                 "city=__HIVE_DEFAULT_PARTITION__/zone=west",
                 true,
+                false,
                 false
             )
             .unwrap(),
             vec![None, some("west")]
         );
         assert_eq!(
-            partition_values_from_path(&fields, "city=san%20francisco/zone=a%2Fb", true, true)
-                .unwrap(),
+            partition_values_from_path(
+                &fields,
+                "city=san%20francisco/zone=a%2Fb",
+                true,
+                true,
+                false
+            )
+            .unwrap(),
             vec![some("san francisco"), some("a/b")]
         );
     }
@@ -618,10 +640,27 @@ mod tests {
     fn partition_values_from_path_takes_the_whole_path_for_one_field() {
         for (path, is_hive_style) in [("2024/03/01", false), ("day=2024/03/01", true)] {
             assert_eq!(
-                partition_values_from_path(&["day"], path, is_hive_style, false).unwrap(),
+                partition_values_from_path(&["day"], path, is_hive_style, false, false).unwrap(),
                 vec![Some("2024/03/01".to_string())]
             );
         }
+    }
+
+    /// As Spark's `HoodieSparkUtils.doParsePartitionColumnValues` reads it.
+    #[test]
+    fn partition_values_from_path_reads_a_slash_separated_date_with_dashes() {
+        let day = |path: &str, is_hive_style: bool| {
+            partition_values_from_path(&["day"], path, is_hive_style, false, true).unwrap()
+        };
+        assert_eq!(day("2024/03/01", false), [Some("2024-03-01".to_string())]);
+        assert_eq!(
+            day("day=2024/03/01", true),
+            [Some("2024/03/01".to_string())]
+        );
+        assert_eq!(
+            partition_values_from_path(&["city", "zone"], "sf/west", false, false, true).unwrap(),
+            [Some("sf".to_string()), Some("west".to_string())]
+        );
     }
 
     #[test]
@@ -629,7 +668,7 @@ mod tests {
         let fields = ["city", "zone"];
         for (path, is_hive_style) in [("sf", false), ("town=sf/zone=west", true)] {
             assert!(matches!(
-                partition_values_from_path(&fields, path, is_hive_style, false),
+                partition_values_from_path(&fields, path, is_hive_style, false, false),
                 Err(InvalidPartitionPath(_))
             ));
         }
@@ -647,6 +686,18 @@ mod tests {
         let dropping = dropping_configs("dt", false, false);
         assert!(includes(&dropping, "2024/01/10"));
         assert!(!includes(&dropping, "2025/02/20"));
+
+        // A slash separated date reads back with dashes.
+        let mut options = dropping.as_options();
+        options.insert(
+            HudiTableConfig::IsSlashSeparatedDatePartitioning
+                .as_ref()
+                .to_string(),
+            "true".to_string(),
+        );
+        let slash_dates = HudiConfigs::new(options);
+        assert!(includes(&slash_dates, "2024-01-10"));
+        assert!(!includes(&slash_dates, "2024/01/10"));
 
         // The files hold the column, and its value can differ from the path
         // (`2024-01-10` stored under `2024/01/10`), so the partition is kept.

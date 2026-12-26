@@ -639,6 +639,16 @@ async fn test_sql_on_dropped_partition_columns_matches_spark() {
         ("slash", "SELECT id FROM t WHERE dt = '2024/01/10'", "a"),
         ("custom", "SELECT id FROM t WHERE ems = '20240110'", "a"),
         ("tskeygen", "SELECT id FROM t WHERE ems = '2024/01/10'", "a"),
+        (
+            "tslog",
+            "SELECT id, ts_str FROM t WHERE ts_str = '2024/01/10' ORDER BY id",
+            "a,2024/01/10;c,2024/01/10",
+        ),
+        (
+            "slashdate",
+            "SELECT id, dt FROM t WHERE dt = '2024-01-10'",
+            "a,2024-01-10",
+        ),
     ] {
         let ctx = spark_dropped_partition_columns(name, false).await;
         assert_eq!(csv_rows(&ctx, sql).await, expected, "{name} {sql}");

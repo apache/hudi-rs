@@ -148,6 +148,34 @@ async fn read_fills_dropped_partition_columns_from_the_partition_path() -> Resul
     Ok(())
 }
 
+/// The path's value, as in Spark: over the one a log block holds, and with
+/// dashes for a slash separated date.
+#[tokio::test]
+async fn read_takes_the_partition_value_from_the_path() -> Result<()> {
+    let cases = [
+        (
+            "tslog",
+            "ts_str",
+            vec!["a,2,2024/01/10", "b,1,2025/02/20", "c,1,2024/01/10"],
+        ),
+        ("slashdate", "dt", vec!["a,1,2024-01-10", "b,1,2025-02-20"]),
+    ];
+    for (name, column, rows) in cases {
+        let table = spark_table(name).await?;
+        let columns = ["id", "ts", column];
+
+        let batches = table.read(&ReadOptions::new()).await?;
+        assert_eq!(csv_rows(&batches, &columns), rows, "{name}");
+        let streamed: Vec<RecordBatch> = table
+            .read_stream(&ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(csv_rows(&streamed, &columns), rows, "{name} stream");
+    }
+    Ok(())
+}
+
 /// The schema of an earlier commit has no partition columns either.
 #[tokio::test]
 async fn time_travel_fills_dropped_partition_columns() -> Result<()> {
@@ -212,6 +240,11 @@ async fn read_filters_on_dropped_partition_columns() -> Result<()> {
         // The path text, not the epoch value the key generator formatted.
         ("custom", ("ems", "=", "20240110"), vec!["a"]),
         ("tskeygen", ("ems", "=", "2024/01/10"), vec!["a"]),
+        // Not the `2024-01-10 10:00:00` a log block holds for `a`.
+        ("tslog", ("ts_str", "=", "2024/01/10"), vec!["a", "c"]),
+        // A slash separated date reads back with dashes.
+        ("slashdate", ("dt", "=", "2024-01-10"), vec!["a"]),
+        ("slashdate", ("dt", "=", "2024/01/10"), vec![]),
     ];
     for (name, filter, expected) in cases {
         let table = spark_table(name).await?;

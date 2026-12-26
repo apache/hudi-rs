@@ -36,3 +36,10 @@ TBLPROPERTIES (type = 'cow', primaryKey = 'id', preCombineField = 'ts',
   'hoodie.keygen.timebased.output.dateformat' = 'yyyyMMdd',
   'hoodie.keygen.timebased.timezone' = 'UTC');
 INSERT INTO custom VALUES ('a', 1, 1704844800000), ('b', 1, 1740009600000);
+
+CREATE TABLE slashdate (id STRING, ts BIGINT, dt STRING) USING hudi
+PARTITIONED BY (dt)
+TBLPROPERTIES (type = 'cow', primaryKey = 'id', preCombineField = 'ts',
+  'hoodie.datasource.write.drop.partition.columns' = 'true',
+  'hoodie.datasource.write.slash.separated.date.partitioning' = 'true');
+INSERT INTO slashdate VALUES ('a', 1, '2024-01-10'), ('b', 1, '2025-02-20');

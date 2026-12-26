@@ -857,6 +857,9 @@ impl FileGroupReader {
             self.hudi_configs
                 .get_or_default(HudiTableConfig::IsPartitionPathUrlencoded)
                 .into(),
+            self.hudi_configs
+                .get_or_default(HudiTableConfig::IsSlashSeparatedDatePartitioning)
+                .into(),
         )?;
         Ok(fields
             .into_iter()
@@ -2105,13 +2108,11 @@ impl PartitionColumn {
 /// Gives `batch` the partition columns its files leave out, from the partition
 /// path of its slice.
 ///
-/// A column the batch already has takes the value only where it is null. The
-/// reader null-fills a column the files lack, while a file written before the
-/// table began leaving the column out still holds each record's own value. A
-/// batch without the column gets it appended when the read wants it.
+/// A column the batch already has takes the value too, as in Spark: a log block
+/// can hold the column, with the value the record had before the key generator
+/// formatted it into the path. A batch without the column gets it appended when
+/// the read wants it.
 fn fill_partition_columns(columns: &[PartitionColumn], batch: RecordBatch) -> Result<RecordBatch> {
-    use arrow_array::Array;
-
     if columns.is_empty() {
         return Ok(batch);
     }
@@ -2122,18 +2123,7 @@ fn fill_partition_columns(columns: &[PartitionColumn], batch: RecordBatch) -> Re
     for column in columns {
         match schema.index_of(column.field.name()) {
             Ok(index) => {
-                let existing = arrays[index].clone();
-                let num_nulls = existing.logical_null_count();
-                if num_nulls == 0 {
-                    continue;
-                }
-                let values = column.values(existing.data_type(), num_rows)?;
-                arrays[index] = if num_nulls == num_rows {
-                    values
-                } else {
-                    let is_null = arrow::compute::is_null(existing.as_ref())?;
-                    arrow_select::zip::zip(&is_null, &values, &existing)?
-                };
+                arrays[index] = column.values(arrays[index].data_type(), num_rows)?;
             }
             Err(_) if column.wanted => {
                 arrays.push(column.values(column.field.data_type(), num_rows)?);
@@ -3457,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_partition_columns_fills_nulls_and_appends_wanted_columns() -> Result<()> {
+    fn fill_partition_columns_takes_the_path_value_and_appends_wanted_columns() -> Result<()> {
         use arrow::array::{Array, Int32Array};
 
         let schema = Arc::new(Schema::new(vec![
@@ -3470,7 +3460,7 @@ mod tests {
             vec![
                 Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
                 // A null where the file leaves the column out, a value where a
-                // file written before the table did so holds one.
+                // log block holds one.
                 Arc::new(StringArray::from(vec![None, Some("la"), None])),
                 Arc::new(Int32Array::from(vec![None::<i32>, None, None])),
             ],
@@ -3490,7 +3480,7 @@ mod tests {
         assert_eq!(filled.num_rows(), 3);
         assert_eq!(
             filled.column(1).as_ref(),
-            &StringArray::from(vec!["sf", "la", "sf"]) as &dyn Array
+            &StringArray::from(vec!["sf", "sf", "sf"]) as &dyn Array
         );
         assert_eq!(
             filled.column(2).as_ref(),
