@@ -1717,10 +1717,9 @@ mod tests {
     }
 
     fn plus_millis(instant: &str, millis: i64) -> String {
-        const FORMAT: &str = "%Y%m%d%H%M%S%3f";
-        let time = chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap();
+        let time = chrono::NaiveDateTime::parse_from_str(instant, INSTANT_TIME_FORMAT).unwrap();
         (time + chrono::Duration::milliseconds(millis))
-            .format(FORMAT)
+            .format(INSTANT_TIME_FORMAT)
             .to_string()
     }
 

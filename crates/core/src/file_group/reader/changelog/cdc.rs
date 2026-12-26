@@ -637,3 +637,24 @@ fn same_image(left: &BufferedRecord, right: &BufferedRecord) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_previous_instant_of_14_digits_has_17_digits() {
+        assert_eq!(
+            previous_instant("20250101000000").unwrap(),
+            "20241231235959999"
+        );
+    }
+
+    #[test]
+    fn test_previous_instant_rejects_a_time_that_is_not_a_date() {
+        assert!(matches!(
+            previous_instant("00000000000001"),
+            Err(CoreError::TimestampParsingError(_))
+        ));
+    }
+}

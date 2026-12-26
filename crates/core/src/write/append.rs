@@ -1797,7 +1797,7 @@ mod tests {
         // and they wait out the seed as well.
         let ahead = (Utc::now() + chrono::Duration::seconds(3))
             .with_timezone(&chrono::Local)
-            .format("%Y%m%d%H%M%S%3f")
+            .format(INSTANT_TIME_FORMAT)
             .to_string();
         {
             let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
