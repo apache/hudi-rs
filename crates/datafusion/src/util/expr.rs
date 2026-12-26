@@ -246,14 +246,16 @@ fn inlist_expr_to_filter(in_list: &InList) -> Option<HudiFilter> {
 ///
 /// Hudi's `Filter` API takes values as text. A binary literal prints as hex,
 /// which casts back to the bytes of the hex digits, and a timestamp prints as a
-/// bare integer, which does not cast back at all. Predicates on such literals
-/// are left to DataFusion.
+/// bare integer, which does not cast back at all. A null prints as `NULL`,
+/// which does not cast to other types. Predicates on such literals are left to
+/// DataFusion.
 pub(crate) fn literal_survives_text(literal: &ScalarValue) -> bool {
     if let ScalarValue::Dictionary(_, value) = literal {
         return literal_survives_text(value);
     }
     let data_type = literal.data_type();
-    !data_type.is_nested()
+    !literal.is_null()
+        && !data_type.is_nested()
         && !matches!(
             data_type,
             DataType::Binary

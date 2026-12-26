@@ -92,7 +92,9 @@ async fn binary_and_timestamp_filters_on_merge_on_read_table() {
     ctx.register_table("t", Arc::new(provider)).unwrap();
 
     assert_eq!(ids(&ctx, "b = X'0102'").await, [1, 2]);
-    assert_eq!(ids(&ctx, "b IN (X'0102', X'0909')").await, [1, 2]);
+    let four = "b IN (X'0102', X'0909', X'0808', X'0707')";
+    assert_eq!(ids(&ctx, four).await, [1, 2]);
+    assert_eq!(ids(&ctx, "id IN (1, 2, 3, NULL)").await, [1, 2]);
     assert_eq!(ids(&ctx, "ts > TIMESTAMP '2024-01-01 00:00:00'").await, [2]);
     assert_eq!(
         ids(
