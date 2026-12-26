@@ -1621,6 +1621,13 @@ impl ParquetBaseFileReader {
                 file.metadata.metadata().file_metadata().schema_descr(),
                 None,
             )?),
+            max_row_group_rows: file
+                .metadata
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|group| usize::try_from(group.num_rows()).unwrap_or(0))
+                .max(),
         };
         let mut options = choose(&schemas)?;
         // The open already honoured these; the chosen options cannot change
