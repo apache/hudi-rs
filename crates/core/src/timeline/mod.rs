@@ -35,13 +35,13 @@ use crate::config::HudiConfigs;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
+use crate::file_group::estimator::FileStatsEstimator;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
     resolve_data_schema_of_commit,
 };
-use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};

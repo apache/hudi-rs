@@ -23,6 +23,7 @@
 pub mod admission;
 pub mod base_file;
 pub mod builder;
+pub(crate) mod estimator;
 #[warn(missing_docs)]
 pub mod file_slice;
 pub(crate) mod incremental;

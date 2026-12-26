@@ -21,11 +21,11 @@ use crate::config::table::BaseFileFormatValue;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::estimator::FileStatsEstimator;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::metadata::table_record::FilesPartitionRecord;
-use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::completion_time::CompletionTimeView;
 use dashmap::DashMap;
@@ -1660,7 +1660,7 @@ mod tests {
 
         #[test]
         fn test_with_estimator_populates_file_metadata() {
-            use crate::statistics::estimator::FileStatsEstimator;
+            use crate::file_group::estimator::FileStatsEstimator;
 
             let mut records = HashMap::new();
             let (key, record) = create_files_record(
