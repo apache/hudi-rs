@@ -622,6 +622,7 @@ mod test {
         for file in [
             ".hoodie/metadata/entry",
             "_delta_log/entry",
+            "_delta_log/_sidecars/part.parquet",
             "metadata/entry",
             "2025/12/.hoodie_partition_metadata",
             "2026/10/.hoodie_partition_metadata",
