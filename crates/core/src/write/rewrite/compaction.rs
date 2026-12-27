@@ -111,7 +111,7 @@ fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String 
 
 /// The endpoint or account the store connects to, under its canonical option
 /// name. As in `object_store`, an S3-specific endpoint wins over the general
-/// one. For path-style S3 URLs, keep the regional endpoint even when implicit:
+/// one. For S3 URLs, keep the regional endpoint even when implicit:
 /// the same bucket name can exist in different AWS partitions. An account
 /// named in the URL needs no option, and a trailing `/` doesn't count.
 fn store_endpoint(
@@ -149,17 +149,17 @@ fn store_endpoint(
                     _ => {}
                 }
             }
-            let endpoint = match s3_endpoint.or(endpoint) {
-                Some(value) => value,
-                None if matches!(url.scheme(), "s3" | "s3a") && !virtual_hosted && !express => {
-                    let region = region.unwrap_or("us-east-1");
-                    format!("https://s3.{region}.amazonaws.com")
-                }
-                None => return None,
-            };
             let name = AmazonS3ConfigKey::Endpoint.as_ref();
+            let Some(endpoint) = s3_endpoint.or(endpoint) else {
+                if express || !matches!(url.scheme(), "s3" | "s3a") {
+                    return None;
+                }
+                // Both addressing styles reach the same bucket at the regional default.
+                let region = region.unwrap_or("us-east-1");
+                return Some(format!("{name}=https://s3.{region}.amazonaws.com"));
+            };
             let mut pairs = vec![format!("{name}={endpoint}")];
-            // With virtual hosting, object_store uses the endpoint without appending the bucket.
+            // With virtual hosting, object_store uses an explicit endpoint without appending the bucket.
             if virtual_hosted {
                 let style = AmazonS3ConfigKey::VirtualHostedStyleRequest.as_ref();
                 pairs.push(format!("{style}=true"));
@@ -1713,7 +1713,11 @@ mod tests {
         assert_eq!(implicit, key(path, &[west, endpoint]));
         assert_eq!(implicit, key(path, &[west, region]));
         let virtual_hosted = ("aws_virtual_hosted_style_request", "true");
-        assert_ne!(implicit, key(path, &[virtual_hosted]));
+        let path_style = ("aws_virtual_hosted_style_request", "false");
+        assert_eq!(implicit, key(path, &[virtual_hosted]));
+        assert_eq!(implicit, key(s3a, &[path_style]));
+        assert_eq!(implicit, key(path, &[path_style, endpoint]));
+        assert_eq!(key(path, &[gov]), key(s3a, &[virtual_hosted, gov]));
         assert_ne!(implicit, key(path, &[virtual_hosted, endpoint]));
 
         let abfss = "abfss://c@acct.dfs.core.windows.net/t";
