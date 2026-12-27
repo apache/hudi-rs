@@ -25,6 +25,10 @@
 //! instant's fencing files are deleted, the rollback completes, and the
 //! marker dir is cleaned up. A rollback interrupted after its plan was
 //! persisted is resumed from that plan.
+//!
+//! A pending instant whose heartbeat is live belongs to a write still running
+//! in another handle or process. Nothing is rolled back then, and the write
+//! that found it is refused.
 
 use std::collections::HashMap;
 
@@ -37,8 +41,12 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
+use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
+
+use super::metadata::MAX_CONCURRENT_LISTS;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 
@@ -92,7 +100,10 @@ impl PendingKind {
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
 ///
-/// Single-writer: any pending instant belongs to a crashed previous write.
+/// Single-writer: a pending instant whose heartbeat is missing or expired
+/// belongs to a failed write and is rolled back. One whose heartbeat is live
+/// belongs to a write still running, and fails the call with
+/// [`CoreError::WriteConflict`] before anything is rolled back.
 /// A rollback left pending by a crash is resumed on its own instant and plan
 /// (Java `getPendingRollbackInfos`), whether its target is still pending or
 /// already gone; MDT-internal instants are never targets.
@@ -103,10 +114,54 @@ pub(crate) async fn rollback_failed_writes(
     table: &Table,
     active_files: &[FileMetadata],
 ) -> Result<bool> {
+    let listing = timeline_listing(active_files);
+    let (initial_pending, initial_rollbacks, initial_completed) = find_pending_instants(listing);
+    let has_candidates = !initial_rollbacks.is_empty()
+        || initial_pending
+            .iter()
+            .any(|instant| PendingKind::DataWrite.matches(&instant.action));
+    if !has_candidates {
+        return Ok(false);
+    }
+    // Wait for any in-flight commit completion task to finish and release the
+    // table lock, then re-list so we never delete files of an instant that just
+    // completed.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
+    let relisted = list_timeline(
+        table.file_system_view.storage.as_ref(),
+        &timeline_dir(table),
+    )
+    .await?;
+    let relisted_completed: std::collections::HashSet<&str> = relisted
+        .completed
+        .iter()
+        .map(|(timestamp, _)| timestamp.as_str())
+        .collect();
+    let initial_completed_refs: std::collections::HashSet<&str> =
+        initial_completed.iter().map(String::as_str).collect();
+    let completed_changed = relisted_completed != initial_completed_refs;
+    let rolled_back =
+        rollback_pending_instants(table, PendingKind::DataWrite, relisted, None).await?;
+    // When a commit completed while waiting for the lock, the caller's initial
+    // timeline listing is stale; signal true so `reload_timeline_for_write`
+    // reloads from storage instead of reusing it.
+    Ok(rolled_back || completed_changed)
+}
+
+/// [`rollback_failed_writes`] for the one pending data instant `instant`,
+/// with any rollback a crash left pending on it. Returns whether there was
+/// one to roll back. The caller named the instant as failed, so its heartbeat
+/// is not read (Java `BaseHoodieWriteClient#rollback`).
+pub(crate) async fn rollback_pending_write(
+    table: &Table,
+    active_files: &[FileMetadata],
+    instant: &str,
+) -> Result<bool> {
     rollback_pending_instants(
         table,
         PendingKind::DataWrite,
         timeline_listing(active_files),
+        Some(instant),
     )
     .await
 }
@@ -120,6 +175,11 @@ pub(crate) async fn rollback_failed_writes(
 /// since. A plan another engine scheduled is left alone and fails the call:
 /// that engine may be executing it, and expects to find it.
 pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
+    // Wait for any cancelled compaction's commit task to finish and release
+    // the table lock before listing, so we never roll back a compaction whose
+    // commit file is still being stored. Released on return before
+    // `request_compaction` takes the lock.
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let listing = list_timeline(storage.as_ref(), &timeline).await?;
@@ -139,24 +199,31 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
             )));
         }
     }
-    rollback_pending_instants(table, PendingKind::Compaction, listing).await?;
+    rollback_pending_instants(table, PendingKind::Compaction, listing, None).await?;
     Ok(())
 }
 
-/// Roll back the pending instants of `kind` in `listing`, and resume the
-/// pending rollbacks that target one. Returns whether there was any.
+/// Roll back the pending instants of `kind` in `listing`, or only the one
+/// at `only` when given, and resume the pending rollbacks that target one. Returns
+/// whether there was any.
 async fn rollback_pending_instants(
     table: &Table,
     kind: PendingKind,
     listing: TimelineListing,
+    only: Option<&str>,
 ) -> Result<bool> {
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
-    pending.retain(|instant| kind.matches(&instant.action));
+    pending.retain(|instant| {
+        kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
+    });
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
-        let Some(rollback) = load_pending_rollback(storage.as_ref(), &timeline, rollback).await?
+        // A rollback of one instant leaves other rollbacks' plans alone.
+        let Some(rollback) =
+            load_pending_rollback(storage.as_ref(), &timeline, rollback, only.is_none(), false)
+                .await?
         else {
             continue;
         };
@@ -165,7 +232,7 @@ async fn rollback_pending_instants(
         };
         // A rollback follows its target: a data write's to the eager pass
         // every write runs, a compaction's to the compaction verb.
-        if !kind.matches(&target.action) {
+        if !kind.matches(&target.action) || only.is_some_and(|only| target.commit_time != only) {
             continue;
         }
         // Java reverts a completed target to inflight before deleting its
@@ -178,6 +245,9 @@ async fn rollback_pending_instants(
             )));
         }
         resumable.entry(target.commit_time).or_insert(rollback);
+    }
+    if kind == PendingKind::DataWrite && only.is_none() {
+        pending = failed_writes(table, storage.as_ref(), &timeline, pending, &resumable).await?;
     }
     let mut targets: Vec<(String, Option<PendingInstant>)> = pending
         .into_iter()
@@ -207,13 +277,118 @@ async fn rollback_pending_instants(
     Ok(rolled_back)
 }
 
+/// Fail with [`CoreError::WriteConflict`] when one of `candidates` has a
+/// live heartbeat: a write still running, in another handle or process, or an
+/// instant this handle keeps open.
+async fn ensure_no_live_heartbeat(
+    table: &Table,
+    storage: &Storage,
+    candidates: &[&PendingInstant],
+) -> Result<()> {
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    let ages = futures::future::try_join_all(candidates.iter().map(|instant| async {
+        if table.heartbeats.take_abandoned(&instant.timestamp) {
+            return Ok(None);
+        }
+        heartbeat_age(storage, &instant.timestamp).await
+    }))
+    .await?;
+    let Some((instant, age)) = candidates
+        .iter()
+        .zip(&ages)
+        .find_map(|(instant, age)| age.filter(|age| *age <= expiry).map(|age| (instant, age)))
+    else {
+        return Ok(());
+    };
+    if table.heartbeats.runs_unscoped(&instant.timestamp) {
+        return Err(CoreError::instant_lost(format!(
+            "{} {} is open on this table handle, started with start_commit; commit or \
+             roll it back before another write",
+            instant.action, instant.timestamp
+        )));
+    }
+    Err(CoreError::instant_lost(format!(
+        "{} {} is pending and its heartbeat is live, last stored {} ms ago (it expires \
+         after {} ms): another writer is writing to the table",
+        instant.action,
+        instant.timestamp,
+        age.as_millis(),
+        expiry.as_millis()
+    )))
+}
+
+/// The start guard of a write that rolls nothing back
+/// (`Table::start_commit`): fails with [`CoreError::WriteConflict`] when a
+/// pending data write in `listing` has a live heartbeat, other than an open
+/// instant this handle keeps, so several staged instants of one handle may
+/// stay open together. Returns the other pending data writes, which are
+/// failed: their heartbeats are missing or expired.
+pub(crate) async fn ensure_no_other_live_writer(
+    table: &Table,
+    listing: TimelineListing,
+) -> Result<std::collections::HashSet<String>> {
+    let (pending, _, _) = find_pending_instants(listing);
+    let candidates: Vec<&PendingInstant> = pending
+        .iter()
+        .filter(|instant| {
+            PendingKind::DataWrite.matches(&instant.action)
+                && !table.heartbeats.runs_unscoped(&instant.timestamp)
+        })
+        .collect();
+    let storage = table.file_system_view.storage.clone();
+    ensure_no_live_heartbeat(table, storage.as_ref(), &candidates).await?;
+    Ok(candidates
+        .into_iter()
+        .map(|instant| instant.timestamp.clone())
+        .collect())
+}
+
+/// The pending data writes among `pending` that failed, judged by their
+/// heartbeats (Java `getInstantsToRollbackForLazyCleanPolicy`). A target of a
+/// rollback being resumed was judged before. One whose heartbeat is live is a
+/// write still running, and refuses the write that found it. The others are
+/// checked against a fresh listing, since a write that completed after
+/// `pending` was listed has deleted its heartbeat by now.
+async fn failed_writes(
+    table: &Table,
+    storage: &Storage,
+    timeline_dir: &str,
+    pending: Vec<PendingInstant>,
+    resumable: &HashMap<String, PendingRollback>,
+) -> Result<Vec<PendingInstant>> {
+    let candidates: Vec<&PendingInstant> = pending
+        .iter()
+        .filter(|instant| !resumable.contains_key(&instant.timestamp))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(pending);
+    }
+    ensure_no_live_heartbeat(table, storage, &candidates).await?;
+    let still_pending: std::collections::HashSet<String> = list_timeline(storage, timeline_dir)
+        .await?
+        .pending
+        .into_iter()
+        .map(|instant| instant.timestamp)
+        .collect();
+    Ok(pending
+        .into_iter()
+        .filter(|instant| {
+            resumable.contains_key(&instant.timestamp) || still_pending.contains(&instant.timestamp)
+        })
+        .collect())
+}
+
 /// Reads a pending rollback's plan. An unreadable plan on a rollback that
-/// never reached inflight is deleted (nothing ran yet); one that did is
-/// skipped, as Java does.
+/// never reached inflight is deleted when `delete_unreadable` (nothing ran
+/// yet); one that did is skipped, as Java does. With `fail_on_read_error`, a
+/// failed read of a plan that exists fails the call instead of counting as
+/// unreadable.
 async fn load_pending_rollback(
     storage: &Storage,
     timeline_dir: &str,
     rollback: PendingInstant,
+    delete_unreadable: bool,
+    fail_on_read_error: bool,
 ) -> Result<Option<PendingRollback>> {
     let requested = format!("{}.rollback.requested", rollback.timestamp);
     let inflight = rollback
@@ -225,6 +400,10 @@ async fn load_pending_rollback(
         .await
     {
         Ok(bytes) => HoodieRollbackPlan::from_avro_bytes(&bytes).ok(),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => None,
+        Err(error) if fail_on_read_error => return Err(error.into()),
         Err(_) => None,
     };
     match plan {
@@ -234,7 +413,7 @@ async fn load_pending_rollback(
             inflight,
         })),
         None => {
-            if !inflight {
+            if !inflight && delete_unreadable {
                 storage
                     .delete_file(&format!("{timeline_dir}/{requested}"))
                     .await?;
@@ -242,6 +421,29 @@ async fn load_pending_rollback(
             Ok(None)
         }
     }
+}
+
+/// The instants that pending rollbacks in `listing` target, from their
+/// readable plans. Reads only; a plan that does not parse, or is gone, is
+/// skipped, and one that cannot be read fails the call, so a commit is not
+/// completed under a rollback it could not see.
+pub(crate) async fn pending_rollback_targets(
+    table: &Table,
+    listing: TimelineListing,
+) -> Result<std::collections::HashSet<String>> {
+    let storage = table.file_system_view.storage.clone();
+    let timeline = timeline_dir(table);
+    let (_, pending_rollbacks, _) = find_pending_instants(listing);
+    let mut targets = std::collections::HashSet::new();
+    for rollback in pending_rollbacks {
+        if let Some(rollback) =
+            load_pending_rollback(storage.as_ref(), &timeline, rollback, false, true).await?
+            && let Some(target) = rollback.plan.instant_to_rollback
+        {
+            targets.insert(target.commit_time);
+        }
+    }
+    Ok(targets)
 }
 
 /// The action infix of a fencing file name: `{ts}.{action}.requested|inflight`
@@ -461,6 +663,9 @@ async fn rollback_instant(
     resumed: Option<PendingRollback>,
 ) -> Result<()> {
     let start_time = std::time::Instant::now();
+    if table.is_metadata_table_enabled() {
+        ensure_metadata_rollback_allowed(storage, failed_ts).await?;
+    }
 
     // Persist the plan before deleting anything, so a rollback interrupted
     // midway is resumed from the same plan and instant.
@@ -488,7 +693,10 @@ async fn rollback_instant(
                 ),
                 version: Some(1),
             };
-            let rollback_ts = generate_instant_time().await;
+            let rollback_ts = generate_instant_time(&crate::write::metadata::timeline_timezone(
+                &table.hudi_configs,
+            ))
+            .await;
             storage
                 .put_file_if_absent(
                     &format!("{timeline_dir}/{rollback_ts}.rollback.requested"),
@@ -504,18 +712,18 @@ async fn rollback_instant(
             (rollback_ts, plan)
         }
     };
-    let target = plan
-        .instant_to_rollback
-        .clone()
-        .unwrap_or(HoodieInstantInfo {
-            commit_time: failed_ts.to_string(),
-            action: "commit".to_string(),
-        });
+    let target = plan.instant_to_rollback.unwrap_or(HoodieInstantInfo {
+        commit_time: failed_ts.to_string(),
+        action: "commit".to_string(),
+    });
 
     let base = table.base_url();
     let mut partition_meta: HashMap<String, HoodieRollbackPartitionMetadata> = HashMap::new();
     let mut total_deleted = 0i32;
-    for request in plan.rollback_requests.iter().flatten() {
+    // Validate the whole plan before deleting anything. A later request can
+    // contain an unsupported log block or a path outside the table.
+    let mut paths = Vec::new();
+    for request in plan.rollback_requests.into_iter().flatten() {
         if request
             .log_blocks_to_be_deleted
             .as_ref()
@@ -526,16 +734,8 @@ async fn rollback_instant(
                  version 8+ does not use"
             )));
         }
-        for file in &request.files_to_be_deleted {
-            let relative = relative_to_base(&base, file)?;
-            // A surviving file must fail the rollback (Java `RollbackHelper.deleteFiles`):
-            // completing it unfences the instant, and once archival passes the
-            // instant the file reads as committed.
-            if let Err(error) = storage.delete_file(&relative).await
-                && storage.exists(&relative).await.unwrap_or(true)
-            {
-                return Err(error.into());
-            }
+        for file in request.files_to_be_deleted {
+            paths.push(relative_to_base(&base, &file)?);
             let meta = partition_meta
                 .entry(request.partition_path.clone())
                 .or_insert_with(|| HoodieRollbackPartitionMetadata {
@@ -543,9 +743,12 @@ async fn rollback_instant(
                     ..Default::default()
                 });
             total_deleted += 1;
-            meta.success_delete_files.push(file.clone());
+            meta.success_delete_files.push(file);
         }
     }
+    // A surviving file must fail the rollback before the instant is unfenced.
+    // Otherwise it can appear committed once archival passes the instant.
+    storage.delete_files(paths).await?;
 
     // Remove what the crashed write left in the MDT. Required: once the failed
     // instant's fencing files are gone, the valid-instants fence would start
@@ -582,7 +785,10 @@ async fn rollback_instant(
     // Rollback runs only on timeline layout 2 (enforced by
     // `ensure_writable_table_version`), so completed rollbacks always carry a
     // distinct completion timestamp.
-    let completion = generate_instant_time().await;
+    let completion = generate_instant_time(&crate::write::metadata::timeline_timezone(
+        &table.hudi_configs,
+    ))
+    .await;
     storage
         .put_file_if_absent(
             &format!("{timeline_dir}/{rollback_ts}_{completion}.rollback"),
@@ -591,6 +797,68 @@ async fn rollback_instant(
         .await?;
 
     delete_marker_dir(storage, failed_ts).await;
+    // Java `WriterHeartbeatUtils.deleteHeartbeatFile`: never fatal, since the
+    // rollback is complete and no write reads the heartbeat of an instant that
+    // is not pending.
+    if let Err(error) = storage.delete_file(&heartbeat_path(failed_ts)).await {
+        log::warn!("Unable to delete heartbeat for instant {failed_ts}: {error}");
+    }
+    Ok(())
+}
+
+/// The file names on the MDT's active timeline, none when it has no timeline.
+async fn mdt_timeline_names(storage: &Storage) -> Result<Vec<String>> {
+    let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    match storage.list_files(Some(&mdt_timeline)).await {
+        Ok(files) => Ok(files.into_iter().map(|file| file.name).collect()),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse to roll back `failed_ts` once the latest MDT compaction folded its
+/// completed MDT deltacommit in (Java
+/// `HoodieBackedTableMetadataWriter.validateRollback`). Deleting the
+/// deltacommit would leave the compacted base file listing the failed write's
+/// files, which read as committed once archival passes the instant.
+pub(crate) async fn ensure_metadata_rollback_allowed(
+    storage: &Storage,
+    failed_ts: &str,
+) -> Result<()> {
+    refuse_rollback_folded_into_compaction(&mdt_timeline_names(storage).await?, failed_ts)
+}
+
+fn refuse_rollback_folded_into_compaction(
+    timeline_names: &[String],
+    failed_ts: &str,
+) -> Result<()> {
+    let completed = |name: &str, action: &str| -> Option<(String, String)> {
+        let (requested, completion) = name.strip_suffix(action)?.split_once('_')?;
+        Some((requested.to_string(), completion.to_string()))
+    };
+    let Some(completion) = timeline_names
+        .iter()
+        .filter_map(|name| completed(name, ".deltacommit"))
+        .find(|(requested, _)| requested == failed_ts)
+        .map(|(_, completion)| completion)
+    else {
+        return Ok(());
+    };
+    let Some(compaction) = crate::write::archival::latest_completed_compaction(
+        timeline_names.iter().map(String::as_str),
+    ) else {
+        return Ok(());
+    };
+    if completion <= compaction {
+        return Err(CoreError::Write(format!(
+            "cannot roll back {failed_ts}: its metadata table deltacommit completed at \
+             {completion}, so the latest metadata table compaction {compaction} includes it; \
+             restore the table with Spark to an instant before {failed_ts}, as hudi-rs has no \
+             restore yet"
+        )));
+    }
     Ok(())
 }
 
@@ -601,47 +869,46 @@ async fn rollback_instant(
 /// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
 /// the single-writer equivalent, since the log files are per-instant and never
 /// shared.)
-async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
+pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
-    let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {
-        Ok(files) => files,
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mdt_instant_files: Vec<String> = timeline_files
+    let timeline_names = mdt_timeline_names(storage).await?;
+    refuse_rollback_folded_into_compaction(&timeline_names, failed_ts)?;
+    let mdt_instant_files: Vec<String> = timeline_names
         .into_iter()
-        .map(|file| file.name)
         .filter(|name| {
             name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
         })
         .collect();
-    let partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
+    let mut partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
         Ok(partitions) => partitions,
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    for partition in partitions {
-        if partition == ".hoodie" {
-            continue;
-        }
+    // Only the listings are independent. Keep just the matching paths and
+    // finish deleting their logs before removing the MDT instant files.
+    let log_pattern = &format!("_{failed_ts}.log.");
+    partitions.retain(|partition| partition != ".hoodie");
+    let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
         let files = match storage.list_files(Some(&dir)).await {
             Ok(files) => files,
             Err(crate::storage::error::StorageError::ObjectStoreError(
                 object_store::Error::NotFound { .. },
-            )) => continue,
+            )) => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
-        for file in files {
-            // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
-            if file.name.contains(&format!("_{failed_ts}.log.")) {
-                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
-            }
-        }
+        // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
+        Ok(files
+            .into_iter()
+            .filter(|file| file.name.contains(log_pattern))
+            .map(|file| format!("{dir}/{}", file.name))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    for path in logs.into_iter().flatten() {
+        storage.delete_file(&path).await?;
     }
     for name in mdt_instant_files {
         storage
@@ -653,7 +920,44 @@ async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{action_from_fencing_name, relative_to_base};
+    use super::{
+        action_from_fencing_name, refuse_rollback_folded_into_compaction, relative_to_base,
+    };
+
+    /// A completed MDT deltacommit is refused once a compaction requested at or
+    /// after its completion folded it in, and allowed otherwise.
+    #[test]
+    fn test_rollback_refused_once_the_latest_mdt_compaction_includes_it() {
+        // Instant `n` of a timeline whose instants are one millisecond apart.
+        let t = |n: u32| format!("2026010100000{n:04}");
+        let refuse = |names: &[String], failed: u32| {
+            refuse_rollback_folded_into_compaction(names, &t(failed))
+        };
+        let completed = |requested: u32, completion: u32, action: &str| {
+            format!("{}_{}.{action}", t(requested), t(completion))
+        };
+
+        let folded = vec![completed(2, 3, "deltacommit"), completed(4, 5, "commit")];
+        let error = refuse(&folded, 2).unwrap_err();
+        assert!(
+            error.to_string().contains("restore the table with Spark"),
+            "{error}"
+        );
+        let at_request = vec![completed(2, 4, "deltacommit"), completed(4, 5, "commit")];
+        assert!(refuse(&at_request, 2).is_err());
+
+        // Completed after the compaction was requested: not in its base file.
+        let after = vec![completed(2, 5, "deltacommit"), completed(4, 6, "commit")];
+        assert!(refuse(&after, 2).is_ok());
+        // Not completed, or no compaction: nothing was folded in.
+        let pending = vec![
+            format!("{}.deltacommit.inflight", t(2)),
+            completed(4, 5, "commit"),
+        ];
+        assert!(refuse(&pending, 2).is_ok());
+        let uncompacted = vec![completed(2, 3, "deltacommit")];
+        assert!(refuse(&uncompacted, 2).is_ok());
+    }
 
     /// Plan paths written by either engine resolve to the same table-relative
     /// path, whatever scheme spelling the writer used.
@@ -779,6 +1083,59 @@ mod lifecycle_tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_rollback_validates_all_requests_before_deleting_files() {
+        use super::{HoodieRollbackPlan, HoodieRollbackRequest, PendingRollback, rollback_instant};
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let storage = &table.file_system_view.storage;
+        let path = "first.parquet";
+        storage.put_file(path, vec![1]).await.unwrap();
+        for invalid in [
+            HoodieRollbackRequest {
+                log_blocks_to_be_deleted: Some([("file.log".to_string(), 1)].into()),
+                ..Default::default()
+            },
+            HoodieRollbackRequest {
+                files_to_be_deleted: vec!["file:///outside-table/second.parquet".to_string()],
+                ..Default::default()
+            },
+        ] {
+            let first = HoodieRollbackRequest {
+                files_to_be_deleted: vec![path.to_string()],
+                ..Default::default()
+            };
+            let resumed = PendingRollback {
+                timestamp: "30000101000000001".to_string(),
+                inflight: true,
+                plan: HoodieRollbackPlan {
+                    rollback_requests: Some(vec![first, invalid]),
+                    ..Default::default()
+                },
+            };
+            let error = rollback_instant(
+                &table,
+                storage,
+                ".hoodie/timeline",
+                "30000101000000000",
+                None,
+                Some(resumed),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, crate::error::CoreError::Unsupported(_)),
+                "{error}"
+            );
+            assert!(storage.exists(path).await.unwrap());
+        }
     }
 
     /// Fabricated crashed write (fencing + markers + partial file + orphan MDT

@@ -108,8 +108,8 @@ make test-rust
 # or
 cargo test --workspace
 
-# For all tests in a crate / package
-cargo test -p hudi-core
+# For all tests in a crate / package (Lance tests need `--features lance`)
+cargo test -p hudi-core --features lance
 
 # For a specific test case
 cargo test -p hudi-core table::tests::hudi_table_get_schema

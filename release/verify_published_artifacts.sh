@@ -17,7 +17,8 @@
 # specific language governing permissions and limitations
 # under the License.
 #
-# Verify the artifacts a release tag published to crates.io and pypi.org.
+# Verify the artifacts a release tag published to crates.io and pypi.org, and
+# the crates' API docs on docs.rs.
 #
 # verify_src_release.sh covers the source release, which is the ASF release
 # proper. This covers the convenience binaries, which are what almost everyone
@@ -85,6 +86,7 @@ echo "Verifying published artifacts for $version (pypi: $pypi_version)"
 # The three crates publish in one cargo invocation, so a partial set means the
 # publish died part-way and the version can never be re-published.
 echo ">>> Verifying crates.io..."
+published_crates=()
 for crate in hudi-core hudi-datafusion hudi; do
   # Distinguish a registry we could not reach from a version that is not there.
   # Only the second means the release is broken, and the remedy for that is a
@@ -97,6 +99,7 @@ for crate in hudi-core hudi-datafusion hudi; do
     200)
       if grep -q "\"num\":\"$version\"" "$body"; then
         echo "    $crate $version: present"
+        published_crates+=("$crate")
       else
         note_failure "$crate $version: MISSING from crates.io"
       fi
@@ -106,6 +109,38 @@ for crate in hudi-core hudi-datafusion hudi; do
       ;;
     *)
       note_unknown "$crate $version: not checked (crates.io returned $http_code)"
+      published_crates+=("$crate")
+      ;;
+  esac
+done
+
+# ------------------------------------------------------------------ docs.rs --
+# docs.rs builds each crate after publish, in its own memory-limited sandbox
+# with the features [package.metadata.docs.rs] names, so a crate can publish
+# cleanly and still have no API docs. It answers 404 until it has attempted the
+# build, which can take a while after publish. A crate missing from crates.io
+# is already a failure above, so it is not checked again here.
+echo ">>> Verifying docs.rs..."
+for crate in ${published_crates[@]+"${published_crates[@]}"}; do
+  body=$work_root/docsrs-$crate.json
+  http_code=$(curl -s -o "$body" -w '%{http_code}' \
+    -H 'User-Agent: hudi-rs release verification' \
+    "https://docs.rs/crate/$crate/$version/status.json" || true)
+  case "$http_code" in
+    200)
+      if grep -q '"doc_status":true' "$body"; then
+        echo "    $crate $version: documented"
+      elif grep -q '"doc_status":false' "$body"; then
+        note_failure "$crate $version: docs.rs build FAILED (see https://docs.rs/crate/$crate/$version/builds)"
+      else
+        note_unknown "$crate $version: not checked (docs.rs returned an unexpected response)"
+      fi
+      ;;
+    404)
+      note_unknown "$crate $version: not checked (docs.rs has not built it yet)"
+      ;;
+    *)
+      note_unknown "$crate $version: not checked (docs.rs returned ${http_code:-no response})"
       ;;
   esac
 done

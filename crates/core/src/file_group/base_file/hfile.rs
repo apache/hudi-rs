@@ -256,6 +256,7 @@ impl HFileBaseFileReader {
                 ))
             },
         )
+        .fuse()
         .boxed();
 
         Ok(BaseFileStream::new(schema, stream))

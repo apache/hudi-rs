@@ -34,13 +34,17 @@ use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, ReaderProjection};
 use lance_file::versions::reader_projection_from_column_names;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreRegistry};
+use lance_io::object_store::{
+    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_DOWNLOAD_RETRY_COUNT, DEFAULT_LOCAL_IO_PARALLELISM,
+    ObjectStore as LanceObjectStore,
+};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjPath;
 use object_store_lance::path::Path as LancePath;
 use tokio::sync::OnceCell;
+use url::Url;
 
 use super::lance_object_store::LanceObjectStoreAdapter;
 use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream};
@@ -79,40 +83,41 @@ impl LanceBaseFileReader {
         let scheduler = self
             .scheduler
             .get_or_try_init(|| async {
-                let storage_accessor = Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        (*self.storage.options).clone(),
-                    ),
-                );
-                // `ObjectStoreParams::object_store` is marked deprecated in lance-io
-                // in favor of implementing `ObjectStoreProvider`. We still set
-                // it here so Lance reuses the ObjectStore we already built (with
-                // hudi-rs's storage options applied) and skips re-resolving
-                // credentials. `storage_options_accessor` itself is current API.
-                #[allow(deprecated)]
-                let params = lance_io::object_store::ObjectStoreParams {
-                    object_store: Some((
+                let (lance_uri, io_parallelism) = if self.storage.base_url.scheme() == "file" {
+                    ("file:///", DEFAULT_LOCAL_IO_PARALLELISM)
+                } else {
+                    ("memory:///", DEFAULT_CLOUD_IO_PARALLELISM)
+                };
+                let lance_url = Url::parse(lance_uri).map_err(StorageError::UrlParseError)?;
+                // `LanceObjectStore::try_new` always looks up the URL's scheme
+                // in Lance's global default registry and validates Lance-only
+                // `storage_options`. Pass a built-in scheme (`file:///` for
+                // local, `memory:///` for remote) with `None` options so Lance
+                // neither logs warnings on unknown schemes nor runs cloud
+                // provider validation if another crate enables `lance-io` cloud
+                // features, while still choosing local (4 KiB) vs remote
+                // (64 KiB) block sizes.
+                let lance_store = Arc::new(
+                    LanceObjectStore::try_new(
                         Arc::new(LanceObjectStoreAdapter::new(
                             self.storage.object_store.clone(),
                         )),
-                        (*self.storage.base_url).clone(),
-                    )),
-                    storage_options_accessor: Some(storage_accessor),
-                    ..Default::default()
-                };
-
-                let (lance_store, _root_path) = LanceObjectStore::from_uri_and_params(
-                    Arc::new(ObjectStoreRegistry::default()),
-                    self.storage.base_url.as_str(),
-                    &params,
-                )
-                .await
-                .map_err(|e| {
-                    StorageError::Creation(format!(
-                        "Failed to create Lance object store for {}: {e}",
-                        self.storage.base_url
-                    ))
-                })?;
+                        lance_url,
+                        None,
+                        None,
+                        false,
+                        false,
+                        io_parallelism,
+                        DEFAULT_DOWNLOAD_RETRY_COUNT,
+                        None,
+                    )
+                    .map_err(|e| {
+                        StorageError::Creation(format!(
+                            "Failed to create Lance object store for {}: {e}",
+                            self.storage.base_url
+                        ))
+                    })?,
+                );
 
                 let scheduler_config = SchedulerConfig::max_bandwidth(&lance_store);
                 Ok::<_, StorageError>(ScanScheduler::new(lance_store, scheduler_config))
@@ -292,13 +297,14 @@ impl BaseFileReader for LanceBaseFileReader {
                     .await;
             }
 
-            let (reader, _) = self
+            let (reader, metadata) = self
                 .open_file_reader_with_metadata(
                     relative_path,
                     options.projection.as_deref(),
                     options.known_file_size,
                 )
                 .await?;
+            let restore_nulls = drops_struct_nulls(&metadata);
 
             let batch_size = options
                 .batch_size
@@ -328,7 +334,14 @@ impl BaseFileReader for LanceBaseFileReader {
             let arrow_schema = lance_stream.schema().clone();
 
             let mapped_stream = lance_stream
-                .map(|result| result.map_err(StorageError::from))
+                .map(move |result| {
+                    let batch = result.map_err(StorageError::from)?;
+                    if restore_nulls {
+                        restore_struct_nulls(batch)
+                    } else {
+                        Ok(batch)
+                    }
+                })
                 .boxed();
 
             Ok(BaseFileStream::new(arrow_schema, mapped_stream))
@@ -387,15 +400,141 @@ impl BaseFileReader for LanceBaseFileReader {
     }
 }
 
+/// Whether the file stores no struct validity: a Lance 2.0 file returns a null
+/// struct as a valid one whose children are all null. Later versions keep it.
+fn drops_struct_nulls(metadata: &CachedFileMetadata) -> bool {
+    metadata.version == lance_file::version::ConcreteFileVersion::V2_0
+}
+
+/// Restores the struct nulls a Lance 2.0 file cannot store under a BLOB column
+/// (`hudi_type` `BLOB`), where a struct whose children are all null is null: a
+/// valid BLOB has a `type`, and a valid `reference` an `external_path`. An
+/// `INLINE` row's null `reference` relies on this. Elsewhere a struct is left as
+/// read: a null struct and a valid one holding only nulls look the same in the
+/// file, and a 2.0 writer refuses a null in a non-nullable field even under a
+/// null struct, so no required child marks one.
+fn restore_struct_nulls(batch: RecordBatch) -> std::result::Result<RecordBatch, StorageError> {
+    use arrow_array::{Array, ArrayRef, StructArray};
+    use arrow_buffer::{BooleanBuffer, NullBuffer};
+    use arrow_schema::{ArrowError, DataType, Field};
+    fn restore(
+        field: &Field,
+        array: &ArrayRef,
+        in_blob: bool,
+    ) -> std::result::Result<ArrayRef, ArrowError> {
+        let (DataType::Struct(fields), Some(structs)) = (
+            field.data_type(),
+            array.as_any().downcast_ref::<StructArray>(),
+        ) else {
+            return Ok(array.clone());
+        };
+        let in_blob = in_blob
+            || field
+                .metadata()
+                .get("hudi_type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("BLOB"));
+        let children = fields
+            .iter()
+            .zip(structs.columns())
+            .map(|(child, column)| restore(child, column, in_blob))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut nulls = structs.nulls().cloned();
+        if in_blob && field.is_nullable() && !children.is_empty() {
+            // A row is valid where any child is; a child without nulls makes all valid.
+            let mut any_valid = Some(BooleanBuffer::new_unset(structs.len()));
+            for child in &children {
+                match (child.logical_nulls(), any_valid.as_mut()) {
+                    (None, _) => {
+                        any_valid = None;
+                        break;
+                    }
+                    (Some(child_nulls), Some(valid)) => *valid = &*valid | child_nulls.inner(),
+                    (Some(_), None) => {}
+                }
+            }
+            let restored = any_valid.map(NullBuffer::new);
+            nulls = NullBuffer::union(nulls.as_ref(), restored.as_ref());
+        }
+        Ok(std::sync::Arc::new(StructArray::try_new(
+            fields.clone(),
+            children,
+            nulls,
+        )?))
+    }
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Struct(_)))
+    {
+        return Ok(batch);
+    }
+    let columns = schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| restore(field, column, false))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::config::HudiConfigs;
     use crate::storage::counting::CountingObjectStore;
     use hudi_test::SampleTable;
     use std::io::Write;
     use tempfile::TempDir;
-    use url::Url;
+
+    #[test]
+    fn restores_null_structs_only_under_a_blob_column() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::{Array, ArrayRef, Int32Array, StringArray, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        // A Lance 2.0 file returns a null struct as a valid one holding nulls.
+        fn read_as(fields: Vec<Field>, columns: Vec<ArrayRef>) -> ArrayRef {
+            Arc::new(StructArray::new(Fields::from(fields), columns, None))
+        }
+        let valid = |a: &dyn Array| (0..a.len()).map(|i| a.is_valid(i)).collect::<Vec<_>>();
+
+        // A BLOB as Java writes it to Lance, every field nullable: row 0 inline (null
+        // `reference`), row 1 a null BLOB.
+        let blob_reference = read_as(
+            vec![Field::new("external_path", DataType::Utf8, true)],
+            vec![Arc::new(StringArray::from(vec![None::<&str>, None]))],
+        );
+        let blob = read_as(
+            vec![
+                Field::new("type", DataType::Utf8, true),
+                Field::new("reference", blob_reference.data_type().clone(), true),
+            ],
+            vec![
+                Arc::new(StringArray::from(vec![Some("INLINE"), None])),
+                blob_reference,
+            ],
+        );
+        // Outside a BLOB: a null struct and a valid one of nulls look the same.
+        let optional = read_as(
+            vec![Field::new("a", DataType::Int32, true)],
+            vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
+        );
+        let blob_field = Field::new("blob", blob.data_type().clone(), true).with_metadata(
+            std::collections::HashMap::from([("hudi_type".to_string(), "BLOB".to_string())]),
+        );
+        let schema = Schema::new(vec![
+            Field::new("optional", optional.data_type().clone(), true),
+            blob_field,
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![optional, blob]).unwrap();
+
+        let restored = restore_struct_nulls(batch).unwrap();
+        assert_eq!(valid(restored.column(0).as_ref()), [true, true]);
+        let blob = restored.column(1).as_struct();
+        assert_eq!(valid(blob), [true, false]);
+        assert_eq!(valid(blob.column(1).as_ref()), [false, false]);
+    }
 
     fn lance_test_storage() -> Arc<Storage> {
         let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow();
@@ -431,37 +570,59 @@ mod tests {
             .to_string()
     }
 
+    /// Reading a Lance base file must flow through the caller-supplied object
+    /// store and match disk across built-in, cloud, HTTP(S), and custom URL
+    /// schemes without consulting Lance's cloud store registry.
     #[tokio::test]
-    async fn test_lance_reader_reads_data_through_a_non_local_store() {
-        // Lance reads a file:// URL straight from disk and uses the given store
-        // only for size lookups, so only a non-local store carries the data reads.
+    async fn test_lance_reader_reads_through_provided_store_across_schemes() {
         let file_name = lance_base_file_name();
         let table_path = SampleTable::V9LanceNonpartitioned.path_to_cow();
         let bytes = std::fs::read(std::path::Path::new(&table_path).join(&file_name)).unwrap();
+        let from_disk = LanceBaseFileReader::new(lance_test_storage())
+            .read_data(&file_name, BaseFileReadOptions::new())
+            .await
+            .unwrap();
+        assert!(from_disk.num_rows() > 0);
+
         let memory = object_store::memory::InMemory::new();
         memory
             .put(&ObjPath::from(format!("table/{file_name}")), bytes.into())
             .await
             .unwrap();
-        let (store, counts) = CountingObjectStore::new(Arc::new(memory));
-        let storage = Storage::new_with_object_store(
-            Url::parse("memory:///table/").unwrap(),
-            store,
-            Arc::new(HudiConfigs::empty()),
-        );
+        let memory: Arc<dyn object_store::ObjectStore> = Arc::new(memory);
 
-        let from_memory = LanceBaseFileReader::new(storage)
-            .read_data(&file_name, BaseFileReadOptions::new())
-            .await
-            .unwrap();
-        let from_disk = LanceBaseFileReader::new(lance_test_storage())
-            .read_data(&file_name, BaseFileReadOptions::new())
-            .await
-            .unwrap();
+        let base_urls = [
+            "memory:///table/",
+            "s3a://bucket/table/",
+            "s3://bucket/table/",
+            "gs://bucket/table/",
+            "az://container/table/",
+            "azure://container/table/",
+            "abfs://container/table/",
+            "abfss://container@account.dfs.core.windows.net/table/",
+            "adl://container/table/",
+            "http://example.com/table/",
+            "https://example.com/table/",
+            "testfs://host/table/",
+        ];
 
-        assert!(from_memory.num_rows() > 0);
-        assert_eq!(from_memory, from_disk);
-        assert!(counts.gets() > 0);
+        for base_url in base_urls {
+            let (store, counts) = CountingObjectStore::new(memory.clone());
+            let storage = Storage::new_with_object_store(
+                Url::parse(base_url).unwrap(),
+                store,
+                Arc::new(HudiConfigs::empty()),
+            );
+            let batch = LanceBaseFileReader::new(storage)
+                .read_data(&file_name, BaseFileReadOptions::new())
+                .await
+                .unwrap_or_else(|e| panic!("failed to read Lance file under {base_url}: {e}"));
+            assert_eq!(batch, from_disk, "batch mismatch for {base_url}");
+            assert!(
+                counts.gets() > 0,
+                "expected reads under {base_url} to flow through the provided object store"
+            );
+        }
     }
 
     #[tokio::test]

@@ -260,6 +260,11 @@ impl HudiConfigs {
         self.raw_options.as_ref().clone()
     }
 
+    /// Borrow the configs as [String] options, without the copy [`Self::as_options`] makes.
+    pub(crate) fn raw_options(&self) -> &HashMap<String, String> {
+        &self.raw_options
+    }
+
     /// Validate the associated config using the given parser by execute the [ConfigParser::validate] method.
     pub fn validate(&self, parser: impl ConfigParser<Output = HudiConfigValue>) -> Result<()> {
         parser.validate(&self.raw_options)

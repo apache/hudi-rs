@@ -23,6 +23,21 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 
+/// The most bytes one byte of deflate data can inflate to.
+const MAX_DEFLATE_RATIO: usize = 1032;
+
+/// The most bytes reserved before inflating; a larger block grows as it inflates.
+const MAX_RESERVED_INFLATE: usize = 1024 * 1024;
+
+/// How much to reserve for inflating `compressed_len` bytes that are said to
+/// hold `uncompressed_size`. The size comes from the file, so it is trusted only
+/// as far as that much compressed data can inflate to, and up to a fixed cap.
+pub(crate) fn inflated_capacity(uncompressed_size: usize, compressed_len: usize) -> usize {
+    uncompressed_size
+        .min(compressed_len.saturating_mul(MAX_DEFLATE_RATIO))
+        .min(MAX_RESERVED_INFLATE)
+}
+
 /// Compression codec IDs used in HFile.
 /// These IDs are stored in the HFile trailer and must not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,7 +99,8 @@ impl CompressionCodec {
             CompressionCodec::None => Ok(compressed_data.to_vec()),
             CompressionCodec::Gzip => {
                 let mut decoder = GzDecoder::new(compressed_data);
-                let mut decompressed = Vec::with_capacity(uncompressed_size);
+                let capacity = inflated_capacity(uncompressed_size, compressed_data.len());
+                let mut decompressed = Vec::with_capacity(capacity);
                 decoder.read_to_end(&mut decompressed).map_err(|e| {
                     HFileError::DecompressionError(format!("GZIP decompression failed: {e}"))
                 })?;
@@ -115,6 +131,17 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn test_inflated_capacity_is_bounded_by_the_data_and_a_fixed_cap() {
+        assert_eq!(inflated_capacity(100, 10), 100);
+        assert_eq!(inflated_capacity(usize::MAX, 10), 10 * MAX_DEFLATE_RATIO);
+        // A 2 MiB block that claims a near-2 GiB size reserves only the cap.
+        assert_eq!(
+            inflated_capacity(i32::MAX as usize, 2 * 1024 * 1024),
+            MAX_RESERVED_INFLATE
+        );
+    }
 
     #[test]
     fn test_from_id_maps_known_codec_ids() -> Result<()> {

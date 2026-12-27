@@ -472,8 +472,13 @@ async fn plan_window(base_uri: &str, window: &ReadOptions) -> Vec<(String, Strin
             let instants = slice
                 .base_file
                 .iter()
-                .map(|base| base.commit_timestamp.clone())
-                .chain(slice.log_files.iter().map(|log| log.timestamp.clone()))
+                .map(|base| base.commit_time.clone())
+                .chain(
+                    slice
+                        .log_files
+                        .iter()
+                        .map(|log| log.delta_commit_time.clone()),
+                )
                 .collect();
             (
                 slice.partition_path.clone(),

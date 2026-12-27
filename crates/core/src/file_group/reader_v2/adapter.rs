@@ -209,7 +209,7 @@ fn base_file_commit_time(base_file_path: &str) -> Option<String> {
     file_name
         .parse::<crate::file_group::base_file::BaseFile>()
         .ok()
-        .map(|base_file| base_file.commit_timestamp)
+        .map(|base_file| base_file.commit_time)
 }
 
 /// Pin the read to the end of the timeline when the caller did not bound it.

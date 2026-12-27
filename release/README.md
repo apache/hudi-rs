@@ -185,10 +185,13 @@ RELEASE_VER=x.y.z-rc.1
 ./release/verify_published_artifacts.sh $RELEASE_VER
 ```
 
-This checks all three crates on crates.io, the full wheel set plus the sdist on pypi.org, and then
-installs and reads a table with each wheel it can reach from the machine you run it on: both linux
-wheels through docker, and the macOS wheel when run on macOS. Pass `--skip-functional` to skip the
-install-and-read tests.
+This checks all three crates on crates.io and their API docs on docs.rs, the full wheel set plus the
+sdist on pypi.org, and then installs and reads a table with each wheel it can reach from the machine
+you run it on: both linux wheels through docker, and the macOS wheel when run on macOS. Pass
+`--skip-functional` to skip the install-and-read tests.
+
+docs.rs builds each crate some time after publish, so right after the publish its checks may report
+the crates as not built yet; re-run the script later.
 
 It exits 0 when everything it checked passed, 1 when an artifact is missing or broken, and 2 when a
 check could not run at all, which is a reason to re-run rather than to cut a new release candidate.

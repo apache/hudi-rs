@@ -62,6 +62,10 @@ fn extract_codec(session: Bound<PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
     Ok(codec.clone())
 }
 
+/// A Hudi table as a DataFusion table provider.
+///
+/// Register it on a ``datafusion.SessionContext`` with ``register_table`` and query it with
+/// SQL. Requires the ``datafusion`` package, installed with the ``hudi[datafusion]`` extra.
 #[cfg(not(tarpaulin_include))]
 #[pyclass(name = "HudiDataFusionDataSource", from_py_object)]
 #[derive(Clone)]
