@@ -23,7 +23,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::cast::AsArray;
+use arrow_array::types::Decimal128Type;
+use arrow_array::{
+    Array, ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -809,6 +814,24 @@ async fn test_write_rejects_partitioned_record_index() {
     assert_eq!(timeline_file_count(dir.path()), instants);
 }
 
+/// Replaces the schema in the table's only commit, as an `ALTER TABLE` with schema-on-read
+/// does, so that the base file keeps the old types.
+fn set_commit_schema(dir: &Path, schema: &str) {
+    let commit_path = std::fs::read_dir(dir.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|e| e == "commit" || e == "deltacommit")
+        })
+        .unwrap();
+    let mut commit =
+        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&commit_path).unwrap()).unwrap();
+    let extra_metadata = commit.extra_metadata.as_mut().unwrap();
+    extra_metadata.insert("schema".to_string(), schema.to_string());
+    std::fs::write(&commit_path, commit.to_avro_bytes().unwrap()).unwrap();
+}
+
 /// Column stats hold the old float bounds, which must be converted as the rows are.
 #[tokio::test]
 async fn test_a_column_changed_to_decimal_prunes_by_its_converted_bounds() {
@@ -828,21 +851,14 @@ async fn test_a_column_changed_to_decimal_prunes_by_its_converted_bounds() {
     .unwrap();
     table.append([batch]).await.unwrap();
 
-    let commit_path = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|e| e == "commit"))
-        .unwrap();
-    let mut commit =
-        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&commit_path).unwrap()).unwrap();
     let decimal = r#"{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}"#;
-    let schema = format!(
-        r#"{{"type":"record","name":"r","fields":[{{"name":"id","type":"string"}},
-            {{"name":"f","type":["null",{decimal}]}},{{"name":"d","type":["null",{decimal}]}}]}}"#
+    set_commit_schema(
+        dir.path(),
+        &format!(
+            r#"{{"type":"record","name":"r","fields":[{{"name":"id","type":"string"}},
+                {{"name":"f","type":["null",{decimal}]}},{{"name":"d","type":["null",{decimal}]}}]}}"#
+        ),
     );
-    let extra_metadata = commit.extra_metadata.as_mut().unwrap();
-    extra_metadata.insert("schema".to_string(), schema);
-    std::fs::write(&commit_path, commit.to_avro_bytes().unwrap()).unwrap();
 
     let table = Table::new(path).await.unwrap();
     for column in ["f", "d"] {
@@ -856,5 +872,69 @@ async fn test_a_column_changed_to_decimal_prunes_by_its_converted_bounds() {
             let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
             assert_eq!(rows, files, "{column} = {value}");
         }
+    }
+}
+
+/// A number the new decimal type cannot hold reads as null, and its row can still be
+/// updated or deleted while the base file keeps the old value.
+#[tokio::test]
+async fn test_a_row_that_does_not_fit_a_changed_decimal_can_be_updated_and_deleted() {
+    async fn rows(table: &Table) -> Vec<(String, Option<i128>)> {
+        let mut rows = Vec::new();
+        for batch in table.read(&ReadOptions::new()).await.unwrap() {
+            let ids = batch["id"].as_string::<i32>();
+            let values = batch["v"].as_primitive::<Decimal128Type>();
+            rows.extend((0..batch.num_rows()).map(|i| {
+                let value = values.is_valid(i).then(|| values.value(i));
+                (ids.value(i).to_string(), value)
+            }));
+        }
+        rows.sort();
+        rows
+    }
+    let row = |id: &str, value: Option<i128>| (id.to_string(), value);
+
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let ids = StringArray::from(vec!["a", "b", "c"]);
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(ids) as ArrayRef),
+            ("v", Arc::new(Int32Array::from(vec![100, 2, 100]))),
+        ])
+        .unwrap();
+        table.append([batch]).await.unwrap();
+        set_commit_schema(
+            dir.path(),
+            r#"{"type":"record","name":"r","fields":[{"name":"id","type":"string"},
+                {"name":"v","type":["null",
+                    {"type":"bytes","logicalType":"decimal","precision":4,"scale":2}]}]}"#,
+        );
+
+        let mut table = Table::new(path).await.unwrap();
+        let expected = [row("a", None), row("b", Some(200)), row("c", None)];
+        assert_eq!(rows(&table).await, expected);
+
+        let five = Decimal128Array::from(vec![500])
+            .with_precision_and_scale(4, 2)
+            .unwrap();
+        let update = RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+            ("v", Arc::new(five)),
+        ])
+        .unwrap();
+        table.upsert([update]).await.unwrap();
+        let expected = [row("a", Some(500)), row("b", Some(200)), row("c", None)];
+        assert_eq!(rows(&table).await, expected);
+
+        table.delete("id = 'c'").await.unwrap();
+        assert_eq!(rows(&table).await, expected[..2]);
     }
 }

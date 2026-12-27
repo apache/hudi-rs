@@ -25,7 +25,7 @@
 //! promoted types. Java-parity cast rules:
 //!   * Float32→Float64: STRING-MEDIATED (both Java paths do this) so values stay exact
 //!   * numeric→Utf8: Java `String.valueOf` formatting
-//!   * float→decimal: through the decimal string, HALF_UP; an overflow is an error
+//!   * float→decimal: through the decimal string, HALF_UP
 //!   * decimal→Utf8: Java `BigDecimal.toString` formatting
 //!   * struct/list/map: recursive
 //!   * everything else: `arrow_cast::cast`
@@ -35,7 +35,6 @@ use crate::error::CoreError;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
-use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
 use std::sync::Arc;
@@ -431,12 +430,9 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
         // little less than 1.005, so rounding the double itself gives 1.00. Spark's
         // vectorized reader widens a float to a double first, so it reads 1.005f as 1.00.
         (DataType::Float32 | DataType::Float64, DataType::Decimal128(_, scale)) => {
-            cast_strict(&floats_to_decimal_strings(src, *scale)?, target_field)
+            arrow_cast::cast(&floats_to_decimal_strings(src, *scale)?, tt)
+                .map_err(|e| CoreError::Schema(format!("evolution float->decimal: {e}")))
         }
-        (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-            DataType::Decimal128(_, _),
-        ) => cast_strict(src, target_field),
         (DataType::Decimal128(_, _), DataType::Utf8) => {
             let plain = arrow_cast::cast(src, &DataType::Utf8)
                 .map_err(|e| CoreError::Schema(format!("evolution decimal->utf8: {e}")))?;
@@ -650,21 +646,6 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
         _ => arrow_cast::cast(src, tt)
             .map_err(|e| CoreError::Schema(format!("evolution cast {st} -> {tt}: {e}"))),
     }
-}
-
-/// Cast that fails on a value `target` cannot hold, where `arrow_cast::cast` gives null.
-fn cast_strict(src: &ArrayRef, target: &FieldRef) -> Result<ArrayRef> {
-    let options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    cast_with_options(src, target.data_type(), &options).map_err(|e| {
-        CoreError::Schema(format!(
-            "evolution: cannot read column '{}' as {}: {e}",
-            target.name(),
-            target.data_type()
-        ))
-    })
 }
 
 /// Java `BigDecimal.toString` semantics for a decimal printed without an exponent:
@@ -1269,16 +1250,20 @@ mod tests {
     }
 
     #[test]
-    fn test_a_number_too_large_for_the_decimal_is_an_error() {
-        let target = DataType::Decimal128(4, 2);
+    fn test_a_number_too_large_for_the_decimal_is_null() {
+        let expected = Decimal128Array::from(vec![None, Some(200)])
+            .with_precision_and_scale(4, 2)
+            .unwrap();
         for src in [
-            Arc::new(Float64Array::from(vec![100.0])) as ArrayRef,
-            Arc::new(Float32Array::from(vec![100.0])),
-            Arc::new(Int32Array::from(vec![100])),
-            Arc::new(Int64Array::from(vec![100])),
+            Arc::new(Float64Array::from(vec![100.0, 2.0])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![f64::MAX, 2.0])),
+            Arc::new(Float64Array::from(vec![99.995, 2.0])),
+            Arc::new(Float32Array::from(vec![100.0, 2.0])),
+            Arc::new(Int32Array::from(vec![100, 2])),
+            Arc::new(Int64Array::from(vec![i64::MAX, 2])),
         ] {
-            let error = evolve(src, target.clone()).unwrap_err().to_string();
-            assert!(error.contains("column 'c'"), "{error}");
+            let actual = evolve(src, DataType::Decimal128(4, 2)).unwrap();
+            assert_eq!(actual.as_ref(), &expected as &dyn Array);
         }
     }
 
