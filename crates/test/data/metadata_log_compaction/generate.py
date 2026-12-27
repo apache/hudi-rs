@@ -50,13 +50,13 @@ options = {
 }
 # The third write log-compacts the metadata table before it adds its own entries,
 # so the compacted blocks have a later instant than the move of `b` to `y`. The
-# fourth write does so again.
+# fourth write does so again before it moves `c`.
 for i, rows in enumerate(
     [
-        "('a', 1, 1, 'x'), ('b', 1, 2, 'x'), ('c', 1, null, 'x')",
-        "('d', 2, 3, 'x')",
-        "('b', 3, 4, 'y')",
-        "('e', 4, 5, 'y')",
+        "('a', 1, 1, 'x'), ('b', 1, 2, 'x'), ('c', 1, 3, 'x'), ('d', 1, null, 'x')",
+        "('e', 2, 4, 'x')",
+        "('b', 3, 5, 'y')",
+        "('c', 4, 6, 'y')",
     ]
 ):
     (

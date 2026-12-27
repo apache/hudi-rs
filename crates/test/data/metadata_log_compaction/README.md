@@ -30,10 +30,10 @@ python generate.py hudi-spark3.5-bundle_2.12-1.1.1.jar <new directory>
 
 | Write | Rows |
 | --- | --- |
-| 1 | `a`, `b` and `c` in partition `x`; `v` of `c` is null |
-| 2 | `d` in `x` |
+| 1 | `a`, `b`, `c` and `d` in partition `x`; `v` of `d` is null |
+| 2 | `e` in `x` |
 | 3 | `b` moves to `y` |
-| 4 | `e` in `y` |
+| 4 | `c` moves to `y` |
 
 Spark log-compacts the metadata table inside writes 3 and 4, before they add their
 own entries. The compacted blocks so have a later instant than the entries of the

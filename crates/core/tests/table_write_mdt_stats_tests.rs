@@ -36,7 +36,7 @@ use hudi_core::metadata::table::encode::{
 use hudi_core::metadata::table::hash::{column_stats_index_key, partition_stats_index_key};
 use hudi_core::metadata::table::records::{FilesPartitionRecord, decode_files_partition_record};
 use hudi_core::storage::Storage;
-use hudi_core::table::Table;
+use hudi_core::table::{ReadOptions, Table};
 use hudi_core::timeline::InstantRange;
 use tempfile::tempdir;
 use url::Url;
@@ -824,13 +824,20 @@ async fn test_compaction_counts_log_compacted_blocks_once() {
     table
         .delete_keys([hudi_core::index::HoodieKey {
             record_key: "e".to_string(),
-            partition_path: "y".to_string(),
+            partition_path: "x".to_string(),
         }])
         .await
         .unwrap();
 
     let (bases, logs) = list_mdt_partition_files(&path, "column_stats");
     assert_eq!(bases.len(), 2, "the metadata table must be compacted");
+
+    // The record index must keep where the last write moved `c`.
+    let options = ReadOptions::new().with_filters([("id", "=", "c")]).unwrap();
+    assert_eq!(table.get_file_slices(&options).await.unwrap().len(), 1);
+    let rows = table.read(&options).await.unwrap();
+    assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+
     // Leaves only what the compaction wrote.
     for log in logs {
         std::fs::remove_file(path.join(log)).unwrap();
@@ -842,5 +849,5 @@ async fn test_compaction_counts_log_compacted_blocks_once() {
         .map(|stats| (stats.value_count, stats.null_count))
         .collect();
     counts.sort();
-    assert_eq!(counts, [(1, 0), (1, 0), (1, 0), (2, 1), (3, 1)]);
+    assert_eq!(counts, [(1, 0), (1, 0), (1, 0), (2, 1), (3, 1), (4, 1)]);
 }

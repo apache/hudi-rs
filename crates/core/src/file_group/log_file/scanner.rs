@@ -120,7 +120,8 @@ struct CollectedBlocks {
 
 impl CollectedBlocks {
     /// Put each log-compacted block in the place of the newest block it replaces,
-    /// and drop the blocks it replaces.
+    /// and drop the blocks it replaces. One that replaces none of the blocks is
+    /// dropped too.
     ///
     /// `relative_paths` are the files of `all_blocks`. They can be of several file
     /// groups, which Java log-compacts one by one, so each is handled on its own.
@@ -223,8 +224,16 @@ fn apply_file_group_log_compactions(
         {
             continue;
         }
-        let position = instant.and_then(|i| positions.get(&i).copied());
-        kept.push((position.unwrap_or(own), block));
+        let position = if is_log_compacted(&block) {
+            // Without a block it replaces, its records are in the base file, as in Java.
+            match instant.and_then(|i| positions.get(&i).copied()) {
+                Some(position) => position,
+                None => continue,
+            }
+        } else {
+            own
+        };
+        kept.push((position, block));
     }
     kept.sort_by_key(|(position, _)| *position);
     Ok(kept.into_iter().map(|(_, block)| block).collect())
@@ -850,6 +859,13 @@ mod tests {
         let kept: Vec<LogBlock> = collected.iter_valid_blocks().collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].instant_time().unwrap(), I1);
+    }
+
+    /// The blocks it replaces are in an earlier file slice, merged into the base file.
+    #[tokio::test]
+    async fn test_a_log_compacted_block_without_a_block_it_replaces_is_dropped() {
+        let files = [("f-0", I3, ""), ("f-0", I4, I1)];
+        assert_eq!(scan_log_compacted(&files, &[I1, I3, I4]).await, [I3]);
     }
 
     /// One scan can read several file groups, and one instant writes to them all.
