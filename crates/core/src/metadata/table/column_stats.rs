@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use arrow_array::{Array, Float32Array, Float64Array, RecordBatch};
 use arrow_schema::{DataType, Schema, TimeUnit};
 use bytes::Bytes;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::statistics::Statistics as ParquetStatistics;
 
@@ -59,21 +60,55 @@ pub struct ColumnRangeStats {
     pub total_uncompressed_size: i64,
 }
 
+#[derive(Default)]
+pub(crate) struct NanColumns {
+    has_nan: HashSet<String>,
+    has_non_nan: HashSet<String>,
+}
+
+impl NanColumns {
+    fn contains_nan(&self, name: &str) -> bool {
+        self.has_nan.contains(name)
+    }
+
+    fn contains_only_nan(&self, name: &str) -> bool {
+        self.contains_nan(name) && !self.has_non_nan.contains(name)
+    }
+}
+
 /// Read file-level column ranges from in-memory Parquet bytes (Java `ParquetUtils`).
 ///
 /// Covers every top-level column of a type any index version supports; the
 /// metadata writer narrows that to [`columns_to_index`] for the table. Parquet
 /// omits NaN values from float min/max statistics, so the file's range is
-/// widened with a NaN maximum when the source batches contain one.
+/// widened with a NaN maximum when the source batches contain one. Only float
+/// columns are decoded; all other ranges come from the footer.
 pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeStats>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
         .map_err(|e| CoreError::Write(format!("Failed to open Parquet for column stats: {e}")))?;
     let schema = builder.schema().clone();
     let metadata = builder.metadata().clone();
+    let float_roots: Vec<usize> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, field)| {
+            matches!(field.data_type(), DataType::Float32 | DataType::Float64).then_some(index)
+        })
+        .collect();
+    if float_roots.is_empty() {
+        return Ok(column_ranges_from_parquet_metadata(
+            metadata.as_ref(),
+            schema.as_ref(),
+            &NanColumns::default(),
+        ));
+    }
+    let projection_mask = ProjectionMask::roots(builder.parquet_schema(), float_roots);
+    let builder = builder.with_projection(projection_mask);
     let mut reader = builder
         .build()
         .map_err(|e| CoreError::Write(format!("Failed to read Parquet for column stats: {e}")))?;
-    let mut nan_columns = HashSet::new();
+    let mut nan_columns = NanColumns::default();
     for batch in &mut reader {
         let batch = batch.map_err(|e| {
             CoreError::Write(format!("Failed to read Parquet for column stats: {e}"))
@@ -88,20 +123,17 @@ pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeS
 }
 
 /// Collect float columns containing NaN values from the original batches.
-pub(crate) fn nan_columns_from_batches(batches: &[RecordBatch]) -> Result<HashSet<String>> {
-    let mut nan_columns = HashSet::new();
+pub(crate) fn nan_columns_from_batches(batches: &[RecordBatch]) -> Result<NanColumns> {
+    let mut nan_columns = NanColumns::default();
     for batch in batches {
         add_nan_columns(batch, &mut nan_columns)?;
     }
     Ok(nan_columns)
 }
 
-pub(crate) fn add_nan_columns(
-    batch: &RecordBatch,
-    nan_columns: &mut HashSet<String>,
-) -> Result<()> {
+pub(crate) fn add_nan_columns(batch: &RecordBatch, nan_columns: &mut NanColumns) -> Result<()> {
     for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
-        let has_nan = match field.data_type() {
+        match field.data_type() {
             DataType::Float32 => {
                 let values = array
                     .as_any()
@@ -112,7 +144,9 @@ pub(crate) fn add_nan_columns(
                             field.name()
                         ))
                     })?;
-                float_array_contains_nan(values, |row| values.value(row).is_nan())
+                record_float_values(field.name(), values, nan_columns, |row| {
+                    values.value(row).is_nan()
+                });
             }
             DataType::Float64 => {
                 let values = array
@@ -124,19 +158,32 @@ pub(crate) fn add_nan_columns(
                             field.name()
                         ))
                     })?;
-                float_array_contains_nan(values, |row| values.value(row).is_nan())
+                record_float_values(field.name(), values, nan_columns, |row| {
+                    values.value(row).is_nan()
+                });
             }
-            _ => false,
-        };
-        if has_nan {
-            nan_columns.insert(field.name().clone());
+            _ => {}
         }
     }
     Ok(())
 }
 
-fn float_array_contains_nan<T: Array>(values: &T, is_nan: impl Fn(usize) -> bool) -> bool {
-    (0..values.len()).any(|row| values.is_valid(row) && is_nan(row))
+fn record_float_values<T: Array>(
+    name: &str,
+    values: &T,
+    nan_columns: &mut NanColumns,
+    is_nan: impl Fn(usize) -> bool,
+) {
+    for row in 0..values.len() {
+        if !values.is_valid(row) {
+            continue;
+        }
+        if is_nan(row) {
+            nan_columns.has_nan.insert(name.to_string());
+        } else {
+            nan_columns.has_non_nan.insert(name.to_string());
+        }
+    }
 }
 
 /// File-level column ranges from a Parquet footer and the Arrow schema of
@@ -144,7 +191,7 @@ fn float_array_contains_nan<T: Array>(values: &T, is_nan: impl Fn(usize) -> bool
 pub(crate) fn column_ranges_from_parquet_metadata(
     metadata: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
-    nan_columns: &HashSet<String>,
+    nan_columns: &NanColumns,
 ) -> Vec<ColumnRangeStats> {
     let type_by_name: HashMap<&str, &DataType> = schema
         .fields()
@@ -167,6 +214,8 @@ pub(crate) fn column_ranges_from_parquet_metadata(
         /// and max upward, so they stay valid (just not tight) bounds, and
         /// Java publishes them as-is (ParquetUtils.readColumnStatsFromMetadata).
         range_incomplete: bool,
+        /// A chunk had no statistics, so even its null count is unknown.
+        stats_unavailable: bool,
     }
 
     let mut by_col: HashMap<String, Acc> = HashMap::new();
@@ -220,6 +269,7 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             } else {
                 // Stats disabled for the chunk: range and null count unknown.
                 acc.range_incomplete = true;
+                acc.stats_unavailable = true;
             }
         }
     }
@@ -227,13 +277,28 @@ pub(crate) fn column_ranges_from_parquet_metadata(
     let mut out: Vec<ColumnRangeStats> = by_col
         .into_iter()
         .map(|(column_name, mut acc)| {
-            if nan_columns.contains(&column_name) {
+            if nan_columns.contains_nan(&column_name) {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
                         acc.max = Some(ColumnStatValue::Float(f32::NAN));
                     }
                     Some(DataType::Float64) => {
                         acc.max = Some(ColumnStatValue::Double(f64::NAN));
+                    }
+                    _ => {}
+                }
+            }
+            if nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
+                match type_by_name.get(column_name.as_str()) {
+                    Some(DataType::Float32) => {
+                        acc.min = Some(ColumnStatValue::Float(f32::NAN));
+                        acc.max = Some(ColumnStatValue::Float(f32::NAN));
+                        acc.range_incomplete = false;
+                    }
+                    Some(DataType::Float64) => {
+                        acc.min = Some(ColumnStatValue::Double(f64::NAN));
+                        acc.max = Some(ColumnStatValue::Double(f64::NAN));
+                        acc.range_incomplete = false;
                     }
                     _ => {}
                 }
@@ -668,10 +733,11 @@ fn merge_max(a: Option<ColumnStatValue>, b: Option<ColumnStatValue>) -> Option<C
     }
 }
 
-fn compare_stat_values(
+pub(crate) fn compare_stat_values(
     left: &ColumnStatValue,
     right: &ColumnStatValue,
 ) -> Option<std::cmp::Ordering> {
+    use ColumnStatValue::*;
     let compare_float = |left: f32, right: f32| match (left.is_nan(), right.is_nan()) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => std::cmp::Ordering::Greater,
@@ -685,13 +751,37 @@ fn compare_stat_values(
         (false, false) => left.total_cmp(&right),
     };
     match (left, right) {
-        (ColumnStatValue::Float(left), ColumnStatValue::Float(right)) => {
-            Some(compare_float(*left, *right))
+        (Boolean(left), Boolean(right)) => left.partial_cmp(right),
+        (Int(left), Int(right)) => left.partial_cmp(right),
+        (Long(left), Long(right)) => left.partial_cmp(right),
+        (Float(left), Float(right)) => Some(compare_float(*left, *right)),
+        (Double(left), Double(right)) => Some(compare_double(*left, *right)),
+        (Bytes(left), Bytes(right)) => left.partial_cmp(right),
+        (String(left), String(right)) => left.partial_cmp(right),
+        (Date(left), Date(right)) => left.partial_cmp(right),
+        (TimeMicros(left), TimeMicros(right)) => left.partial_cmp(right),
+        (TimestampMicros(left), TimestampMicros(right)) => left.partial_cmp(right),
+        (LocalTimestampMicros(left), LocalTimestampMicros(right)) => left.partial_cmp(right),
+        (
+            Decimal {
+                unscaled: left,
+                scale: left_scale,
+                ..
+            },
+            Decimal {
+                unscaled: right,
+                scale: right_scale,
+                ..
+            },
+        ) => {
+            let scale = (*left_scale).max(*right_scale);
+            rescale_decimal(*left, *left_scale, scale)?.partial_cmp(&rescale_decimal(
+                *right,
+                *right_scale,
+                scale,
+            )?)
         }
-        (ColumnStatValue::Double(left), ColumnStatValue::Double(right)) => {
-            Some(compare_double(*left, *right))
-        }
-        _ => left.partial_cmp(right),
+        _ => None,
     }
 }
 
@@ -927,7 +1017,8 @@ mod tests {
             .set_row_groups(vec![empty, full])
             .build();
 
-        let ranges = column_ranges_from_parquet_metadata(&metadata, &schema, &HashSet::new());
+        let ranges =
+            column_ranges_from_parquet_metadata(&metadata, &schema, &NanColumns::default());
         let id = ranges.iter().find(|r| r.column_name == "id").unwrap();
         assert!(id.range_known);
         assert_eq!(id.min_value, Some(ColumnStatValue::Long(50)));
@@ -1317,6 +1408,7 @@ mod tests {
             Field::new("f32", DataType::Float32, false),
             Field::new("f64", DataType::Float64, false),
             Field::new("finite", DataType::Float64, false),
+            Field::new("all_nan", DataType::Float64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -1324,6 +1416,7 @@ mod tests {
                 Arc::new(Float32Array::from(vec![1.0, f32::NAN, 10.0])) as ArrayRef,
                 Arc::new(Float64Array::from(vec![1.0, f64::NAN, 10.0])),
                 Arc::new(Float64Array::from(vec![2.0, 3.0, 4.0])),
+                Arc::new(Float64Array::from(vec![f64::NAN; 3])),
             ],
         )
         .unwrap();
@@ -1356,6 +1449,15 @@ mod tests {
                 &by_name["f64"].max_value,
                 Some(ColumnStatValue::Double(value)) if value.is_nan()
             ));
+            assert!(by_name["all_nan"].range_known);
+            assert!(matches!(
+                &by_name["all_nan"].min_value,
+                Some(ColumnStatValue::Double(value)) if value.is_nan()
+            ));
+            assert!(matches!(
+                &by_name["all_nan"].max_value,
+                Some(ColumnStatValue::Double(value)) if value.is_nan()
+            ));
             let finite_range = by_name["finite"];
             assert!(finite_range.range_known);
             assert_eq!(finite_range.min_value, Some(ColumnStatValue::Double(2.0)));
@@ -1374,20 +1476,20 @@ mod tests {
 
     #[test]
     fn test_partition_stats_keep_nan_as_greatest_float_value() {
-        assert_eq!(
+        assert!(matches!(
             merge_max(
                 Some(ColumnStatValue::Double(10.0)),
                 Some(ColumnStatValue::Double(f64::NAN))
             ),
-            Some(ColumnStatValue::Double(f64::NAN))
-        );
-        assert_eq!(
+            Some(ColumnStatValue::Double(value)) if value.is_nan()
+        ));
+        assert!(matches!(
             merge_max(
                 Some(ColumnStatValue::Double(f64::NAN)),
                 Some(ColumnStatValue::Double(10.0))
             ),
-            Some(ColumnStatValue::Double(f64::NAN))
-        );
+            Some(ColumnStatValue::Double(value)) if value.is_nan()
+        ));
         assert_eq!(
             merge_min(
                 Some(ColumnStatValue::Double(1.0)),

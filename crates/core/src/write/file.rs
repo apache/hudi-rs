@@ -18,7 +18,7 @@
  */
 //! File encoders for engines that own output paths and commit publication.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arrow::array::{ArrayRef, AsArray};
 use arrow_array::RecordBatch;
@@ -38,7 +38,7 @@ use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::column_stats::{
-    ColumnRangeStats, add_nan_columns, column_ranges_from_parquet_metadata,
+    ColumnRangeStats, NanColumns, add_nan_columns, column_ranges_from_parquet_metadata,
     nan_columns_from_batches,
 };
 use crate::util::concurrency::{cpu_job_slots, run_cpu_job_groups, run_cpu_jobs};
@@ -118,7 +118,7 @@ pub struct ParquetFileWriter {
     schema: SchemaRef,
     key_footer: Option<RecordKeyFooter>,
     collect_column_ranges: bool,
-    nan_columns: HashSet<String>,
+    nan_columns: NanColumns,
 }
 
 /// Configures a [`ParquetFileWriter`] for a base file or a data log block.
@@ -216,7 +216,7 @@ impl ParquetFileWriter {
             schema,
             key_footer: bloom.as_ref().map(RecordKeyFooter::new),
             collect_column_ranges,
-            nan_columns: HashSet::new(),
+            nan_columns: NanColumns::default(),
         })
     }
 
@@ -512,11 +512,6 @@ pub(crate) async fn encode_parquet(
             .ok_or_else(|| CoreError::Write("parquet file was not encoded".to_string()));
     }
     let (file, column_writers) = new_parquet_writer(&schema, props)?.into_serialized_writer()?;
-    let nan_columns = if collect_ranges {
-        nan_columns_from_batches(&batches)?
-    } else {
-        HashSet::new()
-    };
     let mut leaves_per_field = vec![0usize; num_fields];
     for leaf in 0..file.schema_descr().num_columns() {
         leaves_per_field[file.schema_descr().get_column_root_idx(leaf)] += 1;
@@ -550,6 +545,11 @@ pub(crate) async fn encode_parquet(
     );
     let file = run_cpu_job_groups(row_groups, window, file, append_row_group).await?;
     let finish = move || {
+        let nan_columns = if collect_ranges {
+            nan_columns_from_batches(&batches)?
+        } else {
+            NanColumns::default()
+        };
         let footer = bloom
             .map(|config| record_key_footer(&config, &batches))
             .transpose()?;
@@ -578,7 +578,7 @@ fn finish_parquet_file(
     key_footer: Option<RecordKeyFooter>,
     schema: &Schema,
     collect_ranges: bool,
-    nan_columns: &HashSet<String>,
+    nan_columns: &NanColumns,
 ) -> Result<EncodedFile> {
     if let Some(footer) = key_footer {
         for (key, value) in footer.finish() {
@@ -1154,7 +1154,11 @@ mod tests {
             ),
             format!(
                 "{:?}",
-                column_ranges_from_parquet_metadata(&metadata, schema.as_ref(), &HashSet::new())
+                column_ranges_from_parquet_metadata(
+                    &metadata,
+                    schema.as_ref(),
+                    &NanColumns::default(),
+                )
             )
         );
         Ok(row_groups)

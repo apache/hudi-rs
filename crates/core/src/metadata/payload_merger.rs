@@ -36,6 +36,7 @@
 
 use std::collections::HashMap;
 
+use crate::metadata::table::column_stats::compare_stat_values;
 use crate::metadata::table::encode::{ColumnStatValue, ColumnStatsMetadata};
 use crate::metadata::table_record::HoodieMetadataFileInfo;
 
@@ -140,41 +141,6 @@ fn merge_bound(
         },
         (Some(old), None) => Some(old.clone()),
         (None, new) => new.clone(),
-    }
-}
-
-/// Natural-order comparison for same-variant stat values.
-fn compare_stat_values(a: &ColumnStatValue, b: &ColumnStatValue) -> Option<std::cmp::Ordering> {
-    use ColumnStatValue::*;
-    match (a, b) {
-        (Boolean(x), Boolean(y)) => x.partial_cmp(y),
-        (Int(x), Int(y)) => x.partial_cmp(y),
-        (Long(x), Long(y)) => x.partial_cmp(y),
-        (Float(x), Float(y)) => x.partial_cmp(y),
-        (Double(x), Double(y)) => x.partial_cmp(y),
-        (Bytes(x), Bytes(y)) => x.partial_cmp(y),
-        (String(x), String(y)) => x.partial_cmp(y),
-        (Date(x), Date(y)) => x.partial_cmp(y),
-        (TimeMicros(x), TimeMicros(y)) => x.partial_cmp(y),
-        (TimestampMicros(x), TimestampMicros(y)) => x.partial_cmp(y),
-        (LocalTimestampMicros(x), LocalTimestampMicros(y)) => x.partial_cmp(y),
-        (
-            Decimal {
-                unscaled: x,
-                scale: sx,
-                ..
-            },
-            Decimal {
-                unscaled: y,
-                scale: sy,
-                ..
-            },
-        ) => {
-            use crate::metadata::table::encode::rescale_decimal;
-            let scale = (*sx).max(*sy);
-            rescale_decimal(*x, *sx, scale)?.partial_cmp(&rescale_decimal(*y, *sy, scale)?)
-        }
-        _ => None,
     }
 }
 
@@ -284,5 +250,23 @@ mod tests {
         }
         // Cross-variant comparison is undefined -> None.
         assert_eq!(compare_stat_values(&V::Int(1), &V::Long(1)), None);
+    }
+
+    #[test]
+    fn test_merge_column_stats_union_keeps_nan_maximum() {
+        let mut older = stats(1, 10, 10, false);
+        older.min_value = Some(ColumnStatValue::Double(1.0));
+        older.max_value = Some(ColumnStatValue::Double(f64::NAN));
+        let mut newer = stats(2, 20, 5, false);
+        newer.min_value = Some(ColumnStatValue::Double(2.0));
+        newer.max_value = Some(ColumnStatValue::Double(20.0));
+
+        let merged = MetadataPayloadMerger.merge_column_stats(&older, &newer);
+
+        assert_eq!(merged.min_value, Some(ColumnStatValue::Double(1.0)));
+        assert!(matches!(
+            merged.max_value,
+            Some(ColumnStatValue::Double(value)) if value.is_nan()
+        ));
     }
 }

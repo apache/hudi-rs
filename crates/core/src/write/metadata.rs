@@ -29,8 +29,8 @@ use crate::hfile::{CompressionCodec, HFileBuilder, HFileReader};
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::table::column_stats::{
     COLUMN_STATS_COLUMN_LIST_KEY, COLUMN_STATS_MAX_COLUMNS_KEY, ColumnRangeStats,
-    MAX_COLUMNS_TO_INDEX, aggregate_partition_stats, coerce_stat_value, column_stats_for_file,
-    columns_to_index,
+    MAX_COLUMNS_TO_INDEX, NanColumns, add_nan_columns, aggregate_partition_stats,
+    coerce_stat_value, column_stats_for_file, columns_to_index,
 };
 use crate::metadata::table::encode::{
     ColumnStatValue, ColumnStatsMetadata, FilesMetadataEntry, RecordIndexEntry, StatsIndexVersion,
@@ -1516,6 +1516,7 @@ pub(crate) async fn column_stats_updates_from_base_files<'a>(
     files: impl IntoIterator<Item = (&'a HoodieWriteStat, Option<&'a [ColumnRangeStats]>)>,
     schema: &Schema,
 ) -> Result<Vec<StatsFileUpdate>> {
+    use crate::file_group::base_file::reader::BaseFileReadOptions;
     use futures::{StreamExt, TryStreamExt};
     if !table.is_metadata_table_enabled() || !is_column_stats_enabled(table) {
         return Ok(Vec::new());
@@ -1550,14 +1551,51 @@ pub(crate) async fn column_stats_updates_from_base_files<'a>(
                     let size = stat
                         .file_size_in_bytes
                         .and_then(|size| u64::try_from(size).ok());
-                    let (footer, _) = reader.fetch_metadata(path, size).await?;
+                    let (footer, file_size) = reader.fetch_metadata(path, size).await?;
                     let file_metadata = footer.file_metadata();
                     let schema = parquet::arrow::parquet_to_arrow_schema(
                         file_metadata.schema_descr(),
                         file_metadata.key_value_metadata(),
                     )?;
+                    let float_columns: Vec<String> = schema
+                        .fields()
+                        .iter()
+                        .filter(|field| {
+                            matches!(
+                                field.data_type(),
+                                arrow_schema::DataType::Float32 | arrow_schema::DataType::Float64
+                            )
+                        })
+                        .map(|field| field.name().clone())
+                        .collect();
+                    let mut nan_columns = NanColumns::default();
+                    if !float_columns.is_empty() {
+                        let open_options =
+                            BaseFileReadOptions::new().with_known_file_size(file_size);
+                        let choose: crate::file_group::base_file::reader::ChooseReadOptions<'_> =
+                            Box::new(
+                                move |_: &crate::file_group::base_file::reader::FooterSchemas| {
+                                    Ok(BaseFileReadOptions::new().with_projection(float_columns))
+                                },
+                            );
+                        let mut stream = reader
+                            .read_stream_with_footer(
+                                path,
+                                open_options,
+                                choose,
+                                footer.clone(),
+                                None,
+                            )
+                            .await?
+                            .into_stream();
+                        while let Some(batch) = stream.next().await {
+                            add_nan_columns(&batch?, &mut nan_columns)?;
+                        }
+                    }
                     crate::metadata::table::column_stats::column_ranges_from_parquet_metadata(
-                        &footer, &schema,
+                        &footer,
+                        &schema,
+                        &nan_columns,
                     )
                 }
             };
@@ -4267,5 +4305,77 @@ mod tests {
         for names in [[clean.clone(), completed.clone()], [completed, clean]] {
             assert!(committed(&names).completed_before(&at(2), &at(6)));
         }
+    }
+
+    #[tokio::test]
+    async fn test_column_stats_footer_fallback_reads_nan_values() {
+        use arrow_array::{Float64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["n"])),
+                Arc::new(StringArray::from(vec!["sf"])),
+                Arc::new(Float64Array::from(vec![f64::NAN])),
+            ],
+        )
+        .unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("nan-stats")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_column_stats_enabled(true)
+            .with_partition_stats_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        table.append([batch]).await.unwrap();
+
+        let entry = std::fs::read_dir(dir.path().join("city=sf"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "parquet")
+            })
+            .expect("written parquet file");
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let file_size = entry.metadata().unwrap().len() as i64;
+        let relative_path = format!("city=sf/{file_name}");
+        let stat = HoodieWriteStat {
+            path: Some(relative_path),
+            partition_path: Some("city=sf".to_string()),
+            file_size_in_bytes: Some(file_size),
+            ..Default::default()
+        };
+        let updates =
+            column_stats_updates_from_base_files(&table, [(&stat, None)], schema.as_ref())
+                .await
+                .unwrap();
+        let value_range = updates[0]
+            .ranges
+            .iter()
+            .find(|range| range.column_name == "value")
+            .unwrap();
+
+        assert!(value_range.range_known);
+        assert!(matches!(
+            &value_range.min_value,
+            Some(ColumnStatValue::Double(value)) if value.is_nan()
+        ));
+        assert!(matches!(
+            &value_range.max_value,
+            Some(ColumnStatValue::Double(value)) if value.is_nan()
+        ));
     }
 }

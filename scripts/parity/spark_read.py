@@ -28,6 +28,7 @@ metadata table, with and without data skipping (column_stats and
 partition_stats pruning), and fails (exit 3) if the two disagree, so pruning
 on stale or unreadable stats surfaces as missing rows.
 """
+
 import argparse
 import json
 import sys
@@ -35,21 +36,23 @@ import sys
 from pyspark.sql import SparkSession
 
 
-def read_rows(spark, path, use_metadata, extra_options=None, where=None):
-    reader = (
-        spark.read.format("hudi")
-        .option("hoodie.metadata.enable", "true" if use_metadata else "false")
+def read_rows(
+    spark, path, use_metadata, extra_options=None, where=None, ids_only=False
+):
+    reader = spark.read.format("hudi").option(
+        "hoodie.metadata.enable", "true" if use_metadata else "false"
     )
     for k, v in (extra_options or {}).items():
         reader = reader.option(k, v)
     df = reader.load(path)
     if where:
         df = df.where(where)
-    columns = [c for c in ["id", "part", "ts", "value"] if c in df.columns]
-    rows = [
-        {c: row[c] for c in columns}
-        for row in df.select(*columns).collect()
-    ]
+    columns = (
+        ["id"]
+        if ids_only
+        else [c for c in ["id", "part", "ts", "value"] if c in df.columns]
+    )
+    rows = [{c: row[c] for c in columns} for row in df.select(*columns).collect()]
     rows.sort(key=lambda r: (r.get("id") or "", r.get("part") or ""))
     return rows
 
@@ -66,13 +69,19 @@ def main() -> int:
     parser.add_argument("--as-of", help="instant for timetravel mode")
     parser.add_argument("--begin", help="begin instant for incremental/cdc mode")
     parser.add_argument("--end", help="optional end instant for incremental/cdc mode")
-    parser.add_argument("--where", help="snapshot filter, checked with and without data skipping")
+    parser.add_argument(
+        "--where", help="snapshot filter, checked with and without data skipping"
+    )
+    parser.add_argument("--ids-only", action="store_true", help="dump only row ids")
     args = parser.parse_args()
 
     spark = (
         SparkSession.builder.appName("parity-read")
         .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
-        .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
+        .config(
+            "spark.sql.extensions",
+            "org.apache.spark.sql.hudi.HoodieSparkSessionExtension",
+        )
         .getOrCreate()
     )
 
@@ -82,14 +91,21 @@ def main() -> int:
             "hoodie.metadata.index.column.stats.enable": "true",
             "hoodie.metadata.index.partition.stats.enable": "true",
         }
-        pruned = read_rows(spark, args.path, True, skipping, args.where)
+        pruned = read_rows(spark, args.path, True, skipping, args.where, args.ids_only)
         unpruned = read_rows(
-            spark, args.path, True, {"hoodie.enable.data.skipping": "false"}, args.where
+            spark,
+            args.path,
+            True,
+            {"hoodie.enable.data.skipping": "false"},
+            args.where,
+            args.ids_only,
         )
         if pruned != unpruned:
             print("DATA_SKIPPING_MISMATCH", file=sys.stderr)
             print(
-                json.dumps({"where": args.where, "skipping": pruned, "no_skipping": unpruned}),
+                json.dumps(
+                    {"where": args.where, "skipping": pruned, "no_skipping": unpruned}
+                ),
                 file=sys.stderr,
             )
             spark.stop()
@@ -112,7 +128,10 @@ def main() -> int:
             print("--as-of required for timetravel", file=sys.stderr)
             return 2
         rows = read_rows(
-            spark, args.path, use_metadata=True, extra_options={"as.of.instant": args.as_of}
+            spark,
+            args.path,
+            use_metadata=True,
+            extra_options={"as.of.instant": args.as_of},
         )
     else:  # incremental / cdc
         if not args.begin:
@@ -134,6 +153,9 @@ def main() -> int:
             rows.sort(key=lambda r: json.dumps(r, sort_keys=True, default=str))
         else:
             rows = read_rows(spark, args.path, use_metadata=True, extra_options=options)
+
+    if args.ids_only:
+        rows = [row["id"] for row in rows]
 
     with open(args.out, "w") as f:
         json.dump(rows, f, default=str)

@@ -707,18 +707,33 @@ async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
             .await
             .unwrap();
         table.append([batch(vec![("z", 20.0, 5)])]).await.unwrap();
+        table
+            .append([batch(vec![("n", f64::NAN, 5)])])
+            .await
+            .unwrap();
 
         let column_stats = read_stats_records(&table, dir.path(), "column_stats").await;
         let f_stats: Vec<_> = column_stats
             .values()
             .filter(|stats| stats.column_name == "f")
             .collect();
-        assert_eq!(f_stats.len(), 2, "{table_type:?}");
+        assert_eq!(f_stats.len(), 3, "{table_type:?}");
         assert_eq!(
             f_stats
                 .iter()
                 .filter(|stats| matches!(
                     &stats.max_value,
+                    Some(ColumnStatValue::Double(value)) if value.is_nan()
+                ))
+                .count(),
+            2,
+            "{table_type:?}: {f_stats:?}"
+        );
+        assert_eq!(
+            f_stats
+                .iter()
+                .filter(|stats| matches!(
+                    &stats.min_value,
                     Some(ColumnStatValue::Double(value)) if value.is_nan()
                 ))
                 .count(),
@@ -756,20 +771,32 @@ async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
             )
             .await
             .unwrap();
-        let ids: Vec<_> = filtered
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .column_by_name("id")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-                    .iter()
-                    .flatten()
-            })
-            .collect();
+        let ids_for = |batches: &[RecordBatch]| {
+            let mut ids: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                        .map(str::to_string)
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let ids = ids_for(&filtered);
         assert_eq!(ids, vec!["a"], "{table_type:?}");
+
+        let above_15 = table
+            .read(&ReadOptions::new().with_filters([("f", ">", "15")]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ids_for(&above_15), vec!["b", "n", "z"], "{table_type:?}");
     }
 }
 

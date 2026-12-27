@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::index::HoodieKey;
@@ -850,6 +850,29 @@ fn spark_read_where(env: &SparkEnv, path: &Path, filter: &str) -> Vec<Row> {
     spark_read_mode(env, path, &["--where", filter])
 }
 
+fn spark_read_where_ids(env: &SparkEnv, path: &Path, filter: &str) -> Vec<String> {
+    let out = path.with_extension("spark_ids.json");
+    let path_str = path.to_string_lossy().to_string();
+    let out_str = out.to_string_lossy().to_string();
+    run_spark(
+        env,
+        "spark_read.py",
+        &[
+            "--path",
+            &path_str,
+            "--out",
+            &out_str,
+            "--where",
+            filter,
+            "--ids-only",
+        ],
+    );
+    let text = std::fs::read_to_string(&out).expect("spark_read ids output");
+    let mut ids: Vec<String> = serde_json::from_str(&text).expect("spark_read ids json");
+    ids.sort_unstable();
+    ids
+}
+
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_g_data_skipping_on_rs_stats() {
@@ -911,6 +934,59 @@ async fn parity_g_data_skipping_on_rs_stats() {
             );
         }
     }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("part", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("value", DataType::Float64, false),
+    ]));
+    let float_batch = |rows: &[(&str, f64)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["sf"; rows.len()])),
+                Arc::new(Int64Array::from(vec![1; rows.len()])),
+                Arc::new(Float64Array::from(
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mut table = rs_create_with(
+        path,
+        TableTypeValue::CopyOnWrite,
+        true,
+        &[
+            ("hoodie.metadata.index.column.stats.enable", "true"),
+            ("hoodie.metadata.index.partition.stats.enable", "true"),
+        ],
+    )
+    .await;
+    table
+        .append([float_batch(&[("a", 0.0), ("aa", 3.0)])])
+        .await
+        .unwrap();
+    table
+        .append([float_batch(&[("b", 1.0), ("d", 10.0), ("n", f64::NAN)])])
+        .await
+        .unwrap();
+    table
+        .append([float_batch(&[("z", f64::NAN)])])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        spark_read_where_ids(&env, path, "value > 5"),
+        vec!["d", "n", "z"],
+        "Spark data skipping must retain NaN values and the finite high value"
+    );
 }
 
 // ---------------------------------------------------------------------------
