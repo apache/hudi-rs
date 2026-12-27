@@ -811,7 +811,7 @@ impl InstantTimeSwap {
         } else {
             (target, own)
         };
-        Path::from(path.as_ref().replace(&from, &to))
+        Path::parse(path.as_ref().replace(&from, &to)).expect("instant swap preserves valid path")
     }
 }
 
@@ -1054,5 +1054,44 @@ impl ObjectStore for MultipartFaults {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instant_time_swap_preserves_encoded_short_path_segments() {
+        let swap = InstantTimeSwap {
+            own: Arc::new(std::sync::Mutex::new(Some("20260101000000001".to_string()))),
+            target: Arc::new(std::sync::Mutex::new(Some("20260101000000002".to_string()))),
+        };
+
+        let encoded = Path::parse(
+            "C:/Users/RUNNER%7E1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000001.requested",
+        )
+        .unwrap();
+        let swapped = swap.apply(&encoded, true);
+        assert_eq!(
+            swapped.as_ref(),
+            "C:/Users/RUNNER%7E1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000002.requested"
+        );
+        assert_eq!(swap.apply(&swapped, false).as_ref(), encoded.as_ref());
+
+        let literal = Path::from(
+            "C:/Users/RUNNER~1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000001.requested",
+        );
+        let expected_literal = Path::from(
+            "C:/Users/RUNNER~1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000002.requested",
+        );
+        assert_eq!(
+            swap.apply(&literal, true).as_ref(),
+            expected_literal.as_ref()
+        );
+        assert_eq!(
+            swap.apply(&expected_literal, false).as_ref(),
+            literal.as_ref()
+        );
     }
 }
