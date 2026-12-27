@@ -114,7 +114,8 @@ fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String 
 /// set none. Keys are matched as `object_store` matches them, in any case, and
 /// an S3-specific endpoint wins over the general one, as it does there. An
 /// account the URL names is the one `object_store` uses, so the option is left
-/// out then, and an endpoint's trailing `/` doesn't count.
+/// out then, and an endpoint's trailing `/` doesn't count. An explicit regional
+/// S3 endpoint that matches the store's default also leaves the key unchanged.
 fn store_endpoint(
     url: &url::Url,
     options: &std::collections::HashMap<String, String>,
@@ -127,19 +128,34 @@ fn store_endpoint(
     let pairs: Vec<String> = match ObjectStoreScheme::parse(url).ok()?.0 {
         ObjectStoreScheme::AmazonS3 => {
             let (mut s3_endpoint, mut endpoint) = (None, None);
+            let mut region = None;
+            let mut regional_default = matches!(url.scheme(), "s3" | "s3a");
             for (key, value) in options {
                 match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
                     Ok(AmazonS3ConfigKey::S3Endpoint) => s3_endpoint = Some(value_of(value)),
                     Ok(AmazonS3ConfigKey::Endpoint) => endpoint = Some(value_of(value)),
+                    Ok(AmazonS3ConfigKey::Region) => region = Some(value.as_str()),
+                    Ok(AmazonS3ConfigKey::DefaultRegion) if region.is_none() => {
+                        region = Some(value.as_str());
+                    }
+                    Ok(
+                        AmazonS3ConfigKey::VirtualHostedStyleRequest | AmazonS3ConfigKey::S3Express,
+                    ) => {
+                        regional_default &= matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "false" | "0" | "off" | "no" | "n"
+                        );
+                    }
                     _ => {}
                 }
             }
+            let endpoint = s3_endpoint.or(endpoint)?;
+            let region = region.unwrap_or("us-east-1");
+            if regional_default && endpoint == format!("https://s3.{region}.amazonaws.com") {
+                return None;
+            }
             let name = AmazonS3ConfigKey::Endpoint.as_ref();
-            s3_endpoint
-                .or(endpoint)
-                .map(|value| format!("{name}={value}"))
-                .into_iter()
-                .collect()
+            vec![format!("{name}={endpoint}")]
         }
         ObjectStoreScheme::MicrosoftAzure => {
             // `az://container` names no account; `abfss://container@account.dfs...`
@@ -1655,6 +1671,23 @@ mod tests {
         ] {
             assert_ne!(one, key("s3://bucket/t", options), "{options:?}");
         }
+        let path = "s3://bucket/t";
+        let region = ("aws_region", "us-east-1");
+        let endpoint = ("aws_endpoint", "https://s3.us-east-1.amazonaws.com");
+        let implicit = key(path, &[region]);
+        assert_eq!(implicit, key(path, &[region, endpoint]));
+        assert_eq!(implicit, key(path, &[endpoint]));
+        let west = ("AWS_DEFAULT_REGION", "us-west-2");
+        let west_endpoint = ("AWS_ENDPOINT_URL_S3", "https://s3.us-west-2.amazonaws.com/");
+        assert_eq!(
+            key(path, &[west]),
+            key(path, &[west, endpoint, west_endpoint])
+        );
+        assert_ne!(implicit, key(path, &[west, endpoint]));
+        assert_eq!(implicit, key(path, &[west, region, endpoint]));
+        let virtual_hosted = ("aws_virtual_hosted_style_request", "true");
+        assert_ne!(implicit, key(path, &[virtual_hosted, endpoint]));
+
         let abfss = "abfss://c@acct.dfs.core.windows.net/t";
         assert_eq!(
             key(abfss, &[]),
