@@ -393,8 +393,9 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
             }
             other => Err(CoreError::Unsupported(format!(
                 "Record merge mode '{other}' is not supported. Set \
-                 hoodie.read.use.read_optimized.mode=true to read the table's \
-                 base files only"
+                 hoodie.read.use.read_optimized.mode=true in the read's options to \
+                 read the table's base files only; rows that are only in its log \
+                 files are left out"
             ))),
         };
     }
@@ -416,7 +417,8 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
         InferredMode::Custom => Err(CoreError::Unsupported(
             "This table merges with a merger of its own, which the merge-on-read \
              reader cannot reproduce. Set hoodie.read.use.read_optimized.mode=true \
-             to read its base files only, without the log files that need the merger"
+             in the read's options to read its base files only; rows that are only \
+             in its log files are left out"
                 .to_string(),
         )),
     }
@@ -519,7 +521,7 @@ mod tests {
     }
 
     /// The same table is still refused once log files make a merge real, and
-    /// the error names the version that reads it.
+    /// the error names read-optimized mode.
     #[test]
     fn refuses_a_merging_slice_of_a_custom_merge_table_naming_the_way_back() {
         let mut options = minimal_configs();

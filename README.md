@@ -789,7 +789,8 @@ silently redirect every later read.
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
 the reader has none, the read fails rather than returning wrong rows; set
-`hoodie.read.use.read_optimized.mode=true` to read its base files only.
+`hoodie.read.use.read_optimized.mode=true` in the read's options to read its base files only.
+Rows that are only in its log files are left out.
 
 Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`, with the `lance`
 feature), and HFile (metadata tables only).

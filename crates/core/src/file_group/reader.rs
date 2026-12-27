@@ -1031,7 +1031,11 @@ impl FileGroupReader {
                 let version = FileGroupReaderVersion::try_from(usize::from(value))
                     .map_err(CoreError::Config)?;
                 if version == FileGroupReaderVersion::One {
-                    warn_reader_version_one_deprecated();
+                    log_once::warn_once!(
+                        "hoodie.read.file.group.reader.version=1 is deprecated and will be \
+                         removed in a later release; version 2, the default, returns the rows \
+                         Spark does in cases where version 1 does not"
+                    );
                 }
                 Ok(version)
             }
@@ -1088,8 +1092,9 @@ impl FileGroupReader {
             return Err(CoreError::Unsupported(
                 "A table with a CUSTOM record merge mode needs its own merger, \
                  which no reader here implements for this table's payload class. \
-                 Set hoodie.read.use.read_optimized.mode=true to read its base \
-                 files only, without the log files that need the merger"
+                 Set hoodie.read.use.read_optimized.mode=true in the read's options \
+                 to read its base files only; rows that are only in its log files \
+                 are left out"
                     .to_string(),
             ));
         }
@@ -2043,18 +2048,6 @@ fn apply_filter_mask(
     }
     filter_record_batch(&batch, &mask)
         .map_err(|e| ReadFileSliceError(format!("Failed to apply filter mask: {e:?}")))
-}
-
-/// Warns once per process that file group reader version 1 is deprecated (#1465).
-fn warn_reader_version_one_deprecated() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        log::warn!(
-            "hoodie.read.file.group.reader.version=1 is deprecated and will be removed \
-             in a later release; version 2, the default, returns the rows Spark does in \
-             cases where version 1 does not"
-        );
-    });
 }
 
 #[cfg(test)]
@@ -4996,8 +4989,8 @@ mod file_group_reader_version_tests {
         Ok(())
     }
 
-    /// The same table errors once a merge is real, and the error names the
-    /// version that reads it.
+    /// The same table errors once a merge is real, and the error names
+    /// read-optimized mode.
     #[tokio::test]
     async fn test_custom_merge_mode_merging_read_errors_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();

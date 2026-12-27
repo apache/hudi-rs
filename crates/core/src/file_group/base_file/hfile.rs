@@ -1474,7 +1474,20 @@ mod tests {
         .await?
         .read_file_slice_from_paths(BASE, vec![LOG], &ReadOptions::new())
         .await?;
-        assert!(read.num_rows() > 0);
+        // Exactly the base file's rows: the log's updates and inserts are left out.
+        let (_plain, plain_url) = hfile_fixture_with("");
+        let base_only =
+            FileGroupReader::new_with_options(&plain_url, crate::config::util::empty_options())
+                .await?
+                .read_file_slice_from_paths(BASE, Vec::<&str>::new(), &ReadOptions::new())
+                .await?;
+        assert!(base_only.num_rows() > 0);
+        assert_eq!(key_fares(&read), key_fares(&base_only));
+        assert_ne!(
+            key_fares(&read),
+            read_hfile_slice("COMMIT_TIME_ORDERING").await?,
+            "the merged slice must differ from the base file, or this is vacuous"
+        );
         Ok(())
     }
 
@@ -1526,6 +1539,11 @@ mod tests {
             )
             .await?;
 
+        Ok(key_fares(&batch))
+    }
+
+    /// The batch's `(uuid, fare)` pairs, sorted.
+    fn key_fares(batch: &arrow_array::RecordBatch) -> Vec<(String, i64)> {
         let keys = batch
             .column_by_name("uuid")
             .expect("uuid column")
@@ -1538,7 +1556,7 @@ mod tests {
             .map(|i| (keys.value(i).to_string(), fares.value(i) as i64))
             .collect();
         got.sort();
-        Ok(got)
+        got
     }
 
     fn expected(uuid0003: i64) -> Vec<(String, i64)> {
