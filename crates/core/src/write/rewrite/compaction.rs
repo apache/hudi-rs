@@ -93,12 +93,16 @@ fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
 /// URL leaves out. These go in this key only: one endpoint can be written in
 /// several ways, which in the lock's key could give one table two locks.
 fn async_compaction_key(table: &Table) -> String {
-    let base_path = table_base_path(table);
-    if table.storage.object_store_injected {
-        let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
+    registry_key(table_base_path(table), &table.storage)
+}
+
+/// [`async_compaction_key`] for a table at `base_path` over `storage`.
+fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String {
+    if storage.object_store_injected {
+        let store = std::sync::Arc::as_ptr(&storage.object_store) as *const ();
         format!("{base_path}#{store:p}")
     } else {
-        match store_endpoint(&table.storage.base_url, &table.storage.options) {
+        match store_endpoint(&storage.base_url, &storage.options) {
             Some(endpoint) => format!("{base_path}#{endpoint}"),
             None => base_path,
         }
@@ -107,7 +111,8 @@ fn async_compaction_key(table: &Table) -> String {
 
 /// The endpoint or account in `options` that the store at `url` connects to,
 /// as `key=value` pairs under the option's canonical name; `None` when they
-/// set none.
+/// set none. An account the URL names is the one `object_store` uses, so the
+/// option is left out then, and an endpoint's trailing `/` doesn't count.
 fn store_endpoint(
     url: &url::Url,
     options: &std::collections::HashMap<String, String>,
@@ -117,6 +122,9 @@ fn store_endpoint(
     use object_store::azure::AzureConfigKey;
 
     let scheme = ObjectStoreScheme::parse(url).ok()?.0;
+    // `az://container` names none; `abfss://container@account.dfs...` and
+    // `https://account.blob...` name it in the host.
+    let url_names_account = url.host_str().is_some_and(|host| host.contains('.'));
     let mut pairs: Vec<String> = options
         .iter()
         .filter_map(|(key, value)| {
@@ -126,6 +134,7 @@ fn store_endpoint(
                     _ => return None,
                 },
                 ObjectStoreScheme::MicrosoftAzure => match key.parse::<AzureConfigKey>().ok()? {
+                    AzureConfigKey::AccountName if url_names_account => return None,
                     key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
                         key.as_ref().to_string()
                     }
@@ -133,7 +142,7 @@ fn store_endpoint(
                 },
                 _ => return None,
             };
-            Some(format!("{name}={}", value.trim()))
+            Some(format!("{name}={}", value.trim().trim_end_matches('/')))
         })
         .collect();
     pairs.sort();
@@ -1567,12 +1576,53 @@ mod tests {
             endpoint("az://container/t", &[("azure_storage_account_name", "two")]),
         );
         assert_eq!(
+            endpoint(
+                "abfss://c@acct.dfs.core.windows.net/t",
+                &[("azure_storage_account_name", "acct")]
+            ),
+            None
+        );
+        assert_eq!(
             endpoint("s3://bucket/t", &[("aws_region", "us-east-1")]),
             None
         );
         assert_eq!(
             endpoint("file:///t", &[("aws_endpoint", "http://one:9000")]),
             None
+        );
+    }
+
+    /// Two tables at one URL whose stores connect to different endpoints get
+    /// separate entries; building their storage makes no request.
+    #[test]
+    fn test_registry_key_tells_endpoints_apart() {
+        let key = |base_path: &str, options: &[(&str, &str)]| {
+            let options: std::collections::HashMap<String, String> = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let configs = crate::config::HudiConfigs::new([(
+                crate::config::table::HudiTableConfig::BasePath.as_ref(),
+                base_path,
+            )]);
+            let storage =
+                crate::storage::Storage::new(Arc::new(options), Arc::new(configs)).unwrap();
+            registry_key(base_path.to_string(), &storage)
+        };
+        let one = key("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        assert_ne!(
+            one,
+            key("s3://bucket/t", &[("aws_endpoint", "http://two:9000")])
+        );
+        assert_eq!(
+            one,
+            key("s3://bucket/t", &[("aws_endpoint", "http://one:9000/")])
+        );
+        assert_ne!(one, key("s3://bucket/t", &[]));
+        let abfss = "abfss://c@acct.dfs.core.windows.net/t";
+        assert_eq!(
+            key(abfss, &[]),
+            key(abfss, &[("azure_storage_account_name", "acct")])
         );
     }
 
