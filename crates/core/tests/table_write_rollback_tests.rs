@@ -381,6 +381,71 @@ async fn test_rollback_fails_when_orphan_mdt_delete_fails() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 }
 
+/// A failed write whose completed MDT deltacommit a later MDT compaction
+/// folded in is not rolled back (Java `validateRollback`): the write stays
+/// pending, and reads stay correct after archival passes it.
+#[tokio::test]
+async fn test_rollback_refused_once_mdt_compaction_folded_the_write_in() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = create_partitioned(dir.path()).await;
+    table
+        .upsert([batch(vec![("a", "sf", 1), ("b", "sf", 2)])])
+        .await
+        .unwrap();
+    let mut table =
+        Table::new_with_options(path, [("hoodie.metadata.compact.max.delta.commits", "1")])
+            .await
+            .unwrap();
+    let failed = table
+        .upsert([batch(vec![("c", "la", 3), ("d", "nyc", 4)])])
+        .await
+        .unwrap()
+        .requested_time
+        .unwrap();
+    // Deleting the completed commit stands in for a write that failed after
+    // its MDT deltacommit and the MDT compaction.
+    let timeline = dir.path().join(".hoodie/timeline");
+    let completed = timeline_names(&timeline)
+        .into_iter()
+        .find(|name| name.starts_with(&format!("{failed}_")) && name.ends_with(".commit"))
+        .unwrap();
+    std::fs::remove_file(timeline.join(completed)).unwrap();
+    let mdt_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+    let mdt_compacted = timeline_names(&mdt_timeline)
+        .iter()
+        .any(|name| name.ends_with(".commit"));
+    assert!(mdt_compacted, "the MDT compaction must have run");
+
+    let mut writer = Table::new_with_options(
+        path,
+        [
+            ("hoodie.keep.min.commits", "1"),
+            ("hoodie.keep.max.commits", "2"),
+        ],
+    )
+    .await
+    .unwrap();
+    let error = writer
+        .upsert([batch(vec![("e", "sf", 5)])])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("restore"), "{error}");
+    assert!(timeline.join(format!("{failed}.inflight")).exists());
+    assert!(completed_rollbacks(&timeline).is_empty());
+    assert!(pending_rollbacks(&timeline).is_empty());
+    assert!(
+        timeline_names(&mdt_timeline)
+            .iter()
+            .any(|name| name.starts_with(&format!("{failed}_")) && name.ends_with(".deltacommit"))
+    );
+    let rows = writer
+        .read(&hudi_core::table::ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+}
+
 /// An MDT partition the rollback cannot list may hold the failed instant's
 /// log blocks; completing the rollback would delete the orphan deltacommit
 /// and leave those blocks to read as valid.

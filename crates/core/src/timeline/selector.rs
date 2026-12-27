@@ -493,7 +493,7 @@ impl TimelineSelector {
     /// is bounded by `hoodie.keep.min/max.commits`, so this is a short scan.
     ///
     /// Commits archived below the active timeline cannot be considered at all;
-    /// `Table::warn_if_window_predates_active_timeline` reports that shortfall.
+    /// `Table::refuse_window_predating_active_timeline` refuses such a window.
     fn select_by_completion_time(&self, timeline: &Timeline) -> Vec<Instant> {
         timeline
             .completed_commits
@@ -580,7 +580,7 @@ impl TimelineSelector {
 /// (`00000000000002`) sort below it, so as a bound it would leave that commit out. A start
 /// of another width, such as the short instants of some tests, stays a bound, compared as
 /// a string the way Java compares it.
-fn lower_bound(start: Option<&str>) -> Option<&str> {
+pub(crate) fn lower_bound(start: Option<&str>) -> Option<&str> {
     start.filter(|start| {
         let key = instant_time_sort_key(start);
         key.len() != EARLIEST_START_TIMESTAMP.len() || key.as_ref() > EARLIEST_START_TIMESTAMP

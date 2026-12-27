@@ -29,9 +29,10 @@ use super::*;
 /// 0.x readers half-understand.
 pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
     use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
+    use crate::config::table::WRITABLE_TABLE_VERSIONS;
 
     let version: isize = table.hudi_configs.get(TableVersion)?.into();
-    if !(8..=9).contains(&version) {
+    if !WRITABLE_TABLE_VERSIONS.contains(&version) {
         return Err(CoreError::Unsupported(format!(
             "writing to table version {version} is not supported; supported versions are 8 and 9"
         )));
