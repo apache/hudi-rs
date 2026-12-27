@@ -171,13 +171,17 @@ pub struct FilesMetadataEntry {
 }
 
 /// A comparable column statistic value wrapped for MDT Avro payloads.
-#[derive(Debug, Clone, PartialEq, PartialOrd)]
+///
+/// Its JSON form names the variant, as `{"long": 5}`. A float and a decimal's
+/// unscaled value are strings, since JSON numbers do not hold them exactly.
+#[derive(Debug, Clone, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColumnStatValue {
     Boolean(bool),
     Int(i32),
     Long(i64),
-    Float(f32),
-    Double(f64),
+    Float(#[serde(with = "json_float")] f32),
+    Double(#[serde(with = "json_float")] f64),
     Bytes(Vec<u8>),
     String(String),
     Date(i32),
@@ -187,10 +191,70 @@ pub enum ColumnStatValue {
     LocalTimestampMicros(i64),
     /// Decimal as its unscaled value (Java `BigDecimal`).
     Decimal {
+        #[serde(with = "json_i128")]
         unscaled: i128,
         precision: u8,
         scale: i8,
     },
+}
+
+/// Serde for a float as a string: its shortest round-trip form, or `NaN`,
+/// `Infinity` or `-Infinity`. `serde_json` rounds some 17-digit numbers when
+/// it parses them, which would narrow a column's bounds.
+mod json_float {
+    use std::fmt::Debug;
+    use std::str::FromStr;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<T: Debug + Into<f64> + Copy, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let float: f64 = (*value).into();
+        if float.is_nan() {
+            serializer.serialize_str("NaN")
+        } else if float == f64::INFINITY {
+            serializer.serialize_str("Infinity")
+        } else if float == f64::NEG_INFINITY {
+            serializer.serialize_str("-Infinity")
+        } else {
+            serializer.collect_str(&format_args!("{value:?}"))
+        }
+    }
+
+    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+    where
+        T: FromStr + Into<f64> + Copy,
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        // `str::parse` also takes `inf` and `nan`; only these spellings are written.
+        let non_finite = matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity");
+        match text.parse::<T>() {
+            Ok(value) if non_finite || Into::<f64>::into(value).is_finite() => Ok(value),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid float value '{text}'"
+            ))),
+        }
+    }
+}
+
+/// Serde for an `i128` as a decimal string.
+mod json_i128 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<i128, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// MDT stats index version: V1 (tv8, logical wrappers, no `valueType`) vs V2
@@ -484,6 +548,43 @@ pub fn decode_record_index_entry(
     RecordIndexDecoder::new(writer_schema)?.decode(key, bytes)
 }
 
+/// Decodes the secondary index payloads of one container.
+pub(crate) struct SecondaryIndexDecoder<'a> {
+    schema: &'a Schema,
+}
+
+impl<'a> SecondaryIndexDecoder<'a> {
+    /// `writer_schema` as for [`decode_record_index_entry`].
+    pub(crate) fn new(writer_schema: Option<&'a Schema>) -> Result<Self> {
+        Ok(Self {
+            schema: match writer_schema {
+                Some(schema) => schema,
+                None => metadata_schema()?,
+            },
+        })
+    }
+
+    /// Whether `bytes` marks its key as deleted.
+    pub(crate) fn is_deleted(&self, bytes: &[u8]) -> Result<bool> {
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        if let Value::Record(fields) = decode_metadata_payload(self.schema, bytes)?
+            && let Some((_, Value::Union(_, metadata))) = fields
+                .into_iter()
+                .find(|(name, _)| name == "SecondaryIndexMetadata")
+            && let Value::Record(metadata) = *metadata
+            && let Some((_, Value::Boolean(deleted))) =
+                metadata.into_iter().find(|(name, _)| name == "isDeleted")
+        {
+            return Ok(deleted);
+        }
+        Err(CoreError::MetadataTable(
+            "secondary index payload has no SecondaryIndexMetadata".to_string(),
+        ))
+    }
+}
+
 /// Decodes the record-index payloads of one container.
 ///
 /// The fields a location is made of are read straight from the Avro bytes and
@@ -572,14 +673,19 @@ impl RecordIndexInfo {
 
 /// The record-index info of a payload through the generic Avro decoder; `None`
 /// when the payload carries none.
+fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
+    decode_record_index_value(decode_metadata_payload(schema, bytes)?)
+}
+
+/// Decode an index payload through the generic Avro decoder.
 ///
 /// Decodes with an empty schemata list so `apache-avro` skips rebuilding a full
-/// `ResolvedSchema` per record: record-index payloads leave `ColumnStatsMetadata`
-/// null and do not visit its `Schema::Ref` wrappers. Falls back to
-/// `from_avro_datum` on `SchemaResolutionError` if a payload or writer schema
-/// reaches a named reference.
-fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
-    let value =
+/// `ResolvedSchema` per record: index payloads leave `ColumnStatsMetadata` null
+/// and do not visit its `Schema::Ref` wrappers. Falls back to `from_avro_datum`
+/// on `SchemaResolutionError` if a payload or writer schema reaches a named
+/// reference.
+fn decode_metadata_payload(schema: &Schema, bytes: &[u8]) -> Result<Value> {
+    Ok(
         match apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None) {
             Ok(value) => value,
             Err(err)
@@ -591,8 +697,8 @@ fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<Record
                 apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?
             }
             Err(err) => return Err(err.into()),
-        };
-    decode_record_index_value(value)
+        },
+    )
 }
 
 fn decode_record_index_value(value: Value) -> Result<Option<RecordIndexInfo>> {
@@ -1576,6 +1682,81 @@ mod tests {
                 is_deleted: false,
             },
         ]
+    }
+
+    /// Every value survives a JSON round trip, also through
+    /// `serde_json::Value` as a checkpointed `WriteStatus` does, including
+    /// the floats and decimals a JSON number cannot hold.
+    #[test]
+    fn column_stat_value_json_round_trip() {
+        let values = [
+            ColumnStatValue::Boolean(true),
+            ColumnStatValue::Int(-7),
+            ColumnStatValue::Long(i64::MIN),
+            ColumnStatValue::Float(0.1),
+            ColumnStatValue::Float(-0.0),
+            ColumnStatValue::Float(f32::MAX),
+            ColumnStatValue::Float(f32::MIN_POSITIVE),
+            ColumnStatValue::Float(f32::from_bits(1)),
+            ColumnStatValue::Float(16_777_215.0),
+            ColumnStatValue::Float(f32::INFINITY),
+            ColumnStatValue::Float(f32::NAN),
+            ColumnStatValue::Double(f64::MIN_POSITIVE),
+            ColumnStatValue::Double(f64::from_bits(1)),
+            ColumnStatValue::Double(f64::MAX),
+            ColumnStatValue::Double(1.1234567890123461),
+            ColumnStatValue::Double(0.1 + 0.2),
+            ColumnStatValue::Double(f64::NEG_INFINITY),
+            ColumnStatValue::Double(f64::NAN),
+            ColumnStatValue::Bytes(vec![0, 255]),
+            ColumnStatValue::String("é".to_string()),
+            ColumnStatValue::Date(-1),
+            ColumnStatValue::TimeMicros(1),
+            ColumnStatValue::TimestampMicros(2),
+            ColumnStatValue::LocalTimestampMicros(3),
+            ColumnStatValue::Decimal {
+                unscaled: i128::MIN,
+                precision: 38,
+                scale: -2,
+            },
+        ];
+        for value in values {
+            let json = serde_json::to_string(&value).unwrap();
+            let back: ColumnStatValue = serde_json::from_str(&json).unwrap();
+            let tree = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+            let via_tree: ColumnStatValue = serde_json::from_value(tree).unwrap();
+            // Debug output tells NaN from NaN and -0.0 from 0.0.
+            for back in [back, via_tree] {
+                assert_eq!(format!("{back:?}"), format!("{value:?}"), "{json}");
+            }
+        }
+        for (value, json) in [
+            (
+                ColumnStatValue::Double(f64::INFINITY),
+                r#"{"double":"Infinity"}"#,
+            ),
+            (
+                ColumnStatValue::Double(1.1234567890123461),
+                r#"{"double":"1.1234567890123461"}"#,
+            ),
+            (ColumnStatValue::Float(0.1), r#"{"float":"0.1"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&value).unwrap(), json);
+        }
+        // Other spellings `str::parse` accepts, and JSON numbers, which do
+        // not parse exactly, are refused.
+        for json in [
+            r#"{"float":"inf"}"#,
+            r#"{"double":"nan"}"#,
+            r#"{"double":"1e999"}"#,
+            r#"{"double":1.5}"#,
+            r#"{"float":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ColumnStatValue>(json).is_err(),
+                "{json}"
+            );
+        }
     }
 
     #[test]

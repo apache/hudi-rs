@@ -34,7 +34,7 @@ use std::io::Cursor;
 ///
 /// Note: For v8+ tables with Avro format, additional fields may be present in the data
 /// that are not captured here. Use `#[serde(default)]` to handle missing fields gracefully.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, DeriveAvroSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, DeriveAvroSchema)]
 #[serde(rename_all = "camelCase", default)]
 #[avro(namespace = "org.apache.hudi.avro.model")]
 pub struct HoodieWriteStat {

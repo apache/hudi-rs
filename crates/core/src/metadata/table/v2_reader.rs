@@ -165,7 +165,7 @@ impl MetadataTableV2Reader {
         let base_file_commit_time = file_slice
             .base_file
             .as_ref()
-            .map(|base_file| base_file.commit_timestamp.clone());
+            .map(|base_file| base_file.commit_time.clone());
         let base_file_size = file_slice
             .base_file
             .as_ref()
@@ -784,7 +784,7 @@ mod tests {
             storage,
             InputSplit::new(
                 slice.base_file_relative_path()?,
-                slice.base_file.as_ref().map(|b| b.commit_timestamp.clone()),
+                slice.base_file.as_ref().map(|b| b.commit_time.clone()),
                 logs,
                 FilesPartitionRecord::PARTITION_NAME.to_string(),
             ),

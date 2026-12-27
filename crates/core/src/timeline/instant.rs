@@ -21,7 +21,7 @@ use crate::config::table::TimelineTimezoneValue;
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::util::join_path_segments;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
 use std::str::FromStr;
 
@@ -64,6 +64,10 @@ pub enum Action {
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
+    /// A savepoint, which pins the file slices of the completed commit it
+    /// shares its requested time with. Not a commit, so it is loaded only by a
+    /// caller that names it.
+    Savepoint,
 }
 
 impl FromStr for Action {
@@ -78,6 +82,7 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -93,6 +98,7 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Savepoint => "savepoint",
         }
     }
 }
@@ -140,15 +146,14 @@ impl AsRef<str> for State {
 ///
 /// For table version 8+, completed instants have a different filename format:
 /// `{requestedTimestamp}_{completionTimestamp}.{action}` instead of `{timestamp}.{action}`.
-/// The `timestamp` field stores the requested timestamp, and `completion_timestamp` stores
-/// the completion timestamp for v8+ completed instants.
+/// The `requested_time` field stores the requested time, and `completion_time` stores
+/// the completion time for v8+ completed instants.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Instant {
-    /// The timestamp when the action was requested (used for ordering and identification).
-    /// TODO rename to requested_timestamp for clarity in v8+?
-    pub timestamp: String,
-    /// The timestamp when the action completed (only present for v8+ completed instants).
-    pub completion_timestamp: Option<String>,
+    /// The time when the action was requested (used for ordering and identification).
+    pub requested_time: String,
+    /// The time when the action completed (only present for v8+ completed instants).
+    pub completion_time: Option<String>,
     pub action: Action,
     pub state: State,
     pub epoch_millis: i64,
@@ -161,10 +166,40 @@ impl PartialOrd for Instant {
 }
 
 impl Ord for Instant {
+    /// By instant time string, as Java compares instant times, not by `epoch_millis`: a local
+    /// time skipped by a clock change maps past the times just after the gap, so ordering by
+    /// the moment would put its commit after later ones.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.epoch_millis
-            .cmp(&other.epoch_millis)
+        instant_time_sort_key(&self.requested_time)
+            .cmp(&instant_time_sort_key(&other.requested_time))
             .then_with(|| self.state.cmp(&other.state))
+    }
+}
+
+/// `instant_time` in a form whose string order is time order: a seconds-only
+/// `yyyyMMddHHmmss` time is read as its first millisecond, as it parses.
+pub(crate) fn instant_time_sort_key(instant_time: &str) -> std::borrow::Cow<'_, str> {
+    if instant_time.len() == 14 {
+        format!("{instant_time}000").into()
+    } else {
+        instant_time.into()
+    }
+}
+
+/// The moment a local wall-clock time names, resolved as Java's `LocalDateTime.atZone` does:
+/// the earlier of two moments in the hour repeated when clocks go back, and, for a time
+/// skipped when clocks go forward, the moment it would be under the offset before the gap.
+/// A commit minted in either hour stays on the timeline rather than failing to parse.
+fn local_to_utc(naive_dt: NaiveDateTime) -> DateTime<Utc> {
+    match Local.from_local_datetime(&naive_dt) {
+        LocalResult::Single(dt) => dt.to_utc(),
+        LocalResult::Ambiguous(a, b) => a.min(b).to_utc(),
+        LocalResult::None => {
+            // Offsets change at most a few times a year, so a day earlier is before the gap.
+            let before = Local.offset_from_utc_datetime(&(naive_dt - TimeDelta::days(1)));
+            let offset = TimeDelta::seconds(i64::from(before.local_minus_utc()));
+            DateTime::from_naive_utc_and_offset(naive_dt - offset, Utc)
+        }
     }
 }
 
@@ -180,23 +215,23 @@ impl FromStr for Instant {
 impl Instant {
     /// Construct a completed instant for writers.
     ///
-    /// `timestamp` is the requested time (`yyyyMMddHHmmssSSS` or 17-digit epoch millis).
-    /// When `completion_timestamp` is set, the v8+ `{requested}_{completion}.{action}`
+    /// `requested_time` is in `yyyyMMddHHmmssSSS` form or 17-digit epoch millis.
+    /// When `completion_time` is set, the v8+ `{requested}_{completion}.{action}`
     /// file name form is used.
     pub fn new_completed(
-        timestamp: impl Into<String>,
+        requested_time: impl Into<String>,
         action: Action,
-        completion_timestamp: Option<String>,
+        completion_time: Option<String>,
     ) -> Result<Self> {
-        let timestamp = timestamp.into();
-        Self::validate_timestamp(&timestamp)?;
-        if let Some(ref completion) = completion_timestamp {
+        let requested_time = requested_time.into();
+        Self::validate_timestamp(&requested_time)?;
+        if let Some(ref completion) = completion_time {
             Self::validate_timestamp(completion)?;
         }
-        let dt = Self::parse_datetime(&timestamp, "UTC")?;
+        let dt = Self::parse_datetime(&requested_time, "UTC")?;
         Ok(Self {
-            timestamp,
-            completion_timestamp,
+            requested_time,
+            completion_time,
             action,
             state: State::Completed,
             epoch_millis: dt.timestamp_millis(),
@@ -225,8 +260,8 @@ impl Instant {
             }
 
             Ok(Self {
-                timestamp: requested_ts.to_string(),
-                completion_timestamp: Some(completed_ts.to_string()),
+                requested_time: requested_ts.to_string(),
+                completion_time: Some(completed_ts.to_string()),
                 state,
                 action,
                 epoch_millis: dt.timestamp_millis(),
@@ -237,8 +272,8 @@ impl Instant {
             let dt = Self::parse_datetime(timestamp_part, timezone)?;
 
             Ok(Self {
-                timestamp: timestamp_part.to_string(),
-                completion_timestamp: None,
+                requested_time: timestamp_part.to_string(),
+                completion_time: None,
                 state,
                 action,
                 epoch_millis: dt.timestamp_millis(),
@@ -328,8 +363,14 @@ impl Instant {
         let naive_dt = NaiveDateTime::parse_from_str(&timestamp[..14], "%Y%m%d%H%M%S")
             .map_err(|e| CoreError::Timeline(format!("Failed to parse timestamp: {e}")))?;
 
-        if timestamp.len() == 17 {
-            let millis: u32 = timestamp[14..]
+        if timestamp.len() >= 17 {
+            let millis: u32 = timestamp
+                .get(14..17)
+                .ok_or_else(|| {
+                    CoreError::Timeline(format!(
+                        "Cannot parse timestamp '{timestamp}': milliseconds do not end at a character boundary"
+                    ))
+                })?
                 .parse()
                 .map_err(|e| CoreError::Timeline(format!("Failed to parse milliseconds: {e}")))?;
             naive_dt
@@ -343,11 +384,7 @@ impl Instant {
     fn convert_to_timezone(naive_dt: NaiveDateTime, timezone: &str) -> Result<DateTime<Utc>> {
         match TimelineTimezoneValue::from_str(timezone)? {
             TimelineTimezoneValue::UTC => Ok(DateTime::from_naive_utc_and_offset(naive_dt, Utc)),
-            TimelineTimezoneValue::Local => Ok(Local
-                .from_local_datetime(&naive_dt)
-                .single()
-                .ok_or_else(|| CoreError::Timeline("Invalid local datetime".to_string()))?
-                .to_utc()),
+            TimelineTimezoneValue::Local => Ok(local_to_utc(naive_dt)),
         }
     }
 
@@ -366,24 +403,24 @@ impl Instant {
     pub fn file_name(&self) -> String {
         match (&self.action, &self.state) {
             (_, State::Completed) => {
-                // For v8+ completed instants with completion_timestamp, use the underscore format
-                if let Some(completion_ts) = &self.completion_timestamp {
+                // For v8+ completed instants with completion_time, use the underscore format
+                if let Some(completion_ts) = &self.completion_time {
                     format!(
                         "{}_{}.{}",
-                        self.timestamp,
+                        self.requested_time,
                         completion_ts,
                         self.action.as_ref()
                     )
                 } else {
-                    format!("{}.{}", self.timestamp, self.action.as_ref())
+                    format!("{}.{}", self.requested_time, self.action.as_ref())
                 }
             }
             (Action::Commit, State::Inflight) => {
-                format!("{}.{}", self.timestamp, self.state.as_ref())
+                format!("{}.{}", self.requested_time, self.state.as_ref())
             }
             _ => format!(
                 "{}.{}.{}",
-                self.timestamp,
+                self.requested_time,
                 self.action.as_ref(),
                 self.state.as_ref()
             ),
@@ -410,7 +447,6 @@ impl Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
     fn test_action_methods() {
@@ -461,14 +497,29 @@ mod tests {
     fn test_instant_from_file_name() -> Result<()> {
         // Test completed commit
         let instant = Instant::from_str("20240103153000.commit")?;
-        assert_eq!(instant.timestamp, "20240103153000");
+        assert_eq!(instant.requested_time, "20240103153000");
         assert_eq!(instant.action, Action::Commit);
         assert_eq!(instant.state, State::Completed);
 
         // Test inflight replacecommit with milliseconds
         let instant = Instant::from_str("20240103153000123.replacecommit.inflight")?;
-        assert_eq!(instant.timestamp, "20240103153000123");
+        assert_eq!(instant.requested_time, "20240103153000123");
         assert_eq!(instant.action, Action::ReplaceCommit);
+        assert_eq!(instant.state, State::Inflight);
+
+        // Savepoint, in the layout 1 and layout 2 completed forms and inflight.
+        let instant = Instant::from_str("20240103153000123.savepoint")?;
+        assert_eq!(instant.action, Action::Savepoint);
+        assert_eq!(instant.state, State::Completed);
+        let instant = Instant::from_str("20240103153000123_20240103153001456.savepoint")?;
+        assert_eq!(instant.requested_time, "20240103153000123");
+        assert_eq!(
+            instant.completion_time.as_deref(),
+            Some("20240103153001456")
+        );
+        assert_eq!(instant.action, Action::Savepoint);
+        let instant = Instant::from_str("20240103153000123.savepoint.inflight")?;
+        assert_eq!(instant.action, Action::Savepoint);
         assert_eq!(instant.state, State::Inflight);
 
         Ok(())
@@ -538,12 +589,13 @@ mod tests {
     // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
     #[cfg(not(windows))]
     #[test]
-    #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {
-        // Set a fixed timezone for consistent testing
-        let original_tz = std::env::var("TZ").ok();
-        unsafe {
-            std::env::set_var("TZ", "Etc/GMT+5"); // UTC-5 fixed timezone with no DST
+        // A fixed zone with no daylight saving time, UTC-5.
+        if !hudi_test::util::in_child_with_timezone(
+            "timeline::instant::tests::test_create_instant_using_local_timezone",
+            "Etc/GMT+5",
+        ) {
+            return;
         }
 
         let file_name = "20240103153000.commit";
@@ -553,14 +605,6 @@ mod tests {
 
         // Expected: In UTC+5, the offset should be exactly 5 hours
         assert_eq!(offset_seconds, 5 * 3600);
-
-        // Restore original TZ
-        unsafe {
-            match original_tz {
-                Some(tz) => std::env::set_var("TZ", tz),
-                None => std::env::remove_var("TZ"),
-            }
-        }
     }
 
     #[test]
@@ -612,12 +656,12 @@ mod tests {
     }
 
     #[test]
-    fn test_v8_instant_with_completion_timestamp() -> Result<()> {
+    fn test_v8_instant_with_completion_time() -> Result<()> {
         // v8+ format: {requestedTimestamp}_{completionTimestamp}.{action}
         let instant = Instant::from_str("20240101120000000_20240101120005000.commit")?;
-        assert_eq!(instant.timestamp, "20240101120000000");
+        assert_eq!(instant.requested_time, "20240101120000000");
         assert_eq!(
-            instant.completion_timestamp,
+            instant.completion_time,
             Some("20240101120005000".to_string())
         );
         assert_eq!(instant.action, Action::Commit);
@@ -640,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn test_file_name_with_completion_timestamp() -> Result<()> {
+    fn test_file_name_with_completion_time() -> Result<()> {
         let instant = Instant::from_str("20240101120000000_20240101120005000.commit")?;
         let file_name = instant.file_name();
         assert_eq!(file_name, "20240101120000000_20240101120005000.commit");
@@ -654,6 +698,19 @@ mod tests {
         assert_eq!(dt.timestamp_millis() % 1000, 500);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_datetime_longer_than_17_digits_keeps_milliseconds() -> Result<()> {
+        let dt = Instant::parse_datetime("20240101000000123001", "UTC")?;
+        assert_eq!(dt.timestamp_millis(), 1_704_067_200_123);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_datetime_longer_value_with_multibyte_char_errors() {
+        assert!(Instant::parse_datetime("2024010100000012\u{e9}", "UTC").is_err());
     }
 
     #[test]
@@ -777,6 +834,7 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Savepoint,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

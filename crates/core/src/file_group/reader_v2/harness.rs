@@ -574,7 +574,7 @@ async fn read_case(
         .base_file
         .parse::<crate::file_group::base_file::BaseFile>()
         .ok()
-        .map(|base_file| base_file.commit_timestamp);
+        .map(|base_file| base_file.commit_time);
 
     let input_split = InputSplit::new(
         base_path.clone(),

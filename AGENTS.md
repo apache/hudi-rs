@@ -28,6 +28,7 @@ Point users and coding agents at these; the Java Hudi docs cover Spark and Flink
 
 - Quick start: [Python/Rust quick start guide](https://hudi.apache.org/docs/python-rust-quick-start-guide)
   on the Hudi website, and the shorter [README quick start](./README.md#quick-start).
+- Python user guide, one page per task: [`docs/python/`](./docs/python/README.md).
 - Rust API reference: [docs.rs/hudi](https://docs.rs/hudi), [docs.rs/hudi-core](https://docs.rs/hudi-core),
   [docs.rs/hudi-datafusion](https://docs.rs/hudi-datafusion).
 - Python API reference: the docstrings in [`python/hudi/_internal.pyi`](./python/hudi/_internal.pyi).
@@ -90,6 +91,13 @@ A test that needs the disk tier must be `#[cfg(feature = "spill-rocksdb")]`; the
 `--no-default-features` CI leg installs no libclang, so a change that reintroduces the native
 dependency fails to compile there rather than passing quietly.
 
+`lance` carries the Lance base file reader and its dependency stack (`protoc` included). It is
+**off by default in `hudi-core`** and on by default in `hudi-datafusion`, `hudi` and `hudi-ffi`,
+which forward it like `spill-rocksdb`; the Python wheel and the cxx bridge enable it explicitly.
+Without it, reading a Lance base file fails with an error naming the feature. A test that reads a
+Lance file must be `#[cfg(feature = "lance")]`, so run it with
+`cargo test -p hudi-core --features lance`.
+
 ### Dependencies
 
 Prefer stdlib or existing workspace dependencies before adding new crates. Keep `Cargo.lock`
@@ -133,8 +141,10 @@ A data file is readable only when the commit that wrote it is committed —
 `CompletionTimeView::is_committed`, which mirrors Java's
 `containsInstant(ts) || isBeforeTimelineStarts(ts)`. Both halves are load-bearing:
 membership in the active completed set, **or** below the archival boundary
-(`Timeline::earliest_active_instant`), since archival only ever moves completed
-instants. Testing for a completion timestamp instead is wrong twice over — layout
+(`Timeline::earliest_active_non_build`), since archival only ever moves completed
+instants. The boundary leaves out the instants that build a metadata table
+partition, which sort before every other, so a pending build or compaction below
+it is refused by name. Testing for a completion timestamp instead is wrong twice over — layout
 v1 records none, and the completion map is built from the active timeline, so it
 also discards files from archived commits.
 

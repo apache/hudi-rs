@@ -18,7 +18,7 @@ Convert Rust errors to specific Python exceptions; never let a panic surface to 
 #[pyfunction]
 fn read_table(path: &str) -> PyResult<PyObject> {
     let result = hudi_core::read_table(path)
-        .map_err(convert_to_py_err)?; // raises hudi.HudiCoreError, a subclass of Exception
+        .map_err(PythonError::from)?; // raises the hudi.HudiCoreError subclass for the failure
     // ...
 }
 

@@ -374,10 +374,23 @@ pub fn create_base_file_reader(
         BaseFileFormatValue::HFile => Ok(Arc::new(super::hfile::HFileBaseFileReader::new(
             storage.clone(),
         ))),
+        #[cfg(feature = "lance")]
         BaseFileFormatValue::Lance => Ok(Arc::new(super::lance::LanceBaseFileReader::new(
             storage.clone(),
         ))),
+        #[cfg(not(feature = "lance"))]
+        BaseFileFormatValue::Lance => Err(lance_feature_disabled()),
     }
+}
+
+/// The error for a Lance base file in a build without the `lance` feature.
+#[cfg(not(feature = "lance"))]
+pub(crate) fn lance_feature_disabled() -> crate::storage::error::StorageError {
+    crate::storage::error::StorageError::UnsupportedBaseFileFormat(
+        "lance (hudi-core was built without its `lance` feature, which reading Lance base \
+         files requires)"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -407,6 +420,7 @@ mod tests {
             .expect("the factory serves HFile like any other format");
     }
 
+    #[cfg(feature = "lance")]
     #[test]
     fn test_create_base_file_reader_lance() {
         let storage = test_storage();

@@ -70,8 +70,8 @@ pub(crate) fn file_group_index(key: &str, num_file_groups: usize) -> usize {
 /// `getRecordsByKeyPrefixes:239`. Such a caller passes no keys and scans.
 ///
 /// Slices are ordered by file id before indexing, because `file_group_index`
-/// returns a position among the shards and the listing order is the storage's,
-/// not the shard numbering's. Hudi embeds the shard number in the file id
+/// returns a position among the shards, so the shard numbering must not rest on
+/// the caller's order. Hudi embeds the shard number in the file id
 /// (`record-index-0003-0`), so a lexicographic sort recovers it.
 pub(crate) fn slices_for_keys<'a>(
     slices: &'a [crate::file_group::file_slice::FileSlice],
