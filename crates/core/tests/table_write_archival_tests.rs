@@ -281,9 +281,9 @@ async fn test_archival_honors_configured_history_path() {
     assert!(!timeline.join("history").exists());
 }
 
-/// Reads of an MDT-enabled table never consult the archived timeline: a
-/// history file that cannot be parsed must not fail a snapshot read, the MDT
-/// file listing, or a stats-pruned read.
+/// Snapshot reads of an MDT-enabled table never consult the archived timeline:
+/// a history file that cannot be parsed must not fail a snapshot read, the MDT
+/// file listing, or a stats-pruned read. Incremental reads do consult it.
 #[tokio::test]
 async fn test_reads_do_not_depend_on_archived_history() {
     let dir = tempdir().unwrap();
@@ -695,6 +695,104 @@ async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
             }
         }
     }
+}
+
+/// An incremental read cannot see archived commits, so a window that starts
+/// before the active timeline, or has no start, is refused, naming the boundary.
+/// A window starting at the boundary reads the active commits, and a snapshot
+/// read followed by an incremental read from the latest completion time reads
+/// every row once.
+#[tokio::test]
+async fn test_incremental_window_before_the_active_timeline_is_refused() {
+    use hudi_core::error::CoreError;
+    use hudi_core::table::{QueryType, ReadOptions};
+
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_option("hoodie.keep.min.commits", "2")
+        .with_option("hoodie.keep.max.commits", "3")
+        .with_option("hoodie.clean.commits.retained", "1")
+        .with_option("hoodie.commits.archival.batch", "1")
+        // Commits stay active until a metadata table compaction covers them.
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+        .create()
+        .await
+        .unwrap();
+    let rows = |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let incremental = || ReadOptions::new().with_query_type(QueryType::Incremental);
+
+    let mut completion_times = Vec::new();
+    for i in 0..8 {
+        if i == 2 {
+            // Nothing is archived yet, so a window with no start misses nothing.
+            let unarchived = Table::new(base_uri).await.unwrap();
+            assert_eq!(rows(unarchived.read(&incremental()).await.unwrap()), 2);
+        }
+        let result = table
+            .upsert([batch(vec![(&format!("k{i}"), "sf", i)])])
+            .await
+            .unwrap();
+        completion_times.push(result.completion_time.unwrap());
+    }
+    let table = Table::new(base_uri).await.unwrap();
+    let active = table.timeline.completed_commits.len();
+    assert!(active < 8, "the fixture must archive some commits");
+    // The error is where a caller learns the boundary.
+    let err = table.read(&incremental()).await.unwrap_err().to_string();
+    let boundary = err
+        .split_once("begins at '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(boundary, _)| boundary.to_string())
+        .unwrap_or_else(|| panic!("the error must name the boundary: {err}"));
+
+    // From an archived commit, and with no start at all: both windows reach
+    // archived commits, and the error names the boundary.
+    for (options, window) in [
+        (
+            incremental().with_start_timestamp(&completion_times[0]),
+            format!("starts at '{}'", completion_times[0]),
+        ),
+        (incremental(), "has no start".to_string()),
+    ] {
+        // Planning the slices alone is refused too, not only the read.
+        assert!(matches!(
+            table.get_file_slices(&options).await.unwrap_err(),
+            CoreError::Unsupported(_)
+        ));
+        let err = table.read(&options).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message)
+                if message.contains(&window)
+                    && message.contains(&format!("begins at '{boundary}'"))
+                    && message.contains("snapshot read")),
+            "{err}"
+        );
+    }
+
+    // Starting at the boundary reads the active commits.
+    let from_boundary = incremental().with_start_timestamp(&boundary);
+    assert_eq!(rows(table.read(&from_boundary).await.unwrap()), active);
+
+    // A window inside the active timeline is read as before.
+    let inside = incremental().with_start_timestamp(&completion_times[6]);
+    assert_eq!(rows(table.read(&inside).await.unwrap()), 1);
+
+    // The way to read the whole table: a snapshot read, then incremental reads
+    // from the latest completion time of the same handle. A commit made in
+    // between is read once, and nothing the snapshot returned comes back.
+    let checkpoint = table.timeline.get_latest_completion_time().unwrap();
+    assert_eq!(rows(table.read(&ReadOptions::new()).await.unwrap()), 8);
+    let mut writer = Table::new(base_uri).await.unwrap();
+    writer
+        .upsert([batch(vec![("k0", "sf", 10), ("k9", "sf", 9)])])
+        .await
+        .unwrap();
+    let after = Table::new(base_uri).await.unwrap();
+    let changes = incremental().with_start_timestamp(&checkpoint);
+    assert_eq!(rows(after.read(&changes).await.unwrap()), 2);
 }
 
 /// Commits stay active until a metadata table compaction holds their changes:

@@ -561,9 +561,8 @@ impl TimelineLoader {
     /// file per instant, so that listing yields nothing either.
     ///
     /// Callers must therefore not treat an empty result as "no archived instants
-    /// in range" — see `Table::warn_if_window_predates_active_timeline`, which
-    /// reports the shortfall rather than letting a range query return quietly
-    /// short.
+    /// in range"; see `Table::refuse_window_predating_active_timeline`, which
+    /// refuses such a range rather than letting a query return quietly short.
     ///
     /// # Arguments
     ///

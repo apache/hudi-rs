@@ -730,7 +730,7 @@ async fn ensure_no_metadata_table(table: &Table) -> Result<()> {
         .await?
         .iter()
         .any(|dir| dir == "metadata");
-    if partitions.iter().any(|p| !p.is_empty()) || has_metadata_dir {
+    if !partitions.is_empty() || has_metadata_dir {
         return Err(CoreError::Unsupported(
             "append below table version 8 supports only tables without a metadata table"
                 .to_string(),
