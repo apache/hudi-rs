@@ -73,7 +73,7 @@ Run: `make parity` (sets `HUDI_SPARK_PARITY=1`; without it the tests no-op so
 regular CI is unaffected).
 
 CI runs the suite with Spark 3.5 and the released 1.1.1 bundle, every night on `main` and on pull
-requests that change `crates/core`. [`spark-parity.yml`](../../.github/workflows/spark-parity.yml)
-shows a complete setup: Spark from the PySpark package, the bundle from Maven Central and Java 17.
+requests that change `crates/core` or the parity setup.
+[`spark-parity.yml`](../../.github/workflows/spark-parity.yml) shows a complete setup: Spark from the PySpark package, the bundle from Maven Central and Java 17.
 
-With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata. On older Spark that test, `rs_writes_spark_reads_variant`, passes without checking anything.
+With Spark 4.1+ and a matching Hudi bundle, the suite also checks native unshredded and shredded Variant appends, SQL nulls and Java commit metadata. On older Spark that test, `rs_writes_spark_reads_variant`, passes without Spark reading the table.

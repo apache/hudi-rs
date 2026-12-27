@@ -30,6 +30,7 @@ on:
       - 'crates/core/**'
       - 'scripts/parity/**'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'Makefile'
       - 'build-wrapper.sh'
       - '.github/workflows/spark-parity.yml'
