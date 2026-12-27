@@ -286,6 +286,7 @@ pub(crate) async fn archive_timeline_if_needed(
     let mut completed: Vec<CompletedInstant> = Vec::new();
     let mut fencing_by_instant: HashMap<String, Vec<String>> = HashMap::new();
     let mut earliest_pending: Option<String> = None;
+    let mut earliest_pending_commit: Option<String> = None;
     for file in &listed {
         let name = &file.name;
         let Some(first) = name.chars().next() else {
@@ -340,6 +341,19 @@ pub(crate) async fn archive_timeline_if_needed(
         {
             earliest_pending = Some(ts.clone());
         }
+        // The cleaner looks at Java's commits timeline, which has no compaction.
+        let is_commit = names.iter().any(|name| {
+            matches!(
+                action_from_fencing_name(name, ts).as_str(),
+                "" | "commit" | "deltacommit" | "replacecommit" | "clustering"
+            )
+        });
+        if is_commit
+            && !completed_set.contains(ts.as_str())
+            && earliest_pending_commit.as_ref().is_none_or(|e| ts < e)
+        {
+            earliest_pending_commit = Some(ts.clone());
+        }
     }
 
     completed.sort_by(|a, b| a.requested.cmp(&b.requested));
@@ -386,7 +400,7 @@ pub(crate) async fn archive_timeline_if_needed(
     let commit_count = commits.len();
     let (min_keep, max_keep) = keep_range_for_cleaner(
         &commits,
-        earliest_pending.as_deref(),
+        earliest_pending_commit.as_deref(),
         cleaner,
         min_keep,
         max_keep,
@@ -1288,6 +1302,49 @@ mod delete_failure_tests {
                 plan(4, Some(b"log compaction plan")),
             ]
         );
+    }
+
+    /// A pending compaction doesn't hold back the cleaner's earliest commit to
+    /// retain, as Java's commits timeline has no compaction; archival still
+    /// stops at the last commit before it.
+    #[tokio::test]
+    async fn test_a_pending_compaction_does_not_move_the_cleaners_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        let ts = |i: u32| format!("20260101000000{i:03}");
+        let write = |name: String| std::fs::write(timeline.join(name), b"{}").unwrap();
+        for i in (10..=200).step_by(10) {
+            write(format!("{}.commit.requested", ts(i)));
+            write(format!("{}.inflight", ts(i)));
+            write(format!("{0}_{0}.commit", ts(i)));
+        }
+        // Pending after the 12th commit.
+        write(format!("{}.compaction.requested", ts(125)));
+        write(format!("{}.compaction.inflight", ts(125)));
+        let storage = Storage::new_with_object_store(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            Arc::new(LocalFileSystem::new()),
+            Arc::new(HudiConfigs::empty()),
+        );
+
+        archive_timeline_if_needed(
+            storage.as_ref(),
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            None,
+            2,
+            6,
+            CleanerRetention::Commits(5),
+        )
+        .await
+        .unwrap();
+
+        // The cleaner keeps the last 5 commits; the pending compaction keeps
+        // the 12th commit on, so the 11 before it are archived.
+        let archived = archived_instants(&timeline);
+        let expected: Vec<String> = (10..=110).step_by(10).map(ts).collect();
+        assert_eq!(archived, expected);
     }
 
     /// A plan that cannot be read aborts archival with its file intact, so a
