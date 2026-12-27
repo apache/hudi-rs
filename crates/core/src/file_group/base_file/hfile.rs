@@ -19,6 +19,7 @@
 
 //! HFile implementation of [`BaseFileReader`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
@@ -28,8 +29,8 @@ use futures::future::BoxFuture;
 
 use super::reader::{BaseFileReadOptions, BaseFileReader, BaseFileStream, KeyPredicate};
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
-use crate::hfile::HFileReader;
 use crate::hfile::record_key::fill_empty_entry_keys;
+use crate::hfile::{BlockIndexEntry, HFileReader};
 use crate::statistics::{StatisticsContainer, StatsGranularity};
 use crate::storage::Storage;
 use crate::storage::error::{Result, StorageError};
@@ -41,6 +42,29 @@ const DECODE_BATCH_SIZE: usize = 1024;
 
 /// Only reached if a reader reports no budget, which a ranged reader always does.
 const DEFAULT_WINDOW_BUDGET_FALLBACK: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn blocks_for_predicate(
+    reader: &HFileReader,
+    predicate: &KeyPredicate,
+) -> Vec<BlockIndexEntry> {
+    match predicate {
+        KeyPredicate::Keys(keys) => {
+            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            reader.blocks_for_keys(&refs)
+        }
+        KeyPredicate::Prefixes(prefixes) => {
+            // Union the prefixes, deduplicated by offset and back in file
+            // order so the result still coalesces.
+            let mut selected: BTreeMap<u64, BlockIndexEntry> = BTreeMap::new();
+            for prefix in prefixes {
+                for entry in reader.blocks_for_prefix(prefix) {
+                    selected.insert(entry.offset, entry);
+                }
+            }
+            selected.into_values().collect()
+        }
+    }
+}
 
 /// Reads HFile base files.
 #[derive(Debug)]
@@ -191,7 +215,7 @@ impl HFileBaseFileReader {
         // over-includes, so `decode_window` filters below; this only changes
         // which blocks are fetched.
         let entries = match options.key_predicate.as_ref() {
-            Some(predicate) => reader.blocks_for_predicate(predicate),
+            Some(predicate) => blocks_for_predicate(&reader, predicate),
             None => reader.data_block_entries(),
         };
         // Windows still bound peak memory over whatever was selected.

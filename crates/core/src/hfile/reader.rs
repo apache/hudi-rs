@@ -438,11 +438,11 @@ impl HFileReader {
     /// The synchronous counterpart to [`Self::read_records_batched`], which needs a
     /// ranged source because it fetches. An HFile arriving as a log block's content
     /// is already in memory, so a caller that has narrowed the blocks with
-    /// [`Self::blocks_for_predicate`] wants to parse just those rather than walk the
-    /// file — the saving is parsing and decompression, not I/O. Keys are compared
-    /// in place and only the admitted entries are copied out, so a lookup of a few
-    /// keys in a block of thousands costs the key comparisons rather than a record
-    /// allocation per entry.
+    /// [`Self::blocks_for_keys`] or [`Self::blocks_for_prefix`] wants to parse just
+    /// those rather than walk the file — the saving is parsing and decompression,
+    /// not I/O. Keys are compared in place and only the admitted entries are copied
+    /// out, so a lookup of a few keys in a block of thousands costs the key
+    /// comparisons rather than a record allocation per entry.
     pub fn records_in_block(
         &self,
         entry: &BlockIndexEntry,
@@ -554,28 +554,15 @@ impl HFileReader {
     ///
     /// Over-includes, like the two functions it dispatches to, so the caller must
     /// still filter the records it gets back.
+    #[deprecated(
+        since = "0.8.0",
+        note = "Use HFileReader::blocks_for_keys or HFileReader::blocks_for_prefix instead"
+    )]
     pub fn blocks_for_predicate(
         &self,
         predicate: &crate::file_group::base_file::reader::KeyPredicate,
     ) -> Vec<BlockIndexEntry> {
-        use crate::file_group::base_file::reader::KeyPredicate;
-        match predicate {
-            KeyPredicate::Keys(keys) => {
-                let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-                self.blocks_for_keys(&refs)
-            }
-            KeyPredicate::Prefixes(prefixes) => {
-                // Union the prefixes, deduplicated by offset and back in file
-                // order so the result still coalesces.
-                let mut selected: BTreeMap<u64, BlockIndexEntry> = BTreeMap::new();
-                for prefix in prefixes {
-                    for entry in self.blocks_for_prefix(prefix) {
-                        selected.insert(entry.offset, entry);
-                    }
-                }
-                selected.into_values().collect()
-            }
-        }
+        crate::file_group::base_file::hfile::blocks_for_predicate(self, predicate)
     }
 
     /// The data blocks that can contain any of `keys`.
@@ -1813,6 +1800,7 @@ impl<'a> Iterator for HFileIterator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_group::base_file::hfile::blocks_for_predicate;
     use std::path::PathBuf;
 
     /// Raw key/value reads do not depend on the embedded Avro schema, so a
@@ -1828,7 +1816,7 @@ mod tests {
         let mut reader = HFileReader::new(bytes).unwrap();
         assert!(reader.get_avro_schema().is_err());
         let expected = vec![HFileRecord::from_str_key("k1", b"v1".to_vec())];
-        let blocks = reader.blocks_for_predicate(&KeyPredicate::Keys(vec!["k1".to_string()]));
+        let blocks = blocks_for_predicate(&reader, &KeyPredicate::Keys(vec!["k1".to_string()]));
         assert_eq!(blocks.len(), 1);
         assert_eq!(
             reader.records_in_block(&blocks[0], |_| true).unwrap(),
@@ -3673,6 +3661,7 @@ mod tests {
 #[cfg(test)]
 mod key_pushdown_tests {
     use super::*;
+    use crate::file_group::base_file::hfile::blocks_for_predicate;
 
     /// Fixtures with enough data blocks for selection to mean anything, and the
     /// worst-case reduction each must still achieve. The metadata table's own
@@ -4096,7 +4085,7 @@ mod key_pushdown_tests {
                 vec!["key-l"],
             ] {
                 let predicate = KeyPredicate::Keys(keys.iter().map(|k| k.to_string()).collect());
-                let blocks = reader.blocks_for_predicate(&predicate);
+                let blocks = blocks_for_predicate(&reader, &predicate);
                 let mut sorted: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
                 sorted.sort_unstable();
                 let (mut merged, mut filtered) = (Vec::new(), Vec::new());
@@ -4136,7 +4125,8 @@ mod key_pushdown_tests {
             // Blocks [key-a, key-k], [key-k, key-k], [key-m].
             let (bytes, _) = spanning_key_hfile_with(3, codec);
             let reader = HFileReader::new(bytes).unwrap();
-            let blocks = reader.blocks_for_predicate(&KeyPredicate::Prefixes(vec![String::new()]));
+            let blocks =
+                blocks_for_predicate(&reader, &KeyPredicate::Prefixes(vec![String::new()]));
             assert_eq!(blocks.len(), 3);
             for entry in &blocks {
                 assert!(
