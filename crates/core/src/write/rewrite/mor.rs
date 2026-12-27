@@ -179,11 +179,14 @@ async fn mor_upsert_rows(
     // Merge-before-move (Java parity, see the COW path): a cross-partition
     // update that loses the event-time merge is appended to the OLD group as
     // a plain update; the reader-side merge keeps the old row.
-    let mut moved_candidates: HashMap<String, Vec<String>> = HashMap::new();
-    let mut mor_slice_by_file_id: HashMap<String, crate::file_group::file_slice::FileSlice> =
+    let mut moved_candidates: HashMap<FileGroupKey, Vec<String>> = HashMap::new();
+    let mut mor_slice_by_group: HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice> =
         HashMap::new();
     for slice in table.plan_file_slices(&ReadOptions::new()).await? {
-        mor_slice_by_file_id.insert(slice.file_id().to_string(), slice);
+        mor_slice_by_group.insert(
+            (slice.partition_path.clone(), slice.file_id().to_string()),
+            slice,
+        );
     }
     for (index, key) in incoming_keys.iter().enumerate() {
         let incoming_partition = tagged_keys
@@ -194,7 +197,7 @@ async fn mor_upsert_rows(
             && location.partition_path != incoming_partition
         {
             moved_candidates
-                .entry(location.file_id.clone())
+                .entry((location.partition_path.clone(), location.file_id.clone()))
                 .or_default()
                 .push(key.clone());
         }
@@ -203,7 +206,7 @@ async fn mor_upsert_rows(
         table,
         &incoming,
         &moved_candidates,
-        &mor_slice_by_file_id,
+        &mor_slice_by_group,
         &ordering_fields,
     )
     .await?;
@@ -213,7 +216,7 @@ async fn mor_upsert_rows(
     // record index forgets every key whose stored row the marker removes.
     let delete_markers = delete_marker_rows(&incoming);
     let mut index_deletes: Vec<HoodieKey> = Vec::new();
-    let mut in_place_deletes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut in_place_deletes: HashMap<FileGroupKey, Vec<String>> = HashMap::new();
     let mut in_place_index_deletes: Vec<HoodieKey> = Vec::new();
     for (index, key) in incoming_keys.iter().enumerate() {
         let incoming_partition = tagged_keys
@@ -232,7 +235,7 @@ async fn mor_upsert_rows(
                 updates += 1;
                 if delete_markers[index] {
                     in_place_deletes
-                        .entry(location.file_id.clone())
+                        .entry((location.partition_path.clone(), location.file_id.clone()))
                         .or_default()
                         .push(key.clone());
                     in_place_index_deletes.push(HoodieKey {
@@ -276,7 +279,7 @@ async fn mor_upsert_rows(
         table,
         &incoming,
         &in_place_deletes,
-        &mor_slice_by_file_id,
+        &mor_slice_by_group,
         &ordering_fields,
     )
     .await?;
@@ -1104,11 +1107,11 @@ async fn mor_delete_copies(
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
 /// against the located slices (strictly lower ordering; ties move).
-pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
+pub(super) async fn moved_keys_rejected_by_event_time(
     table: &Table,
     incoming: &RecordBatch,
-    moved: &HashMap<K, Vec<String>>, // group -> record keys moved from it
-    slices: &HashMap<K, crate::file_group::file_slice::FileSlice>,
+    moved: &HashMap<FileGroupKey, Vec<String>>, // group -> record keys moved from it
+    slices: &HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<String>> {
     let mut rejected = HashSet::new();
