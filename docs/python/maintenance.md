@@ -160,6 +160,11 @@ If the process was killed in the middle of a write, that write's last heartbeat 
 cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
 after that time.
 
+A write can also fail after the metadata table compacted its changes in. hudi-rs then refuses to
+roll it back, because the metadata table would still list its files, and later writes raise an
+error until the table is restored with Spark to an instant before the failed write. hudi-rs has no
+restore yet.
+
 An append to a version 6 table writes no markers and rolls nothing back. If it crashes after
 storing its data file, the file stays on storage without a commit, and it reads as committed
 once the active timeline starts after it, as when the crashed append was the table's first
