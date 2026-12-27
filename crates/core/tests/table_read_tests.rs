@@ -5071,6 +5071,88 @@ mod schema_on_write_evolution {
 /// Debezium sends a placeholder for a large (TOAST) column that an update did
 /// not change. Hudi Java names that placeholder in the table config, and the
 /// merge keeps the stored value.
+/// Issue #1461: version 6 and 8 tables whose payload class Hudi maps to a
+/// standard merge mode on version 9. The expected rows are what Spark returns
+/// for the same tables (`legacy_payloads/README.md`).
+mod legacy_payload_tables {
+    use super::*;
+    use arrow::compute::concat_batches;
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int32Type, Int64Type};
+
+    type Row = (String, i64, Option<i32>);
+
+    fn extract(table: &str) -> String {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../test/data/legacy_payloads/{table}.zip"));
+        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
+        path.to_str().unwrap().to_string()
+    }
+
+    async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<Row>> {
+        let batches = Table::new(uri).await?.read(&options).await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let ids = batch["id"].as_string::<i32>();
+        let ts = batch["ts"].as_primitive::<Int64Type>();
+        let ns = batch["n"].as_primitive::<Int32Type>();
+        let mut rows: Vec<Row> = (0..batch.num_rows())
+            .map(|i| {
+                let n = (!ns.is_null(i)).then(|| ns.value(i));
+                (ids.value(i).into(), ts.value(i), n)
+            })
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Reads both versions of the table with the default reader, with and
+    /// without a projection, and compares with what Spark returns.
+    async fn check(table: &str, expected: &[(&str, i64, Option<i32>)]) -> Result<()> {
+        let expected: Vec<Row> = expected
+            .iter()
+            .map(|(id, ts, n)| (id.to_string(), *ts, *n))
+            .collect();
+        for version in ["v6", "v8"] {
+            let uri = &extract(&format!("{table}_{version}"));
+            let projected = ReadOptions::new().with_projection(["id", "ts", "n"]);
+            assert_eq!(rows(uri, projected).await?, expected, "{table}_{version}");
+            assert_eq!(
+                rows(uri, ReadOptions::new()).await?,
+                expected,
+                "{table}_{version}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The update's null keeps the stored `n`, and `b`'s update, older by
+    /// event time, loses to the stored row.
+    #[tokio::test]
+    async fn test_partial_update_payload_keeps_stored_values_and_orders_by_event_time() -> Result<()>
+    {
+        check("partial_update", &[("a", 2, Some(1)), ("b", 1, Some(2))]).await
+    }
+
+    /// Commit time: `a`'s update wins although its `ts` is older, and its null
+    /// keeps the stored `n`.
+    #[tokio::test]
+    async fn test_overwrite_non_defaults_payload_keeps_stored_values_and_orders_by_commit_time()
+    -> Result<()> {
+        check(
+            "overwrite_non_defaults",
+            &[("a", 0, Some(1)), ("b", 2, Some(20))],
+        )
+        .await
+    }
+
+    /// `Op = D` deletes `b`; `a`'s update wins by commit time.
+    #[tokio::test]
+    async fn test_aws_dms_payload_deletes_and_orders_by_commit_time() -> Result<()> {
+        check("aws_dms", &[("a", 0, Some(10))]).await
+    }
+}
+
 mod postgres_debezium_tables {
     use super::*;
     use arrow::compute::concat_batches;
