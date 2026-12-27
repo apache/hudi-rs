@@ -509,9 +509,9 @@ async fn store_fencing_files(
     }
 }
 
-/// Whether `error` says another writer stored a fencing file first: the
-/// storage error, or the write conflict [`fence_timeline_instant`] reports it
-/// as, which is the only write conflict it returns.
+/// Whether `error` says another writer has the instant time: the storage error
+/// of a fencing file it stored first, or a write conflict, which is the only
+/// one fencing an instant returns.
 fn is_fencing_file_taken(error: &CoreError) -> bool {
     matches!(
         error,

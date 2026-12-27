@@ -324,10 +324,7 @@ async fn fence_commit(
             let Some(other) = other else {
                 return Ok(());
             };
-            CoreError::instant_lost(format!(
-                "instant {instant} was not started because another writer has an instant at the \
-                 same time ({other}); the table takes one writer at a time"
-            ))
+            CoreError::instant_lost(format!("{other} is on the timeline"))
         }
         Err(error) => error,
     };

@@ -269,12 +269,13 @@ instant started with `Table::start_commit` is open, and keeps a heartbeat when
 the write detects other writers, from before its requested file until it is
 committed or rolled back. By default `start_commit` stores its two fencing
 files and only checks that no other instant has its instant time, unless a
-write verb is running or another handle has an instant open in the process. Then, or when it detects other writers, it
-applies the start guard, the post-fence check and the same-instant-time rule
-too, but rolls back no failed write: it passes over pending writes that the
-process does not have open and whose heartbeats it found missing or expired,
-and the other open instants of its own `Table` handle, and counts a completed
-write only at its own instant time (`writer-spec.md`, Commit).
+write verb is running or another handle has an instant open in the process.
+Then, or when it detects other writers, it applies the start guard, the
+post-fence check and the same-instant-time rule too, but rolls back no failed
+write: it passes over pending writes that the process does not have open and
+whose heartbeats it found missing or expired, and the other open instants of
+its own `Table` handle, and counts a completed write only at its own instant
+time (`writer-spec.md`, Commit).
 It does not cover table services: a compaction of the table, or of its metadata
 table, keeps no heartbeat and makes no post-fence check, so one run by another
 process can still race a write. A writer killed without cleanup leaves a

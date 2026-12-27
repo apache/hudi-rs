@@ -1793,8 +1793,9 @@ mod tests {
         let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         let conf = tempfile::tempdir().unwrap();
         // (stored, default, passed, whether writes detect others, or `None` when opening fails)
-        type Policy = Option<(&'static str, &'static str)>;
-        let cases: [(Policy, Policy, (&str, &str), Option<bool>); 10] = [
+        type Setting = (&'static str, &'static str);
+        type Case = (Option<Setting>, Option<Setting>, Setting, Option<bool>);
+        let cases: [Case; 10] = [
             (Some((CURRENT, "EAGER")), None, (OLDER, "LAZY"), None),
             (Some((CURRENT, "NEVER")), None, (OLDER, "LAZY"), None),
             (Some((CURRENT, "LAZY")), None, (OLDER, "EAGER"), None),
@@ -1813,7 +1814,7 @@ mod tests {
         ];
         for (stored, default, passed, detects) in cases {
             let ctx = format!("stored {stored:?}, default {default:?}, passed {passed:?}");
-            let line = |policy: Policy| {
+            let line = |policy: Option<Setting>| {
                 policy.map_or(String::new(), |(key, value)| format!("{key}={value}\n"))
             };
             std::fs::write(conf.path().join("hudi-defaults.conf"), line(default)).unwrap();
