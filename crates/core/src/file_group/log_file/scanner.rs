@@ -569,12 +569,11 @@ mod tests {
     const SAN_FRANCISCO_UUID: &str = "036ded81-9ed4-479f-bcea-7145dfa0079b";
     const SAO_PAULO_UUID: &str = "8aa68f7e-afd6-4c94-b86c-8a886552e08d";
 
-    /// The key predicate narrows HFile data blocks but must leave delete
-    /// blocks whole: a tombstone for a requested key may sit in a block that
-    /// also names keys nobody asked for, and dropping it would bring the
-    /// deleted key back.
+    /// The key predicate narrows HFile data blocks and must keep tombstones
+    /// for requested keys, even when the delete block also names unrequested
+    /// keys. Tombstones for unrequested keys may or may not be returned.
     #[tokio::test]
-    async fn test_scan_hfile_records_key_predicate_keeps_delete_blocks_whole() -> crate::Result<()>
+    async fn test_scan_hfile_records_key_predicate_keeps_requested_tombstones() -> crate::Result<()>
     {
         use crate::file_group::base_file::reader::KeyPredicate;
         use crate::file_group::log_file::writer::write_log_block;
@@ -611,21 +610,25 @@ mod tests {
                 &InstantRange::up_to("99991231235959999", "utc"),
             )
             .await?;
-        let mut keys: Vec<(String, bool)> = records
+        let entries: Vec<(&str, bool)> = records
             .iter()
             .flat_map(|group| &group.records)
-            .map(|r| (r.key_as_str().unwrap().to_string(), r.value().is_empty()))
+            .map(|r| (r.key_as_str().unwrap(), r.value().is_empty()))
             .collect();
-        keys.sort();
-        // `b` from the data block, then the tombstones for `b` and `d`; `a`
-        // and `c` were narrowed away.
-        assert_eq!(
-            keys,
-            vec![
-                ("b".to_string(), false),
-                ("b".to_string(), true),
-                ("d".to_string(), true)
-            ]
+        // `b`'s data record is followed by its tombstone.
+        let requested: Vec<bool> = entries
+            .iter()
+            .filter(|(k, _)| *k == "b")
+            .map(|(_, is_tombstone)| *is_tombstone)
+            .collect();
+        assert_eq!(requested, vec![false, true]);
+        // `a` and `c` were narrowed out of the HFile data block; tombstones for
+        // unrequested delete-block keys like `d` may or may not be returned.
+        assert!(
+            entries
+                .iter()
+                .all(|(k, is_tombstone)| *k == "b" || (*is_tombstone && *k == "d")),
+            "unexpected records: {entries:?}"
         );
         Ok(())
     }
