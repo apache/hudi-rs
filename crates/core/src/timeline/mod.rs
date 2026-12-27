@@ -102,7 +102,7 @@ pub struct Timeline {
     /// reloads, since none of it changes once written.
     log_placement_cache: Arc<LogPlacementCache>,
     /// The listing [`Self::completed_commits`] came from, as the metadata
-    /// table's valid-instant set needs it: pending instants of every action,
+    /// table's valid-instant set needs it: pending and completed instants of every action,
     /// completed rollbacks and restores, and the latest instant time listed.
     /// Each listing is a new allocation, so its identity tells listings apart.
     pub(crate) listed: Arc<ListedInstants>,
@@ -117,6 +117,9 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Completed request times across all actions, including cleans whose
+    /// metadata delta commits may already have been archived.
+    pub completed: HashSet<String>,
     /// Request times of [`Self::pending`] instants of the actions that write
     /// metadata table index records: commits, delta commits, replace commits,
     /// compactions, clusterings and log compactions.
@@ -145,6 +148,15 @@ pub(crate) struct ListedInstants {
     latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
     /// The data schema resolved from [`Self::latest_commit_metadata`].
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
+    /// The archived instants that can add rows to an incremental window, as
+    /// `(requested, completion)`, that ran past this listing's archival
+    /// boundary; see [`Timeline::archived_instant_completed_in`].
+    ///
+    /// Read once per listing: everything a listing shows as archived was in the
+    /// history before it left the active timeline, so later history adds
+    /// nothing a window on this listing can miss. A reload, which can raise the
+    /// boundary, starts over with its own listing.
+    archived_past_boundary: Arc<tokio::sync::OnceCell<Vec<(String, String)>>>,
     /// The data schema of each earlier commit a time-travel read asked for, by
     /// requested time. Planning and reading both need it.
     data_schemas: Arc<Mutex<HashMap<String, CommitSchemaCell>>>,
@@ -259,11 +271,12 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
-        let pending = TimelineLoader::pending_instant_times(&files);
+        let (pending, completed) = TimelineLoader::instant_times(&files);
         self.listed = Arc::new(ListedInstants {
             pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
             pending_clusterings: TimelineLoader::pending_clustering_instant_times(&files, &pending),
             pending,
+            completed,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,
@@ -283,6 +296,7 @@ impl Timeline {
                 .cloned(),
             latest_commit_metadata: Arc::default(),
             latest_data_schema: Arc::default(),
+            archived_past_boundary: Arc::default(),
             data_schemas: Arc::default(),
         });
         Ok(admitted)
@@ -333,6 +347,59 @@ impl Timeline {
     /// completed commits it holds do not start at the table's first.
     pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
         self.active_loader.has_archived_instants().await
+    }
+
+    /// The archived instant that can add rows and completed last inside the
+    /// window (`after`, `up_to`], as `(requested, completion)`: one that ran
+    /// alongside instants the active timeline still holds. A compaction, log
+    /// compaction, clean, rollback, savepoint, restore or indexing does not
+    /// count. `after` is at or after the archival boundary,
+    /// [`Self::earliest_active_instant`]. Layout 1 records no completion times,
+    /// so there is none.
+    ///
+    /// Nothing is read when the window is empty or
+    /// [`lsm_tree::archive_lookup_start`] of `after` is at or after the
+    /// boundary. The first other window on a listing costs one listing of the
+    /// archive folder, and when it holds a history, the `_version_` and
+    /// manifest reads plus the two time columns and `action` of each history
+    /// file from about a day before the boundary on, and the `plan` column of
+    /// a file holding a `commit` or `deltacommit` past the boundary. Later
+    /// windows on that listing are answered from memory.
+    pub(crate) async fn archived_instant_completed_in(
+        &self,
+        after: &str,
+        up_to: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(boundary) = self.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        // Compared as strings, as the selector compares completion times.
+        if !self.is_layout_two()
+            || after >= up_to
+            || lsm_tree::archive_lookup_start(after).as_str() >= boundary
+        {
+            return Ok(None);
+        }
+        let past_boundary = self
+            .listed
+            .archived_past_boundary
+            .get_or_try_init(|| async {
+                if !self.has_archived_instants().await? {
+                    return Ok(Vec::new());
+                }
+                Box::pin(lsm_tree::archived_instants_completed_after(
+                    &self.storage,
+                    &lsm_tree::history_dir(&self.hudi_configs),
+                    boundary,
+                ))
+                .await
+            })
+            .await?;
+        Ok(past_boundary
+            .iter()
+            .filter(|(_, completion)| completion.as_str() > after && completion.as_str() <= up_to)
+            .max_by(|a, b| a.1.cmp(&b.1))
+            .cloned())
     }
 
     /// Whether this timeline is on layout 2, which records completion times.
