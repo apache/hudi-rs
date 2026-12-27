@@ -38,9 +38,8 @@ pub(crate) const FULL_BOOTSTRAP_INSTANT_TS: &str = "00000000000002";
 
 /// The kind of operation an [Instant] records on the timeline.
 ///
-/// Non-exhaustive because Hudi keeps adding timeline actions (savepoint and
-/// indexing are not parsed yet), so a match outside this crate needs a
-/// wildcard arm.
+/// Non-exhaustive because Hudi keeps adding timeline actions (indexing is not
+/// parsed yet), so a match outside this crate needs a wildcard arm.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Action {
@@ -853,6 +852,8 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Clustering,
+            Action::LogCompaction,
             Action::Savepoint,
         ] {
             let suffix = action.as_ref();

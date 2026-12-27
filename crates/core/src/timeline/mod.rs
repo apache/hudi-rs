@@ -675,8 +675,8 @@ impl Timeline {
     /// commit, a log compaction as a delta commit, and a clustering as a
     /// replace commit, so only a pending one is listed under its own action.
     /// On timeline layout 1 a pending clustering is a pending replace commit.
-    /// Timeline files of actions [`Action`] does not name, such as savepoints
-    /// and indexing, are not listed.
+    /// Timeline files of actions [`Action`] does not name, such as indexing,
+    /// are not listed.
     ///
     /// # Arguments
     ///
@@ -2007,18 +2007,18 @@ mod tests {
     }
 
     /// Every instant, once, in the latest state it reached: the listing Java's
-    /// active timeline gives, on timeline layouts 1 and 2, less the savepoints,
-    /// whose action this crate does not name. The fixtures hold completed
-    /// compactions and clusterings whose requested files carry another action
-    /// than their completed one.
+    /// active timeline gives, on timeline layouts 1 and 2, savepoints included.
+    /// The fixtures hold completed compactions and clusterings whose requested
+    /// files carry another action than their completed one.
     #[tokio::test]
     async fn test_get_instants_lists_what_java_lists() {
         for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
             let timeline = create_test_timeline(table.url(hudi_test::TableFormat::MorAvro)).await;
-            let mut expected: Vec<_> = java_active_instants(&table)
-                .into_iter()
-                .filter(|(_, action, _)| action != "savepoint")
-                .collect();
+            let mut expected = java_active_instants(&table);
+            assert!(
+                expected.iter().any(|(_, action, _)| action == "savepoint"),
+                "{table:?}: no savepoint to list"
+            );
             let ascending = timeline.get_instants(&[], &[], false).await.unwrap();
             let mut actual = as_rows(&ascending);
             assert!(
@@ -2138,11 +2138,6 @@ mod tests {
                 let java: Value = serde_json::from_str(line).unwrap();
                 let file = java["file"].as_str().unwrap();
                 let body = java["body"].as_str().unwrap();
-                // No savepoint action here, so no instant names its files.
-                if file.contains(".savepoint") {
-                    assert!(Instant::from_str(file).is_err(), "{file}");
-                    continue;
-                }
                 let instant = Instant::from_str(file).unwrap();
                 let json = timeline
                     .get_instant_metadata_in_json(&instant)
@@ -2173,6 +2168,8 @@ mod tests {
                 "compaction.avro",
                 "clean.empty",
                 "deltacommit.empty",
+                "savepoint.avro",
+                "savepoint.empty",
             ] {
                 assert!(compared.contains_key(key), "{table:?}: no {key} file");
             }

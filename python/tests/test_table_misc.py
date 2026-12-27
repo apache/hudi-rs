@@ -251,6 +251,10 @@ def test_timeline_lists_and_reads_table_service_instants(
     (clean,) = timeline.get_instants(actions=["clean"], states=["completed"])
     cleaned = json.loads(timeline.get_instant_metadata_in_json(clean))
     assert cleaned["earliestCommitToRetain"]
+    (savepoint,) = timeline.get_instants(actions=["savepoint"])
+    assert savepoint.state == ""
+    saved = json.loads(timeline.get_instant_metadata_in_json(savepoint))
+    assert saved["partitionMetadata"]["p0"]["savepointDataFile"]
 
 
 def test_timeline_get_instants_rejects_unknown_names():

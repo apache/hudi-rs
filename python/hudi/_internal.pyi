@@ -1752,7 +1752,7 @@ class HudiTimeline:
         action only: a compaction completes as ``commit``, a log compaction as
         ``deltacommit`` and a clustering as ``replacecommit``. On table version 6 a
         pending clustering is a pending ``replacecommit``. Timeline files of other
-        actions, such as savepoints and indexing, are not listed.
+        actions, such as indexing, are not listed.
 
         Parameters:
             actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
