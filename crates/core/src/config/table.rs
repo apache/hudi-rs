@@ -27,7 +27,6 @@ use crate::config::Result;
 use crate::config::error::ConfigError;
 use crate::config::error::ConfigError::{InvalidValue, ParseBool, ParseInt, UnsupportedValue};
 use crate::config::{ConfigAlias, ConfigParser, HudiConfigValue};
-use crate::merge::RecordMergeStrategyValue;
 
 /// Configurations for Hudi tables, most of them are persisted in `hoodie.properties`.
 ///
@@ -525,6 +524,27 @@ impl FromStr for TimelineTimezoneValue {
         match s.to_ascii_lowercase().as_str() {
             "utc" => Ok(Self::UTC),
             "local" => Ok(Self::Local),
+            v => Err(InvalidValue(v.to_string())),
+        }
+    }
+}
+
+/// Config value for [crate::config::table::HudiTableConfig::RecordMergeStrategy].
+#[derive(Clone, Debug, PartialEq, AsRefStr)]
+pub enum RecordMergeStrategyValue {
+    #[strum(serialize = "append_only")]
+    AppendOnly,
+    #[strum(serialize = "overwrite_with_latest")]
+    OverwriteWithLatest,
+}
+
+impl FromStr for RecordMergeStrategyValue {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "append_only" => Ok(Self::AppendOnly),
+            "overwrite_with_latest" => Ok(Self::OverwriteWithLatest),
             v => Err(InvalidValue(v.to_string())),
         }
     }
