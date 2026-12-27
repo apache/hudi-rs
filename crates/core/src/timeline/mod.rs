@@ -205,6 +205,17 @@ fn active_instants_selector(hudi_configs: Arc<HudiConfigs>) -> Result<TimelineSe
     )
 }
 
+/// The action `action` compares as in Java's `InstantComparatorV2.getComparableAction`:
+/// a table service that completes under another action compares as that action.
+fn comparable_action(action: &Action) -> &Action {
+    match action {
+        Action::Compaction => &Action::Commit,
+        Action::LogCompaction => &Action::DeltaCommit,
+        Action::Clustering => &Action::ReplaceCommit,
+        action => action,
+    }
+}
+
 /// The file of each instant in its latest state, in the order of `instants`.
 ///
 /// Java's `TimelineLayout.filterHoodieInstantsByLatestState`: one instant per
@@ -214,14 +225,6 @@ fn active_instants_selector(hudi_configs: Arc<HudiConfigs>) -> Result<TimelineSe
 /// share a requested time, as a savepoint shares the time of the commit it
 /// saves, so the action is part of the key.
 fn latest_state_of_each(instants: Vec<Instant>) -> Vec<Instant> {
-    fn comparable_action(action: &Action) -> &Action {
-        match action {
-            Action::Compaction => &Action::Commit,
-            Action::LogCompaction => &Action::DeltaCommit,
-            Action::Clustering => &Action::ReplaceCommit,
-            action => action,
-        }
-    }
     let mut latest: HashMap<(&str, &str), usize> = HashMap::new();
     for (index, instant) in instants.iter().enumerate() {
         let key = (
@@ -694,11 +697,22 @@ impl Timeline {
         let selector =
             TimelineSelector::actions_in_range(&[], &[], self.hudi_configs.clone(), None, None)?;
         let instants = self.load_instants_inner(&selector, desc).await?;
-        Ok(latest_state_of_each(instants)
+        let mut instants: Vec<Instant> = latest_state_of_each(instants)
             .into_iter()
             .filter(|instant| actions.is_empty() || actions.contains(&instant.action))
             .filter(|instant| states.is_empty() || states.contains(&instant.state))
-            .collect())
+            .collect();
+        // Instants that share a requested time, such as a commit and its
+        // savepoint, follow in Java's order: by comparable action.
+        instants.sort_by(|a, b| {
+            let order = a.cmp(b).then_with(|| {
+                comparable_action(&a.action)
+                    .as_ref()
+                    .cmp(comparable_action(&b.action).as_ref())
+            });
+            if desc { order.reverse() } else { order }
+        });
+        Ok(instants)
     }
 
     /// The commit metadata of `instant`, served from the listing's cache when
@@ -2007,29 +2021,23 @@ mod tests {
     }
 
     /// Every instant, once, in the latest state it reached: the listing Java's
-    /// active timeline gives, on timeline layouts 1 and 2, savepoints included.
-    /// The fixtures hold completed compactions and clusterings whose requested
+    /// active timeline gives, in its order, on timeline layouts 1 and 2,
+    /// savepoints included. The fixtures hold completed compactions and clusterings whose requested
     /// files carry another action than their completed one.
     #[tokio::test]
     async fn test_get_instants_lists_what_java_lists() {
         for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
             let timeline = create_test_timeline(table.url(hudi_test::TableFormat::MorAvro)).await;
-            let mut expected = java_active_instants(&table);
+            let expected = java_active_instants(&table);
             assert!(
                 expected.iter().any(|(_, action, _)| action == "savepoint"),
                 "{table:?}: no savepoint to list"
             );
             let ascending = timeline.get_instants(&[], &[], false).await.unwrap();
-            let mut actual = as_rows(&ascending);
-            assert!(
-                ascending.is_sorted(),
-                "{table:?}: instants are not in ascending order"
-            );
+            // Java's order, savepoints after the commit whose time they share.
+            assert_eq!(as_rows(&ascending), expected, "{table:?}");
             let descending = timeline.get_instants(&[], &[], true).await.unwrap();
             assert!(descending.iter().rev().eq(ascending.iter()), "{table:?}");
-            expected.sort();
-            actual.sort();
-            assert_eq!(actual, expected, "{table:?}");
         }
     }
 

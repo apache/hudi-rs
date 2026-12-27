@@ -67,7 +67,8 @@ pub enum Action {
     /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
     Compaction,
     /// A clean, which deletes file slices older than its earliest commit to
-    /// retain. Not a commit, so it is loaded only by a caller that names it.
+    /// retain. Not a commit, so it is loaded only by a caller that names it
+    /// or lists every action.
     Clean,
     /// A clustering on timeline layout 2. Pending states carry this action;
     /// the completed instant is a [`Action::ReplaceCommit`], as Java writes it.
@@ -80,7 +81,7 @@ pub enum Action {
     LogCompaction,
     /// A savepoint, which pins the file slices of the completed commit it
     /// shares its requested time with. Not a commit, so it is loaded only by a
-    /// caller that names it.
+    /// caller that names it or lists every action.
     Savepoint,
 }
 

@@ -689,14 +689,14 @@ impl TimelineLoader {
     /// An inflight or completed commit, delta commit or replace commit is
     /// decoded as commit metadata: layout 1 stores it as JSON and is returned
     /// as is, layout 2 stores it as Avro. Every other instant file Java writes
-    /// as Avro (cleans, rollbacks, restores, and the plans of requested replace
-    /// commits and pending table services, on both layouts) carries its
-    /// writer's schema, so it is decoded through that schema rather than a
-    /// per-action struct, with every field it holds. A file with no contents
+    /// as Avro (cleans, rollbacks, restores, savepoints, and the plans of
+    /// requested replace commits and pending table services, on both layouts)
+    /// carries its writer's schema, so it is decoded through that schema rather
+    /// than a per-action struct, with every field it holds. A file with no contents
     /// gives an empty string: on both layouts those are the requested files of
     /// commits and delta commits, and the inflight files of table services
     /// (compactions, log compactions, clusterings, cleans, rollbacks and
-    /// restores). An inflight commit or delta commit is not empty: it holds the
+    /// restores) and of savepoints. An inflight commit or delta commit is not empty: it holds the
     /// commit metadata the write recorded when it started.
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;

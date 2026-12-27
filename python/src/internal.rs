@@ -1238,7 +1238,7 @@ impl HudiInstant {
     /// Returns:
     ///     str: ``"commit"``, ``"deltacommit"``, ``"replacecommit"``, ``"clean"``,
     ///     ``"rollback"``, ``"restore"``, ``"compaction"``,
-    ///     ``"logcompaction"`` or ``"clustering"``.
+    ///     ``"logcompaction"``, ``"clustering"`` or ``"savepoint"``.
     #[getter]
     pub fn action(&self) -> String {
         self.inner.action.as_ref().to_string()
@@ -3096,7 +3096,7 @@ impl HudiTimeline {
     /// An inflight or completed ``commit``, ``deltacommit`` or ``replacecommit``
     /// gives its commit metadata. Any other instant gives the record its file holds,
     /// with every field:
-    /// the clean, rollback or restore metadata of a completed instant, or
+    /// the clean, rollback, restore or savepoint metadata of a completed instant, or
     /// the plan of a requested compaction, clustering, clean or rollback.
     ///
     /// Parameters:
