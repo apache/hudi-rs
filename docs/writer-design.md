@@ -447,9 +447,9 @@ each file's trailer, so files of different codecs can coexist in a file slice.
 ### 5.1 Metadata table compaction
 
 After a data write completes, still inside its completion critical section,
-the writer compacts the metadata table once it holds
+the writer compacts the metadata table once
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
-commits since its latest compaction. It skips the compaction while a data
+commits completed after its latest compaction was requested. It skips the compaction while a data
 instant is pending whose metadata delta commit has completed: merging its logs
 would put a write that can still fail into a base file, while leaving them out
 would lose them, since a log belongs to the slice of the last compaction before

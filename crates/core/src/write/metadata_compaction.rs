@@ -153,21 +153,37 @@ pub(crate) fn metadata_compaction_not_due(table: &Table) -> bool {
     if !timeline.listed.pending.is_empty() {
         return false;
     }
-    let latest_compaction = timeline
-        .completed_commits
-        .iter()
-        .filter(|instant| instant.action == Action::Commit)
-        .map(|instant| instant.requested_time.as_str())
-        .max();
-    let delta_commits = timeline
-        .completed_commits
-        .iter()
-        .filter(|instant| {
-            instant.action == Action::DeltaCommit
-                && latest_compaction.is_none_or(|latest| instant.requested_time.as_str() > latest)
-        })
-        .count();
+    let delta_commits =
+        delta_commits_to_compact(timeline.completed_commits.iter().map(|instant| {
+            (
+                instant.action.as_ref(),
+                instant.requested_time.as_str(),
+                instant.completion_time.as_deref(),
+            )
+        }));
     delta_commits + 1 < max_delta_commits
+}
+
+/// How many delta commits completed after the latest compaction was requested,
+/// among the completed instants of the metadata timeline, each as its action,
+/// requested time and completion time. Java counts the same ones
+/// (`CompactionUtils.getDeltaCommitsSinceLatestCompaction`): the log files of a
+/// delta commit requested before the compaction and completed after it are left
+/// for the next one.
+fn delta_commits_to_compact<'a>(
+    completed: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)> + Clone,
+) -> usize {
+    let latest_compaction = completed
+        .clone()
+        .filter(|(action, ..)| *action == "commit")
+        .map(|(_, requested, _)| requested)
+        .max();
+    completed
+        .filter(|(action, requested, completion)| {
+            *action == "deltacommit"
+                && latest_compaction.is_none_or(|latest| completion.unwrap_or(requested) > latest)
+        })
+        .count()
 }
 
 /// Compact the metadata table when its delta commits since the latest
@@ -215,20 +231,13 @@ pub(crate) async fn compact_metadata_table_if_needed(
     if blocked {
         return Ok(None);
     }
-    let latest_compaction = timeline
-        .completed
-        .iter()
-        .filter(|(_, action)| action == "commit")
-        .map(|(instant, _)| instant.as_str())
-        .max();
-    let delta_commits = timeline
-        .completed
-        .iter()
-        .filter(|(instant, action)| {
-            action == "deltacommit"
-                && latest_compaction.is_none_or(|latest| instant.as_str() > latest)
-        })
-        .count();
+    let delta_commits = delta_commits_to_compact(timeline.completed.iter().map(|instant| {
+        (
+            instant.action.as_str(),
+            instant.timestamp.as_str(),
+            instant.completion_time.as_deref(),
+        )
+    }));
     if delta_commits < max_delta_commits {
         return Ok(None);
     }
@@ -1679,6 +1688,66 @@ mod tests {
             data_rows(path).await,
             [("a".to_string(), "sf".to_string(), 20, 20)]
         );
+    }
+
+    #[test]
+    fn test_delta_commits_count_from_the_request_of_the_latest_compaction() {
+        let compactions = [("commit", "1", Some("2")), ("commit", "4", Some("6"))];
+        for (requested, completion, counts) in [
+            ("2", Some("3"), false),
+            ("2", Some("5"), true),
+            ("5", Some("7"), true),
+            ("3", None, false),
+            ("5", None, true),
+        ] {
+            let delta_commit = ("deltacommit", requested, completion);
+            let case = format!("{delta_commit:?}");
+            let timeline = compactions.into_iter().chain([delta_commit]);
+            assert_eq!(
+                delta_commits_to_compact(timeline),
+                usize::from(counts),
+                "{case}"
+            );
+            assert_eq!(
+                delta_commits_to_compact([delta_commit].into_iter()),
+                1,
+                "{case}"
+            );
+        }
+    }
+
+    /// The delta commit of a clean that finishes after a compaction requested
+    /// later counts towards the next compaction, which merges its log file.
+    #[tokio::test]
+    async fn test_a_delta_commit_that_outlives_a_compaction_counts_towards_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let uri = path.to_str().unwrap();
+        let mut table = indexed_table(path, TableTypeValue::CopyOnWrite, "1000").await;
+        for round in 0..2 {
+            let rows = batch(&[("a", "sf", round, round)]);
+            table.upsert([rows]).await.unwrap();
+        }
+        let clean = leave_pending(path, "clean.requested").await;
+        let mut handle = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, "1")])
+            .await
+            .unwrap();
+        let compaction =
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(clean < compaction);
+        clean_oldest_file(path, &clean).await;
+        complete(path, &clean, "clean").await;
+
+        // The clean's delta commit and the upsert's reach the threshold.
+        let mut writer = Table::new_with_options(uri, [(MAX_DELTA_COMMITS, "2")])
+            .await
+            .unwrap();
+        writer.upsert([batch(&[("a", "sf", 9, 9)])]).await.unwrap();
+        assert!(latest_metadata_compaction(path) > compaction);
+        assert_eq!(indexed_files(path).await, stored_files(path));
     }
 
     /// What a pending data instant has written to the metadata table.
