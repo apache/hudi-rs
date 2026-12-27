@@ -2681,19 +2681,30 @@ async fn test_cow_write_stats_count_per_file() {
     );
 }
 
-/// Prepare two valid COW file groups with the same file id in different
+async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
+    table_with_shared_file_id(dir, TableTypeValue::CopyOnWrite).await
+}
+
+/// Prepare two valid file groups with the same file id in different
 /// partitions. The writer generates unique UUIDs, so adjust one base file
 /// and its commit metadata to represent a table produced by another writer.
-async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
+async fn table_with_shared_file_id(
+    dir: &std::path::Path,
+    table_type: TableTypeValue,
+) -> (Table, String) {
     use hudi_core::metadata::commit::HoodieCommitMetadata;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+    let action = match table_type {
+        TableTypeValue::CopyOnWrite => "commit",
+        TableTypeValue::MergeOnRead => "deltacommit",
+    };
     let path = dir.to_str().unwrap();
     let mut table = Table::create(path)
         .with_table_name("trips")
         .with_table_version(8)
-        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_table_type(table_type)
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
         .with_ordering_fields(["value"])
@@ -2747,7 +2758,7 @@ async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String)
     std::fs::remove_file(dir.join(&old_path)).unwrap();
 
     let commit_path = dir.join(".hoodie/timeline").join(format!(
-        "{}_{}.commit",
+        "{}_{}.{action}",
         commit.requested_time.unwrap(),
         commit.completion_time.unwrap(),
     ));
@@ -2961,6 +2972,28 @@ async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
             ("d".to_string(), 40),
         ]
     );
+}
+
+/// Each stale cross-partition update is compared with the row of its own
+/// partition's group, even when both groups have the same file id.
+#[tokio::test]
+async fn test_mor_upsert_compares_moves_by_partition_and_file_id() {
+    let dir = tempdir().unwrap();
+    let (mut table, _) = table_with_shared_file_id(dir.path(), TableTypeValue::MergeOnRead).await;
+    table
+        .upsert([city_batch(vec![("a", "nyc", 0), ("b", "sf", 0)])])
+        .await
+        .unwrap();
+    for (city, expected) in [("sf", ("a", 1)), ("nyc", ("b", 2))] {
+        let options = ReadOptions::new()
+            .with_filters([("city", "=", city)])
+            .unwrap();
+        assert_eq!(
+            rows_by_id(&table.read(&options).await.unwrap()),
+            vec![(expected.0.to_string(), expected.1)],
+            "{city}"
+        );
+    }
 }
 
 /// A key stored in several partitions (as a non-global Java index allows)
