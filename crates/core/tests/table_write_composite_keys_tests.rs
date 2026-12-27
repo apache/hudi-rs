@@ -178,13 +178,17 @@ async fn run_composite_key_lifecycle(table_type: TableTypeValue, record_index: b
     ];
     assert_eq!(order_rows(&table).await, remaining);
 
-    // Write filters split an IN list on every ',', which each composite key holds.
-    let in_list = "_hoodie_record_key IN ('wr_order_number:1,wr_item_sk:a', \
-                   'wr_order_number:4,wr_item_sk:a')";
+    // Unquoted commas split a key into fragments, including in a mixed list.
+    let in_list = "_hoodie_record_key IN (wr_order_number:1,wr_item_sk:a, \
+                   wr_order_number:4,wr_item_sk:a)";
     let set = order_batch(&[(1, "a", 0)]);
     let errors = [
         table.delete(in_list).await.unwrap_err(),
         table.update(in_list, set).await.unwrap_err(),
+        table
+            .delete("_hoodie_record_key NOT IN ('wr_order_number:1,wr_item_sk:a', wr_order_number:4,wr_item_sk:a)")
+            .await
+            .unwrap_err(),
     ];
     for err in errors {
         assert!(
@@ -195,10 +199,46 @@ async fn run_composite_key_lifecycle(table_type: TableTypeValue, record_index: b
     }
     assert_eq!(order_rows(&table).await, remaining);
 
+    let quoted = "_hoodie_record_key IN ('wr_order_number:1,wr_item_sk:a', \
+                  'wr_order_number:4,wr_item_sk:a')";
+    let set = RecordBatch::try_from_iter([(
+        "wr_quantity",
+        Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+    )])
+    .unwrap();
+    assert_eq!(table.update(quoted, set).await.unwrap().num_updates, 2);
+    assert_eq!(
+        order_rows(&table).await,
+        vec![
+            order_row(1, "a", 7),
+            order_row(1, "b", 21),
+            order_row(4, "a", 7)
+        ]
+    );
+
     // One key field is not a whole key: every row with that item goes.
     let deleted = table.delete("wr_item_sk = 'a'").await.unwrap();
     assert_eq!(deleted.num_deletes, 2);
     assert_eq!(order_rows(&table).await, vec![order_row(1, "b", 21)]);
+
+    table
+        .append([order_batch(&[(1, "a", 10), (4, "a", 50)])])
+        .await
+        .unwrap();
+    assert_eq!(table.delete(quoted).await.unwrap().num_deletes, 2);
+    assert_eq!(order_rows(&table).await, vec![order_row(1, "b", 21)]);
+
+    table
+        .append([order_batch(&[(1, "a", 10), (4, "a", 50)])])
+        .await
+        .unwrap();
+    let not_in = "_hoodie_record_key NOT IN ('wr_order_number:1,wr_item_sk:b', \
+                  'wr_order_number:4,wr_item_sk:a')";
+    assert_eq!(table.delete(not_in).await.unwrap().num_deletes, 1);
+    assert_eq!(
+        order_rows(&table).await,
+        vec![order_row(1, "b", 21), order_row(4, "a", 50)]
+    );
 
     // The guard runs before the SET type check, so one Int64 column probes both fields.
     for field in KEY_FIELDS {

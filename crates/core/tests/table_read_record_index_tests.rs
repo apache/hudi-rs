@@ -563,3 +563,165 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
     let (_, ids) = slices_and_ids(&handle, &filters(&[("id", "=", "k04")])).await;
     assert_eq!(ids, vec!["k04".to_string()]);
 }
+
+/// One key appended to two partitions. The index keeps only its last location,
+/// so a filter that rules that one out must not take the index's word.
+#[tokio::test]
+async fn test_repeated_key_is_found_outside_its_indexed_location() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["p"])
+            .with_table_type(table_type)
+            .with_record_index_enabled(true)
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("p", DataType::Utf8, false),
+        ]));
+        for (partition, value) in [("x", 1), ("y", 2)] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["k1"])),
+                    Arc::new(Int64Array::from(vec![value])),
+                    Arc::new(StringArray::from(vec![partition])),
+                ],
+            )
+            .unwrap();
+            table.append([batch]).await.unwrap();
+        }
+        let table = Table::new(path).await.unwrap();
+        // The index names only the file group in `y`.
+        let (slices, _) = slices_and_ids(&table, &filters(&[("id", "=", "k1")])).await;
+        assert_eq!(slices, 1);
+        let mut others = vec![("p", "=", "x")];
+        if !table.is_mor() {
+            // Statistics, which only prune base files, rule out the one in `y`.
+            others.push(("value", "=", "1"));
+        }
+        for other in others {
+            let (_, ids) = slices_and_ids(&table, &filters(&[("id", "=", "k1"), other])).await;
+            assert_eq!(ids, ["k1"], "{other:?}, merge-on-read: {}", table.is_mor());
+        }
+    }
+}
+
+/// As above for a key that is not a string. A filter on it is no lookup, and
+/// one on the record key field next to it must not become one.
+#[tokio::test]
+async fn test_a_filter_on_a_key_of_another_type_is_not_looked_up() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["p"])
+        .with_record_index_enabled(true)
+        .with_option("hoodie.parquet.small.file.limit", "0")
+        .create()
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, false),
+    ]));
+    for partition in ["x", "y"] {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(StringArray::from(vec![partition])),
+            ],
+        )
+        .unwrap();
+        table.append([batch]).await.unwrap();
+    }
+    let table = Table::new(path).await.unwrap();
+    let rows = async |filters: &[(&str, &str, &str)]| {
+        let options = ReadOptions::new()
+            .with_filters(filters.iter().copied())
+            .unwrap();
+        let batches = table.read(&options).await.unwrap();
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+    };
+    // The index names only the file group in `y`.
+    let meta = ("_hoodie_record_key", "=", "7");
+    assert_eq!(rows(&[meta]).await, 1);
+    for key in [("id", "=", "7"), ("id", "IN", "7,8")] {
+        assert_eq!(rows(&[key]).await, 2);
+        assert_eq!(rows(&[key, meta]).await, 2);
+    }
+}
+
+/// A write after the table was opened adds to the index without rebuilding it,
+/// so the open table keeps using it.
+#[tokio::test]
+async fn test_an_open_table_uses_the_index_after_later_writes() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_table_type(table_type)
+            .with_record_index_enabled(true)
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        for group in 0..3 {
+            table.append([batch(group, 100)]).await.unwrap();
+        }
+        let opened = Table::new(path).await.unwrap();
+        let lookup = filters(&[("id", "=", "k04")]);
+        let found = (1, vec!["k04".to_string()]);
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+        table.append([batch(3, 100)]).await.unwrap();
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+        // As well when it first looks after the write.
+        let opened = Table::new(path).await.unwrap();
+        table.append([batch(4, 100)]).await.unwrap();
+        assert_eq!(slices_and_ids(&opened, &lookup).await, found);
+    }
+}
+
+/// Spark leaves the instant of a `create index` on the metadata table's timeline,
+/// below compactions that it has archived. The record index still finds every key
+/// in the base files of those compactions, for reads and for writes.
+#[tokio::test]
+async fn test_an_active_index_build_hides_no_key_of_an_archived_compaction() {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/secondary_index/cow_dropped.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_dropped");
+    let path = path.to_str().unwrap();
+    let mut table = Table::new(path).await.unwrap();
+    let all = ReadOptions::new();
+    let (slices, ids) = slices_and_ids(&table, &all).await;
+    assert_eq!((slices, ids.len()), (3, 18));
+    for id in &ids {
+        assert_eq!(
+            slices_and_ids(&table, &filters(&[("id", "=", id)])).await,
+            (1, vec![id.clone()])
+        );
+    }
+
+    let rows: Vec<RecordBatch> = table
+        .read(&all.with_projection(["id", "city", "note", "ts", "p"]))
+        .await
+        .unwrap();
+    let result = table.upsert(rows).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (18, 0));
+    assert_eq!(slices_and_ids(&table, &ReadOptions::new()).await, (3, ids));
+
+    assert_eq!(table.delete("id = 'b0'").await.unwrap().num_deletes, 1);
+    let (_, left) = slices_and_ids(&table, &ReadOptions::new()).await;
+    assert_eq!(left.len(), 17);
+}

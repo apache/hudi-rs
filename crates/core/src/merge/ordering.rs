@@ -32,6 +32,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct MaxOrderingInfo {
     event_time_ordering: OwnedRow,
+    /// A timestamp delete can fall between two whole ticks of the data column.
+    extra_micros: u32,
     commit_time_ordering: OwnedRow,
     /// Whether the orderings above are of a record without an ordering value.
     is_event_time_zero: bool,
@@ -53,9 +55,11 @@ impl MaxOrderingInfo {
         if self.is_event_time_zero {
             self.commit_time_ordering.row() > commit_time
         } else {
-            self.event_time_ordering.row() > event_time
-                || (self.event_time_ordering.row() == event_time
-                    && self.commit_time_ordering.row() > commit_time)
+            (
+                self.event_time_ordering.row(),
+                self.extra_micros,
+                self.commit_time_ordering.row(),
+            ) > (event_time, 0, commit_time)
         }
     }
 }
@@ -67,6 +71,7 @@ impl MaxOrderingInfo {
 /// orders the records.
 pub fn process_batch_for_max_orderings(
     batch: &RecordBatch,
+    extra_micros: Option<&[u32]>,
     max_ordering: &mut HashMap<OwnedRow, MaxOrderingInfo>,
     key_converter: &RowConverter,
     event_time_converter: &RowConverter,
@@ -101,15 +106,17 @@ pub fn process_batch_for_max_orderings(
             None => (commit_time.clone(), true),
         };
         let natural_order_commit_time = is_event_time_zero.then(|| commit_time.clone());
+        let extra_micros = extra_micros.map_or(0, |values| values[i]);
 
         match max_ordering.get_mut(&key) {
             Some(info) if !is_event_time_zero => {
-                if info.is_event_time_zero || event_time > info.event_time_ordering {
+                if info.is_event_time_zero
+                    || (&event_time, extra_micros) >= (&info.event_time_ordering, info.extra_micros)
+                {
                     info.event_time_ordering = event_time;
+                    info.extra_micros = extra_micros;
                     info.commit_time_ordering = commit_time;
                     info.is_event_time_zero = false;
-                } else if event_time == info.event_time_ordering {
-                    info.commit_time_ordering = commit_time;
                 }
             }
             _ => {
@@ -117,6 +124,7 @@ pub fn process_batch_for_max_orderings(
                     key,
                     MaxOrderingInfo {
                         event_time_ordering: event_time,
+                        extra_micros,
                         commit_time_ordering: commit_time,
                         is_event_time_zero,
                         natural_order_commit_time,
@@ -329,6 +337,7 @@ mod tests {
 
         let max_info = MaxOrderingInfo {
             event_time_ordering: event_times.row(1).owned(), // 200
+            extra_micros: 0,
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: false,
             natural_order_commit_time: None,
@@ -364,6 +373,7 @@ mod tests {
 
         let max_info = MaxOrderingInfo {
             event_time_ordering: event_times.row(0).owned(), // 0
+            extra_micros: 0,
             commit_time_ordering: commit_times.row(1).owned(), // "20240102000000"
             is_event_time_zero: true,
             natural_order_commit_time: None,
@@ -392,6 +402,7 @@ mod tests {
 
         let result = process_batch_for_max_orderings(
             &batch,
+            None,
             &mut max_ordering,
             &key_converter,
             &event_time_converter,
@@ -424,6 +435,7 @@ mod tests {
 
         let result = process_batch_for_max_orderings(
             &batch,
+            None,
             &mut max_ordering,
             &key_converter,
             &event_time_converter,
@@ -476,6 +488,7 @@ mod tests {
         // Process first time
         process_batch_for_max_orderings(
             &batch,
+            None,
             &mut max_ordering,
             &key_converter,
             &event_time_converter,
@@ -510,6 +523,7 @@ mod tests {
         // Process second batch
         process_batch_for_max_orderings(
             &batch2,
+            None,
             &mut max_ordering,
             &key_converter,
             &event_time_converter,
@@ -543,6 +557,7 @@ mod tests {
             let mut max_ordering = HashMap::new();
             process_batch_for_max_orderings(
                 &batch,
+                None,
                 &mut max_ordering,
                 &key_converter,
                 &event_time_converter,
@@ -624,6 +639,7 @@ mod tests {
                 let mut max_ordering = HashMap::new();
                 process_batch_for_max_orderings(
                     &batch,
+                    None,
                     &mut max_ordering,
                     &key_converter,
                     &event_time_converter,
@@ -729,6 +745,7 @@ mod tests {
 
         let original = MaxOrderingInfo {
             event_time_ordering: event_times.row(0).owned(),
+            extra_micros: 0,
             commit_time_ordering: commit_times.row(0).owned(),
             is_event_time_zero: false,
             natural_order_commit_time: None,
@@ -775,6 +792,7 @@ mod tests {
 
         let result = process_batch_for_max_orderings(
             &batch,
+            None,
             &mut max_ordering,
             &key_converter,
             &event_time_converter,

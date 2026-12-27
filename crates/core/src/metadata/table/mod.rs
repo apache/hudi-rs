@@ -54,6 +54,7 @@ use crate::config::table::HudiTableConfig::{
     MetadataTableEnabled, MetadataTablePartitions, PartitionFields, TableVersion,
 };
 use crate::error::CoreError;
+use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
 use crate::metadata::rollback::{RestoreMetadata, RollbackMetadata, RollbackPlan};
 use crate::storage::file_metadata::FileMetadata;
@@ -62,8 +63,11 @@ use crate::table::ReadOptions;
 use crate::table::Table;
 use crate::table::builder::TableBuilder;
 use crate::table::partition::PartitionPruner;
+use crate::timeline::Timeline;
 use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::loader::TimelineLoader;
 use crate::timeline::selector::TimelineSelector;
+use crate::util::boxed;
 use crate::util::concurrency::TIMELINE_READ_CONCURRENCY;
 
 use records::FilesPartitionRecord;
@@ -78,6 +82,41 @@ impl Table {
             .get_or_default(crate::config::table::HudiTableConfig::BasePath)
             .into();
         crate::util::path::is_metadata_table_path(&base_path)
+    }
+
+    /// The data table to open instead, when this is a metadata table; `None`
+    /// for any other table.
+    pub(crate) fn data_table_hint(&self) -> Option<String> {
+        if !self.is_metadata_table() {
+            return None;
+        }
+        let base_url = self.base_url();
+        let path = base_url.as_str().trim_end_matches('/');
+        let parent = path.strip_suffix("/.hoodie/metadata").unwrap_or(path);
+        Some(format!(
+            "{path} is the metadata table of the table at {parent}; open {parent} to read the table"
+        ))
+    }
+
+    /// Refuse to plan or read a metadata table opened as a table.
+    ///
+    /// Its `hoodie.properties` names no partition field, so planning lists no
+    /// file slices and the read returns no rows rather than an error. With the
+    /// partition field given, its HFile log blocks reach a merge that does not
+    /// read them. Its records are read from the data table, with
+    /// [`Self::read_metadata_table_partition_arrow`].
+    ///
+    /// # Errors
+    /// [`CoreError::MetadataTable`] naming the data table, when this is a
+    /// metadata table.
+    pub(crate) fn refuse_metadata_table_read(&self) -> Result<()> {
+        match self.data_table_hint() {
+            None => Ok(()),
+            Some(hint) => Err(CoreError::MetadataTable(format!(
+                "a metadata table is not read directly; {hint}. In the Rust API, read its \
+                 partitions with Table::read_metadata_table_partition_arrow on the data table"
+            ))),
+        }
     }
 
     /// Get the list of available metadata table partitions for this table.
@@ -102,6 +141,9 @@ impl Table {
     /// The metadata table is considered active when partitions are configured,
     /// even without explicit `hoodie.metadata.enable=true`. When metadata table
     /// is enabled, it must have at least the `files` partition enabled.
+    ///
+    /// An explicit `hoodie.metadata.enable=false` does not change this: it only
+    /// makes reads list storage, while writes keep the metadata table up to date.
     pub fn is_metadata_table_enabled(&self) -> bool {
         // TODO: drop v6 support then no need to check table version here
         let table_version: isize = self
@@ -191,10 +233,13 @@ impl Table {
         &self,
         partition_pruner: &PartitionPruner,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .fetch_files_partition_records(partition_pruner, &valid)
-            .await
+        boxed(async move {
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .fetch_files_partition_records(partition_pruner, &valid)
+                .await
+        })
+        .await
     }
 
     /// The `files` partition as an Arrow batch, undecoded.
@@ -216,12 +261,15 @@ impl Table {
         &self,
         keys: &[&str],
     ) -> Result<arrow_array::RecordBatch> {
-        // Callers plan their own file slices from this batch.
-        self.ensure_readable_schema_history().await?;
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .read_files_partition_batch(keys, &valid)
-            .await
+        boxed(async move {
+            // Callers plan their own file slices from this batch.
+            self.ensure_readable_schema_history().await?;
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .read_files_partition_batch(keys, &valid)
+                .await
+        })
+        .await
     }
 
     /// Read one metadata-table partition as an Arrow batch, undecoded.
@@ -266,10 +314,13 @@ impl Table {
                  declared partitions: {declared:?}"
             )));
         }
-        let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
-        metadata_table
-            .read_metadata_table_partition_batch(partition, keys, &valid)
-            .await
+        boxed(async move {
+            let (metadata_table, valid) = self.metadata_table_as_of_snapshot().await?;
+            metadata_table
+                .read_metadata_table_partition_batch(partition, keys, &valid)
+                .await
+        })
+        .await
     }
 
     /// Fetch records from the `files` partition with optional partition pruning.
@@ -289,7 +340,7 @@ impl Table {
         partition_pruner: &PartitionPruner,
         valid_instants: &HashSet<String>,
     ) -> Result<HashMap<String, FilesPartitionRecord>> {
-        self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None)
+        boxed(self.fetch_files_partition_records_listed(partition_pruner, valid_instants, None))
             .await
     }
 
@@ -551,7 +602,11 @@ impl Table {
         if file_slices.is_empty() {
             return Ok(None);
         }
-        let opts = ReadOptions::new().with_end_timestamp(timestamp);
+        // A merge type in `hudi-defaults.conf` is meant for user tables. Without
+        // merging, metadata records are incomplete or out of date.
+        let opts = ReadOptions::new()
+            .with_end_timestamp(timestamp)
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
         let configs = Arc::new(HudiConfigs::new(
             self.hudi_configs
                 .as_options()
@@ -585,7 +640,7 @@ impl Table {
 
 /// Hudi's sentinel prefix for a metadata delta commit written outside the data
 /// timeline (`HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP`).
-const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
+pub(crate) const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
 
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
@@ -646,6 +701,7 @@ impl Table {
         let mut valid = self
             .collect_valid_instants(
                 mdt,
+                listed.completed.clone(),
                 &listed.pending,
                 &listed.rollbacks_and_restores,
                 &mdt.timeline.listed.rollbacks_and_restores,
@@ -666,11 +722,25 @@ impl Table {
         &self,
         mdt: &Table,
     ) -> Result<HashSet<String>> {
-        let data_pending = self.timeline.all_pending_instant_times().await?;
-        let data_rollbacks = self.rollback_and_restore_instants().await?;
-        let mdt_rollbacks = mdt.rollback_and_restore_instants().await?;
-        self.collect_valid_instants(mdt, &data_pending, &data_rollbacks, &mdt_rollbacks)
-            .await
+        let listing = self.timeline.list_active_timeline().await?;
+        let (data_pending, completed) = TimelineLoader::instant_times(&listing.files);
+        let data_rollbacks = TimelineLoader::instants_from_files(
+            &listing.files,
+            &self.rollback_and_restore_selector()?,
+            false,
+        );
+        let mdt_rollbacks = mdt
+            .timeline
+            .load_instants(&mdt.rollback_and_restore_selector()?, false)
+            .await?;
+        self.collect_valid_instants(
+            mdt,
+            completed,
+            &data_pending,
+            &data_rollbacks,
+            &mdt_rollbacks,
+        )
+        .await
     }
 
     /// The instants whose metadata log blocks may be read.
@@ -684,16 +754,18 @@ impl Table {
     ///
     /// `self` is the data table; `mdt` its metadata table. Both timelines are
     /// needed, which is why this lives here rather than on either one alone.
+    /// Source 1 seeds `valid` with every completed data instant from the same
+    /// listing as `data_pending`. A clean can outlive its metadata delta commit.
     /// `data_pending` is Java's `datasetPendingInstants`: every action, not only
     /// the commit actions the timeline loads by default.
     async fn collect_valid_instants(
         &self,
         mdt: &Table,
+        mut valid: HashSet<String>,
         data_pending: &HashSet<String>,
         data_rollbacks: &[Instant],
         mdt_rollbacks: &[Instant],
     ) -> Result<HashSet<String>> {
-        let mut valid: HashSet<String> = self.valid_from_completed_data_instants();
         valid.extend(self.valid_from_mdt_delta_commits(mdt, data_pending));
         valid.extend(Self::valid_from_sentinel_commits(mdt));
 
@@ -734,6 +806,108 @@ impl Table {
         Ok(valid)
     }
 
+    /// Whether this handle's snapshot cannot see the data instant `timestamp`,
+    /// one created after the handle listed its timeline or pending then.
+    fn is_unseen(&self, timestamp: &str) -> bool {
+        let listed = &self.timeline.listed;
+        // With no data instant listed the snapshot is empty, and every instant
+        // but the metadata table's own sentinel commits is past it.
+        !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
+            && listed
+                .latest
+                .as_deref()
+                .is_none_or(|latest| timestamp > latest || listed.pending.contains(timestamp))
+    }
+
+    /// When the first of the instants that this handle's snapshot cannot see
+    /// completed on `mdt`, among those still on its active timeline.
+    fn earliest_unseen_completion<'a>(&self, mdt: &'a Table) -> Option<&'a str> {
+        let timeline = &mdt.timeline;
+        timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == Action::DeltaCommit)
+            .chain(&timeline.listed.rollbacks_and_restores)
+            .filter(|instant| self.is_unseen(&instant.requested_time))
+            .map(|instant| {
+                instant
+                    .completion_time
+                    .as_deref()
+                    .unwrap_or(&instant.requested_time)
+            })
+            .min()
+    }
+
+    /// Whether `instant` is one that builds a metadata table partition rather
+    /// than one of the data timeline.
+    pub(crate) fn is_partition_build_instant(instant: &str) -> bool {
+        instant.starts_with(SOLO_COMMIT_TIMESTAMP)
+    }
+
+    /// Why a partition that `builds` wrote files of cannot be read as of this
+    /// handle's snapshot, or `None` when it can.
+    ///
+    /// A build reads the data table as it is then, so one that finishes after a
+    /// commit the snapshot cannot see may hold that commit's changes. Only its
+    /// completion tells, not its instant. `opened` is the metadata table with
+    /// its timeline as listed before the partition was:
+    ///
+    /// - A build complete there is compared with the unseen commits there. One
+    ///   that completed since did so after the build.
+    /// - A build that is not may be past the snapshot, and the partition may
+    ///   have been listed before all of its files were there.
+    /// - A build that archival has removed has no completion time, so it counts
+    ///   as finished after any unseen commit. Whether an instant that sorts
+    ///   below every data instant is one takes a look at the timeline as it is
+    ///   now, since a new build's instant does too.
+    pub(crate) async fn partition_built_past_snapshot(
+        &self,
+        opened: &Table,
+        builds: &HashSet<String>,
+    ) -> Result<Option<String>> {
+        let timeline = &opened.timeline;
+        let unseen = self.earliest_unseen_completion(opened);
+        let mut now: Option<Table> = None;
+        for build in builds {
+            let completed = |timeline: &Timeline| {
+                timeline
+                    .completed_commits
+                    .iter()
+                    .find(|instant| instant.requested_time == *build)
+                    .cloned()
+            };
+            let past = if let Some(instant) = completed(timeline) {
+                unseen.is_some_and(|unseen| {
+                    instant
+                        .completion_time
+                        .as_deref()
+                        .is_none_or(|built| built > unseen)
+                })
+            } else if !Self::is_partition_build_instant(build) {
+                let archived = timeline
+                    .earliest_active_non_build
+                    .as_ref()
+                    .is_some_and(|earliest| build < earliest);
+                !archived || unseen.is_some()
+            } else {
+                if now.is_none() {
+                    now = Some(self.metadata_table_now().await?);
+                }
+                now.as_ref().is_some_and(|now| {
+                    now.timeline.listed.pending.contains(build)
+                        || completed(&now.timeline).is_some()
+                        || self.earliest_unseen_completion(now).is_some()
+                })
+            };
+            if past {
+                return Ok(Some(format!(
+                    "The metadata table's {build} is unfinished or past this table's snapshot"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Why `mdt` cannot be read as of this handle's snapshot, or `None` when it
     /// can.
     ///
@@ -751,34 +925,15 @@ impl Table {
     /// - A replacecommit that is itself such an instant, since it swaps file
     ///   groups at its own instant.
     /// - Such an instant archived off the metadata timeline, which leaves its
-    ///   changes in a base file and nothing here to bound them by.
+    ///   changes in a base file and nothing here to bound them by. An active
+    ///   partition build hides this one, which
+    ///   [`Self::partition_compacted_past_snapshot`] looks for.
     ///
     /// A clean removes only file slices older than the latest, and a rollback
     /// only log blocks, so neither changes a base file a read takes.
     pub(crate) async fn metadata_table_past_snapshot(&self, mdt: &Table) -> Result<Option<String>> {
-        let listed = &self.timeline.listed;
-        let latest = listed.latest.as_deref();
-        // With no data instant listed the snapshot is empty, and every instant
-        // but the metadata table's own sentinel commits is past it.
-        let unseen = |timestamp: &str| {
-            !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP)
-                && latest
-                    .is_none_or(|latest| timestamp > latest || listed.pending.contains(timestamp))
-        };
         let timeline = &mdt.timeline;
-        let bound = timeline
-            .completed_commits
-            .iter()
-            .filter(|instant| instant.action == Action::DeltaCommit)
-            .chain(&timeline.listed.rollbacks_and_restores)
-            .filter(|instant| unseen(&instant.requested_time))
-            .map(|instant| {
-                instant
-                    .completion_time
-                    .as_deref()
-                    .unwrap_or(&instant.requested_time)
-            })
-            .min();
+        let bound = self.earliest_unseen_completion(mdt);
         let past_snapshot =
             timeline
                 .completed_commits
@@ -787,7 +942,7 @@ impl Table {
                     Action::Commit => {
                         bound.is_some_and(|bound| instant.requested_time.as_str() > bound)
                     }
-                    Action::ReplaceCommit => unseen(&instant.requested_time),
+                    Action::ReplaceCommit => self.is_unseen(&instant.requested_time),
                     _ => false,
                 });
         if let Some(instant) = past_snapshot {
@@ -798,8 +953,41 @@ impl Table {
             )));
         }
 
-        let (Some(earliest), Some(latest)) = (timeline.earliest_active_instant.as_deref(), latest)
-        else {
+        let Some(earliest) = timeline.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        self.archived_past_snapshot(earliest).await
+    }
+
+    /// Why an index partition of `mdt` that was compacted after this handle's
+    /// snapshot cannot be read as of it, or `None` when it can.
+    ///
+    /// Adds to [`Self::metadata_table_past_snapshot`] the instants that the
+    /// snapshot cannot see and that may have been archived, which it misses while
+    /// a partition build is active. An index without a key it held at the snapshot
+    /// loses the row, while not using the index only makes the read slower.
+    pub(crate) async fn partition_compacted_past_snapshot(
+        &self,
+        mdt: &Table,
+    ) -> Result<Option<String>> {
+        if let Some(reason) = self.metadata_table_past_snapshot(mdt).await? {
+            return Ok(Some(reason));
+        }
+        match mdt.timeline.earliest_active_non_build.as_deref() {
+            // The compaction itself was archived since the partition was listed.
+            None => Ok(Some(
+                "The metadata table archived the compaction of this partition".to_string(),
+            )),
+            Some(earliest) => self.archived_past_snapshot(earliest).await,
+        }
+    }
+
+    /// Why instants that this handle's snapshot cannot see may have been archived
+    /// off a metadata timeline whose earliest active instant is `earliest`, or
+    /// `None` when none was.
+    async fn archived_past_snapshot(&self, earliest: &str) -> Result<Option<String>> {
+        let listed = &self.timeline.listed;
+        let Some(latest) = listed.latest.as_deref() else {
             return Ok(None);
         };
         let mut archived = earliest > latest;
@@ -821,25 +1009,13 @@ impl Table {
             .then(|| "The metadata table archived instants past this table's snapshot".to_string()))
     }
 
-    /// Source 1 — every completed data instant.
-    ///
-    /// The metadata table is written before the data instant commits, so a log
-    /// block whose instant never completed must not be read.
-    fn valid_from_completed_data_instants(&self) -> HashSet<String> {
-        self.timeline
-            .completed_commits
-            .iter()
-            .map(|instant| instant.requested_time.clone())
-            .collect()
-    }
-
     /// Source 2 — completed metadata delta commits with no *pending* data
     /// instant of the same name.
     ///
-    /// This source is also what keeps a data instant archived off the data
-    /// timeline readable: an archived instant is never pending, and the
-    /// metadata table keeps its delta commits active until compaction folds
-    /// their log blocks into base files.
+    /// An active metadata delta commit keeps an archived data instant readable
+    /// because archival never moves pending instants. Conversely, a completed
+    /// data instant still admits the log blocks after the metadata delta commit
+    /// is archived. If both are archived, readers skip any unmerged blocks.
     ///
     /// An indexing delta commit has no data instant at all and is valid. One
     /// whose data instant is still pending is the case where the data write
@@ -883,15 +1059,14 @@ impl Table {
     /// Loaded with a selector naming those actions, because they are not in
     /// `DEFAULT_LOADING_ACTIONS` -- a rollback is not a commit, and putting it
     /// there would change every existing read.
-    async fn rollback_and_restore_instants(&self) -> Result<Vec<Instant>> {
-        let selector = TimelineSelector::actions_in_range(
+    fn rollback_and_restore_selector(&self) -> Result<TimelineSelector> {
+        TimelineSelector::actions_in_range(
             &[Action::Rollback, Action::Restore],
             &[State::Completed],
             self.hudi_configs.clone(),
             None,
             None,
-        )?;
-        self.timeline.load_instants(&selector, false).await
+        )
     }
 
     /// The commits one rollback or restore instant rolled back.
@@ -1624,8 +1799,8 @@ mod tests {
         let mdt = data_table.get_or_init_metadata_table().await?;
 
         // Source 1 — exactly the completed data instants, no more.
-        let from_data = data_table.valid_from_completed_data_instants();
-        let expected: HashSet<String> = data_table
+        let from_data = &data_table.timeline.listed.completed;
+        let mut expected: HashSet<String> = data_table
             .timeline
             .completed_commits
             .iter()
@@ -1635,8 +1810,10 @@ mod tests {
             !expected.is_empty(),
             "the fixture must have completed data instants"
         );
+        // The fixture also has a completed indexing action with both pending files.
+        expected.insert("20251220210117766".to_string());
         assert_eq!(
-            from_data, expected,
+            from_data, &expected,
             "source 1 is exactly the completed data instants"
         );
 
@@ -1840,7 +2017,7 @@ mod tests {
         let data_pending = table.timeline.all_pending_instant_times().await?;
         for ts in [ROLLED_BACK, MDT_ROLLBACK_TS] {
             assert!(
-                !table.valid_from_completed_data_instants().contains(ts)
+                !table.timeline.listed.completed.contains(ts)
                     && !table
                         .valid_from_mdt_delta_commits(mdt, &data_pending)
                         .contains(ts)
@@ -1974,6 +2151,36 @@ mod tests {
             live_rows,
             "a full scan holds one entry per live record"
         );
+        Ok(())
+    }
+
+    /// Hudi 0.15 names the event-time merge strategy beside the metadata payload
+    /// class. The payload decides how the records of its metadata table merge.
+    #[tokio::test]
+    async fn reads_the_files_partition_of_a_table_written_by_hudi_0_15() -> Result<()> {
+        let table_path = SampleTable::V6MetadataTable.path_to_cow();
+        let table = Table::new(&table_path).await?;
+
+        let batch = table
+            .read_metadata_table_partition_arrow("files", &[])
+            .await?;
+        assert_eq!(batch.num_rows(), 3, "two partitions and the list of them");
+
+        let partition_schema = table.get_partition_schema().await?;
+        let pruner = PartitionPruner::new(&[], &partition_schema, table.hudi_configs.as_ref())?;
+        let records = table.read_metadata_table_files_partition(&pruner).await?;
+        for partition in ["city=nyc", "city=sf"] {
+            let mut on_disk: Vec<String> = std::fs::read_dir(format!("{table_path}/{partition}"))?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<_>>()?;
+            on_disk.retain(|name| name.ends_with(".parquet"));
+            on_disk.sort();
+            assert_eq!(on_disk.len(), 2, "each partition was written twice");
+
+            let mut listed = records[partition].active_file_names();
+            listed.sort();
+            assert_eq!(listed, on_disk, "{partition}");
+        }
         Ok(())
     }
 
@@ -2117,6 +2324,75 @@ mod tests {
             let completion = crate::write::append::generate_instant_time("local").await;
             put_timeline_file(table, &format!("{instant}_{completion}.clean")).await;
             instant
+        }
+
+        #[tokio::test]
+        async fn completed_clean_survives_metadata_delta_archival() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let table = table_at_c5(dir.path()).await;
+            let (partition, old) = planned(&table).await.remove(0);
+            let clean = crate::write::append::generate_instant_time("local").await;
+
+            // The metadata compaction runs before the clean writes its deletion.
+            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            let current = planned(&writer).await.remove(0).1;
+            assert_ne!(old, current);
+            let mdt = writer.metadata_table_now().await.unwrap();
+            let compaction = mdt
+                .timeline
+                .completed_commits
+                .iter()
+                .find(|i| i.action == Action::Commit && i.requested_time > clean)
+                .unwrap();
+            put_timeline_file(&table, &format!("{clean}.clean.inflight")).await;
+            let pending = Table::new(path).await.unwrap();
+            metadata_delta(
+                &writer,
+                &clean,
+                &[(partition.clone(), old.clone(), 0, true)],
+            )
+            .await;
+            let completion = crate::write::append::generate_instant_time("local").await;
+            put_timeline_file(&writer, &format!("{clean}_{completion}.clean")).await;
+            archive_metadata_instants_before(dir.path(), &compaction.requested_time);
+
+            let archived = pending.metadata_table_now().await.unwrap();
+            assert!(!archived.timeline.listed.completed.contains(&clean));
+            assert!(
+                !pending
+                    .valid_instant_timestamps(&archived)
+                    .await
+                    .unwrap()
+                    .contains(&clean)
+            );
+            assert!(
+                pending
+                    .latest_valid_instant_timestamps(&archived)
+                    .await
+                    .unwrap()
+                    .contains(&clean)
+            );
+
+            let handle = Table::new(path).await.unwrap();
+            let pruner = PartitionPruner::new(
+                &[],
+                &handle.get_partition_schema().await.unwrap(),
+                handle.hudi_configs.as_ref(),
+            )
+            .unwrap();
+            let records = handle
+                .read_metadata_table_files_partition(&pruner)
+                .await
+                .unwrap();
+            let files: Vec<_> = records[&partition]
+                .active_files_with_sizes()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(files, [current], "cleaned file {old} must stay deleted");
         }
 
         /// A handle opened at c5 plans c5's slice after a later commit c6
@@ -2268,6 +2544,93 @@ mod tests {
                 handle.metadata_table_past_snapshot(&mdt).await.unwrap(),
                 None
             );
+        }
+
+        /// A partition build counts as past the snapshot when it finished after a
+        /// commit that the handle cannot see, or is not known to be older.
+        #[tokio::test]
+        async fn a_partition_build_is_dated_by_its_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            table_at_c5(dir.path()).await;
+            let handle = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let past = async |build: &str| {
+                let opened = handle.get_or_init_metadata_table().await.unwrap();
+                handle
+                    .partition_built_past_snapshot(opened, &HashSet::from([build.to_string()]))
+                    .await
+                    .unwrap()
+                    .is_some()
+            };
+            let built = "00000000000000000";
+            let archived = "00000000000000009";
+            // The handle sees every commit, so any build is one of its snapshot.
+            assert!(!past(built).await);
+            assert!(!past(archived).await);
+
+            let mut writer = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+            assert!(!past(built).await);
+            assert!(past(archived).await);
+
+            let timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+            let rebuilt = "00000000000000008";
+            for state in ["requested", "inflight"] {
+                std::fs::write(timeline.join(format!("{rebuilt}.deltacommit.{state}")), "")
+                    .unwrap();
+            }
+            assert!(past(rebuilt).await);
+            let done = format!("{rebuilt}_99991231235959999.deltacommit");
+            std::fs::write(timeline.join(done), "").unwrap();
+            assert!(past(rebuilt).await);
+        }
+
+        /// The same for a build of asynchronous indexing, whose instant is like
+        /// those of the data timeline.
+        #[tokio::test]
+        async fn an_asynchronous_partition_build_is_dated_by_its_completion() {
+            let dir = tempfile::tempdir().unwrap();
+            table_at_c5(dir.path()).await;
+            let open = async || Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let past = async |handle: &Table, build: &str| {
+                let opened = handle.get_or_init_metadata_table().await.unwrap();
+                handle
+                    .partition_built_past_snapshot(opened, &HashSet::from([build.to_string()]))
+                    .await
+                    .unwrap()
+                    .is_some()
+            };
+            let timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+            let complete = |build: &str, completion: &str| {
+                std::fs::write(
+                    timeline.join(format!("{build}_{completion}.deltacommit")),
+                    "",
+                )
+                .unwrap();
+            };
+            let archived = "20000101000000000";
+            let handle = open().await;
+            assert!(!past(&handle, archived).await);
+
+            // One that finished after the metadata table was opened may have been
+            // listed before all of its files were there.
+            let build = crate::write::append::generate_instant_time("local").await;
+            complete(&build, &build);
+            assert!(past(&handle, &build).await);
+            let handle = open().await;
+            assert!(!past(&handle, &build).await);
+
+            // The metadata table is opened after a commit the handle cannot see.
+            let handle = open().await;
+            open()
+                .await
+                .upsert([rows("sf", &[("a", 2)])])
+                .await
+                .unwrap();
+            let late = crate::write::append::generate_instant_time("local").await;
+            complete(&late, &late);
+            assert!(!past(&handle, &build).await);
+            assert!(past(&handle, &late).await);
+            assert!(past(&handle, archived).await);
         }
 
         /// A handle opened on a table with no commits reads the metadata table as

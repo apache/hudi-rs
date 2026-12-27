@@ -352,9 +352,9 @@ impl FileGroupReaderSchemaHandler {
     ) -> Result<()> {
         // Create and store the canonical DeleteContext (Java line 104).
         let delete_context = if let Some(table_schema) = &self.table_schema {
-            DeleteContext::new(props, table_schema)
+            DeleteContext::new(props, table_schema)?
         } else {
-            DeleteContext::from_props(props)
+            DeleteContext::from_props(props)?
         };
         self.delete_context = Some(delete_context.clone());
 
@@ -513,7 +513,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 false, // no log files (COW)
@@ -541,7 +541,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 false, // COW
@@ -578,7 +578,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 false,
@@ -610,7 +610,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true, // has log files (MOR)
@@ -658,7 +658,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema);
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -694,7 +694,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema);
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -733,7 +733,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -772,7 +772,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema);
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -815,7 +815,7 @@ mod tests {
             "hoodie.record.merge.property.hoodie.payload.delete.marker".to_string(),
             "true".to_string(),
         );
-        let delete_context = DeleteContext::new(&props, &table_schema);
+        let delete_context = DeleteContext::new(&props, &table_schema).unwrap();
 
         let required = handler
             .generate_required_schema(
@@ -851,7 +851,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -896,7 +896,7 @@ mod tests {
             )
             .expect_err("an unrecognised custom payload must be a loud error");
 
-        let delete_context = DeleteContext::new(&props, &table_schema);
+        let delete_context = DeleteContext::new(&props, &table_schema).unwrap();
         let err = handler
             .generate_required_schema(
                 true,
@@ -963,7 +963,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema);
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,
@@ -1299,7 +1299,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema.clone());
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
 
         // COW: required == requested, unknown column retained.
         let cow_required = handler
@@ -1370,7 +1370,7 @@ mod tests {
             "hoodie.record.merge.property.hoodie.payload.delete.marker".to_string(),
             "D".to_string(),
         );
-        let delete_context = DeleteContext::new(&props, &table_schema);
+        let delete_context = DeleteContext::new(&props, &table_schema).unwrap();
 
         let required = handler
             .generate_required_schema(
@@ -1437,7 +1437,7 @@ mod tests {
             .with_data_schema(table_schema.clone())
             .with_requested_schema(requested_schema);
 
-        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema);
+        let delete_context = DeleteContext::new(&HashMap::new(), &table_schema).unwrap();
         let required = handler
             .generate_required_schema(
                 true,

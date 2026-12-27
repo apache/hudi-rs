@@ -297,9 +297,8 @@ impl ReaderContext {
                 .iter()
                 .chain(self.ordering_field_names())
                 .any(|name| uses_column(name))
-            && !super::delete_context::DeleteContext::from_props(&self.table_config)
-                .custom_delete_marker
-                .is_some_and(|(name, _)| uses_column(&name))
+            && super::delete_context::DeleteContext::get_custom_delete_marker(&self.table_config)
+                .is_ok_and(|marker| marker.is_none_or(|(name, _)| !uses_column(&name)))
     }
 
     /// Get the record context for record-level operations.
