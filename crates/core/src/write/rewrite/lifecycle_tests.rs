@@ -1661,13 +1661,23 @@ async fn seeded_table_with(
     table
 }
 
-/// A handle on `dir` as another process opens it: the base path is spelled
-/// as a file URL, so the handle shares neither the in-process lock nor the
-/// completed write count with handles opened on the bare path.
+/// A handle on `dir` as another process opens it: through a symlink, which this
+/// process takes for another table, so the handle shares neither the in-process
+/// lock nor the completed write count with handles opened on `dir`.
 async fn other_process(dir: &std::path::Path) -> Table {
-    Table::new(&format!("file://{}", dir.display()))
-        .await
-        .unwrap()
+    Table::new(&other_process_uri(dir)).await.unwrap()
+}
+
+/// The symlink is under `.hoodie`, where it is no partition of the table.
+fn other_process_uri(dir: &std::path::Path) -> String {
+    let link = dir.join(".hoodie/other-process");
+    if !link.exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir, &link).unwrap();
+    }
+    link.to_str().unwrap().to_string()
 }
 
 /// Rows written by writer `prefix`.
@@ -2718,4 +2728,223 @@ async fn test_replaced_log_only_group_keys_ignore_read_settings() {
         ["a", "b"],
         "wrong rows after replacing a log-only group"
     );
+}
+
+#[tokio::test]
+async fn dropped_write_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    // The store has received the put of the commit file when the caller stops waiting.
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.append([batch(&[("b", "sf", 2, 20)])]) => panic!("the write finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    tokio::time::sleep(late * 2).await;
+    let mut timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    timeline.sort();
+    let files = data_files(dir.path());
+    println!("timeline: {timeline:#?}");
+    println!("data files: {files:#?}");
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        let count = files.iter().filter(|file| file.contains(ts)).count();
+        assert!(
+            count > 0,
+            "completed commit {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert!(
+        rollbacks.is_empty(),
+        "commit that completed should not also be rolled back; timeline={timeline:?}"
+    );
+    table.reload_timeline_for_write().await.unwrap();
+    assert_eq!(rows(&table).await, 3, "all three rows should be readable");
+}
+
+#[tokio::test]
+async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let store = FaultyPutStore::new(storage.object_store.clone(), PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        path.ends_with(".commit") && !path.contains("/metadata/")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    assert!(table.append([batch(&[("b", "sf", 2, 20)])]).await.is_err());
+    let heartbeat_dir = dir.path().join(".hoodie/.heartbeat");
+    let remaining_heartbeats: Vec<_> = if heartbeat_dir.exists() {
+        std::fs::read_dir(&heartbeat_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        remaining_heartbeats.is_empty(),
+        "heartbeat should be removed after failed commit put: {remaining_heartbeats:?}"
+    );
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    table.append([batch(&[("c", "sf", 3, 30)])]).await.unwrap();
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits = timeline.iter().filter(|n| n.ends_with(".commit")).count();
+    let rollbacks = timeline.iter().filter(|n| n.ends_with(".rollback")).count();
+    assert_eq!(commits, 2, "timeline={timeline:?}");
+    assert_eq!(rollbacks, 1, "timeline={timeline:?}");
+    assert_eq!(data_files(dir.path()).len(), 2);
+    assert_eq!(rows(&table).await, 2);
+}
+
+#[tokio::test]
+async fn dropped_compaction_whose_commit_put_lands_later() {
+    use crate::storage::fault::LateLandingPutStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_directory_path(dir.path()).unwrap();
+    let uri = uri.as_str();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    table.upsert([batch(&[("a", "sf", 2, 20)])]).await.unwrap();
+
+    let storage = table.file_system_view.storage.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let delayed_commit = Arc::new(std::sync::Mutex::new(None::<String>));
+    let delayed_commit_slot = delayed_commit.clone();
+    let late = std::time::Duration::from_secs(3);
+    let store = LateLandingPutStore::new(storage.object_store.clone(), late, move |path| {
+        let path = path.as_ref();
+        let commit = path.ends_with(".commit") && !path.contains("/metadata/");
+        if commit {
+            if let Some(name) = path.rsplit('/').next() {
+                *delayed_commit_slot.lock().unwrap() = Some(name.to_string());
+            }
+            notify.notify_one();
+        }
+        commit
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
+    tokio::select! {
+        _ = table.compact() => panic!("the compaction finished"),
+        () = received.notified() => {}
+    }
+    drop(table);
+
+    let mut table = Table::new(uri).await.unwrap();
+    let _ = table.compact().await.unwrap();
+    tokio::time::sleep(late * 2).await;
+
+    let delayed = delayed_commit
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("delayed compaction commit was not sent");
+    let timeline: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit") || name.ends_with(".rollback"))
+        .collect();
+    let commits: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".commit"))
+        .collect();
+    let rollbacks: Vec<_> = timeline
+        .iter()
+        .filter(|name| name.ends_with(".rollback"))
+        .collect();
+    assert!(
+        commits.iter().any(|name| name.as_str() == delayed),
+        "delayed compaction commit {delayed} missing; timeline={timeline:?}"
+    );
+    assert!(
+        rollbacks.is_empty(),
+        "compaction that completed should not also be rolled back; timeline={timeline:?}"
+    );
+    let files = data_files(dir.path());
+    for commit in &commits {
+        let ts = commit.split('_').next().unwrap();
+        assert!(
+            files.iter().any(|file| file.contains(ts)),
+            "completed compaction {commit} has no data files; timeline={timeline:?}, files={files:?}"
+        );
+    }
+    assert_eq!(rows(&table).await, 1);
+    assert_eq!(value_of(&table, "a").await, 20);
 }

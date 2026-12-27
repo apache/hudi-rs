@@ -412,8 +412,9 @@ impl HoodieFileGroupReader {
         // Uses record_key_fields() (all key fields) instead of record_key_field()
         // (single) to support composite record keys in virtual-key mode.
         // Mirrors Java's getMandatoryFieldsForMerging() lines 250-258.
+        let needs_merge = input_split.has_log_files() && !reader_context.skips_merge();
         schema_handler.prepare_required_schema(
-            input_split.has_log_files() && !reader_context.skips_merge(),
+            needs_merge,
             &reader_context.record_key_fields(),
             reader_context.ordering_field_names(),
             &reader_context.table_config,
@@ -486,6 +487,9 @@ impl HoodieFileGroupReader {
         // mutable; in Rust we create a new Arc with the updated handler.
         let reader_context = {
             let mut updated = (*reader_context).clone();
+            if needs_merge && let Some(schema) = &schema_handler.table_schema {
+                updated.record_context.bind_ordering_units(schema);
+            }
             updated.schema_handler = schema_handler.clone();
             Arc::new(updated)
         };

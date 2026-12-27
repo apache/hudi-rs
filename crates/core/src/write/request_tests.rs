@@ -585,10 +585,88 @@ async fn test_create_puts_metadata_partition_base_files_together() {
     }
 }
 
-/// A write that finds a failed write lists the timeline again after it reads
-/// the failed write's heartbeat, since a write that completed meanwhile has
-/// deleted its heartbeat, and again once it has rolled the failed write back,
-/// since the listing it searched no longer holds.
+#[tokio::test(start_paused = true)]
+async fn test_rollback_lists_metadata_partitions_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = record_all_storage_requests(DELAY);
+    let storage = crate::storage::Storage::new_with_base_url(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let partitions = ["files", "column_stats", "record_index", "partition_stats"];
+    for partition in partitions {
+        storage
+            .put_file(
+                &format!(".hoodie/metadata/{partition}/.id_123.log.1_0-0-0"),
+                vec![1],
+            )
+            .await
+            .unwrap();
+    }
+    let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    storage.put_file(instant, vec![1]).await.unwrap();
+
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+
+    let lists: Vec<_> = partitions
+        .iter()
+        .map(|partition| {
+            let mut lists = recording
+                .log
+                .matching(RequestKind::List, &format!("metadata/{partition}"));
+            assert_eq!(lists.len(), 1, "{lists:?}");
+            lists.pop().unwrap()
+        })
+        .collect();
+    assert_eq!(serial_round_trips(&lists), 1, "{lists:?}");
+    let deletes = recording.log.matching(RequestKind::Delete, "");
+    assert_eq!(deletes.len(), partitions.len() + 1);
+    let (instant_delete, logs) = deletes.split_last().unwrap();
+    assert!(instant_delete.path.ends_with(instant));
+    let listings_done = lists.iter().map(|r| r.end).max().unwrap();
+    assert!(logs.iter().all(|r| r.start >= listings_done), "{deletes:?}");
+    let logs_done = logs.iter().map(|r| r.end).max().unwrap();
+    assert!(instant_delete.start >= logs_done, "{deletes:?}");
+}
+
+#[tokio::test]
+async fn test_rollback_metadata_list_failure_preserves_instant() {
+    use crate::storage::recording::record_storage_requests_failing_first_list_of;
+    let dir = tempfile::tempdir().unwrap();
+    let _recording = record_storage_requests_failing_first_list_of(DELAY, "metadata/files");
+    let storage = crate::storage::Storage::new_with_base_url(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    let log = ".hoodie/metadata/column_stats/.id_123.log.1_0-0-0";
+    storage
+        .put_file(".hoodie/metadata/files/keep", vec![1])
+        .await
+        .unwrap();
+    storage.put_file(instant, vec![1]).await.unwrap();
+    storage.put_file(log, vec![1]).await.unwrap();
+    assert!(
+        super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+            .await
+            .is_err()
+    );
+    assert!(storage.exists(instant).await.unwrap());
+    assert!(storage.exists(log).await.unwrap());
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+    assert!(!storage.exists(log).await.unwrap());
+    assert!(!storage.exists(instant).await.unwrap());
+}
+
+/// A write that finds a failed write lists the timeline again under the table
+/// lock before rolling back, again after it reads the failed write's
+/// heartbeat (since a write that completed meanwhile has deleted its heartbeat),
+/// and again once it has rolled the failed write back (since the listing it
+/// searched no longer holds).
 #[tokio::test]
 async fn test_write_after_failed_write_lists_the_timeline_again() {
     let timeline_lists = |requests: &[Request]| {
@@ -623,7 +701,7 @@ async fn test_write_after_failed_write_lists_the_timeline_again() {
             .any(|r| r.kind == RequestKind::Delete && r.path.contains(&failed)),
         "{after_failure:?}"
     );
-    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 2);
+    assert_eq!(timeline_lists(&after_failure), timeline_lists(&clean) + 3);
 }
 
 /// After its commit a write lists the data timeline once, to reload its
@@ -1303,6 +1381,61 @@ async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
     }
 }
 
+#[tokio::test]
+async fn test_rollback_deletes_planned_files_together_before_fencing_files() {
+    use crate::write::markers::{Marker, write_markers};
+    let (instant, requests) = requests_of(TableTypeValue::CopyOnWrite, async |table| {
+        let instant = table
+            .start_commit(crate::write::WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let mut markers = Vec::new();
+        for i in 0..10 {
+            let name = format!("group{i}_0-0-0_{instant}.parquet");
+            markers.push(Marker::create("sf", &name));
+            storage
+                .put_file(&format!("sf/{name}"), vec![1])
+                .await
+                .unwrap();
+        }
+        write_markers(&storage, &instant, &markers).await.unwrap();
+        // Count streams outside the recorder, which splits them into individual deletes.
+        let (store, counts) =
+            crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
+        assert!(table.rollback(&instant).await.unwrap());
+        // One stream for all data files, two fences, one marker batch and the heartbeat.
+        assert_eq!(counts.delete_streams(), 1 + 2 + 1 + 1);
+        instant
+    })
+    .await;
+    let deletes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::Delete && r.path.ends_with(".parquet"))
+        .cloned()
+        .collect();
+    assert_eq!(deletes.len(), 10);
+    assert_eq!(serial_round_trips(&deletes), 1, "{deletes:?}");
+    let done = deletes.iter().map(|r| r.end).max().unwrap();
+    let fences: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            r.kind == RequestKind::Delete
+                && target(&r.path) == "timeline"
+                && r.path.contains(&instant)
+        })
+        .collect();
+    assert_eq!(fences.len(), 2, "{fences:?}");
+    assert!(fences[0].path.ends_with(".inflight"));
+    assert!(fences[1].path.ends_with(".requested"));
+    assert!(done <= fences[0].start && fences[0].end <= fences[1].start);
+}
+
 /// The requests of archiving `archived` completed commits, each with its
 /// requested and inflight files, from a timeline that keeps one, and the
 /// counts of the store they went through.
@@ -1419,6 +1552,23 @@ async fn test_pending_clustering_plan_requests() {
             let ((), requests) = requests_on(
                 async |_| {
                     let path = hudi_test::pending_clustering_table_fresh(mor);
+                    // A table opens on its timeline listing only when a
+                    // timeline file is stamped in a later second than
+                    // `hoodie.properties`; extraction usually stamps both in
+                    // the same second, so set the properties back for both
+                    // runs to open alike.
+                    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+                    for properties in [
+                        ".hoodie/hoodie.properties",
+                        ".hoodie/metadata/.hoodie/hoodie.properties",
+                    ] {
+                        std::fs::File::options()
+                            .write(true)
+                            .open(path.join(properties))
+                            .unwrap()
+                            .set_modified(long_ago)
+                            .unwrap();
+                    }
                     if !planned {
                         let timeline = path.join(".hoodie/timeline");
                         for entry in std::fs::read_dir(&timeline).unwrap() {

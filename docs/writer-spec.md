@@ -254,9 +254,17 @@ following Java's write client:
    It then starts the instant's heartbeat if this `Table` handle keeps none,
    and fails with `WriteConflict` if the heartbeat it keeps has expired
    (`WriterHeartbeatUtils#abortIfHeartbeatExpired`).
-   Under the table lock it checks that the instant is inflight and, when the
-   metadata table is enabled, rolls back whatever an earlier attempt left on
-   the metadata table for the instant, fenced or completed, and fences its
+   Under the table lock it checks that the instant is inflight and that the
+   table's files can be read as `schema`: against the schema of the latest
+   completed commit that records one, as Java's `TableSchemaResolver` finds
+   it, every column is kept, with the same type, an Avro promotion, or a
+   struct or list whose children are (matched by exact name), and a new
+   column is nullable. This is Java's `HoodieTable#validateSchema` with
+   `hoodie.avro.schema.validate`; by default Java refuses only a dropped
+   column. A refused schema stores nothing. A column the table declares
+   nullable is recorded nullable. When the metadata table is enabled, it rolls back whatever an
+   earlier attempt left on the metadata table for the instant, fenced or
+   completed, and fences its
    deltacommit anew. It then deletes marked files that no merged status
    names (`HoodieTable#reconcileAgainstMarkers`), writes partition metafiles,
    and updates the metadata table `files` partition, log files included,

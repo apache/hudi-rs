@@ -141,8 +141,10 @@ A data file is readable only when the commit that wrote it is committed —
 `CompletionTimeView::is_committed`, which mirrors Java's
 `containsInstant(ts) || isBeforeTimelineStarts(ts)`. Both halves are load-bearing:
 membership in the active completed set, **or** below the archival boundary
-(`Timeline::earliest_active_instant`), since archival only ever moves completed
-instants. Testing for a completion timestamp instead is wrong twice over — layout
+(`Timeline::earliest_active_non_build`), since archival only ever moves completed
+instants. The boundary leaves out the instants that build a metadata table
+partition, which sort before every other, so a pending build or compaction below
+it is refused by name. Testing for a completion timestamp instead is wrong twice over — layout
 v1 records none, and the completion map is built from the active timeline, so it
 also discards files from archived commits.
 
