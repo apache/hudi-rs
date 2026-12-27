@@ -88,7 +88,9 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 fn resolved_base_path(base_path: String) -> String {
     parse_uri(&base_path).map_or(base_path, |mut url| {
         if let Ok(decoded) = ObjPath::from_url_path(url.path()) {
-            url.set_path(&decoded.as_ref().replace('%', "%25").replace('\\', "%5C"));
+            let path = decoded.as_ref().replace('%', "%25").replace('\\', "%5C");
+            // Without the leading `/`, a path starting with `#` or `?` is dropped.
+            url.set_path(&format!("/{path}"));
         }
         let path = url.as_str().trim_end_matches('/');
         match path.strip_prefix("s3a://") {
@@ -252,11 +254,12 @@ mod tests {
             );
         }
 
-        // A directory really named `u%40prod` is not the table at `u@prod`, and a `\`
-        // in a name is not a separator.
+        // A directory really named `u%40prod` is not the table at `u@prod`, a `\`
+        // in a name is not a separator, and `#` can start a name.
         for (one, other) in [
             ("/lock-test/u@prod", "/lock-test/u%40prod"),
             ("file:///lock-test/v/w", "file:///lock-test/v%5Cw"),
+            ("s3://lock-test/%23a", "s3://lock-test/%23b"),
         ] {
             let held = InProcessLockProvider::new(one);
             let _lease = held.lock().await.unwrap();
