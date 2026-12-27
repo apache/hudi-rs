@@ -74,11 +74,15 @@ pub(crate) fn overridden_policy<'a>(
     let used = failed_writes_policy(passed)?;
     let [current, _] = DETECT_WRITERS_KEYS;
     let stored = (current, stored.get(current)?.as_str());
-    (used.0 != current && !used.1.eq_ignore_ascii_case(stored.1)).then_some([used, stored])
+    (used.0 != current && is_lazy(used.1) != is_lazy(stored.1)).then_some([used, stored])
 }
 
 fn detects_other_writers(options: &HashMap<String, String>) -> bool {
-    failed_writes_policy(options).is_some_and(|(_, value)| value.eq_ignore_ascii_case("LAZY"))
+    failed_writes_policy(options).is_some_and(|(_, value)| is_lazy(value))
+}
+
+fn is_lazy(policy: &str) -> bool {
+    policy.eq_ignore_ascii_case("LAZY")
 }
 
 pub(crate) fn unsupported_policy_warning(configs: &HudiConfigs) -> Option<String> {

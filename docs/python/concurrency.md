@@ -75,8 +75,9 @@ The setting also has an older key, `hoodie.cleaner.policy.failed.writes`, and th
 wins when both are set. If the table stores one value and you pass another, opening it therefore
 depends on the keys:
 
-- The table stores the current key: opening raises an error that names both values, whichever key you
-  pass.
+- The table stores the current key: opening raises an error that names both values. If you pass the
+  older key, it does so only when one of the two values is `LAZY`; otherwise the table opens, since
+  every other value leaves the detection off.
 - The table stores the older key: opening raises the same error if you pass the older key too. If you
   pass the current key, the table opens and your value is used.
 

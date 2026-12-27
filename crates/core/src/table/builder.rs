@@ -1783,8 +1783,8 @@ mod tests {
     }
 
     /// The failed-writes policy has two names. One a caller passes under
-    /// either name is used, or refused when the table stores another value
-    /// under the name that wins; a default never takes its place.
+    /// either name is used, or refused when the table stores one of another
+    /// effect under the name that wins; a default never takes its place.
     #[tokio::test]
     #[serial(env_vars)]
     async fn test_failed_writes_policy_passed_under_either_name_is_not_overridden() {
@@ -1792,18 +1792,26 @@ mod tests {
         const OLDER: &str = "hoodie.cleaner.policy.failed.writes";
         let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
         let conf = tempfile::tempdir().unwrap();
-        // (stored, default, passed, whether the table opens)
+        // (stored, default, passed, whether writes detect others, or `None` when opening fails)
         type Policy = Option<(&'static str, &'static str)>;
-        let cases: [(Policy, Policy, (&str, &str), bool); 7] = [
-            (Some((CURRENT, "EAGER")), None, (OLDER, "LAZY"), false),
-            (Some((CURRENT, "NEVER")), None, (OLDER, "LAZY"), false),
-            (Some((CURRENT, "EAGER")), None, (CURRENT, "LAZY"), false),
-            (Some((CURRENT, "LAZY")), None, (OLDER, "lazy"), true),
-            (Some((OLDER, "EAGER")), None, (CURRENT, "LAZY"), true),
-            (None, Some((CURRENT, "EAGER")), (OLDER, "LAZY"), true),
-            (None, Some((OLDER, "EAGER")), (CURRENT, "LAZY"), true),
+        let cases: [(Policy, Policy, (&str, &str), Option<bool>); 10] = [
+            (Some((CURRENT, "EAGER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "NEVER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "LAZY")), None, (OLDER, "EAGER"), None),
+            (
+                Some((CURRENT, "NEVER")),
+                None,
+                (OLDER, "EAGER"),
+                Some(false),
+            ),
+            (Some((OLDER, "EAGER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "EAGER")), None, (CURRENT, "LAZY"), None),
+            (Some((CURRENT, "LAZY")), None, (OLDER, "lazy"), Some(true)),
+            (Some((OLDER, "EAGER")), None, (CURRENT, "LAZY"), Some(true)),
+            (None, Some((CURRENT, "EAGER")), (OLDER, "LAZY"), Some(true)),
+            (None, Some((OLDER, "EAGER")), (CURRENT, "LAZY"), Some(true)),
         ];
-        for (stored, default, passed, opens) in cases {
+        for (stored, default, passed, detects) in cases {
             let ctx = format!("stored {stored:?}, default {default:?}, passed {passed:?}");
             let line = |policy: Policy| {
                 policy.map_or(String::new(), |(key, value)| format!("{key}={value}\n"))
@@ -1824,18 +1832,14 @@ mod tests {
             builder.create().await.unwrap();
             match Table::new_with_options(uri, [passed]).await {
                 Ok(table) => {
-                    assert!(opens, "{ctx}");
-                    assert!(
-                        crate::write::heartbeat::HeartbeatSettings::from_configs(
-                            &table.hudi_configs
-                        )
-                        .unwrap()
-                        .detect_writers(),
-                        "{ctx}"
-                    );
+                    let settings = crate::write::heartbeat::HeartbeatSettings::from_configs(
+                        &table.hudi_configs,
+                    )
+                    .unwrap();
+                    assert_eq!(Some(settings.detect_writers()), detects, "{ctx}");
                 }
                 Err(error) => {
-                    assert!(!opens, "{ctx}: {error}");
+                    assert_eq!(detects, None, "{ctx}: {error}");
                     let error = error.to_string();
                     let stored = stored.unwrap().1;
                     assert!(
