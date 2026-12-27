@@ -274,14 +274,36 @@ mod tests {
     /// Every spelling of a path that storage resolves to one URL shares a lock.
     #[tokio::test]
     async fn test_spellings_of_one_base_path_share_a_lock() {
-        let held = InProcessLockProvider::new("/lock-test/a table");
+        let (base, trailing, dotdot, file_plain, file_encoded, file_double_slash, other_local) =
+            if cfg!(windows) {
+                (
+                    r"C:\lock-test\a table",
+                    r"C:\lock-test\a table\",
+                    r"C:\lock-test\x\..\a table",
+                    "file:///C:/lock-test/a table",
+                    "file:///C:/lock-test/a%20table/",
+                    "file:///C:/lock-test/a%20table//",
+                    r"C:\lock-test\a table2",
+                )
+            } else {
+                (
+                    "/lock-test/a table",
+                    "/lock-test/a table/",
+                    "/lock-test/x/../a table",
+                    "file:///lock-test/a table",
+                    "file:///lock-test/a%20table/",
+                    "file:///lock-test/a%20table//",
+                    "/lock-test/a table2",
+                )
+            };
+        let held = InProcessLockProvider::new(base);
         let lease = held.lock().await.unwrap();
         for spelling in [
-            "/lock-test/a table/",
-            "/lock-test/x/../a table",
-            "file:///lock-test/a table",
-            "file:///lock-test/a%20table/",
-            "file:///lock-test/a%20table//",
+            trailing,
+            dotdot,
+            file_plain,
+            file_encoded,
+            file_double_slash,
         ] {
             let other = InProcessLockProvider::new(spelling);
             assert!(
@@ -289,7 +311,7 @@ mod tests {
                 "{spelling} takes another lock"
             );
         }
-        for other_table in ["/lock-test/a table2", "s3://lock-test/a table"] {
+        for other_table in [other_local, "s3://lock-test/a table"] {
             let other = InProcessLockProvider::new(other_table);
             assert!(
                 futures::FutureExt::now_or_never(other.lock()).is_some(),

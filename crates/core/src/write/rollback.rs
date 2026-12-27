@@ -1024,11 +1024,13 @@ mod tests {
         ] {
             assert_eq!(relative_to_base(&base, path).unwrap(), relative);
         }
-        let spaced = url::Url::from_directory_path("/tmp/my t").unwrap();
-        assert_eq!(
-            relative_to_base(&spaced, "file:/tmp/my t/f.parquet").unwrap(),
-            "f.parquet"
-        );
+        let (spaced_dir, spaced_file) = if cfg!(windows) {
+            (r"C:\tmp\my t", "file:/C:/tmp/my t/f.parquet")
+        } else {
+            ("/tmp/my t", "file:/tmp/my t/f.parquet")
+        };
+        let spaced = url::Url::from_directory_path(spaced_dir).unwrap();
+        assert_eq!(relative_to_base(&spaced, spaced_file).unwrap(), "f.parquet");
         let s3 = url::Url::parse("s3://bucket/t").unwrap();
         assert!(relative_to_base(&s3, "s3a://other-bucket/t/f.parquet").is_err());
         assert!(relative_to_base(&s3, "s3a://bucket/t/f.parquet").is_ok());
