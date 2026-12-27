@@ -648,7 +648,7 @@ pub enum SampleTable {
     /// holds what Hudi's Java timeline lists, and each timeline file as Java
     /// reads it. See [`Self::gold_timeline_dir`].
     V6TableServices,
-    /// Tables with the metadata table on whose active timeline ends with
+    /// Tables, with the metadata table on, whose active timeline ends with
     /// writes that never completed: an upsert and an insert_overwrite left
     /// inflight, and a write only requested. Written by `pending_writes.scala`
     /// in `cow/`. Version 6 is copy-on-write on timeline layout 1, where an
@@ -819,12 +819,14 @@ impl SampleTable {
             .to_string()
     }
 
-    /// Where a table-services fixture keeps Hudi's view of its timeline:
-    /// `instants.tsv`, the instant time, action and state of each instant
-    /// Java's active timeline lists (the pending-writes fixtures add Java's
-    /// completion time as a fourth column), and `files.jsonl`, each timeline
-    /// file's name, whether Java reads it as Avro, text or empty, and its
-    /// contents (the first Avro record as `GenericData.toString` renders it).
+    /// Where a table-services or pending-writes fixture keeps Hudi's view of
+    /// its timeline: `instants.tsv`, the instant time, action and state of
+    /// each instant Java's active timeline lists (the pending-writes fixtures
+    /// add Java's completion time as a fourth column, and the same rows for
+    /// the metadata table in `metadata_instants.tsv`), and `files.jsonl`, each
+    /// timeline file's name, whether Java reads it as Avro, text or empty, and
+    /// its contents (the first Avro record as `GenericData.toString` renders
+    /// it).
     pub fn gold_timeline_dir(&self, format: TableFormat) -> String {
         let zip_path = self.zip_path_for(format);
         extract_test_table(zip_path.as_ref())
