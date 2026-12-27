@@ -42,6 +42,7 @@ mod cdc;
 
 use crate::cdc::ChangelogBatch;
 use crate::file_group::file_slice::FileSlicePaths;
+use crate::file_group::incremental::require_commit_metadata;
 use crate::metadata::meta_field::Operation;
 use crate::timeline::selector::InstantRange;
 
@@ -98,6 +99,15 @@ impl FileGroupReader {
         slice: &FileSlicePaths,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        crate::util::boxed(self.read_changelog_stream_inner(slice, options)).await
+    }
+
+    async fn read_changelog_stream_inner(
+        &self,
+        slice: &FileSlicePaths,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        options.refuse_connector_keys()?;
         let mut reader = self.clone();
         let mut configs = reader.hudi_configs.as_options();
         for key in [HudiReadConfig::StartTimestamp, HudiReadConfig::EndTimestamp] {
@@ -135,7 +145,12 @@ impl FileGroupReader {
         unmerged: bool,
     ) -> Result<BoxStream<'static, Result<(RecordBatch, bool)>>> {
         let range = self.create_instant_range_for_log_file_scan()?;
-        let bounded = (!unmerged || slice.log_files.is_empty())
+        let filters_rows = !unmerged || slice.log_files.is_empty();
+        // A `skip_merge` read of log files alone selects by log block, not by row.
+        if (filters_rows || slice.base_file.is_some()) && range.is_bounded_below() {
+            require_commit_metadata(&self.hudi_configs)?;
+        }
+        let bounded = filters_rows
             && bool::from(
                 self.hudi_configs
                     .get_or_default(super::HudiTableConfig::PopulatesMetaFields),
@@ -336,12 +351,16 @@ impl FileGroupReader {
         .map(|files| files.into_iter().flatten().collect())
     }
 
+    fn changelog_decoder(&self) -> Decoder {
+        Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true)
+    }
+
     fn decode_changelog_blocks(
         &self,
         blocks: impl Iterator<Item = LogBlock> + Send + 'static,
     ) -> BoxStream<'static, Result<(BlockType, RecordBatch)>> {
         crate::file_group::reader_v2::log_record_reader::decode_log_blocks(
-            Decoder::new(self.hudi_configs.clone()).with_hfile_as_records(true),
+            self.changelog_decoder(),
             blocks,
         )
     }
