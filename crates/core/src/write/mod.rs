@@ -57,10 +57,7 @@ pub(crate) mod transaction;
 pub(crate) use append::append_batches;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
-pub(crate) use keygen::{
-    complex_keygen_validation_enabled, ensure_complex_keygen_validated,
-    ensure_supported_key_generator,
-};
+pub(crate) use keygen::ensure_supported_key_generator;
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
 pub use rewrite::handles::{
@@ -1604,7 +1601,8 @@ pub(crate) async fn complete_updated_write(
             log::warn!("post-commit bookkeeping for {instant} failed: {error}");
         }
         // Under the lock: a compaction instant minted here sorts above every
-        // metadata log block written so far and below every one written later.
+        // metadata log block this process wrote so far and below every one it
+        // writes later.
         if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
             && let Err(error) =
                 metadata_compaction::compact_metadata_table_if_needed(table, codec).await
