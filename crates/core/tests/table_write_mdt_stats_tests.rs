@@ -807,3 +807,40 @@ async fn test_write_rejects_partitioned_record_index() {
     );
     assert_eq!(timeline_file_count(dir.path()), instants);
 }
+
+/// The log blocks that a log compaction by Spark merged stay in storage, and are
+/// not counted again when hudi-rs compacts the metadata table.
+#[tokio::test]
+async fn test_compaction_counts_log_compacted_blocks_once() {
+    let zip =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../test/data/metadata_log_compaction/cow.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow");
+    let mut table = Table::new_with_options(
+        path.to_str().unwrap(),
+        [("hoodie.metadata.compact.max.delta.commits", "1")],
+    )
+    .await
+    .unwrap();
+    table
+        .delete_keys([hudi_core::index::HoodieKey {
+            record_key: "e".to_string(),
+            partition_path: "y".to_string(),
+        }])
+        .await
+        .unwrap();
+
+    let (bases, logs) = list_mdt_partition_files(&path, "column_stats");
+    assert_eq!(bases.len(), 2, "the metadata table must be compacted");
+    // Leaves only what the compaction wrote.
+    for log in logs {
+        std::fs::remove_file(path.join(log)).unwrap();
+    }
+    let stats = read_stats_records(&table, &path, "column_stats").await;
+    let mut counts: Vec<(i64, i64)> = stats
+        .values()
+        .filter(|stats| stats.column_name == "v")
+        .map(|stats| (stats.value_count, stats.null_count))
+        .collect();
+    counts.sort();
+    assert_eq!(counts, [(1, 0), (1, 0), (1, 0), (2, 1), (3, 1)]);
+}

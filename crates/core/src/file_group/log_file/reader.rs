@@ -249,11 +249,19 @@ impl LogFileReader {
     }
 
     pub async fn read_all_blocks(&mut self, instant_range: &InstantRange) -> Result<Vec<LogBlock>> {
+        let mut blocks = self.read_all_blocks_with_skipped(instant_range).await?;
+        blocks.retain(|block| !block.skipped);
+        Ok(blocks)
+    }
+
+    /// [`Self::read_all_blocks`] with the blocks outside `instant_range` kept,
+    /// marked [`LogBlock::skipped`] and without content.
+    pub(crate) async fn read_all_blocks_with_skipped(
+        &mut self,
+        instant_range: &InstantRange,
+    ) -> Result<Vec<LogBlock>> {
         let mut blocks = Vec::new();
         while let Some(block) = self.read_next_block(instant_range).await? {
-            if block.skipped {
-                continue;
-            }
             blocks.push(block);
         }
         Ok(blocks)

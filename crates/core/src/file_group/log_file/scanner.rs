@@ -19,9 +19,9 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::file_group::base_file::reader::KeyPredicate;
-use crate::file_group::log_file::BlockMetadataKey;
 use crate::file_group::log_file::log_block::{BlockType, LogBlock, LogBlockContent};
 use crate::file_group::log_file::reader::LogFileReader;
+use crate::file_group::log_file::{BlockMetadataKey, LogFile};
 use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::HFileRecord;
 use crate::storage::Storage;
@@ -29,6 +29,7 @@ use crate::timeline::selector::InstantRange;
 use apache_avro::Schema as AvroSchema;
 use arrow_array::Array;
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Metadata-table records of one log block.
@@ -110,13 +111,46 @@ enum ContentType {
 
 /// Result of collecting blocks from multiple log files.
 struct CollectedBlocks {
-    /// All blocks organized by log file.
+    /// All blocks organized by log file, or by file group once
+    /// [`Self::apply_log_compactions`] has run.
     all_blocks: Vec<Vec<LogBlock>>,
     /// Instant times that have been rolled back.
     rollback_targets: HashSet<String>,
 }
 
 impl CollectedBlocks {
+    /// Put each log-compacted block in the place of the newest block it replaces,
+    /// and drop the blocks it replaces.
+    ///
+    /// `relative_paths` are the files of `all_blocks`. They can be of several file
+    /// groups, which Java log-compacts one by one, so each is handled on its own.
+    fn apply_log_compactions(&mut self, relative_paths: &[String]) -> Result<()> {
+        if !self.all_blocks.iter().flatten().any(is_log_compacted) {
+            return Ok(());
+        }
+        let mut file_groups: Vec<(String, Vec<LogBlock>)> = Vec::new();
+        for (path, blocks) in relative_paths.iter().zip(self.all_blocks.drain(..)) {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let file_id = LogFile::from_str(name)?.file_id;
+            match file_groups.iter_mut().find(|(id, _)| *id == file_id) {
+                Some((_, group)) => group.extend(blocks),
+                None => file_groups.push((file_id, blocks)),
+            }
+        }
+        for (_, blocks) in file_groups {
+            let blocks = apply_file_group_log_compactions(blocks, &self.rollback_targets)?;
+            self.all_blocks.push(blocks);
+        }
+        Ok(())
+    }
+
+    /// Drop the blocks outside the instant range.
+    fn drop_skipped(&mut self) {
+        for blocks in &mut self.all_blocks {
+            blocks.retain(|block| !block.skipped);
+        }
+    }
+
     /// Iterate over all blocks, filtering out rollback blocks and rolled-back data.
     fn iter_valid_blocks(self) -> impl Iterator<Item = LogBlock> {
         let rollback_targets = self.rollback_targets;
@@ -134,6 +168,66 @@ impl CollectedBlocks {
             }
         })
     }
+}
+
+fn is_log_compacted(block: &LogBlock) -> bool {
+    block
+        .header
+        .contains_key(&BlockMetadataKey::CompactedBlockTimes)
+}
+
+/// [`CollectedBlocks::apply_log_compactions`] for the blocks of one file group.
+///
+/// Follows Java's `BaseHoodieLogRecordReader`, except that blocks outside the
+/// instant range, as archived ones are, still count for what replaces what and
+/// where. Java drops a compacted block when all the blocks it replaces are.
+fn apply_file_group_log_compactions(
+    blocks: Vec<LogBlock>,
+    rollback_targets: &HashSet<String>,
+) -> Result<Vec<LogBlock>> {
+    // Replaced instant to the instant of the block that replaces it. Newest first,
+    // so that a compacted block that was compacted again passes on its replacement.
+    let mut replaced_by: HashMap<String, String> = HashMap::new();
+    for block in blocks.iter().rev() {
+        let Some(replaced) = block.header.get(&BlockMetadataKey::CompactedBlockTimes) else {
+            continue;
+        };
+        let instant = block.instant_time()?;
+        let last = match replaced_by.get(instant) {
+            Some(last) => last.clone(),
+            None if block.skipped || rollback_targets.contains(instant) => continue,
+            None => instant.to_string(),
+        };
+        for original in replaced.split(',') {
+            replaced_by.insert(original.trim().to_string(), last.clone());
+        }
+    }
+
+    // Corrupt blocks have no instant time.
+    let instant_of = |block: &LogBlock| block.header.get(&BlockMetadataKey::InstantTime).cloned();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for (position, block) in blocks.iter().enumerate() {
+        if !is_log_compacted(block)
+            && let Some(last) = instant_of(block).and_then(|instant| replaced_by.get(&instant))
+        {
+            positions.insert(last.clone(), position);
+        }
+    }
+
+    let mut kept = Vec::with_capacity(blocks.len());
+    for (own, block) in blocks.into_iter().enumerate() {
+        let instant = instant_of(&block);
+        if instant
+            .as_ref()
+            .is_some_and(|i| replaced_by.contains_key(i))
+        {
+            continue;
+        }
+        let position = instant.and_then(|i| positions.get(&i).copied());
+        kept.push((position.unwrap_or(own), block));
+    }
+    kept.sort_by_key(|(position, _)| *position);
+    Ok(kept.into_iter().map(|(_, block)| block).collect())
 }
 
 #[derive(Debug)]
@@ -180,13 +274,16 @@ impl LogFileScanner {
     }
 
     /// Read all blocks from multiple log files and collect rollback targets.
+    /// `keep_skipped` also returns the blocks outside `instant_range`, without
+    /// their content.
     async fn collect_blocks(
         &self,
-        relative_paths: Vec<String>,
+        relative_paths: &[String],
         instant_range: &InstantRange,
+        keep_skipped: bool,
     ) -> Result<CollectedBlocks> {
         let all_blocks: Vec<Vec<LogBlock>> = crate::util::concurrency::bounded_in_order(
-            &relative_paths,
+            relative_paths,
             self.read_concurrency,
             |path| async move {
                 let _permit = match &self.read_permits {
@@ -201,7 +298,11 @@ impl LogFileScanner {
                     LogFileReader::new(self.hudi_configs.clone(), self.storage.clone(), path)
                         .await?
                         .with_key_predicate(self.key_predicate.clone());
-                reader.read_all_blocks(instant_range).await
+                if keep_skipped {
+                    reader.read_all_blocks_with_skipped(instant_range).await
+                } else {
+                    reader.read_all_blocks(instant_range).await
+                }
             },
         )
         .await?;
@@ -209,7 +310,7 @@ impl LogFileScanner {
         // Collect rollback targets from command blocks
         let mut rollback_targets: HashSet<String> = HashSet::new();
         for block in all_blocks.iter().flatten() {
-            if block.is_rollback_block() {
+            if !block.skipped && block.is_rollback_block() {
                 rollback_targets.insert(block.target_instant_time()?.to_string());
             }
         }
@@ -369,6 +470,9 @@ impl LogFileScanner {
     /// they were read from (its `SCHEMA` header), since blocks written by
     /// another writer may use a different schema than the base file.
     ///
+    /// A log-compacted block stands in for the blocks it replaces, which stay in
+    /// storage.
+    ///
     /// Delete blocks become tombstones even when no HFile block is in range: after an
     /// MDT compaction, a write that only deletes leaves delete-only logs, which the
     /// content detection of [`Self::scan`] would classify as Arrow records.
@@ -377,7 +481,11 @@ impl LogFileScanner {
         relative_paths: Vec<String>,
         instant_range: &InstantRange,
     ) -> Result<Vec<HFileRecordGroup>> {
-        let collected = self.collect_blocks(relative_paths, instant_range).await?;
+        let mut collected = self
+            .collect_blocks(&relative_paths, instant_range, true)
+            .await?;
+        collected.apply_log_compactions(&relative_paths)?;
+        collected.drop_skipped();
         if collected.all_blocks.iter().flatten().any(|block| {
             matches!(
                 block.block_type,
@@ -408,7 +516,9 @@ impl LogFileScanner {
         relative_paths: Vec<String>,
         instant_range: &InstantRange,
     ) -> Result<ScanResult> {
-        let collected = self.collect_blocks(relative_paths, instant_range).await?;
+        let collected = self
+            .collect_blocks(&relative_paths, instant_range, false)
+            .await?;
 
         // Detect content type from blocks
         let content_type = self.detect_content_type(&collected)?;
@@ -427,6 +537,7 @@ impl LogFileScanner {
 mod tests {
     use super::*;
     use crate::config::HudiConfigs;
+    use crate::file_group::log_file::log_format::LogFormatVersion;
     use crate::file_group::record_batches::RecordBatches;
     use crate::hfile::HFileReader;
     use crate::metadata::table_record::{
@@ -628,6 +739,124 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    /// Writes one log file per `(file id, instant, replaced instants)`, scans them
+    /// with the instants of `valid`, and returns the instants of the blocks read.
+    async fn scan_log_compacted(files: &[(&str, &str, &str)], valid: &[&str]) -> Vec<String> {
+        use crate::file_group::log_file::writer::write_log_block;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for (file_id, instant, replaced) in files {
+            let mut header = HashMap::from([(BlockMetadataKey::InstantTime, instant.to_string())]);
+            if !replaced.is_empty() {
+                header.insert(BlockMetadataKey::CompactedBlockTimes, replaced.to_string());
+            }
+            let entries = [(instant.to_string(), b"v".to_vec())];
+            let hfile = crate::hfile::HFileWriter::write(&entries, BTreeMap::new()).unwrap();
+            let path = format!(".{file_id}_{instant}.log.1_0-0-0");
+            let block = write_log_block(BlockType::HfileData, header, &hfile);
+            std::fs::write(dir.path().join(&path), block).unwrap();
+            paths.push(path);
+        }
+        let base_url = parse_uri(dir.path().to_str().unwrap()).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        LogFileScanner::new(Arc::new(HudiConfigs::empty()), storage)
+            .scan_hfile_records(
+                paths,
+                &InstantRange::exact_match(valid.iter().map(|i| i.to_string()), "utc"),
+            )
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|group| &group.records)
+            .map(|record| record.key_as_str().unwrap().to_string())
+            .collect()
+    }
+
+    const I1: &str = "20260101000000001";
+    const I2: &str = "20260101000000002";
+    const I3: &str = "20260101000000003";
+    const I4: &str = "20260101000000004";
+    const I5: &str = "20260101000000005";
+
+    #[tokio::test]
+    async fn test_a_log_compacted_block_takes_the_place_of_the_newest_block_it_replaces() {
+        // `I3` started before the log compaction and completed after it.
+        let replaced = format!("{I2},{I1}");
+        let files = [
+            ("f-0", I1, ""),
+            ("f-0", I2, ""),
+            ("f-0", I3, ""),
+            ("f-0", I4, replaced.as_str()),
+        ];
+        assert_eq!(
+            scan_log_compacted(&files, &[I1, I2, I3, I4]).await,
+            [I4, I3]
+        );
+        // The replaced instants are archived.
+        assert_eq!(scan_log_compacted(&files, &[I3, I4]).await, [I4, I3]);
+        // The log compaction is not committed.
+        assert_eq!(
+            scan_log_compacted(&files, &[I1, I2, I3]).await,
+            [I1, I2, I3]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_log_compacted_block_can_be_compacted_again() {
+        let again = format!("{I2},{I3}");
+        let files = [
+            ("f-0", I1, ""),
+            ("f-0", I2, ""),
+            ("f-0", I3, I1),
+            ("f-0", I4, ""),
+            ("f-0", I5, again.as_str()),
+        ];
+        assert_eq!(
+            scan_log_compacted(&files, &[I1, I2, I3, I4, I5]).await,
+            [I5, I4]
+        );
+        // The first log compaction is archived.
+        assert_eq!(
+            scan_log_compacted(&files, &[I1, I2, I4, I5]).await,
+            [I5, I4]
+        );
+    }
+
+    #[test]
+    fn test_a_rolled_back_log_compaction_replaces_nothing() {
+        let block = |instant: &str, replaced: Option<&str>| {
+            let mut header = HashMap::from([(BlockMetadataKey::InstantTime, instant.to_string())]);
+            if let Some(replaced) = replaced {
+                header.insert(BlockMetadataKey::CompactedBlockTimes, replaced.to_string());
+            }
+            LogBlock::new(
+                LogFormatVersion::V1,
+                BlockType::HfileData,
+                header,
+                LogBlockContent::Empty,
+                HashMap::new(),
+            )
+        };
+        let mut collected = CollectedBlocks {
+            all_blocks: vec![vec![block(I1, None)], vec![block(I2, Some(I1))]],
+            rollback_targets: HashSet::from([I2.to_string()]),
+        };
+        let paths = [I1, I2].map(|instant| format!(".f-0_{instant}.log.1_0-0-0"));
+        collected.apply_log_compactions(&paths).unwrap();
+        let kept: Vec<LogBlock> = collected.iter_valid_blocks().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].instant_time().unwrap(), I1);
+    }
+
+    /// One scan can read several file groups, and one instant writes to them all.
+    #[tokio::test]
+    async fn test_a_log_compacted_block_replaces_only_blocks_of_its_file_group() {
+        let files = [("f-0", I1, ""), ("f-0", I2, I1), ("g-0", I1, "")];
+        assert_eq!(scan_log_compacted(&files, &[I1, I2]).await, [I2, I1]);
     }
 
     #[tokio::test]
