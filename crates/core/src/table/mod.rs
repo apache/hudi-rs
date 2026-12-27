@@ -53,6 +53,7 @@ use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::estimator::FileStatsEstimator;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, CompletionGateInputs};
@@ -68,7 +69,6 @@ use crate::schema::resolver::{
     resolve_data_schema_from_create_schema, resolve_schema,
 };
 use crate::statistics::BaseFileColumnStats;
-use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
