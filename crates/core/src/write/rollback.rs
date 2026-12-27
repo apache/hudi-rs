@@ -660,6 +660,9 @@ async fn rollback_instant(
     resumed: Option<PendingRollback>,
 ) -> Result<()> {
     let start_time = std::time::Instant::now();
+    if table.is_metadata_table_enabled() {
+        ensure_metadata_rollback_allowed(storage, failed_ts).await?;
+    }
 
     // Persist the plan before deleting anything, so a rollback interrupted
     // midway is resumed from the same plan and instant.
@@ -805,6 +808,62 @@ async fn rollback_instant(
     Ok(())
 }
 
+/// The file names on the MDT's active timeline, none when it has no timeline.
+async fn mdt_timeline_names(storage: &Storage) -> Result<Vec<String>> {
+    let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    match storage.list_files(Some(&mdt_timeline)).await {
+        Ok(files) => Ok(files.into_iter().map(|file| file.name).collect()),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse to roll back `failed_ts` once the latest MDT compaction folded its
+/// completed MDT deltacommit in (Java
+/// `HoodieBackedTableMetadataWriter.validateRollback`). Deleting the
+/// deltacommit would leave the compacted base file listing the failed write's
+/// files, which read as committed once archival passes the instant.
+pub(crate) async fn ensure_metadata_rollback_allowed(
+    storage: &Storage,
+    failed_ts: &str,
+) -> Result<()> {
+    refuse_rollback_folded_into_compaction(&mdt_timeline_names(storage).await?, failed_ts)
+}
+
+fn refuse_rollback_folded_into_compaction(
+    timeline_names: &[String],
+    failed_ts: &str,
+) -> Result<()> {
+    let completed = |name: &str, action: &str| -> Option<(String, String)> {
+        let (requested, completion) = name.strip_suffix(action)?.split_once('_')?;
+        Some((requested.to_string(), completion.to_string()))
+    };
+    let Some(completion) = timeline_names
+        .iter()
+        .filter_map(|name| completed(name, ".deltacommit"))
+        .find(|(requested, _)| requested == failed_ts)
+        .map(|(_, completion)| completion)
+    else {
+        return Ok(());
+    };
+    let Some(compaction) = crate::write::archival::latest_completed_compaction(
+        timeline_names.iter().map(String::as_str),
+    ) else {
+        return Ok(());
+    };
+    if completion <= compaction {
+        return Err(CoreError::Write(format!(
+            "cannot roll back {failed_ts}: its metadata table deltacommit completed at \
+             {completion}, so the latest metadata table compaction {compaction} includes it; \
+             restore the table with Spark to an instant before {failed_ts}, as hudi-rs has no \
+             restore yet"
+        )));
+    }
+    Ok(())
+}
+
 /// Delete what a failed data instant wrote to the MDT: its instant-named log
 /// files in every MDT partition, then its MDT timeline files. The log files
 /// are written while the MDT instant is fenced, and a write can fail with
@@ -814,16 +873,10 @@ async fn rollback_instant(
 /// shared.)
 pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
-    let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {
-        Ok(files) => files,
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mdt_instant_files: Vec<String> = timeline_files
+    let timeline_names = mdt_timeline_names(storage).await?;
+    refuse_rollback_folded_into_compaction(&timeline_names, failed_ts)?;
+    let mdt_instant_files: Vec<String> = timeline_names
         .into_iter()
-        .map(|file| file.name)
         .filter(|name| {
             name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
         })
@@ -864,7 +917,44 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{action_from_fencing_name, relative_to_base};
+    use super::{
+        action_from_fencing_name, refuse_rollback_folded_into_compaction, relative_to_base,
+    };
+
+    /// A completed MDT deltacommit is refused once a compaction requested at or
+    /// after its completion folded it in, and allowed otherwise.
+    #[test]
+    fn test_rollback_refused_once_the_latest_mdt_compaction_includes_it() {
+        // Instant `n` of a timeline whose instants are one millisecond apart.
+        let t = |n: u32| format!("2026010100000{n:04}");
+        let refuse = |names: &[String], failed: u32| {
+            refuse_rollback_folded_into_compaction(names, &t(failed))
+        };
+        let completed = |requested: u32, completion: u32, action: &str| {
+            format!("{}_{}.{action}", t(requested), t(completion))
+        };
+
+        let folded = vec![completed(2, 3, "deltacommit"), completed(4, 5, "commit")];
+        let error = refuse(&folded, 2).unwrap_err();
+        assert!(
+            error.to_string().contains("restore the table with Spark"),
+            "{error}"
+        );
+        let at_request = vec![completed(2, 4, "deltacommit"), completed(4, 5, "commit")];
+        assert!(refuse(&at_request, 2).is_err());
+
+        // Completed after the compaction was requested: not in its base file.
+        let after = vec![completed(2, 5, "deltacommit"), completed(4, 6, "commit")];
+        assert!(refuse(&after, 2).is_ok());
+        // Not completed, or no compaction: nothing was folded in.
+        let pending = vec![
+            format!("{}.deltacommit.inflight", t(2)),
+            completed(4, 5, "commit"),
+        ];
+        assert!(refuse(&pending, 2).is_ok());
+        let uncompacted = vec![completed(2, 3, "deltacommit")];
+        assert!(refuse(&uncompacted, 2).is_ok());
+    }
 
     /// Plan paths written by either engine resolve to the same table-relative
     /// path, whatever scheme spelling the writer used.

@@ -93,7 +93,8 @@ class HudiSchemaMismatchError(HudiCoreError):
 class HudiUnsupportedError(HudiCoreError):
     """
     The table, config or operation is valid Hudi but not supported here, such as an
-    upsert with ``update_columns`` on a merge-on-read table.
+    upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose
+    window reaches archived commits.
     """
 
 class HudiWriteConflictError(HudiCoreError):
@@ -114,8 +115,8 @@ class HudiWriteConflictError(HudiCoreError):
     do not recommit it: finish a pending rollback with ``rollback`` and write again
     under a new instant.
     ``"conflicting_write"``: the instant is still the caller's, but another
-    writer's commit changed a file group it writes, so roll it back and write again
-    against the table's current state, or give up.
+    writer's commit changed a file group it writes or the table's schema, so roll it
+    back and write again against the table's current state, or give up.
     """
 
     reason: Literal["instant_lost", "conflicting_write"]
@@ -250,6 +251,17 @@ class HudiReadOptions:
         :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
         the commits after a given write. On earlier table versions it bounds the requested
         time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+
+        Archived commits are not read, so on a table with archived commits a window that
+        starts before the active timeline, or has no start, raises
+        :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+        version 8 and later, a window starting there reads the active commits, but a window
+        starting there or later is refused when an archived commit that wrote rows completed
+        inside it (an archived compaction, clean or rollback does not count).
+        As in Java, the lookup assumes that no instant runs for more than about a day, so
+        one that ran for longer may be missed without an error. To read the
+        whole table, take a snapshot read and start the next incremental read at the
+        :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
         """
         ...
     def with_end_timestamp(self, timestamp: str) -> "HudiReadOptions":
@@ -1060,6 +1072,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
+            HudiUnsupportedError: On a merge-on-read table, when
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1073,6 +1087,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: No commit is created when nothing matches.
+
+        Raises:
+            HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+                by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":

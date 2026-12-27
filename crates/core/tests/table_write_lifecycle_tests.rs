@@ -21,6 +21,7 @@
 //! append → upsert → delete → overwrite, with on-disk file-layout assertions
 //! (base vs log) and metadata-table consistency checks.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use futures::TryStreamExt;
 use hudi_core::config::table::TableTypeValue;
+use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::index::HoodieKey;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table};
@@ -508,6 +510,86 @@ async fn test_cow_and_mor_mutable_ops_roundtrip() {
             // MOR overwrite is covered by table_write_tests::test_mor_overwrite_replaces_file_groups
         }
     }
+}
+
+/// A `hoodie.base.path` in `hoodie.properties` that names another table does
+/// not redirect a handle: reads and writes stay in the table that was opened.
+async fn assert_stored_base_path_is_ignored(table_type: TableTypeValue) {
+    let is_mor = table_type == TableTypeValue::MergeOnRead;
+    let dir = tempdir().unwrap();
+    let (opened, named) = (dir.path().join("opened"), dir.path().join("named"));
+    for (root, id) in [(&opened, "a"), (&named, "b")] {
+        let mut table = Table::create(root.to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([batch(vec![(id, 1)])]).await.unwrap();
+    }
+    // The metadata table has a properties file of its own.
+    for table in ["", ".hoodie/metadata"] {
+        let properties = opened.join(table).join(".hoodie/hoodie.properties");
+        let mut text = std::fs::read_to_string(&properties).unwrap();
+        let target = named.join(table);
+        text.push_str(&format!("\nhoodie.base.path={}\n", target.display()));
+        std::fs::write(&properties, text).unwrap();
+    }
+    let contents_of = |root: &Path| {
+        let mut files = Vec::new();
+        visit_files(root, &mut files);
+        files
+            .into_iter()
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let named_contents = contents_of(&named);
+
+    let mut table = Table::new(opened.to_str().unwrap()).await.unwrap();
+    assert_snapshot_async(&table, vec![("a", 1)]).await;
+    let metadata_table = table.new_metadata_table().await.unwrap();
+    let metadata_path = metadata_table.base_url().path().to_string();
+    assert!(
+        metadata_path.ends_with("/opened/.hoodie/metadata"),
+        "{metadata_path}"
+    );
+    let options = ReadOptions::new();
+    let slices = table.get_file_slices(&options).await.unwrap();
+    let reader = FileGroupReader::new_with_options(
+        opened.to_str().unwrap(),
+        [("hoodie.table.name", "trips")],
+    )
+    .await
+    .unwrap();
+    let rows = reader.read_file_slice(&slices[0], &options).await.unwrap();
+    assert_eq!(rows_by_id(&[rows]), vec![("a".to_string(), 1)]);
+
+    table.upsert([batch(vec![("a", 2)])]).await.unwrap();
+    if is_mor {
+        assert_eq!(table.compact().await.unwrap().num_log_files, 1);
+    }
+    assert_snapshot_async(&table, vec![("a", 2)]).await;
+    table.overwrite([batch(vec![("c", 3)])]).await.unwrap();
+    assert_snapshot_async(&table, vec![("c", 3)]).await;
+
+    assert!(
+        contents_of(&named) == named_contents,
+        "{} changed",
+        named.display()
+    );
+    let named = Table::new(named.to_str().unwrap()).await.unwrap();
+    assert_snapshot_async(&named, vec![("b", 1)]).await;
+}
+
+#[tokio::test]
+async fn test_cow_ignores_a_stored_base_path() {
+    assert_stored_base_path_is_ignored(TableTypeValue::CopyOnWrite).await;
+}
+
+#[tokio::test]
+async fn test_mor_ignores_a_stored_base_path() {
+    assert_stored_base_path_is_ignored(TableTypeValue::MergeOnRead).await;
 }
 
 fn partitioned_batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
