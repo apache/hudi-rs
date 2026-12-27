@@ -88,15 +88,82 @@ fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
 
 /// The table's entry in the background-compaction registry: its base path,
 /// and its store when that was injected, since handles over different injected
-/// stores at one URI are different tables to their callers.
+/// stores at one URI are different tables to their callers. A store built from
+/// options is told apart by the endpoint or account it connects to, which the
+/// URL leaves out. These go in this key only: one endpoint can be written in
+/// several ways, which in the lock's key could give one table two locks.
 fn async_compaction_key(table: &Table) -> String {
-    let base_path = table_base_path(table);
-    if table.storage.object_store_injected {
-        let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
+    registry_key(table_base_path(table), &table.storage)
+}
+
+/// [`async_compaction_key`] for a table at `base_path` over `storage`.
+fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String {
+    if storage.object_store_injected {
+        let store = std::sync::Arc::as_ptr(&storage.object_store) as *const ();
         format!("{base_path}#{store:p}")
     } else {
-        base_path
+        match store_endpoint(&storage.base_url, &storage.options) {
+            Some(endpoint) => format!("{base_path}#{endpoint}"),
+            None => base_path,
+        }
     }
+}
+
+/// The endpoint or account in `options` that the store at `url` connects to,
+/// as `key=value` pairs under the option's canonical name; `None` when they
+/// set none. Keys are matched as `object_store` matches them, in any case, and
+/// an S3-specific endpoint wins over the general one, as it does there. An
+/// account the URL names is the one `object_store` uses, so the option is left
+/// out then, and an endpoint's trailing `/` doesn't count.
+fn store_endpoint(
+    url: &url::Url,
+    options: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    use object_store::ObjectStoreScheme;
+    use object_store::aws::AmazonS3ConfigKey;
+    use object_store::azure::AzureConfigKey;
+
+    let value_of = |value: &String| value.trim().trim_end_matches('/').to_string();
+    let pairs: Vec<String> = match ObjectStoreScheme::parse(url).ok()?.0 {
+        ObjectStoreScheme::AmazonS3 => {
+            let (mut s3_endpoint, mut endpoint) = (None, None);
+            for (key, value) in options {
+                match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
+                    Ok(AmazonS3ConfigKey::S3Endpoint) => s3_endpoint = Some(value_of(value)),
+                    Ok(AmazonS3ConfigKey::Endpoint) => endpoint = Some(value_of(value)),
+                    _ => {}
+                }
+            }
+            let name = AmazonS3ConfigKey::Endpoint.as_ref();
+            s3_endpoint
+                .or(endpoint)
+                .map(|value| format!("{name}={value}"))
+                .into_iter()
+                .collect()
+        }
+        ObjectStoreScheme::MicrosoftAzure => {
+            // `az://container` names no account; `abfss://container@account.dfs...`
+            // and `https://account.blob...` name it in the host.
+            let url_names_account = url.host_str().is_some_and(|host| host.contains('.'));
+            let mut pairs: Vec<String> = options
+                .iter()
+                .filter_map(|(key, value)| {
+                    match key.to_ascii_lowercase().parse::<AzureConfigKey>().ok()? {
+                        AzureConfigKey::AccountName if url_names_account => None,
+                        key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
+                            Some(format!("{}={}", key.as_ref(), value_of(value)))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            pairs
+        }
+        _ => return None,
+    };
+    (!pairs.is_empty()).then(|| pairs.join(","))
 }
 
 /// Whether a background compaction of the table is still running, through
@@ -1499,6 +1566,100 @@ mod tests {
             .expect("the first handle's compaction");
         assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
         assert_eq!(table.await_compaction().await.unwrap(), None);
+    }
+
+    /// Stores at one URL on two endpoints or accounts are two tables, so neither
+    /// gets the other's compaction. `s3a://` on one endpoint and `s3://` on
+    /// another share a base path key, so only the endpoint tells them apart.
+    #[test]
+    fn test_store_endpoint_tells_stores_at_one_url_apart() {
+        let endpoint = |url: &str, options: &[(&str, &str)]| {
+            let options = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            store_endpoint(&url::Url::parse(url).unwrap(), &options)
+        };
+        let one = endpoint("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        let two = endpoint("s3a://bucket/t", &[("aws_endpoint", "http://two:9000")]);
+        assert!(one.is_some());
+        assert_ne!(one, two);
+        assert_eq!(
+            one,
+            endpoint("s3a://bucket/t", &[("endpoint", "http://one:9000")])
+        );
+        assert_ne!(
+            endpoint("az://container/t", &[("azure_storage_account_name", "one")]),
+            endpoint("az://container/t", &[("azure_storage_account_name", "two")]),
+        );
+        assert_eq!(
+            endpoint(
+                "abfss://c@acct.dfs.core.windows.net/t",
+                &[("azure_storage_account_name", "acct")]
+            ),
+            None
+        );
+        assert_eq!(
+            endpoint("s3://bucket/t", &[("aws_region", "us-east-1")]),
+            None
+        );
+        assert_eq!(
+            endpoint("file:///t", &[("aws_endpoint", "http://one:9000")]),
+            None
+        );
+    }
+
+    /// Two tables at one URL whose stores connect to different endpoints get
+    /// separate entries; building their storage makes no request.
+    #[test]
+    fn test_registry_key_tells_endpoints_apart() {
+        let key = |base_path: &str, options: &[(&str, &str)]| {
+            let options: std::collections::HashMap<String, String> = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let configs = crate::config::HudiConfigs::new([(
+                crate::config::table::HudiTableConfig::BasePath.as_ref(),
+                base_path,
+            )]);
+            let storage =
+                crate::storage::Storage::new(Arc::new(options), Arc::new(configs)).unwrap();
+            registry_key(base_path.to_string(), &storage)
+        };
+        let one = key("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        assert_ne!(
+            one,
+            key("s3://bucket/t", &[("aws_endpoint", "http://two:9000")])
+        );
+        assert_ne!(one, key("s3://bucket/t", &[]));
+        // Every way of naming the endpoint `one` is one entry.
+        for options in [
+            &[("aws_endpoint", "http://one:9000/")][..],
+            &[("aws_endpoint_url", "http://one:9000")],
+            &[("AWS_ENDPOINT_URL", "http://one:9000")],
+            &[("aws_endpoint_url_s3", "http://one:9000")],
+            &[
+                ("AWS_ENDPOINT_URL_S3", "http://one:9000"),
+                ("aws_endpoint", "http://two:9000"),
+            ],
+        ] {
+            assert_eq!(one, key("s3://bucket/t", options), "{options:?}");
+        }
+        for options in [
+            &[("AWS_ENDPOINT_URL", "http://two:9000")][..],
+            &[("aws_endpoint_url_s3", "http://two:9000")],
+            &[
+                ("aws_endpoint_url_s3", "http://two:9000"),
+                ("aws_endpoint", "http://one:9000"),
+            ],
+        ] {
+            assert_ne!(one, key("s3://bucket/t", options), "{options:?}");
+        }
+        let abfss = "abfss://c@acct.dfs.core.windows.net/t";
+        assert_eq!(
+            key(abfss, &[]),
+            key(abfss, &[("azure_storage_account_name", "acct")])
+        );
     }
 
     /// The background compaction opens the table by its configured base path. At
