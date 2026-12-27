@@ -712,18 +712,18 @@ async fn rollback_instant(
             (rollback_ts, plan)
         }
     };
-    let target = plan
-        .instant_to_rollback
-        .clone()
-        .unwrap_or(HoodieInstantInfo {
-            commit_time: failed_ts.to_string(),
-            action: "commit".to_string(),
-        });
+    let target = plan.instant_to_rollback.unwrap_or(HoodieInstantInfo {
+        commit_time: failed_ts.to_string(),
+        action: "commit".to_string(),
+    });
 
     let base = table.base_url();
     let mut partition_meta: HashMap<String, HoodieRollbackPartitionMetadata> = HashMap::new();
     let mut total_deleted = 0i32;
-    for request in plan.rollback_requests.iter().flatten() {
+    // Validate the whole plan before deleting anything. A later request can
+    // contain an unsupported log block or a path outside the table.
+    let mut paths = Vec::new();
+    for request in plan.rollback_requests.into_iter().flatten() {
         if request
             .log_blocks_to_be_deleted
             .as_ref()
@@ -734,16 +734,8 @@ async fn rollback_instant(
                  version 8+ does not use"
             )));
         }
-        for file in &request.files_to_be_deleted {
-            let relative = relative_to_base(&base, file)?;
-            // A surviving file must fail the rollback (Java `RollbackHelper.deleteFiles`):
-            // completing it unfences the instant, and once archival passes the
-            // instant the file reads as committed.
-            if let Err(error) = storage.delete_file(&relative).await
-                && storage.exists(&relative).await.unwrap_or(true)
-            {
-                return Err(error.into());
-            }
+        for file in request.files_to_be_deleted {
+            paths.push(relative_to_base(&base, &file)?);
             let meta = partition_meta
                 .entry(request.partition_path.clone())
                 .or_insert_with(|| HoodieRollbackPartitionMetadata {
@@ -751,9 +743,12 @@ async fn rollback_instant(
                     ..Default::default()
                 });
             total_deleted += 1;
-            meta.success_delete_files.push(file.clone());
+            meta.success_delete_files.push(file);
         }
     }
+    // A surviving file must fail the rollback before the instant is unfenced.
+    // Otherwise it can appear committed once archival passes the instant.
+    storage.delete_files(paths).await?;
 
     // Remove what the crashed write left in the MDT. Required: once the failed
     // instant's fencing files are gone, the valid-instants fence would start
@@ -1088,6 +1083,59 @@ mod lifecycle_tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_rollback_validates_all_requests_before_deleting_files() {
+        use super::{HoodieRollbackPlan, HoodieRollbackRequest, PendingRollback, rollback_instant};
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let storage = &table.file_system_view.storage;
+        let path = "first.parquet";
+        storage.put_file(path, vec![1]).await.unwrap();
+        for invalid in [
+            HoodieRollbackRequest {
+                log_blocks_to_be_deleted: Some([("file.log".to_string(), 1)].into()),
+                ..Default::default()
+            },
+            HoodieRollbackRequest {
+                files_to_be_deleted: vec!["file:///outside-table/second.parquet".to_string()],
+                ..Default::default()
+            },
+        ] {
+            let first = HoodieRollbackRequest {
+                files_to_be_deleted: vec![path.to_string()],
+                ..Default::default()
+            };
+            let resumed = PendingRollback {
+                timestamp: "30000101000000001".to_string(),
+                inflight: true,
+                plan: HoodieRollbackPlan {
+                    rollback_requests: Some(vec![first, invalid]),
+                    ..Default::default()
+                },
+            };
+            let error = rollback_instant(
+                &table,
+                storage,
+                ".hoodie/timeline",
+                "30000101000000000",
+                None,
+                Some(resumed),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, crate::error::CoreError::Unsupported(_)),
+                "{error}"
+            );
+            assert!(storage.exists(path).await.unwrap());
+        }
     }
 
     /// Fabricated crashed write (fencing + markers + partial file + orphan MDT

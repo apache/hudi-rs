@@ -1381,6 +1381,61 @@ async fn test_staged_merge_commit_round_trips_do_not_grow_with_partitions() {
     }
 }
 
+#[tokio::test]
+async fn test_rollback_deletes_planned_files_together_before_fencing_files() {
+    use crate::write::markers::{Marker, write_markers};
+    let (instant, requests) = requests_of(TableTypeValue::CopyOnWrite, async |table| {
+        let instant = table
+            .start_commit(crate::write::WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let mut markers = Vec::new();
+        for i in 0..10 {
+            let name = format!("group{i}_0-0-0_{instant}.parquet");
+            markers.push(Marker::create("sf", &name));
+            storage
+                .put_file(&format!("sf/{name}"), vec![1])
+                .await
+                .unwrap();
+        }
+        write_markers(&storage, &instant, &markers).await.unwrap();
+        // Count streams outside the recorder, which splits them into individual deletes.
+        let (store, counts) =
+            crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store,
+            storage.hudi_configs.clone(),
+        );
+        assert!(table.rollback(&instant).await.unwrap());
+        // One stream for all data files, two fences, one marker batch and the heartbeat.
+        assert_eq!(counts.delete_streams(), 1 + 2 + 1 + 1);
+        instant
+    })
+    .await;
+    let deletes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.kind == RequestKind::Delete && r.path.ends_with(".parquet"))
+        .cloned()
+        .collect();
+    assert_eq!(deletes.len(), 10);
+    assert_eq!(serial_round_trips(&deletes), 1, "{deletes:?}");
+    let done = deletes.iter().map(|r| r.end).max().unwrap();
+    let fences: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            r.kind == RequestKind::Delete
+                && target(&r.path) == "timeline"
+                && r.path.contains(&instant)
+        })
+        .collect();
+    assert_eq!(fences.len(), 2, "{fences:?}");
+    assert!(fences[0].path.ends_with(".inflight"));
+    assert!(fences[1].path.ends_with(".requested"));
+    assert!(done <= fences[0].start && fences[0].end <= fences[1].start);
+}
+
 /// The requests of archiving `archived` completed commits, each with its
 /// requested and inflight files, from a timeline that keeps one, and the
 /// counts of the store they went through.
