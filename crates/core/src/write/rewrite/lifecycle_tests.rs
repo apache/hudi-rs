@@ -3038,3 +3038,199 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
     assert_eq!(rows(&table).await, 1);
     assert_eq!(value_of(&table, "a").await, 20);
 }
+
+/// An append whose data-file put fails deletes the data files it already
+/// stored in one bulk delete, not one delete per file (#1443).
+#[tokio::test]
+async fn test_failed_append_data_put_deletes_written_files_in_one_round_trip() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+    let before = parquet_files(dir.path());
+
+    // The "ny" partition's data file lands; the "la" partition's put fails.
+    let storage = table.file_system_view.storage.clone();
+    let (counting, counts) = CountingObjectStore::new(storage.object_store.clone());
+    let faulty = FaultyPutStore::new_for_any_put(counting, PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        !path.contains(".hoodie/") && path.contains("city=la/") && path.ends_with(".parquet")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        faulty,
+        storage.hudi_configs.clone(),
+    );
+
+    let result = table
+        .append([batch(&[
+            ("b", "ny", 2, 20),
+            ("c", "la", 2, 30),
+            ("d", "boston", 2, 40),
+        ])])
+        .await;
+    assert!(result.is_err(), "the faulted data-file put must surface");
+
+    let leftover: Vec<_> = parquet_files(dir.path())
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the failed append's data files survived: {leftover:?}"
+    );
+    // Both stored data files went in one bulk delete; the heartbeat of the
+    // failed write is the other, single-object delete stream.
+    assert_eq!(
+        counts.deletes(),
+        3,
+        "the failed append's two data files and heartbeat"
+    );
+    assert_eq!(
+        counts.delete_streams(),
+        2,
+        "the failed append's data files must go in a single bulk delete"
+    );
+}
+
+/// A compaction whose new base-file put fails deletes the base files it had
+/// already stored in one bulk delete and aborts its requested instant (#1443).
+#[tokio::test]
+async fn test_failed_compaction_data_put_deletes_written_files_in_one_round_trip() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[
+            ("a", "sf", 1, 10),
+            ("b", "ny", 1, 20),
+            ("c", "la", 1, 30),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([batch(&[
+            ("a", "sf", 2, 11),
+            ("b", "ny", 2, 21),
+            ("c", "la", 2, 31),
+        ])])
+        .await
+        .unwrap();
+    let before = parquet_files(dir.path());
+
+    // The "ny" and "la" groups' new base files land; the "sf" group's put
+    // fails.
+    let storage = table.file_system_view.storage.clone();
+    let (counting, counts) = CountingObjectStore::new(storage.object_store.clone());
+    let faulty = FaultyPutStore::new_for_any_put(counting, PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        !path.contains(".hoodie/") && path.contains("city=sf/") && path.ends_with(".parquet")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        faulty,
+        storage.hudi_configs.clone(),
+    );
+
+    let result = table.compact().await;
+    assert!(result.is_err(), "the faulted compaction put must surface");
+
+    let leftover: Vec<_> = parquet_files(dir.path())
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the failed compaction's base files survived: {leftover:?}"
+    );
+    // Both stored base files went in one bulk delete; the rest are the
+    // aborted instant's marker directory and fencing files.
+    assert_eq!(
+        counts.deletes(),
+        6,
+        "the two base files plus the aborted instant's marker and fencing files"
+    );
+    assert_eq!(
+        counts.delete_streams(),
+        4,
+        "the failed compaction's two base files must go in a single bulk delete"
+    );
+}
+
+/// An overwrite whose replacement put fails deletes the files it had already
+/// stored, and the table still reads as before (#1443).
+#[tokio::test]
+async fn test_failed_overwrite_put_keeps_the_table() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .await
+        .unwrap();
+    let before = parquet_files(dir.path());
+
+    let storage = table.file_system_view.storage.clone();
+    let (counting, counts) = CountingObjectStore::new(storage.object_store.clone());
+    let faulty = FaultyPutStore::new_for_any_put(counting, PutFault::NotLanded, |path| {
+        let path = path.as_ref();
+        !path.contains(".hoodie/") && path.ends_with(".parquet")
+    });
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        faulty,
+        storage.hudi_configs.clone(),
+    );
+
+    let result = table.overwrite([batch(&[("z", "sf", 3, 99)])]).await;
+    assert!(result.is_err(), "the faulted overwrite put must surface");
+
+    let leftover: Vec<_> = parquet_files(dir.path())
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the failed overwrite's files survived: {leftover:?}"
+    );
+    assert!(
+        counts.delete_streams() >= 1,
+        "the failed overwrite's cleanup must delete the files it stored"
+    );
+
+    let reader = Table::new(uri).await.unwrap();
+    assert_eq!(rows(&reader).await, 2);
+}
