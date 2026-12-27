@@ -45,7 +45,7 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State};
+use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -214,6 +214,21 @@ fn comparable_action(action: &Action) -> &Action {
         Action::Clustering => &Action::ReplaceCommit,
         action => action,
     }
+}
+
+/// Java's `InstantComparatorV2` order: by requested time, then comparable
+/// action, then state. Instants share a requested time when a savepoint
+/// shares the time of the commit it saves, and the action comes before the
+/// state, so a pending savepoint follows its completed commit.
+fn java_instant_order(a: &Instant, b: &Instant) -> std::cmp::Ordering {
+    instant_time_sort_key(&a.requested_time)
+        .cmp(&instant_time_sort_key(&b.requested_time))
+        .then_with(|| {
+            comparable_action(&a.action)
+                .as_ref()
+                .cmp(comparable_action(&b.action).as_ref())
+        })
+        .then_with(|| a.state.cmp(&b.state))
 }
 
 /// The file of each instant in its latest state, in the order of `instants`.
@@ -702,14 +717,8 @@ impl Timeline {
             .filter(|instant| actions.is_empty() || actions.contains(&instant.action))
             .filter(|instant| states.is_empty() || states.contains(&instant.state))
             .collect();
-        // Instants that share a requested time, such as a commit and its
-        // savepoint, follow in Java's order: by comparable action.
         instants.sort_by(|a, b| {
-            let order = a.cmp(b).then_with(|| {
-                comparable_action(&a.action)
-                    .as_ref()
-                    .cmp(comparable_action(&b.action).as_ref())
-            });
+            let order = java_instant_order(a, b);
             if desc { order.reverse() } else { order }
         });
         Ok(instants)
@@ -2022,8 +2031,9 @@ mod tests {
 
     /// Every instant, once, in the latest state it reached: the listing Java's
     /// active timeline gives, in its order, on timeline layouts 1 and 2,
-    /// savepoints included. The fixtures hold completed compactions and clusterings whose requested
-    /// files carry another action than their completed one.
+    /// savepoints included. The fixtures hold completed compactions and
+    /// clusterings whose requested files carry another action than their
+    /// completed one.
     #[tokio::test]
     async fn test_get_instants_lists_what_java_lists() {
         for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
@@ -2064,6 +2074,37 @@ mod tests {
             vec![
                 instant("20240102000000000", Action::LogCompaction, State::Inflight),
                 instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            ]
+        );
+    }
+
+    /// Instants that share a requested time are ordered by comparable action
+    /// before state, as Java orders them: an inflight savepoint follows the
+    /// completed delta commit it saves, and a pending compaction compares as a
+    /// commit, before a delta commit.
+    #[test]
+    fn test_java_instant_order_compares_action_before_state() {
+        let instant = |requested_time: &str, action: Action, state: State| Instant {
+            requested_time: requested_time.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        let mut instants = vec![
+            instant("20240102000000000", Action::Clean, State::Requested),
+            instant("20240101000000000", Action::Savepoint, State::Inflight),
+            instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            instant("20240101000000000", Action::Compaction, State::Requested),
+        ];
+        instants.sort_by(java_instant_order);
+        assert_eq!(
+            instants,
+            vec![
+                instant("20240101000000000", Action::Compaction, State::Requested),
+                instant("20240101000000000", Action::DeltaCommit, State::Completed),
+                instant("20240101000000000", Action::Savepoint, State::Inflight),
+                instant("20240102000000000", Action::Clean, State::Requested),
             ]
         );
     }
