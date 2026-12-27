@@ -21,29 +21,10 @@
 //! its own because it fixes the process timezone through `TZ`, which every local-time instant
 //! minted in the process reads.
 
-use std::sync::Arc;
-
-use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use chrono::{Local, NaiveDateTime, Utc};
 use hudi_core::table::Table;
+use hudi_test::batch::batch;
 use tempfile::tempdir;
-
-fn batch(id: String) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(vec![id])),
-            Arc::new(Int64Array::from(vec![1])),
-        ],
-    )
-    .unwrap()
-}
 
 /// Minutes between `instant` and `now`, the current time read in the zone the instant must use.
 fn minutes_from(instant: &str, now: NaiveDateTime) -> i64 {
@@ -77,8 +58,8 @@ async fn test_tables_written_together_mint_instants_in_their_own_timezones() {
     let dirs = [("utc", utc_dir.path()), ("local", local_dir.path())];
     for round in 0..3 {
         let (utc_write, local_write) = tokio::join!(
-            utc.append([batch(format!("u{round}"))]),
-            local.append([batch(format!("l{round}"))]),
+            utc.append([batch(vec![(&format!("u{round}"), 1)])]),
+            local.append([batch(vec![(&format!("l{round}"), 1)])]),
         );
         for (zone, write, now) in [
             ("utc", utc_write.unwrap(), Utc::now().naive_utc()),

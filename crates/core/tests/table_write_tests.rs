@@ -34,18 +34,7 @@ use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
 use tempfile::tempdir;
 
 fn sample_batch() -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(vec!["a", "b", "c"])),
-            Arc::new(Int64Array::from(vec![1, 2, 3])),
-        ],
-    )
-    .unwrap()
+    batch(vec![("a", 1), ("b", 2), ("c", 3)])
 }
 
 /// The base file of the table's only file slice, relative to the table base.

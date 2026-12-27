@@ -4284,21 +4284,7 @@ mod tests {
     #[tokio::test]
     async fn test_window_an_archived_table_service_completed_in_is_read() {
         use crate::timeline::lsm_tree::tests::history_file_with_actions;
-        use arrow_array::{Int64Array, StringArray};
 
-        let batch = |id: &str| {
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Utf8, false),
-                    Field::new("value", DataType::Int64, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec![id])),
-                    Arc::new(Int64Array::from(vec![1])),
-                ],
-            )
-            .unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
         let base_uri = dir.path().to_str().unwrap();
         let mut table = Table::create(base_uri)
@@ -4309,7 +4295,7 @@ mod tests {
             .unwrap();
         let mut completed = Vec::new();
         for id in ["a", "b", "c"] {
-            let result = table.upsert([batch(id)]).await.unwrap();
+            let result = table.upsert([batch(vec![(id, 1)])]).await.unwrap();
             completed.push(result.completion_time.unwrap());
         }
         let before = |instant: &str, millis: i64| {
@@ -4413,22 +4399,8 @@ mod tests {
     async fn test_window_an_archived_commit_completed_in_is_refused() {
         use crate::storage::counting::CountingObjectStore;
         use crate::timeline::lsm_tree::tests::history_file;
-        use arrow_array::{Int64Array, StringArray};
         use object_store::local::LocalFileSystem;
 
-        let batch = |id: &str| {
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Utf8, false),
-                    Field::new("value", DataType::Int64, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec![id])),
-                    Arc::new(Int64Array::from(vec![1])),
-                ],
-            )
-            .unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
         let base_uri = dir.path().to_str().unwrap();
         let mut table = Table::create(base_uri)
@@ -4439,7 +4411,7 @@ mod tests {
             .unwrap();
         let mut completed = Vec::new();
         for id in ["a", "b", "c"] {
-            let result = table.upsert([batch(id)]).await.unwrap();
+            let result = table.upsert([batch(vec![(id, 1)])]).await.unwrap();
             completed.push(result.completion_time.unwrap());
         }
         // Requested just before the first active commit; one completed after it,
@@ -4560,7 +4532,7 @@ mod tests {
                 ),
             ],
         );
-        table.upsert([batch("d")]).await.unwrap();
+        table.upsert([batch(vec![("d", 1)])]).await.unwrap();
         let before_read = lookups();
         let err = table.read(&after_archived).await.unwrap_err();
         assert!(
@@ -4742,6 +4714,7 @@ mod tests {
     use crate::storage::Storage;
     use crate::storage::util::join_url_segments;
     use crate::timeline::EARLIEST_START_TIMESTAMP;
+    use hudi_test::batch::batch;
     use hudi_test::util::EnvVarGuard;
     use hudi_test::{SampleTable, assert_arrow_field_names_eq, assert_avro_field_names_eq};
     use serial_test::serial;
@@ -6344,22 +6317,6 @@ mod tests {
     /// caches the latest commit's metadata for the commit it wrote.
     #[tokio::test]
     async fn test_write_drops_cached_estimator_and_commit_metadata() {
-        use arrow_array::{Int64Array, RecordBatch, StringArray};
-        use arrow_schema::{DataType, Field, Schema};
-
-        let batch = |id: &str| {
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Utf8, false),
-                    Field::new("value", DataType::Int64, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec![id])),
-                    Arc::new(Int64Array::from(vec![1])),
-                ],
-            )
-            .unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
         let mut table = Table::create(dir.path().to_str().unwrap())
             .with_table_name("t")
@@ -6367,12 +6324,12 @@ mod tests {
             .create()
             .await
             .unwrap();
-        table.append([batch("a")]).await.unwrap();
+        table.append([batch(vec![("a", 1)])]).await.unwrap();
         let latest_ts = table.timeline.get_latest_commit_time().unwrap();
         assert!(table.get_or_init_estimator(&latest_ts).await.is_some());
         let before = table.timeline.get_latest_commit_metadata().await.unwrap();
 
-        table.append([batch("b")]).await.unwrap();
+        table.append([batch(vec![("b", 1)])]).await.unwrap();
         assert!(table.cached_estimator.get().is_none());
         let after = table.timeline.get_latest_commit_metadata().await.unwrap();
         assert!(Arc::ptr_eq(
@@ -6399,20 +6356,6 @@ mod tests {
         assert_eq!(rows, 2);
     }
 
-    fn id_value_batch(id: &str) -> RecordBatch {
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new("value", DataType::Int64, false),
-            ])),
-            vec![
-                Arc::new(arrow_array::StringArray::from(vec![id])),
-                Arc::new(arrow_array::Int64Array::from(vec![1])),
-            ],
-        )
-        .unwrap()
-    }
-
     /// A write opens the metadata table before it lists the data timeline.
     /// When a commit lands between the two, the data listing shows it and the
     /// metadata table does not, and the write opens the metadata table again
@@ -6427,7 +6370,7 @@ mod tests {
             .create()
             .await
             .unwrap();
-        table.append([id_value_batch("a")]).await.unwrap();
+        table.append([batch(vec![("a", 1)])]).await.unwrap();
 
         let count = crate::write::lock::completed_write_count(&table);
         let completed_writes = || Some(count.load(std::sync::atomic::Ordering::SeqCst));
@@ -6446,7 +6389,7 @@ mod tests {
         table.clear_read_caches_for_write();
         table.get_or_init_metadata_table().await.unwrap();
         let mut other = Table::new(uri).await.unwrap();
-        other.append([id_value_batch("b")]).await.unwrap();
+        other.append([batch(vec![("b", 1)])]).await.unwrap();
         table.completed_writes_before_listing = completed_writes();
         table.timeline.reload_completed_commits().await.unwrap();
         let latest = table.timeline.get_latest_commit_time().unwrap();
@@ -6482,8 +6425,8 @@ mod tests {
             .create()
             .await
             .unwrap();
-        table.append([id_value_batch("a")]).await.unwrap();
-        table.upsert([id_value_batch("a")]).await.unwrap();
+        table.append([batch(vec![("a", 1)])]).await.unwrap();
+        table.upsert([batch(vec![("a", 1)])]).await.unwrap();
         let starting = Arc::new(tokio::sync::Mutex::new(Table::new(&uri).await.unwrap()));
 
         // Once the compaction has requested its instant, another write
@@ -6492,7 +6435,7 @@ mod tests {
         let (writer_uri, during) = (uri.clone(), starting.clone());
         let between = Box::pin(async move {
             let mut writer = Table::new(&writer_uri).await.unwrap();
-            writer.upsert([id_value_batch("b")]).await.unwrap();
+            writer.upsert([batch(vec![("b", 1)])]).await.unwrap();
             let mut table = during.lock().await;
             table.completed_writes_before_listing =
                 Some(crate::write::lock::completed_write_count(&table).load(Ordering::SeqCst));
@@ -6551,14 +6494,14 @@ mod tests {
             .create()
             .await
             .unwrap();
-        table.append([id_value_batch("a")]).await.unwrap();
+        table.append([batch(vec![("a", 1)])]).await.unwrap();
 
         // By the data timeline listing, the upsert has opened the metadata
         // table; another handle then commits the key the upsert writes.
         let other_uri = uri.clone();
         let other = Box::pin(async move {
             let mut other = Table::new(&other_uri).await.unwrap();
-            other.append([id_value_batch("b")]).await.unwrap();
+            other.append([batch(vec![("b", 1)])]).await.unwrap();
         });
         let armed = Arc::new(AtomicBool::new(false));
         let storage = table.timeline.storage.clone();
@@ -6587,7 +6530,7 @@ mod tests {
         .unwrap();
         armed.store(true, Ordering::SeqCst);
 
-        let result = table.upsert([id_value_batch("b")]).await.unwrap();
+        let result = table.upsert([batch(vec![("b", 1)])]).await.unwrap();
         assert!(!store.is_armed(), "the data timeline was not listed");
         assert_eq!((result.num_updates, result.num_inserts), (1, 0));
     }
@@ -8659,22 +8602,6 @@ mod tests {
     /// table, so the next plan sees the write.
     #[tokio::test]
     async fn a_write_drops_the_metadata_table_read_of_earlier_plans() -> Result<()> {
-        use arrow_array::{Int64Array, RecordBatch, StringArray};
-        use arrow_schema::{DataType, Field, Schema};
-
-        let batch = |id: &str| {
-            RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Utf8, false),
-                    Field::new("value", DataType::Int64, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec![id])),
-                    Arc::new(Int64Array::from(vec![1])),
-                ],
-            )
-            .unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         let mut table = Table::create(path)
@@ -8682,7 +8609,7 @@ mod tests {
             .with_record_key_fields(["id"])
             .create()
             .await?;
-        table.append([batch("a")]).await?;
+        table.append([batch(vec![("a", 1)])]).await?;
         table.get_file_slices(&ReadOptions::new()).await?;
         let read = Arc::downgrade(
             &table
@@ -8690,7 +8617,7 @@ mod tests {
                 .expect("the plan must list through the metadata table"),
         );
 
-        table.append([batch("b")]).await?;
+        table.append([batch(vec![("b", 1)])]).await?;
         assert!(read.upgrade().is_none(), "the write must drop the read");
         let after = table.get_file_slices(&ReadOptions::new()).await?;
         let fresh = Table::new(path)

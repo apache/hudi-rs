@@ -21,30 +21,13 @@
 //! set or not. A binary of its own: it sets `TZ`.
 #![cfg(not(windows))]
 
-use std::sync::Arc;
-
-use arrow::array::{Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Array, Int64Array};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, Duration, Local, LocalResult, TimeZone, Timelike, Utc};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{ReadOptions, Table};
 use hudi_core::timeline::instant::Instant;
-
-fn batch(ids: &[&str], value: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(ids.to_vec())),
-            Arc::new(Int64Array::from(vec![value; ids.len()])),
-        ],
-    )
-    .unwrap()
-}
+use hudi_test::batch::batch;
 
 /// chrono rereads `TZ` once its per-thread cache is a second old.
 async fn set_tz(tz: &str) {
@@ -96,7 +79,10 @@ async fn test_writes_in_the_repeated_local_hour() {
                     .create()
                     .await
                     .unwrap();
-                table.append([batch(&["a", "b"], 1)]).await.unwrap();
+                table
+                    .append([batch(vec![("a", 1), ("b", 1)])])
+                    .await
+                    .unwrap();
                 if zone == "unset" {
                     // As Spark leaves it: the property is not written.
                     let file = dir.path().join(".hoodie/hoodie.properties");
@@ -126,8 +112,8 @@ async fn test_writes_in_the_repeated_local_hour() {
     for (zone, index, path, _dir, base) in &cases {
         let mut table = Table::new(base).await.unwrap();
         let write = match *path {
-            "cow_upsert" | "mor_upsert" => table.upsert([batch(&["a", "c"], 2)]).await,
-            "insert_overwrite" => table.overwrite([batch(&["d"], 3)]).await,
+            "cow_upsert" | "mor_upsert" => table.upsert([batch(vec![("a", 2), ("c", 2)])]).await,
+            "insert_overwrite" => table.overwrite([batch(vec![("d", 3)])]).await,
             _ => table.delete("id = 'a'").await,
         };
         let expected = match *path {
@@ -173,13 +159,13 @@ async fn test_writes_in_the_repeated_local_hour() {
         .create()
         .await
         .unwrap();
-    table.append([batch(&["a"], 1)]).await.unwrap();
-    let before = table.upsert([batch(&["a"], 2)]).await.unwrap();
+    table.append([batch(vec![("a", 1)])]).await.unwrap();
+    let before = table.upsert([batch(vec![("a", 2)])]).await.unwrap();
     set_tz("<-07>7").await;
     // Bounded, so a mint that waits for the clock in the wrong zone fails rather than hangs.
     let after = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        table.upsert([batch(&["a"], 3)]),
+        table.upsert([batch(vec![("a", 3)])]),
     )
     .await
     .expect("the write after the clock went back waited more than a minute")

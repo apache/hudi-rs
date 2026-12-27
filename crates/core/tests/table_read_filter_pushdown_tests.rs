@@ -26,22 +26,8 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{ReadOptions, Table};
+use hudi_test::batch::batch;
 use tempfile::tempdir;
-
-fn batch(ids: &[&str], values: &[i64]) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(ids.to_vec())),
-            Arc::new(Int64Array::from(values.to_vec())),
-        ],
-    )
-    .unwrap()
-}
 
 fn filters(filters: &[(&str, &str, &str)]) -> ReadOptions {
     ReadOptions::new()
@@ -92,11 +78,11 @@ async fn table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
         .await
         .unwrap();
     table
-        .append([batch(&["a1", "a2", "a3", "a4"], &[1, 2, 3, 4])])
+        .append([batch(vec![("a1", 1), ("a2", 2), ("a3", 3), ("a4", 4)])])
         .await
         .unwrap();
     table
-        .append([batch(&["b1", "b2", "b3", "b4"], &[5, 6, 7, 8])])
+        .append([batch(vec![("b1", 5), ("b2", 6), ("b3", 7), ("b4", 8)])])
         .await
         .unwrap();
     Table::new(dir.to_str().unwrap()).await.unwrap()
@@ -135,7 +121,7 @@ async fn test_pushed_filters_see_merged_rows_on_merge_on_read() {
     table(dir.path(), TableTypeValue::MergeOnRead).await;
     let mut writer = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     writer
-        .upsert([batch(&["a2", "b3"], &[200, 300])])
+        .upsert([batch(vec![("a2", 200), ("b3", 300)])])
         .await
         .unwrap();
     let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
