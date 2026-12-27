@@ -21,6 +21,7 @@
 //! append → upsert → delete → overwrite, with on-disk file-layout assertions
 //! (base vs log) and metadata-table consistency checks.
 
+use hudi_test::batch::{batch, ordered_batch, partitioned_batch, rows_by_id};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,75 +36,6 @@ use hudi_core::index::HoodieKey;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use tempfile::tempdir;
-
-fn batch(rows: Vec<(&str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
-
-fn ordered_batch(rows: Vec<(&str, i64, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-        Field::new("event_time", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, value, _)| *value).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter()
-                    .map(|(_, _, event_time)| *event_time)
-                    .collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
-
-fn rows_by_id(batches: &[RecordBatch]) -> Vec<(String, i64)> {
-    let mut rows = batches
-        .iter()
-        .flat_map(|batch| {
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let values = batch
-                .column_by_name("value")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            (0..batch.num_rows())
-                .map(|index| (ids.value(index).to_string(), values.value(index)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    rows.sort();
-    rows
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FileLayout {
@@ -590,29 +522,6 @@ async fn test_cow_ignores_a_stored_base_path() {
 #[tokio::test]
 async fn test_mor_ignores_a_stored_base_path() {
     assert_stored_base_path_is_ignored(TableTypeValue::MergeOnRead).await;
-}
-
-fn partitioned_batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
 }
 
 fn partitioned_ordered_batch(rows: Vec<(&str, &str, i64, i64)>) -> RecordBatch {

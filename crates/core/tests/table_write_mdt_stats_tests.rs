@@ -19,11 +19,12 @@
 //! MDT payload matrix tests: decode files / column_stats / partition_stats
 //! records and assert Spark-writer-shaped keys, values, and layout.
 
+use hudi_test::batch::partitioned_batch as batch;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -40,32 +41,6 @@ use hudi_core::table::Table;
 use hudi_core::timeline::InstantRange;
 use tempfile::tempdir;
 use url::Url;
-
-fn trips_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]))
-}
-
-fn batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    RecordBatch::try_new(
-        trips_schema(),
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 async fn create_partitioned(dir: &Path, table_type: TableTypeValue) -> Table {
     Table::create(dir.to_str().unwrap())

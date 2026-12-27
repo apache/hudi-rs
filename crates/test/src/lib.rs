@@ -30,6 +30,8 @@ use tempfile::{Builder as TempDirBuilder, tempdir};
 use url::Url;
 use zip::ZipArchive;
 
+/// Shared record batches for write tests.
+pub mod batch;
 pub mod gold;
 pub mod gold_options;
 pub mod util;

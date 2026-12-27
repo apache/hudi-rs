@@ -1063,24 +1063,7 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use crate::table::Table;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
-    use std::sync::Arc;
-
-    fn batch(id: &str) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec![id])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![1i64])),
-            ],
-        )
-        .unwrap()
-    }
+    use hudi_test::batch::id_v_batch as batch;
 
     /// Fabricated crashed write (fencing + markers + partial file + orphan MDT
     /// deltacommit) rolled back by the next write, from inside the crate.
@@ -1093,7 +1076,7 @@ mod lifecycle_tests {
             .create()
             .await
             .unwrap();
-        table.append([batch("a")]).await.unwrap();
+        table.append([batch(&[("a", 1)])]).await.unwrap();
 
         let ts = "30000101000000000";
         let timeline = dir.path().join(".hoodie/timeline");
@@ -1118,7 +1101,7 @@ mod lifecycle_tests {
         std::fs::write(mdt_timeline.join(format!("{ts}.deltacommit.inflight")), b"").unwrap();
         std::fs::write(mdt_timeline.join(format!("{ts}_{ts}.deltacommit")), b"x").unwrap();
 
-        table.append([batch("b")]).await.unwrap();
+        table.append([batch(&[("b", 1)])]).await.unwrap();
 
         assert!(!dir.path().join(&partial).exists());
         assert!(!timeline.join(format!("{ts}.commit.requested")).exists());

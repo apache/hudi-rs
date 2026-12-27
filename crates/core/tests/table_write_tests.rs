@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use hudi_test::batch::{batch, ordered_batch, partitioned_batch, rows_by_id};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,98 +46,6 @@ fn sample_batch() -> RecordBatch {
         ],
     )
     .unwrap()
-}
-
-fn batch(rows: Vec<(&str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
-
-fn ordered_batch(rows: Vec<(&str, i64, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-        Field::new("event_time", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, value, _)| *value).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter()
-                    .map(|(_, _, event_time)| *event_time)
-                    .collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
-
-fn partitioned_batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
-
-fn rows_by_id(batches: &[RecordBatch]) -> Vec<(String, i64)> {
-    let mut rows = batches
-        .iter()
-        .flat_map(|batch| {
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let values = batch
-                .column_by_name("value")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            (0..batch.num_rows())
-                .map(|index| (ids.value(index).to_string(), values.value(index)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    rows.sort();
-    rows
 }
 
 /// The base file of the table's only file slice, relative to the table base.
@@ -2634,11 +2543,11 @@ async fn test_cow_write_stats_count_per_file() {
         .await
         .unwrap();
     table
-        .append([city_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .append([partitioned_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
         .await
         .unwrap();
     table
-        .upsert([city_batch(vec![("a", "sf", 10), ("c", "la", 3)])])
+        .upsert([partitioned_batch(vec![("a", "sf", 10), ("c", "la", 3)])])
         .await
         .unwrap();
     let counts = |table: &Table| {
@@ -2702,7 +2611,7 @@ async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String)
         .await
         .unwrap();
     let commit = table
-        .append([city_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .append([partitioned_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
         .await
         .unwrap();
     let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -2832,7 +2741,7 @@ async fn test_cow_shared_file_id_pending_clustering_is_partition_scoped() {
     let timeline_before = files_under(dir.path(), ".hoodie/timeline");
     let planned_before = files_under(dir.path(), "city=sf");
     let error = table
-        .upsert([city_batch(vec![("a", "sf", 10)])])
+        .upsert([partitioned_batch(vec![("a", "sf", 10)])])
         .await
         .unwrap_err()
         .to_string();
@@ -2849,7 +2758,7 @@ async fn test_cow_shared_file_id_pending_clustering_is_partition_scoped() {
 
     // Same id, different partition: the other group is writable.
     let result = table
-        .upsert([city_batch(vec![("b", "nyc", 20)])])
+        .upsert([partitioned_batch(vec![("b", "nyc", 20)])])
         .await
         .unwrap();
     assert_eq!(result.num_updates, 1);
@@ -2878,7 +2787,7 @@ async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
     let dir = tempdir().unwrap();
     let (mut table, shared_id) = cow_table_with_shared_file_id(dir.path()).await;
     let result = table
-        .upsert([city_batch(vec![
+        .upsert([partitioned_batch(vec![
             ("a", "sf", 10),
             ("b", "nyc", 20),
             ("c", "sf", 30),
@@ -2905,7 +2814,7 @@ async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
 
     // Stale cross-partition updates must compare against their own old slice.
     table
-        .upsert([city_batch(vec![("a", "nyc", 9), ("b", "sf", 19)])])
+        .upsert([partitioned_batch(vec![("a", "nyc", 9), ("b", "sf", 19)])])
         .await
         .unwrap();
     assert_eq!(
@@ -2921,7 +2830,7 @@ async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
     // the unselected partition column stays at its old value.
     table
         .upsert_with(
-            [city_batch(vec![("a", "nyc", 11), ("b", "sf", 21)])],
+            [partitioned_batch(vec![("a", "nyc", 11), ("b", "sf", 21)])],
             UpsertOptions {
                 update_columns: Some(vec!["value".to_string()]),
                 ..Default::default()
@@ -2941,7 +2850,7 @@ async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
     // Winning moves evict the old rows from both groups, even though their
     // file ids match, and preserve the other records in each partition.
     table
-        .upsert([city_batch(vec![("a", "nyc", 50), ("b", "sf", 60)])])
+        .upsert([partitioned_batch(vec![("a", "nyc", 50), ("b", "sf", 60)])])
         .await
         .unwrap();
     assert_eq!(
@@ -2984,7 +2893,7 @@ async fn test_simple_index_prefers_the_incoming_partition() {
             .unwrap();
         for city in stored {
             table
-                .append([city_batch(vec![("a", city, 1)])])
+                .append([partitioned_batch(vec![("a", city, 1)])])
                 .await
                 .unwrap();
         }
@@ -3014,7 +2923,7 @@ async fn test_simple_index_prefers_the_incoming_partition() {
         .unwrap();
     for _ in 0..2 {
         table
-            .append([city_batch(vec![("a", "sf", 1)])])
+            .append([partitioned_batch(vec![("a", "sf", 1)])])
             .await
             .unwrap();
     }
@@ -3069,29 +2978,6 @@ fn set_value(value: i64) -> RecordBatch {
         false,
     )]));
     RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![value]))]).unwrap()
-}
-
-fn city_batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
 }
 
 fn set_fare(value: i64) -> RecordBatch {
@@ -3273,7 +3159,7 @@ async fn test_update_by_non_key_filter() {
         .await
         .unwrap();
     table
-        .append([city_batch(vec![
+        .append([partitioned_batch(vec![
             ("a", "sf", 1),
             ("b", "nyc", 2),
             ("c", "sf", 3),
@@ -3399,7 +3285,7 @@ async fn test_partitioned_cow_filter_delete_by_record_key() {
         .await
         .unwrap();
     table
-        .append([city_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .append([partitioned_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
         .await
         .unwrap();
 
@@ -3819,34 +3705,12 @@ async fn test_mor_dynamic_partition_overwrite() {
         .await
         .unwrap();
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    let city_batch = |rows: Vec<(&str, &str, i64)>| {
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(StringArray::from(
-                    rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-                )),
-                Arc::new(StringArray::from(
-                    rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .unwrap()
-    };
     table
-        .upsert([city_batch(vec![("a", "sf", 1), ("c", "nyc", 7)])])
+        .upsert([partitioned_batch(vec![("a", "sf", 1), ("c", "nyc", 7)])])
         .await
         .unwrap();
     table
-        .dynamic_partition_overwrite([city_batch(vec![("d", "sf", 5)])])
+        .dynamic_partition_overwrite([partitioned_batch(vec![("d", "sf", 5)])])
         .await
         .unwrap();
 
@@ -4741,7 +4605,7 @@ async fn test_unsupported_key_generators_block_only_key_deriving_writes() {
                 .await
                 .unwrap();
             table
-                .append([city_batch(vec![
+                .append([partitioned_batch(vec![
                     ("a", "sf", 1),
                     ("b", "sf", 2),
                     ("c", "sf", 3),
@@ -4756,12 +4620,15 @@ async fn test_unsupported_key_generators_block_only_key_deriving_writes() {
             let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
             let rejected = [
                 table
-                    .upsert([city_batch(vec![("a", "sf", 10)])])
+                    .upsert([partitioned_batch(vec![("a", "sf", 10)])])
                     .await
                     .err(),
-                table.append([city_batch(vec![("d", "sf", 4)])]).await.err(),
                 table
-                    .overwrite([city_batch(vec![("d", "sf", 4)])])
+                    .append([partitioned_batch(vec![("d", "sf", 4)])])
+                    .await
+                    .err(),
+                table
+                    .overwrite([partitioned_batch(vec![("d", "sf", 4)])])
                     .await
                     .err(),
             ];
@@ -4820,7 +4687,7 @@ async fn test_update_rejects_set_of_typed_partition_field() {
             .await
             .unwrap();
         table
-            .append([city_batch(vec![("a", "sf", 1)])])
+            .append([partitioned_batch(vec![("a", "sf", 1)])])
             .await
             .unwrap();
         rewrite_table_props(
@@ -4879,11 +4746,11 @@ async fn test_complex_key_generator_encodes_single_key_field() {
         );
         let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         table
-            .append([city_batch(vec![("a", "sf", 1), ("b", "sf", 2)])])
+            .append([partitioned_batch(vec![("a", "sf", 1), ("b", "sf", 2)])])
             .await
             .unwrap();
         table
-            .upsert([city_batch(vec![("a", "sf", 10)])])
+            .upsert([partitioned_batch(vec![("a", "sf", 10)])])
             .await
             .unwrap();
         let batches = table.read(&ReadOptions::new()).await.unwrap();
@@ -5011,7 +4878,7 @@ async fn test_tv8_complex_key_generator_with_single_key_field_requires_opt_out()
             .unwrap();
         // Bare keys, as a 1.0.x writer stored them.
         table
-            .append([city_batch(vec![("a", "sf", 1)])])
+            .append([partitioned_batch(vec![("a", "sf", 1)])])
             .await
             .unwrap();
         rewrite_table_props(
@@ -5022,7 +4889,7 @@ async fn test_tv8_complex_key_generator_with_single_key_field_requires_opt_out()
 
         let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let err = table
-            .upsert([city_batch(vec![("a", "sf", 10)])])
+            .upsert([partitioned_batch(vec![("a", "sf", 10)])])
             .await
             .unwrap_err();
         assert!(
@@ -5044,7 +4911,7 @@ async fn test_tv8_complex_key_generator_with_single_key_field_requires_opt_out()
         .await
         .unwrap();
         table
-            .upsert([city_batch(vec![("b", "sf", 2)])])
+            .upsert([partitioned_batch(vec![("b", "sf", 2)])])
             .await
             .unwrap();
     }
@@ -5081,7 +4948,7 @@ async fn test_tv8_create_with_single_key_and_partition_fields_requires_opt_out()
         .await
         .unwrap();
     table
-        .append([city_batch(vec![("a", "sf", 1)])])
+        .append([partitioned_batch(vec![("a", "sf", 1)])])
         .await
         .unwrap();
     let batches = table.read(&ReadOptions::new()).await.unwrap();
@@ -5106,11 +4973,14 @@ async fn test_urlencoded_partition_path_matches_java_escaping() {
     );
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     table
-        .append([city_batch(vec![("a", "2024/01/02", 1), ("b", "a b:c", 2)])])
+        .append([partitioned_batch(vec![
+            ("a", "2024/01/02", 1),
+            ("b", "a b:c", 2),
+        ])])
         .await
         .unwrap();
     table
-        .upsert([city_batch(vec![("a", "2024/01/02", 10)])])
+        .upsert([partitioned_batch(vec![("a", "2024/01/02", 10)])])
         .await
         .unwrap();
     let batches = table.read(&ReadOptions::new()).await.unwrap();
@@ -5857,7 +5727,7 @@ async fn test_delete_keys_removes_each_requested_partition_copy() {
             .unwrap();
         for city in ["sf", "nyc"] {
             table
-                .append([city_batch(vec![("a", city, 1)])])
+                .append([partitioned_batch(vec![("a", city, 1)])])
                 .await
                 .unwrap();
         }
@@ -5900,7 +5770,7 @@ async fn test_delete_without_partition_removes_every_copy_of_the_key() {
                 .unwrap();
             for (id, city) in [("a", "sf"), ("a", "nyc"), ("a", "nyc"), ("b", "sf")] {
                 table
-                    .append([city_batch(vec![(id, city, 1)])])
+                    .append([partitioned_batch(vec![(id, city, 1)])])
                     .await
                     .unwrap();
             }
@@ -5956,7 +5826,7 @@ async fn test_delete_on_non_key_column_keeps_unmatched_copies_of_the_key() {
             let mut table = builder.create().await.unwrap();
             for value in [1, 2] {
                 table
-                    .append([city_batch(vec![("a", "nyc", value)])])
+                    .append([partitioned_batch(vec![("a", "nyc", value)])])
                     .await
                     .unwrap();
             }
@@ -6010,7 +5880,7 @@ async fn test_update_on_non_key_column_changes_only_matched_copies_of_the_key() 
                 let mut table = builder.create().await.unwrap();
                 for (city, value) in [("nyc", 1), (second_city, 2)] {
                     table
-                        .append([city_batch(vec![("a", city, value)])])
+                        .append([partitioned_batch(vec![("a", city, value)])])
                         .await
                         .unwrap();
                 }

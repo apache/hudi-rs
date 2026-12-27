@@ -2892,6 +2892,7 @@ mod tests {
     use super::*;
     use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;
+    use hudi_test::batch::batch;
 
     /// A metadata HFile is cut into blocks of about Java's log block size, and
     /// a keyed read of it finds a key in any block.
@@ -3619,26 +3620,6 @@ mod tests {
         assert!(slices.is_empty());
     }
 
-    fn id_value_batch(rows: &[(&str, i64)]) -> arrow_array::RecordBatch {
-        use arrow_array::{Int64Array, StringArray};
-        let schema = std::sync::Arc::new(Schema::new(vec![
-            arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
-            arrow_schema::Field::new("value", arrow_schema::DataType::Int64, false),
-        ]));
-        arrow_array::RecordBatch::try_new(
-            schema,
-            vec![
-                std::sync::Arc::new(StringArray::from(
-                    rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                )),
-                std::sync::Arc::new(Int64Array::from(
-                    rows.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn test_record_index_with_delete_only_log_after_compaction() {
         use crate::config::table::TableTypeValue;
@@ -3653,7 +3634,7 @@ mod tests {
             .await
             .unwrap();
         table
-            .append([id_value_batch(&[("a", 1), ("b", 2)])])
+            .append([batch(vec![("a", 1), ("b", 2)])])
             .await
             .unwrap();
         let key = |k: &str| HoodieKey {
@@ -3715,7 +3696,7 @@ mod tests {
         .unwrap();
 
         table.delete_keys([key("a")]).await.unwrap();
-        table.upsert([id_value_batch(&[("b", 20)])]).await.unwrap();
+        table.upsert([batch(vec![("b", 20)])]).await.unwrap();
 
         let tagged = RecordIndex
             .tag_location(&table, &[key("a"), key("b")])

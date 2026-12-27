@@ -588,36 +588,9 @@ mod tests {
     use crate::config::table::TableTypeValue;
     use crate::metadata::commit::HoodieCommitMetadata;
     use arrow::array::{Int64Array, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
+    use hudi_test::batch::compaction_batch as batch;
     use std::path::Path;
     use std::sync::Arc;
-
-    fn batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("city", DataType::Utf8, false),
-            Field::new("ts", DataType::Int64, false),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(
-                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-                )) as ArrayRef,
-                Arc::new(StringArray::from(
-                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .unwrap()
-    }
 
     async fn mor_table(path: &Path, options: &[(&str, &str)]) -> Table {
         let mut builder = Table::create(path.to_str().unwrap())

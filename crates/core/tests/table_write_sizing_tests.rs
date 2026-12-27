@@ -18,32 +18,12 @@
  */
 //! Small-file packing and insert bucket sizing (Java `UpsertPartitioner`).
 
+use hudi_test::batch::batch;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
 use hudi_core::table::{ReadOptions, Table};
 use tempfile::tempdir;
-
-fn batch(rows: Vec<(&str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 #[tokio::test]
 async fn test_cow_upsert_packs_inserts_into_small_file_group() {

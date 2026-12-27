@@ -20,39 +20,15 @@
 //! (`manifest_N` + `_version_` + level-0 parquet), and reads that keep
 //! working after both the data and MDT timelines have archived instants.
 
+use hudi_test::batch::partitioned_batch as batch;
 use std::path::Path;
-use std::sync::Arc;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::table::Table;
 use hudi_core::table::partition::PartitionPruner;
 use tempfile::tempdir;
-
-fn batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 fn completed_commits(timeline: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(timeline)

@@ -20,11 +20,12 @@
 //! ordering-fields swap, MDT at v9, and V2 column/partition stats
 //! (primitive wrappers + `valueType`).
 
+use hudi_test::batch::partitioned_batch as batch;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::HudiTableConfig;
@@ -39,29 +40,6 @@ use hudi_core::table::Table;
 use hudi_core::timeline::InstantRange;
 use tempfile::tempdir;
 use url::Url;
-
-fn batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 async fn create_v9(dir: &Path) -> Table {
     Table::create(dir.to_str().unwrap())
