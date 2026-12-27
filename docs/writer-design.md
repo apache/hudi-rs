@@ -206,14 +206,17 @@ the rollback deletes its data files.
 A write whose new instant time is that of an instant the handle has listed, of
 any action, fails with `WriteConflict` before it stores anything, as can happen
 after a clock is set back. Fencing files of different actions do not collide on
-a file name, so an instant another process stored after that listing at the
-same time for a different action does not refuse the write at its start. A
-write verb lists the timeline when it starts; `start_commit` goes by the
-handle's last listing, which can be as old as the handle. The write is then
-refused only at its commit, and on a table without a metadata table readers
-count the rows of its data files, before that and after, since its instant time
-is that of a completed commit. A rollback of an instant of `start_commit` is
-then refused as well, for the same reason, so those rows stay.
+a file name, so `start_commit` lists the timeline again beside its inflight
+file, once its requested file is stored, and fails with `WriteConflict`,
+removing both, when any other file has its instant time. Two cases stay open: a
+write verb does not see an instant of another action whose first file is stored
+after the listing at its start, and `start_commit` does not see a write verb's
+stored after its own. Both take two processes and the same millisecond. The
+later write is then refused only at its commit, and on a table without a
+metadata table readers count the rows of its data files, before that and after,
+since its instant time is that of a completed commit. A rollback of an instant
+of `start_commit` is then refused as well, for the same reason, so those rows
+stay.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
@@ -265,8 +268,8 @@ This covers the data writes of the verbs above on table version 8 and later. An
 instant started with `Table::start_commit` is open, and keeps a heartbeat when
 the write detects other writers, from before its requested file until it is
 committed or rolled back. By default `start_commit` stores its two fencing
-files and lists nothing, unless a write verb is running or another handle has
-an instant open in the process. Then, or when it detects other writers, it
+files and only checks that no other instant has its instant time, unless a
+write verb is running or another handle has an instant open in the process. Then, or when it detects other writers, it
 applies the start guard, the post-fence check and the same-instant-time rule
 too, but rolls back no failed write: it passes over pending writes that the
 process does not have open and whose heartbeats it found missing or expired,

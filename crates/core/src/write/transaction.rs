@@ -201,13 +201,12 @@ pub(crate) async fn start_commit(
         Vec::new()
     };
     let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
+    let detects_writers = settings.detect_writers();
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let locked = lock.lock().await?;
     let base_path = super::lock::table_base_path(table);
-    let failed = if settings.detect_writers()
-        || table.heartbeats.others_open(&base_path, None, true)
-    {
+    let failed = if detects_writers || table.heartbeats.others_open(&base_path, None, true) {
         let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
         super::rollback::ensure_no_other_live_writer(table, listed).await?
     } else {
@@ -234,6 +233,7 @@ pub(crate) async fn start_commit(
         &action,
         requested_bytes,
         operation,
+        !detects_writers,
     )
     .await
     {
@@ -290,6 +290,7 @@ async fn fence_commit(
     action: &Action,
     requested_bytes: Vec<u8>,
     operation: WriteOperationType,
+    refuse_same_instant_time: bool,
 ) -> Result<()> {
     let timeline = timeline_dir(table);
     let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
@@ -302,14 +303,39 @@ async fn fence_commit(
     // The commit reads the operation back from here, so a recommit after a
     // restart needs only the instant.
     let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
-    if let Err(error) = storage.put_file_if_absent(&inflight, inflight_bytes).await {
-        // A requested-only instant is not listed as pending, yet holds back
-        // archival until a write verb rolls it back.
-        let _ = storage.delete_file(&inflight).await;
-        let _ = storage.delete_file(&requested).await;
-        return Err(error.into());
-    }
-    Ok(())
+    let (stored, listed) = futures::join!(
+        storage.put_file_if_absent(&inflight, inflight_bytes),
+        async {
+            if refuse_same_instant_time {
+                timeline_files(table).await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    );
+    let error = match stored.map_err(CoreError::from).and(listed) {
+        Ok(files) => {
+            let own = [&requested, &inflight].map(|path| path.rsplit('/').next());
+            let other = files.iter().map(|file| file.name.as_str()).find(|name| {
+                name.strip_prefix(instant)
+                    .is_some_and(|rest| rest.starts_with(['.', '_']))
+                    && !own.contains(&Some(*name))
+            });
+            let Some(other) = other else {
+                return Ok(());
+            };
+            CoreError::instant_lost(format!(
+                "instant {instant} was not started because another writer has an instant at the \
+                 same time ({other}); the table takes one writer at a time"
+            ))
+        }
+        Err(error) => error,
+    };
+    // A requested-only instant is not listed as pending, yet holds back
+    // archival until a write verb rolls it back.
+    let _ = storage.delete_file(&inflight).await;
+    let _ = storage.delete_file(&requested).await;
+    Err(error)
 }
 
 /// The state of an instant of an action [`start_commit`] creates, on the

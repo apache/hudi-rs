@@ -399,7 +399,8 @@ async fn test_merge_on_read_upsert_requests() {
 
 /// Detecting other writers adds a heartbeat, stored and deleted, and a second
 /// timeline listing: to a write verb, and, with the listing before its
-/// heartbeat, to `start_commit`, which otherwise stores two files.
+/// heartbeat, to `start_commit`, which otherwise stores two files and lists the
+/// timeline beside the second.
 #[tokio::test]
 async fn test_requests_of_detecting_other_writers() {
     use crate::write::heartbeat::DETECT_WRITERS;
@@ -414,7 +415,7 @@ async fn test_requests_of_detecting_other_writers() {
         .map(|kind| counts.get(kind).copied().unwrap_or(0))
     };
     for (options, upsert_counts, upsert_trips, start_counts, start_trips) in [
-        (vec![], [3, 0, 0, 3], 10, [0, 0, 0, 2], 2),
+        (vec![], [3, 0, 0, 3], 10, [1, 0, 0, 2], 2),
         (vec![DETECT_WRITERS], [4, 1, 1, 3], 12, [2, 1, 0, 2], 5),
     ] {
         let open = async |dir: &std::path::Path| {
@@ -466,7 +467,11 @@ async fn test_requests_of_detecting_other_writers() {
             2 * start_trips,
             "{options:?} {report_of}"
         );
-        assert_eq!(started.len(), 2 * start_trips, "{options:?} {report_of}");
+        assert_eq!(
+            started.len(),
+            2 * start_counts.iter().sum::<usize>(),
+            "{options:?} {report_of}"
+        );
     }
 }
 

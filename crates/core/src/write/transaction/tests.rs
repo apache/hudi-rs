@@ -5973,6 +5973,90 @@ async fn test_start_commit_refuses_the_instant_time_of_a_completed_write() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
+/// By default too, a start is refused when another process fenced or completed
+/// an instant of another action at its instant time after the handle listed the
+/// timeline. On a table without a metadata table, readers would take files
+/// staged at that time for the completed instant's, and neither a commit nor a
+/// rollback of the start's instant could follow.
+#[tokio::test]
+async fn test_start_commit_refuses_the_instant_time_of_an_unlisted_instant_by_default() {
+    for completed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = create_table(dir.path(), false).await;
+        let mut table = other_process(dir.path()).await;
+        let written = other
+            .overwrite([batch("nyc", &[("x", 1)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        let files = {
+            let timeline = timeline.clone();
+            move || {
+                let mut names: Vec<String> = std::fs::read_dir(&timeline)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name.starts_with(char::is_numeric))
+                    .collect();
+                names.sort();
+                names
+            }
+        };
+        if !completed {
+            for name in files().iter().filter(|name| !name.ends_with(".requested")) {
+                std::fs::remove_file(timeline.join(name)).unwrap();
+            }
+        }
+        let minted = Arc::new(std::sync::Mutex::new(String::new()));
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            {
+                let minted = minted.clone();
+                move |path| {
+                    let name = path.as_ref().rsplit('/').next().unwrap();
+                    let matched = name.ends_with(".commit.requested");
+                    if matched {
+                        *minted.lock().unwrap() =
+                            name.chars().take_while(char::is_ascii_digit).collect();
+                    }
+                    matched
+                }
+            },
+            {
+                let (minted, files) = (minted.clone(), files.clone());
+                Box::pin(async move {
+                    let minted = minted.lock().unwrap().clone();
+                    for name in files() {
+                        let renamed = name.replacen(&written, &minted, 1);
+                        std::fs::rename(timeline.join(name), timeline.join(renamed)).unwrap();
+                    }
+                })
+            },
+        );
+        set_store(&mut table, store.clone());
+        let error = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap_err();
+        assert!(!store.is_armed());
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &[&minted.lock().unwrap(), "at the same time"]
+            ),
+            "completed: {completed}: {error}"
+        );
+        let left = files();
+        assert_eq!(left.len(), if completed { 3 } else { 1 }, "{left:?}");
+        assert!(
+            left.iter().all(|name| name.contains("replacecommit")),
+            "{left:?}"
+        );
+    }
+}
+
 /// A failed write found pending at the start, here another process's instant
 /// whose heartbeat expired, is neither rolled back nor taken for another
 /// writer: the start succeeds and leaves it for a write verb or a rollback.

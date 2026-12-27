@@ -222,8 +222,11 @@ following Java's write client:
    until it is committed or rolled back, or the `Table` that started it and its
    clones are dropped. While it is open, a write verb on any handle of the
    process refuses to roll it back; after that, the next one rolls it back and
-   deletes its staged files, once its heartbeat has expired if it keeps one. If the inflight file cannot be stored, the
-   requested file is deleted.
+   deletes its staged files, once its heartbeat has expired if it keeps one.
+   Beside the inflight file, it lists the timeline, and fails with
+   `WriteConflict` when another instant has its instant time. When that listing
+   or the inflight file's store fails, or it finds such an instant, it deletes
+   both files.
    Under `hoodie.clean.failed.writes.policy=LAZY`, as in Java, it also stores
    the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, before the
    requested file, and keeps refreshing it
