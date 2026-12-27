@@ -212,13 +212,32 @@ async fn read_projects_dropped_partition_columns() -> Result<()> {
                 assert_eq!(column_names(batch), ["dt", "id"], "{name}");
             }
         }
+    }
 
-        // Nothing but a partition column, which no file holds.
-        let options = ReadOptions::new().with_projection(["yr"]);
-        let batches = table.read(&options).await?;
-        assert_eq!(csv_rows(&batches, &["yr"]), ["2024", "2025"], "{name}");
-        for batch in &batches {
-            assert_eq!(column_names(batch), ["yr"], "{name}");
+    // Nothing but a partition column, which no file holds.
+    for (name, column, all, of_a) in [
+        ("cow", "yr", vec!["2024", "2025"], "2024"),
+        ("mor", "yr", vec!["2024", "2025"], "2024"),
+        (
+            "tslog",
+            "ts_str",
+            vec!["2024/01/10", "2024/01/10", "2025/02/20"],
+            "2024/01/10",
+        ),
+    ] {
+        let table = spark_table(name).await?;
+        let unfiltered = ReadOptions::new().with_projection([column]);
+        let filtered = unfiltered.clone().with_filters([("id", "=", "a")])?;
+        for (options, expected) in [(unfiltered, all), (filtered, vec![of_a])] {
+            let batches = table.read(&options).await?;
+            let streamed: Vec<RecordBatch> =
+                table.read_stream(&options).await?.try_collect().await?;
+            for batches in [batches, streamed] {
+                assert_eq!(csv_rows(&batches, &[column]), expected, "{name}");
+                for batch in &batches {
+                    assert_eq!(column_names(batch), [column], "{name}");
+                }
+            }
         }
     }
     Ok(())

@@ -788,9 +788,7 @@ impl FileGroupReader {
     /// columns from its files, where [`fill_partition_columns`] supplies them
     /// from the partition path; otherwise they are still in the parquet data (a
     /// timestamp-based key generator's source column, for one), and leaving them
-    /// out would silently drop a legitimate row filter. A projection of nothing
-    /// but such fields leaves no column to narrow the read to, so it reads every
-    /// column, as an unprojected read does.
+    /// out would silently drop a legitimate row filter.
     fn read_projection(&self, options: &ReadOptions) -> Result<Option<Vec<String>>> {
         let Some(projection) = options.projection.as_ref() else {
             return Ok(None);
@@ -802,9 +800,6 @@ impl FileGroupReader {
             .filter(|column| !dropped_partition_columns.contains(column))
             .cloned()
             .collect();
-        if combined.is_empty() && !projection.is_empty() {
-            return Ok(None);
-        }
         for filter in &options.filters {
             let field = filter.field.as_str();
             if dropped_partition_columns.iter().any(|p| p == field) {

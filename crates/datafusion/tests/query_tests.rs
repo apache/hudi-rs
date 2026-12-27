@@ -628,6 +628,9 @@ async fn test_sql_on_dropped_partition_columns_matches_spark() {
             ("SELECT id FROM t WHERE yr != '2024'", "b"),
             ("SELECT id FROM t WHERE yr < '2025'", "a"),
             ("SELECT id FROM t WHERE yr IN ('2024', '2030')", "a"),
+            // Only a partition column, which no file holds.
+            ("SELECT yr FROM t ORDER BY yr", "2024;2025"),
+            ("SELECT count(*) FROM t WHERE yr = '2024'", "1"),
         ] {
             let context = format!("{name} read_optimized={read_optimized} {sql}");
             assert_eq!(csv_rows(&ctx, sql).await, expected, "{context}");
