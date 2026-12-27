@@ -20,7 +20,9 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::schema::delete::transform_delete_record_batch;
+use crate::schema::delete::{
+    transform_delete_record_batch, transform_delete_record_batch_with_remainders,
+};
 use crate::util::arrow::nested_field;
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -130,26 +132,55 @@ impl RecordBatches {
             .map(Into::into)
             .unwrap_or_default();
 
+        self.concat_delete_batches_for_merge(
+            ordering_fields.first().map(String::as_str),
+            data_schema,
+        )
+        .map(|(batch, _)| batch)
+    }
+
+    /// Only allocate the extra ordering values if a delete falls between
+    /// column ticks. Their row indices match the concatenated batch.
+    pub(crate) fn concat_delete_batches_for_merge(
+        &self,
+        ordering_field: Option<&str>,
+        data_schema: &Schema,
+    ) -> Result<(RecordBatch, Option<Vec<u32>>)> {
         if self.num_delete_rows == 0 {
-            return Ok(RecordBatch::new_empty(SchemaRef::from(Schema::empty())));
+            return Ok((
+                RecordBatch::new_empty(SchemaRef::from(Schema::empty())),
+                None,
+            ));
         }
 
+        let ordering_type = ordering_field
+            .and_then(|name| nested_field(data_schema.fields(), name))
+            .map(|field| field.data_type());
+        let mut extra_micros = None;
+        let mut offset = 0;
         let mut delete_batches = Vec::with_capacity(self.delete_batches.len());
         for (batch, instant_time) in &self.delete_batches {
-            let batch = match ordering_fields.first() {
-                Some(ordering_field) => transform_delete_record_batch(
+            let batch = match ordering_field {
+                Some(field) => transform_delete_record_batch_with_remainders(
                     batch,
                     instant_time,
-                    ordering_field,
-                    nested_field(data_schema.fields(), ordering_field).map(|f| f.data_type()),
+                    field,
+                    ordering_type,
+                    |row, extra| {
+                        let values =
+                            extra_micros.get_or_insert_with(|| vec![0; self.num_delete_rows]);
+                        values[offset + row] = extra;
+                    },
                 )?,
                 None => transform_delete_record_batch(batch, instant_time, "orderingVal", None)?
                     .project(&[0, 1, 2])?,
             };
+            offset += batch.num_rows();
             delete_batches.push(batch);
         }
 
-        concat_batches(&delete_batches[0].schema(), &delete_batches).map_err(CoreError::ArrowError)
+        let batch = concat_batches(&delete_batches[0].schema(), &delete_batches)?;
+        Ok((batch, extra_micros))
     }
 }
 
