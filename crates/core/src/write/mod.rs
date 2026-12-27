@@ -541,18 +541,17 @@ pub(crate) async fn delete_fencing_files(
 /// the heartbeat it starts before them and the snapshot it checks the
 /// timeline against after them.
 ///
-/// Together these refuse a second writer without a cross-process lock. A
-/// write that finds another write's instant pending with a live heartbeat
-/// does not roll it back (see `rollback_failed_writes`), and each write lists
-/// the timeline again once its own fencing files are stored, so of two writes
-/// that overlap, at least one sees the other and fails before it writes a data
-/// file.
+/// Together these refuse a second writer without a cross-process lock; see
+/// `docs/writer-design.md` §3.2.
 pub(crate) struct WriteFence {
     storage: std::sync::Arc<Storage>,
+    base_path: String,
     timeline_dir: String,
     heartbeats: std::sync::Arc<heartbeat::HeartbeatClient>,
     heartbeat_settings: heartbeat::HeartbeatSettings,
     scope: Option<std::sync::Weak<()>>,
+    completed_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    completed_writes_before_listing: Option<u64>,
     /// Requested times of the completed commits the write plans from.
     planned_from: std::collections::HashSet<String>,
     /// Whether a completed `commit` is a compaction, which completes beside a
@@ -571,12 +570,18 @@ impl WriteFence {
     /// write. `fences_metadata_commit` says whether the fencing stores the
     /// metadata delta commit's fencing files too.
     pub(crate) fn new(table: &crate::table::Table, fences_metadata_commit: bool) -> Result<Self> {
+        if let Some(warning) = heartbeat::unsupported_policy_warning(&table.hudi_configs) {
+            log::warn!("{warning}");
+        }
         Ok(Self {
             storage: table.file_system_view.storage.clone(),
+            base_path: lock::table_base_path(table),
             timeline_dir: append::timeline_dir(table),
             heartbeats: table.heartbeats.clone(),
             heartbeat_settings: heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs)?,
             scope: table.current_write_scope(),
+            completed_writes: lock::completed_write_count(table),
+            completed_writes_before_listing: table.completed_writes_before_listing,
             planned_from: table
                 .timeline
                 .completed_commits
@@ -621,6 +626,7 @@ impl WriteFence {
             .heartbeats
             .start(
                 self.storage.clone(),
+                &self.base_path,
                 instant,
                 self.heartbeat_settings,
                 self.scope.clone(),
@@ -671,6 +677,9 @@ impl WriteFence {
         action: Action,
         started: bool,
     ) -> Result<()> {
+        if !self.heartbeat_settings.detect_writers() && self.is_alone_in_process(instant) {
+            return Ok(());
+        }
         let Some(conflict) = self.find_other_writer(instant, &action).await? else {
             return Ok(());
         };
@@ -685,6 +694,19 @@ impl WriteFence {
              time",
             conflict.description
         )))
+    }
+
+    fn is_alone_in_process(&self, instant: &str) -> bool {
+        let staged = self.staged_start.is_some();
+        !self
+            .heartbeats
+            .others_open(&self.base_path, Some(instant), staged)
+            && (staged
+                || self.completed_writes_before_listing
+                    == Some(
+                        self.completed_writes
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                    ))
     }
 
     /// Another writer's instant on the timeline as listed now: a pending data
@@ -1486,13 +1508,14 @@ pub(crate) async fn complete_updated_write(
     // Keep the heartbeat running in the client if the caller stops waiting once
     // completion starts, so one spawned task holds the table lock across the
     // metadata delta commit, rollback check, and data commit put.
-    table.heartbeats.mark_completing(instant);
+    let completing = table.heartbeats.mark_completing(instant);
     let task_table = table.clone();
     let task_storage = storage.clone();
     let instant_owned = instant.to_string();
     let written_paths_owned = written_paths.to_vec();
     let commit_bytes_for_put = commit_bytes.clone();
     let completion_task = tokio::spawn(async move {
+        let _completing = completing;
         let result = async {
             let metadata_commit = if fences_metadata_commit || fenced_with_instant {
                 metadata::complete_metadata_commit(

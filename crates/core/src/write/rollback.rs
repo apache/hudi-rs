@@ -43,7 +43,9 @@ use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
 use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
-use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
+use crate::write::heartbeat::{
+    HeartbeatSettings, OpenedBy, heartbeat_age, heartbeat_path, opened_in_process,
+};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
 
 use super::metadata::MAX_CONCURRENT_LISTS;
@@ -100,10 +102,9 @@ impl PendingKind {
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
 ///
-/// Single-writer: a pending instant whose heartbeat is missing or expired
-/// belongs to a failed write and is rolled back. One whose heartbeat is live
-/// belongs to a write still running, and fails the call with
-/// [`CoreError::WriteConflict`] before anything is rolled back.
+/// A pending instant whose write is still running (`docs/writer-design.md`
+/// §3.4) fails the call with [`CoreError::WriteConflict`] before anything is
+/// rolled back.
 /// A rollback left pending by a crash is resumed on its own instant and plan
 /// (Java `getPendingRollbackInfos`), whether its target is still pending or
 /// already gone; MDT-internal instants are never targets.
@@ -277,6 +278,9 @@ async fn rollback_pending_instants(
     Ok(rolled_back)
 }
 
+const OPEN_ON_THIS_HANDLE: &str = "is open on this table handle, started with start_commit; \
+     commit or roll it back before another write";
+
 /// Fail with [`CoreError::WriteConflict`] when one of `candidates` has a
 /// live heartbeat: a write still running, in another handle or process, or an
 /// instant this handle keeps open.
@@ -286,6 +290,28 @@ async fn ensure_no_live_heartbeat(
     candidates: &[&PendingInstant],
 ) -> Result<()> {
     let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    let base_path = crate::write::lock::table_base_path(table);
+    let open = candidates.iter().find_map(|instant| {
+        opened_in_process(&base_path, &instant.timestamp).map(|by| (instant, by))
+    });
+    if let Some((instant, by)) = open {
+        let state = match by {
+            OpenedBy::WriteVerb => {
+                "is open: another write of this process is running; write again once it has ended"
+            }
+            OpenedBy::StartCommit if table.heartbeats.runs_unscoped(&instant.timestamp) => {
+                OPEN_ON_THIS_HANDLE
+            }
+            OpenedBy::StartCommit => {
+                "is open on another table handle of this process, started with start_commit; \
+                 commit or roll it back there before another write"
+            }
+        };
+        return Err(CoreError::instant_lost(format!(
+            "{} {} {state}",
+            instant.action, instant.timestamp
+        )));
+    }
     let ages = futures::future::try_join_all(candidates.iter().map(|instant| async {
         if table.heartbeats.take_abandoned(&instant.timestamp) {
             return Ok(None);
@@ -302,8 +328,7 @@ async fn ensure_no_live_heartbeat(
     };
     if table.heartbeats.runs_unscoped(&instant.timestamp) {
         return Err(CoreError::instant_lost(format!(
-            "{} {} is open on this table handle, started with start_commit; commit or \
-             roll it back before another write",
+            "{} {} {OPEN_ON_THIS_HANDLE}",
             instant.action, instant.timestamp
         )));
     }

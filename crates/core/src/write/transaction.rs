@@ -26,7 +26,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 
 use super::append::{generate_instant_time, is_layout_two, timeline_dir};
-use super::heartbeat::{HeartbeatSettings, heartbeat_age};
+use super::heartbeat::{HeartbeatSettings, heartbeat_age, opened_in_process};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
@@ -175,21 +175,8 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later. A
 /// replacecommit's requested file names the operation, as the overwrite
-/// verbs write it, and the partition paths it replaces. The instant's heartbeat starts before its requested file,
-/// as under Java's LAZY failed-writes policy, and runs past this call until
-/// the instant is committed or rolled back.
-///
-/// Another writer is refused with the write verbs' start guard and
-/// post-fence check: a pending write with a live heartbeat fails the start,
-/// and so does another pending write found when the timeline is listed again
-/// once the fencing files are stored, which are then removed. Unlike a verb,
-/// the start rolls no failed write back, since a caller may start an instant
-/// before it recommits the ones it checkpointed: pending writes whose
-/// heartbeats were missing or expired at the start, and the other open
-/// instants of this handle, are not another writer. Nothing is planned yet,
-/// so only a write completed at the start's own instant time is checked. A
-/// start that loses its instant time to another writer leaves the heartbeat,
-/// named by the instant time alone, to that writer.
+/// verbs write it, and the partition paths it replaces. How it treats other
+/// writers is step 1 of "Commit" in `docs/writer-spec.md`.
 pub(crate) async fn start_commit(
     table: &Table,
     operation: WriteOperationType,
@@ -217,8 +204,15 @@ pub(crate) async fn start_commit(
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let locked = lock.lock().await?;
-    let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
+    let base_path = super::lock::table_base_path(table);
+    let failed = if settings.detect_writers()
+        || table.heartbeats.others_open(&base_path, None, true)
+    {
+        let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+        super::rollback::ensure_no_other_live_writer(table, listed).await?
+    } else {
+        Default::default()
+    };
     let fence = super::WriteFence::for_staged_commit(table, failed)?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
         &table.hudi_configs,
@@ -230,7 +224,7 @@ pub(crate) async fn start_commit(
     };
     let heartbeat_started = table
         .heartbeats
-        .start(storage.clone(), &instant, settings, None)
+        .start(storage.clone(), &base_path, &instant, settings, None)
         .await?;
     let fenced = match fence_commit(
         table,
@@ -243,6 +237,8 @@ pub(crate) async fn start_commit(
     .await
     {
         Ok(()) => {
+            super::lock::completed_write_count(table)
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(locked);
             fence
                 .refuse_other_writer(&instant, action, heartbeat_started)
@@ -636,6 +632,9 @@ pub(crate) async fn has_live_heartbeat(table: &Table, instant: &str) -> Result<b
     if let Some(live) = table.heartbeats.is_live_here(instant) {
         return Ok(live);
     }
+    if opened_in_process(&super::lock::table_base_path(table), instant).is_some() {
+        return Ok(true);
+    }
     let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
     Ok(heartbeat_age(&table.file_system_view.storage, instant)
         .await?
@@ -700,7 +699,13 @@ pub(crate) async fn commit(
     let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
     table
         .heartbeats
-        .start(storage.clone(), instant, settings, None)
+        .start(
+            storage.clone(),
+            &super::lock::table_base_path(table),
+            instant,
+            settings,
+            None,
+        )
         .await?;
     // Before any side effect, as Java's `commitStats` checks it: another
     // writer may already be rolling the instant back.

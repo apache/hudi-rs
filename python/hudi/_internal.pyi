@@ -1198,10 +1198,12 @@ class HudiTable:
         start a commit. Other pending instants stay pending, so
         the next instant can start before this one commits. Any other write, such as
         :meth:`append` and the other write methods, raises
-        ``HudiWriteConflictError`` while a pending write's heartbeat is live,
-        including an instant started here and not yet committed or rolled back. A
-        pending write whose heartbeat is missing or expired is rolled back by such a
-        write, which deletes its staged files.
+        ``HudiWriteConflictError`` while an instant started here is not yet
+        committed or rolled back, unless this ``HudiTable`` has been garbage collected:
+        keep it until then, or the next write rolls the instant back and deletes its
+        staged files. So does a write in another process, unless both tables are opened
+        with ``hoodie.clean.failed.writes.policy`` set to ``LAZY`` and the instant's
+        heartbeat is live.
 
         Supports tables at version 8 or 9. A metadata table with a
         ``record_index``, ``column_stats`` or ``partition_stats`` partition allows

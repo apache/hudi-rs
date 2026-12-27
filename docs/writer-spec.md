@@ -218,24 +218,31 @@ following Java's write client:
    `..` segment, an empty one on a partitioned table, or a non-empty one on
    an unpartitioned table. It does
    not roll back other pending instants, so the caller can start the next
-   instant before it commits the current one. Before the requested file it
-   stores the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, as Java
-   does under the LAZY failed-writes cleaning policy, and keeps refreshing it
-   past the call, until the instant is committed or rolled back. If the
-   inflight file cannot be stored, the requested file and the heartbeat are
-   deleted, and a call dropped before it returns abandons the heartbeat.
-   Like a write verb, it fails with `WriteConflict` when another writer's
-   pending instant has a live heartbeat, and when the timeline, listed again
-   once its fencing files are stored, shows another pending write; it then
-   removes its fencing files. Unlike a verb, it rolls back no failed write,
-   since the caller may start an instant before it recommits the ones it
-   checkpointed: pending writes whose heartbeats were missing or expired at
-   the start, and the other open instants of the same `Table` handle, do not
-   count, and as nothing is planned yet, writes completed meanwhile are not
-   checked, except one at the call's own instant time. A call that loses its
-   instant time to another writer that minted the same one, as two processes
-   can, fails with `WriteConflict` and leaves the heartbeat, which is named by
-   the instant time alone, to that writer.
+   instant before it commits the current one. The instant is open in this process
+   until it is committed or rolled back, or the `Table` that started it and its
+   clones are dropped. While it is open, a write verb on any handle of the
+   process refuses to roll it back; after that, the next one rolls it back and
+   deletes its staged files, once its heartbeat has expired if it keeps one. If the inflight file cannot be stored, the
+   requested file is deleted.
+   Under `hoodie.clean.failed.writes.policy=LAZY`, as in Java, it also stores
+   the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, before the
+   requested file, and keeps refreshing it
+   past the call, until the instant is committed or rolled back. A call that
+   fails deletes the heartbeat, and one dropped before it returns abandons it.
+   Under that policy, and when a write verb is running or another handle has an
+   instant open in the process, it then, like a write verb, fails with
+   `WriteConflict` when another writer's pending instant is open in the process
+   or has a live heartbeat, and when the timeline, listed again once its
+   fencing files are stored, shows another pending write; it then removes its
+   fencing files. Unlike a verb, it rolls back no failed write, since the
+   caller may start an instant before it recommits the ones it checkpointed:
+   pending writes that were not open in the process and whose heartbeats were
+   missing or expired at the start, and the other open instants of the same
+   `Table` handle, do not count, and as nothing is planned yet, writes
+   completed meanwhile are not checked, except one at the call's own instant
+   time. A call that loses its instant time to another writer that minted the
+   same one, as two processes can, fails with `WriteConflict` and leaves the
+   heartbeat, which is named by the instant time alone, to that writer.
 2. Each handle stores a direct marker for its `path()` before the file, in
    `close` unless `create_marker()` already did: CREATE for create and append
    handles (Java `WriteMarkers#createLogMarkerIfNotExists` for log files),
@@ -251,7 +258,8 @@ following Java's write client:
    instant, `baseFile` is empty, and `logFiles` names the log). On a MOR
    table it refuses a status merged from a base file: Java merges into a
    small base file there, but the merge handle rewrites only COW base files.
-   It then starts the instant's heartbeat if this `Table` handle keeps none,
+   It then opens the instant on this `Table` handle if it is not, starting its
+   heartbeat under the LAZY policy,
    and fails with `WriteConflict` if the heartbeat it keeps has expired
    (`WriterHeartbeatUtils#abortIfHeartbeatExpired`).
    Under the table lock it checks that the instant is inflight and that the
@@ -355,14 +363,17 @@ following Java's write client:
    and no older than the expiry, as Java's
    `HoodieHeartbeatClient#isHeartbeatExpired` judges it, negated. A missing
    heartbeat is not live, and a heartbeat the same handle keeps is judged by
-   that handle's record of its last refresh. Every writer of this crate keeps
-   a heartbeat; a Java writer keeps one only under the `LAZY` failed writes
-   cleaning policy.
+   that handle's record of its last refresh. A writer, of this crate or Java,
+   keeps a heartbeat only under the `LAZY` failed writes cleaning policy.
+   Without one, the instant is live to the handles of the process that has it
+   open, and to every other process it reads as not live, which does not mean
+   that its writer has stopped.
 6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
    the statuses the caller checkpointed (`WriteStatus` serializes), as
-   Flink's coordinator recommits an instant on restore. It first restarts the
-   instant's heartbeat, as the coordinator does (`restartHeartbeat`), so no
-   writer that reads the heartbeat after that rolls the instant back. It fails
+   Flink's coordinator recommits an instant on restore. It first opens the
+   instant on the handle and, under the LAZY policy, restarts its heartbeat, as
+   the coordinator does (`restartHeartbeat`), so no write of this process, nor
+   a writer that reads the heartbeat after that, rolls the instant back. It fails
    if a status's file is missing, before it touches the metadata table. On a
    completed instant, it only deletes the markers and the heartbeat. The table
    lock is in-process, so `recommit` requires the writer that started the
@@ -435,10 +446,16 @@ as they start, before minting their instant, so an instant another writer
 mints in between is not seen. Concurrent writers on one table are outside the
 single-writer model (#1294).
 
-While an open instant's heartbeat is live, the Rust write
-verbs such as `append`, on any `Table` handle including the one that started
-the instant, fail with `WriteConflict` rather than roll it back, so the table
-keeps one writer at a time. A Java writer with the EAGER failed-writes
+While an instant is open, the Rust write verbs such as `append`, on any `Table`
+handle of the process including the one that started the instant, fail with
+`WriteConflict` rather than roll it back. A write verb in another process rolls
+it back and deletes its staged files, and its commit then fails, unless the
+instant keeps a heartbeat and it is live. So a caller that keeps instants open
+while another hudi-rs process may write to the table sets
+`hoodie.clean.failed.writes.policy=LAZY` in the options of its handles. A Java
+writer under that policy neither rolls the instant back nor fails when it starts
+(`writer-design.md` §3.2). The rest of this section is about
+instants that keep a heartbeat. A Java writer with the EAGER failed-writes
 cleaning policy ignores heartbeats and still rolls back every open instant.
 A writer judges a heartbeat by its own `hoodie.client.heartbeat.interval_in_ms`
 and `hoodie.client.heartbeat.tolerable.misses`, so every writer of a table must

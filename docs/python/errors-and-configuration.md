@@ -160,6 +160,7 @@ or as options when opening it. The main ones hudi-rs reads:
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |
 | `hoodie.compact.inline.max.delta.commits` | `5` | delta commits that trigger either compaction |
 | `hoodie.keep.max.commits` / `hoodie.keep.min.commits` | `30` / `20` | timeline archival bounds |
+| `hoodie.clean.failed.writes.policy` | `EAGER` | `LAZY` [detects a second writer](concurrency.md#detect-a-second-writer) in another hudi-rs process; set it when opening the table to write, not in a table Spark also writes. Any other value, `NEVER` included, works as `EAGER`: failed writes are rolled back. hudi-rs logs a warning for it, which Python and C++ do not show today. |
 
 The full API reference, with every argument and return value, is in the docstrings of
 [`python/hudi/_internal.pyi`](../../python/hudi/_internal.pyi).

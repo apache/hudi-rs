@@ -312,6 +312,7 @@ impl TableCreateBuilder {
         // Every option is stored as a table property, and writes refuse these
         // settings, so a table created with them could never be written.
         crate::write::lock::ensure_supported_concurrency_options(&self.options)?;
+        crate::write::heartbeat::uppercase_policy(&mut self.options);
         let table_name = self.table_name.ok_or_else(|| {
             CoreError::Write("Table name is required to create a Hudi table".to_string())
         })?;

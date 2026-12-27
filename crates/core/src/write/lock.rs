@@ -31,13 +31,8 @@
 //! `hoodie.write.concurrency.mode` other than `SINGLE_WRITER`.
 //!
 //! A table supports one writer handle at a time, in this process or any
-//! other. The lock serializes instant minting and completion only. A second
-//! writer is refused rather than resolved: each data write on table version 8
-//! and later keeps a heartbeat, the eager rollback at write start does not
-//! roll back an instant whose heartbeat is live, and each such write checks
-//! the timeline again once its own fencing files are stored (see
-//! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
-//! table, take part in neither.
+//! other. The lock serializes instant minting and completion only. How a second
+//! writer is refused is in `docs/writer-design.md` §3.2.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -62,7 +57,7 @@ const IN_PROCESS_LOCK_PROVIDERS: [&str; 2] = [
 ];
 
 /// The table's base path as the key of what this process shares between handles
-/// on one table: its lock, its completed write count and its compactions.
+/// on one table: its lock, open instants, completed write count and compactions.
 pub(crate) fn table_base_path(table: &Table) -> String {
     resolved_base_path(
         table
@@ -157,11 +152,9 @@ impl LockProvider for InProcessLockProvider {
     }
 }
 
-/// A count of the write instants this process has completed on the table,
-/// moved under the table lock before and after each commit file is put. A
-/// write reads it before it lists the timeline, and finds it moved on at its
-/// own completion when another handle, such as a compaction running beside
-/// it, completed an instant its listing may lack.
+/// A count of the write instants this process has completed on the table, or
+/// started with `Table::start_commit`, moved under the table lock; see "Writes
+/// of one process" in `docs/writer-design.md` §3.2.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
     let base_path = table_base_path(table);
