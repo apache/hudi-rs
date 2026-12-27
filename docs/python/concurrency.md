@@ -71,9 +71,17 @@ On a table of version 8 or later, a handle with this setting behaves as follows:
 - Each write waits for a few more storage requests: on S3, one to store the heartbeat and one to
   list the timeline again.
 
-If the table already stores another value for this setting, opening it with `LAZY` raises an error
-that names both values. This is rare: neither hudi-rs nor Spark stores the setting by itself, only
-when someone passes it to `HudiTable.create` or adds it to the table's properties.
+The setting also has an older key, `hoodie.cleaner.policy.failed.writes`, and the current key above
+wins when both are set. If the table stores one value and you pass another, opening it therefore
+depends on the keys:
+
+- The table stores the current key: opening raises an error that names both values, whichever key you
+  pass.
+- The table stores the older key: opening raises the same error if you pass the older key too. If you
+  pass the current key, the table opens and your value is used.
+
+This is rare: neither hudi-rs nor Spark stores the setting by itself, only when someone passes it to
+`HudiTable.create` or adds it to the table's properties.
 
 Check the spelling: any value other than `LAZY`, in either case, leaves the detection off without an
 error. hudi-rs logs a warning for a value it does not know, but Python and C++ do not show it today.
