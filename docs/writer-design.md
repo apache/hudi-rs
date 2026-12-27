@@ -212,7 +212,8 @@ write verb lists the timeline when it starts; `start_commit` goes by the
 handle's last listing, which can be as old as the handle. The write is then
 refused only at its commit, and on a table without a metadata table readers
 count the rows of its data files, before that and after, since its instant time
-is that of a completed commit.
+is that of a completed commit. A rollback of an instant of `start_commit` is
+then refused as well, for the same reason, so those rows stay.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
