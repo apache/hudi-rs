@@ -25,7 +25,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--path", required=True)
     parser.add_argument(
-        "--service", required=True, choices=["compact", "cluster", "clean"]
+        "--service",
+        required=True,
+        choices=["compact", "cluster", "cluster-schedule", "cluster-execute", "clean"],
+    )
+    parser.add_argument(
+        "--partitions", help="partition paths a scheduled clustering selects, comma-separated"
     )
     args = parser.parse_args()
 
@@ -46,6 +51,15 @@ def main() -> int:
     elif args.service == "cluster":
         spark.sql(
             f"CALL run_clustering(path => '{args.path}', op => 'scheduleandexecute')"
+        ).show(truncate=False)
+    elif args.service == "cluster-schedule":
+        selected = f", selected_partitions => '{args.partitions}'" if args.partitions else ""
+        spark.sql(
+            f"CALL run_clustering(path => '{args.path}', op => 'schedule'{selected})"
+        ).show(truncate=False)
+    elif args.service == "cluster-execute":
+        spark.sql(
+            f"CALL run_clustering(path => '{args.path}', op => 'execute')"
         ).show(truncate=False)
     elif args.service == "clean":
         # run_clean requires a catalog table name; register the path first.

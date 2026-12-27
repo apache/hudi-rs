@@ -297,9 +297,8 @@ impl ReaderContext {
                 .iter()
                 .chain(self.ordering_field_names())
                 .any(|name| uses_column(name))
-            && !super::delete_context::DeleteContext::from_props(&self.table_config)
-                .custom_delete_marker
-                .is_some_and(|(name, _)| uses_column(&name))
+            && super::delete_context::DeleteContext::get_custom_delete_marker(&self.table_config)
+                .is_ok_and(|marker| marker.is_none_or(|(name, _)| !uses_column(&name)))
     }
 
     /// Get the record context for record-level operations.
@@ -363,12 +362,16 @@ impl ReaderContext {
         )
     }
 
-    /// Get the timeline timezone from table config, defaulting to "utc".
+    /// Get the timeline timezone from table config, with the config's default when unset.
     pub fn timezone(&self) -> String {
         self.table_config
             .get(HudiTableConfig::TimelineTimezone.as_ref())
             .cloned()
-            .unwrap_or_else(|| "utc".to_string())
+            .unwrap_or_else(|| {
+                crate::config::table::TimelineTimezoneValue::default()
+                    .as_ref()
+                    .to_string()
+            })
     }
 
     /// Rebuild the stored `record_context` from the current `table_config`

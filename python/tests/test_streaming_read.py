@@ -166,3 +166,32 @@ def test_read_snapshot_stream_with_batch_size(v8_trips_table):
     batches = list(table.read_stream(options))
     t = pa.Table.from_batches(batches)
     assert t.num_rows == 6
+
+
+def test_streams_end_cleanly_after_a_file_group_is_fully_deleted(tmp_path):
+    """A merge-on-read file group whose every record is deleted yields no rows, and
+    its exhausted stream keeps ending when iterated again."""
+    base_uri = str(tmp_path / "t")
+    table = HudiTable.create(
+        base_uri, record_key="id", ordering_fields="ts", table_type="mor"
+    )
+
+    def rows(*keys):
+        return pa.table({"id": list(keys), "ts": ["1"] * len(keys)})
+
+    table.upsert(rows("a", "b"))
+    table.upsert(rows("c"))
+    table.delete_keys(["c"])
+
+    table = HudiTable(base_uri)
+    reader = table.create_file_group_reader_with_options()
+    slice_rows = []
+    for file_slice in table.get_file_slices():
+        stream = reader.read_file_slice_stream(file_slice)
+        slice_rows.append(sum(batch.num_rows for batch in stream))
+        assert list(stream) == []
+    assert sorted(slice_rows) == [0, 2]
+
+    stream = table.read_stream()
+    assert sum(batch.num_rows for batch in stream) == 2
+    assert list(stream) == []

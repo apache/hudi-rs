@@ -37,7 +37,7 @@ parquet = { workspace = true }
 arrow-schema = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
-hudi-core = { path = "../../crates/core" }
+hudi-core = { path = "../../crates/core", features = ["lance"] }
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }

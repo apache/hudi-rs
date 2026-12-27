@@ -18,7 +18,7 @@
  */
 
 //! Object stores that fail chosen puts, deletes or multipart uploads, act
-//! before a put or LIST, or truncate a file under a read.
+//! before a put, GET or LIST, or truncate a file under a read.
 //!
 //! Test-only. It models the ambiguous outcomes of a cloud PUT: the request
 //! times out after the object landed, or a retried `If-None-Match` request
@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -249,6 +249,72 @@ impl ObjectStore for DeleteFails {
     }
 }
 
+/// Answers a bulk delete as S3 does when its `DeleteObjects` request is
+/// answered with 404 as a whole: one not-found error naming the whole batch,
+/// and nothing deleted.
+#[derive(Debug)]
+pub(crate) struct BatchNotFound(pub(crate) Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for BatchNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BatchNotFound({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BatchNotFound {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        futures::stream::once(async move {
+            let paths: Vec<Path> = locations.try_collect().await?;
+            Err(object_store::Error::NotFound {
+                path: paths
+                    .iter()
+                    .map(Path::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                source: "bucket not found".into(),
+            })
+        })
+        .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
 /// Fails every read of a path the predicate matches.
 #[derive(Debug)]
 pub(crate) struct GetFails(pub(crate) Arc<dyn ObjectStore>, pub(crate) fn(&str) -> bool);
@@ -297,6 +363,70 @@ impl ObjectStore for GetFails {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// Ends every recursive LIST with NotFound after its first object, as a
+/// listing does when another writer deletes the prefix while it pages.
+#[derive(Debug)]
+pub(crate) struct ListNotFoundAfterFirst(pub(crate) Arc<dyn ObjectStore>);
+
+impl std::fmt::Display for ListNotFoundAfterFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListNotFoundAfterFirst({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ListNotFoundAfterFirst {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let path = prefix.map(Path::to_string).unwrap_or_default();
+        self.0
+            .list(prefix)
+            .take(1)
+            .chain(futures::stream::once(async move {
+                Err(object_store::Error::NotFound {
+                    path,
+                    source: "listed prefix deleted".into(),
+                })
+            }))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -486,13 +616,22 @@ impl ObjectStore for LateLandingPutStore {
     }
 }
 
-/// Wraps a store and, before the first put or LIST the predicate matches
-/// goes out, runs a task to completion: another handle acting while a write
-/// is under way.
+/// The request a [`BeforeRequestStore`] waits for.
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Put,
+    List,
+    Head,
+    Get,
+}
+
+/// Wraps a store and, before the first put, LIST, HEAD or GET the predicate
+/// matches goes out, runs a task to completion: another handle acting while
+/// a write or read is under way.
 pub(crate) struct BeforeRequestStore {
     inner: Arc<dyn ObjectStore>,
-    /// Whether the predicate sees LIST prefixes rather than put locations.
-    on_list: bool,
+    /// The request whose location or prefix the predicate sees.
+    on: Request,
     matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
@@ -504,7 +643,7 @@ impl BeforeRequestStore {
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
-        Self::build(inner, false, matches, task)
+        Self::build(inner, Request::Put, matches, task)
     }
 
     /// Runs `task` before the first LIST whose prefix `matches`.
@@ -513,18 +652,36 @@ impl BeforeRequestStore {
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
-        Self::build(inner, true, matches, task)
+        Self::build(inner, Request::List, matches, task)
+    }
+
+    /// Runs `task` before the first HEAD whose location `matches`.
+    pub(crate) fn before_head(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, Request::Head, matches, task)
+    }
+
+    /// Runs `task` before the first GET whose location `matches`.
+    pub(crate) fn before_get(
+        inner: Arc<dyn ObjectStore>,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        task: futures::future::BoxFuture<'static, ()>,
+    ) -> Arc<Self> {
+        Self::build(inner, Request::Get, matches, task)
     }
 
     fn build(
         inner: Arc<dyn ObjectStore>,
-        on_list: bool,
+        on: Request,
         matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
         task: futures::future::BoxFuture<'static, ()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            on_list,
+            on,
             matches: Box::new(matches),
             task: std::sync::Mutex::new(Some(task)),
         })
@@ -535,13 +692,20 @@ impl BeforeRequestStore {
         self.task.lock().unwrap().is_some()
     }
 
-    async fn run_task_before(&self, list: bool, path: &Path) {
-        let task = if list == self.on_list && (self.matches)(path) {
+    fn take_task(
+        &self,
+        request: Request,
+        path: &Path,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        if request == self.on && (self.matches)(path) {
             self.task.lock().unwrap().take()
         } else {
             None
-        };
-        if let Some(task) = task {
+        }
+    }
+
+    async fn run_task_before(&self, request: Request, path: &Path) {
+        if let Some(task) = self.take_task(request, path) {
             task.await;
         }
     }
@@ -567,7 +731,7 @@ impl ObjectStore for BeforeRequestStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        self.run_task_before(false, location).await;
+        self.run_task_before(Request::Put, location).await;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -580,6 +744,10 @@ impl ObjectStore for BeforeRequestStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if options.head {
+            self.run_task_before(Request::Head, location).await;
+        }
+        self.run_task_before(Request::Get, location).await;
         self.inner.get_opts(location, options).await
     }
 
@@ -591,18 +759,166 @@ impl ObjectStore for BeforeRequestStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let Some(task) = prefix.and_then(|prefix| self.take_task(Request::List, prefix)) else {
+            return self.inner.list(prefix);
+        };
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        futures::stream::once(task)
+            .flat_map(move |()| inner.list(prefix.as_ref()))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         if let Some(prefix) = prefix {
-            self.run_task_before(true, prefix).await;
+            self.run_task_before(Request::List, prefix).await;
         }
         self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Wraps the store of a writer that mints the same instant time as another
+/// writer, as two processes can within one millisecond. Once the writer stores
+/// its first heartbeat, the instant time in it names `target`'s instant in
+/// every path the writer requests, and `target`'s instant time names its own
+/// in what it lists.
+pub(crate) struct SameInstantTimeStore {
+    inner: Arc<dyn ObjectStore>,
+    swap: InstantTimeSwap,
+}
+
+#[derive(Clone)]
+struct InstantTimeSwap {
+    own: Arc<std::sync::Mutex<Option<String>>>,
+    target: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl InstantTimeSwap {
+    /// `path` with the writer's instant time swapped for the target's when
+    /// `outgoing`, or the reverse.
+    fn apply(&self, path: &Path, outgoing: bool) -> Path {
+        let own = self.own.lock().unwrap().clone();
+        let target = self.target.lock().unwrap().clone();
+        let (Some(own), Some(target)) = (own, target) else {
+            return path.clone();
+        };
+        let (from, to) = if outgoing {
+            (own, target)
+        } else {
+            (target, own)
+        };
+        Path::from(path.as_ref().replace(&from, &to))
+    }
+}
+
+impl SameInstantTimeStore {
+    /// `target` holds the other writer's instant time by the time this writer
+    /// stores its first heartbeat.
+    pub(crate) fn new(
+        inner: Arc<dyn ObjectStore>,
+        target: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            swap: InstantTimeSwap {
+                own: Arc::default(),
+                target,
+            },
+        })
+    }
+}
+
+impl std::fmt::Debug for SameInstantTimeStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SameInstantTimeStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Display for SameInstantTimeStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SameInstantTimeStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for SameInstantTimeStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        if let Some((_, instant)) = location.as_ref().split_once("/.hoodie/.heartbeat/") {
+            self.swap
+                .own
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| instant.to_string());
+        }
+        let location = self.swap.apply(location, true);
+        self.inner.put_opts(&location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        let location = self.swap.apply(location, true);
+        self.inner.put_multipart_opts(&location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let location = self.swap.apply(location, true);
+        self.inner.get_opts(&location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        let swap = self.swap.clone();
+        self.inner.delete_stream(
+            locations
+                .map(move |location| location.map(|location| swap.apply(&location, true)))
+                .boxed(),
+        )
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let prefix = prefix.map(|prefix| self.swap.apply(prefix, true));
+        let swap = self.swap.clone();
+        self.inner
+            .list(prefix.as_ref())
+            .map(move |meta| {
+                meta.map(|mut meta| {
+                    meta.location = swap.apply(&meta.location, false);
+                    meta
+                })
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        let prefix = prefix.map(|prefix| self.swap.apply(prefix, true));
+        let mut listed = self.inner.list_with_delimiter(prefix.as_ref()).await?;
+        for meta in &mut listed.objects {
+            meta.location = self.swap.apply(&meta.location, false);
+        }
+        for dir in &mut listed.common_prefixes {
+            *dir = self.swap.apply(dir, false);
+        }
+        Ok(listed)
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        let (from, to) = (self.swap.apply(from, true), self.swap.apply(to, true));
+        self.inner.copy_opts(&from, &to, options).await
     }
 }
 

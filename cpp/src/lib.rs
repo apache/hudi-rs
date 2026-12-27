@@ -22,7 +22,6 @@ use crate::util::create_raw_pointer_for_record_batches;
 use arrow_array::RecordBatch;
 use cxx::{CxxString, CxxVector};
 use hudi::config::read::HudiReadConfig;
-use hudi::file_group::FileGroup;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::ReadOptions;
@@ -71,7 +70,10 @@ mod ffi {
         ) -> Result<Box<HudiFileGroupReader>>;
 
         type HudiFileSlice;
-        /// Builds a file slice from file names within `partition_path`.
+        /// Builds a file slice from file names within `partition_path`, with no
+        /// base file when `base_file_name` is empty. This bridge's reader takes
+        /// the data schema from the base file, or from the newest log data block
+        /// of a slice with no base file.
         ///
         /// Throws `rust::Error` on failure, including a panic inside the library.
         fn new_file_slice_from_file_names(
@@ -306,20 +308,9 @@ pub fn new_file_slice_from_file_names(
         let base_file_name = cxx_str(base_file_name)?;
         let log_file_names = cxx_strs(log_file_names)?;
 
-        let mut file_group = FileGroup::new_with_base_file_name(base_file_name, partition_path)
-            .map_err(|e| format!("Failed to create FileGroup: {e}"))?;
-        file_group
-            .add_log_files_from_names(&log_file_names)
-            .map_err(|e| format!("Failed to add files to FileGroup: {e}"))?;
-
-        let (_, file_slice) =
-            file_group.file_slices.iter().next().ok_or_else(|| {
-                format!("Failed to get file slice from FileGroup: {file_group:?}")
-            })?;
-
-        Ok(Box::new(HudiFileSlice {
-            inner: file_slice.clone(),
-        }))
+        let inner = FileSlice::from_file_names(partition_path, base_file_name, log_file_names)
+            .map_err(|e| format!("Failed to create file slice: {e}"))?;
+        Ok(Box::new(HudiFileSlice { inner }))
     })
 }
 
@@ -327,8 +318,9 @@ pub fn new_file_slice_from_file_names(
 mod tests {
     use super::*;
     use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
-    use arrow_array::{Array, Int32Array, RecordBatchReader};
+    use arrow_array::{Array, Int32Array, RecordBatchReader, StringArray};
     use cxx::let_cxx_string;
+    use hudi::file_group::FileGroup;
     use hudi_test::{QuickstartTripsTable, SampleTable};
     use std::path::Path;
 
@@ -492,9 +484,52 @@ mod tests {
         let err = new_file_slice_from_file_names(&partition_path, &base_file_name, &log_file_names)
             .unwrap_err();
         assert!(
-            err.starts_with("Failed to create FileGroup"),
+            err.starts_with("Failed to create file slice"),
             "unexpected error: {err}"
         );
+    }
+
+    /// An empty base file name asks for a slice with no base file, which then
+    /// needs a log file.
+    #[test]
+    fn test_new_file_slice_from_file_names_without_base_file_or_log_file_is_error() {
+        let_cxx_string!(partition_path = "");
+        let_cxx_string!(base_file_name = "");
+        let log_file_names = CxxVector::<CxxString>::new();
+        let err = new_file_slice_from_file_names(&partition_path, &base_file_name, &log_file_names)
+            .unwrap_err();
+        assert!(
+            err.starts_with("Failed to create file slice")
+                && err.contains("needs a base file or a log file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A slice with no base file reads through the bridge, whose reader has no
+    /// table schema and takes it from the log blocks.
+    #[test]
+    fn test_read_file_slice_without_base_file() {
+        let table_path = QuickstartTripsTable::MorLayoutLogOnly.path_to_mor_avro();
+        let log_files: Vec<String> = file_names(Path::new(&table_path))
+            .into_iter()
+            .filter(|name| name.contains(".log.") && !name.ends_with(".crc"))
+            .collect();
+        let inner = FileSlice::from_file_names("", "", &log_files).unwrap();
+        let reader = open_reader(&table_path);
+
+        let batch = batch_in(reader.read_file_slice(&HudiFileSlice { inner }).unwrap());
+        let strings = |name| {
+            let column = batch.column_by_name(name).unwrap();
+            let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+            column
+                .iter()
+                .map(|v| v.unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut rows: Vec<_> = strings("key").into_iter().zip(strings("level")).collect();
+        rows.sort();
+        let expected = [("k1", "UPD"), ("k2", "WARN")].map(|(k, l)| (k.to_string(), l.to_string()));
+        assert_eq!(rows, expected);
     }
 
     fn first_base_file(table_path: &str) -> String {

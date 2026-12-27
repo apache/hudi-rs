@@ -545,10 +545,12 @@ impl FileGroupMergeStream {
     ///
     /// Chunk-at-a-time and demand-driven: nothing is merged until the consumer
     /// asks, so the extra memory over the merge map itself is one chunk.
+    /// Fused: a poll after the end returns `None` again.
     pub fn into_stream(self) -> BoxStream<'static, Result<RecordBatch>> {
         futures::stream::unfold(self, |mut merge| async move {
             merge.next_chunk().await.map(|item| (item, merge))
         })
+        .fuse()
         .boxed()
     }
 }

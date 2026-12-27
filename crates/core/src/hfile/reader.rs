@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use crate::hfile::block::{
     BLOCK_HEADER_SIZE, BlockIndexEntry, DataBlock, EntryWalk, HFileBlock, InflatingEntries,
-    read_var_long, var_long_size_on_disk,
+    array_at, bytes_at, read_var_long, var_long_size_on_disk,
 };
 use crate::hfile::block_type::HFileBlockType;
 use crate::hfile::compression::CompressionCodec;
@@ -36,6 +36,9 @@ use crate::storage::reader::LogBlockFetcher;
 use apache_avro::Schema as AvroSchema;
 use prost::Message;
 use std::sync::OnceLock;
+
+/// The most data index levels a file may declare.
+const MAX_INDEX_LEVELS: u32 = 16;
 
 /// Magic bytes indicating protobuf format in file info block
 const PBUF_MAGIC: &[u8; 4] = b"PBUF";
@@ -144,13 +147,16 @@ impl Source {
     /// rather than reading the wrong bytes.
     fn resident_range(&self, offset: usize, size: usize) -> Result<&[u8]> {
         match self {
-            Source::Whole(bytes) => bytes.get(offset..offset + size).ok_or_else(|| {
-                HFileError::InvalidFormat(format!(
-                    "range {offset}..{} is past the end of a {}-byte HFile",
-                    offset + size,
-                    bytes.len()
-                ))
-            }),
+            Source::Whole(bytes) => {
+                bytes
+                    .get(offset..offset.saturating_add(size))
+                    .ok_or_else(|| {
+                        HFileError::InvalidFormat(format!(
+                            "{size} bytes at offset {offset} are past the end of a {}-byte HFile",
+                            bytes.len()
+                        ))
+                    })
+            }
             Source::Ranged { .. } => Err(HFileError::InvalidFormat(
                 "a ranged HFile reader fetches data blocks asynchronously; \
                  this path needs the file to be resident"
@@ -541,7 +547,7 @@ impl HFileReader {
                 actual: block.block_type().to_string(),
             });
         }
-        Ok(DataBlock::from_block(block))
+        DataBlock::from_block(block)
     }
 
     /// The data blocks a key predicate can be satisfied from.
@@ -700,7 +706,7 @@ impl HFileReader {
                     actual: block.block_type().to_string(),
                 });
             }
-            let data_block = DataBlock::from_block(block);
+            let data_block = DataBlock::from_block(block)?.checked()?;
             for kv in data_block.iter() {
                 records.push(Self::key_value_to_record(&kv));
             }
@@ -730,7 +736,7 @@ impl HFileReader {
                     actual: block.block_type().to_string(),
                 });
             }
-            Self::push_admitted(&DataBlock::from_block(block), &admits, &mut records)?;
+            Self::push_admitted(&DataBlock::from_block(block)?, &admits, &mut records)?;
         }
         Ok(records)
     }
@@ -741,6 +747,7 @@ impl HFileReader {
         if self.trailer.num_data_index_levels > 1 {
             self.load_multi_level_index()?;
         }
+        self.check_index_level(&self.data_block_index)?;
         self.read_meta_and_file_info(offset)
     }
 
@@ -753,6 +760,7 @@ impl HFileReader {
         if self.trailer.num_data_index_levels > 1 {
             self.load_multi_level_index_batched().await?;
         }
+        self.check_index_level(&self.data_block_index)?;
         self.read_meta_and_file_info(offset)
     }
 
@@ -824,22 +832,73 @@ impl HFileReader {
             self.trailer.data_index_count as usize,
             false,
         )?;
-        let next_offset = start + block.header.on_disk_size_with_header();
+        let next_offset = start.saturating_add(block.header.on_disk_size_with_header());
 
         Ok((Self::index_from_leaf_entries(&entries), next_offset))
     }
 
+    fn check_index_block(block: &HFileBlock) -> Result<()> {
+        match block.block_type() {
+            HFileBlockType::LeafIndex | HFileBlockType::IntermediateIndex => Ok(()),
+            actual => Err(HFileError::UnexpectedBlockType {
+                expected: HFileBlockType::LeafIndex.to_string(),
+                actual: actual.to_string(),
+            }),
+        }
+    }
+
+    /// The blocks of one index level, data blocks included, lie in the file in
+    /// order and do not overlap. Entries that point to one block again would
+    /// otherwise repeat some records and lose others, and multiply with every
+    /// level.
+    fn check_index_level(&self, entries: &[BlockIndexEntry]) -> Result<()> {
+        let file_len = self.file_len();
+        let mut previous_end = 0u64;
+        for entry in entries {
+            let end = entry.offset.saturating_add(u64::from(entry.size));
+            if end > file_len {
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile index points to a block at {}..{end} of a {file_len}-byte file",
+                    entry.offset
+                )));
+            }
+            if entry.offset < previous_end {
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile index points to a block at offset {} that overlaps or precedes \
+                     the block before it, which ends at {previous_end}",
+                    entry.offset
+                )));
+            }
+            previous_end = end;
+        }
+        Ok(())
+    }
+
+    /// How many index levels lie below the root. Reading a level multiplies the
+    /// entries, so a count that no real file needs is refused.
+    fn index_levels_below_root(&self) -> Result<u32> {
+        let levels = self.trailer.num_data_index_levels;
+        if levels > MAX_INDEX_LEVELS {
+            return Err(HFileError::InvalidFormat(format!(
+                "HFile declares {levels} index levels, more than {MAX_INDEX_LEVELS}"
+            )));
+        }
+        Ok(levels.saturating_sub(1))
+    }
+
     /// Load multi-level data block index (BFS traversal).
     fn load_multi_level_index(&mut self) -> Result<()> {
-        let mut levels_remaining = self.trailer.num_data_index_levels - 1;
+        let mut levels_remaining = self.index_levels_below_root()?;
         let mut current_entries: Vec<BlockIndexEntry> = self.data_block_index.clone();
 
-        while levels_remaining > 0 {
+        while levels_remaining > 0 && !current_entries.is_empty() {
+            self.check_index_level(&current_entries)?;
             let mut next_level_entries = Vec::new();
 
             for entry in &current_entries {
                 let block = self.read_block_at(entry.offset as usize, entry.size as usize)?;
 
+                Self::check_index_block(&block)?;
                 let entries = self.parse_leaf_index_entries(&block.data)?;
 
                 next_level_entries.extend(entries);
@@ -872,7 +931,7 @@ impl HFileReader {
     /// instead of one per leaf block, since `read_contents` coalesces ranges
     /// that sit close together.
     async fn load_multi_level_index_batched(&mut self) -> Result<()> {
-        let mut levels_remaining = self.trailer.num_data_index_levels - 1;
+        let mut levels_remaining = self.index_levels_below_root()?;
         let mut current_entries: Vec<BlockIndexEntry> = self.data_block_index.clone();
 
         let budget = match &self.source {
@@ -884,13 +943,15 @@ impl HFileReader {
             }
         };
 
-        while levels_remaining > 0 {
+        while levels_remaining > 0 && !current_entries.is_empty() {
+            self.check_index_level(&current_entries)?;
             let mut next_level_entries = Vec::new();
             // A level can hold many leaf blocks, so it is read in runs under the
             // same budget the data blocks use rather than all at once.
             for window in Self::plan_windows(&current_entries, budget) {
                 let blocks = self.fetch_blocks(&window).await?;
                 for block in &blocks {
+                    Self::check_index_block(block)?;
                     next_level_entries.extend(self.parse_leaf_index_entries(&block.data)?);
                 }
             }
@@ -918,7 +979,7 @@ impl HFileReader {
         };
         let ranges: Vec<std::ops::Range<u64>> = entries
             .iter()
-            .map(|e| e.offset..e.offset + e.size as u64)
+            .map(|e| e.offset..e.offset.saturating_add(u64::from(e.size)))
             .collect();
         let fetched = fetcher.read_contents(&ranges).await.map_err(|e| {
             HFileError::InvalidFormat(format!("Failed to read HFile block ranges: {e:?}"))
@@ -936,40 +997,25 @@ impl HFileReader {
         num_entries: usize,
         content_key_only: bool,
     ) -> Result<Vec<BlockIndexEntry>> {
-        let mut entries = Vec::with_capacity(num_entries);
+        let mut entries = Vec::new();
         let mut offset = 0;
 
         for _ in 0..num_entries {
-            // Read offset (8 bytes)
-            let block_offset = i64::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]) as u64;
+            let block_offset = i64::from_be_bytes(array_at(data, offset)?) as u64;
             offset += 8;
-
-            // Read size (4 bytes)
-            let block_size = i32::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as u32;
+            let block_size = i32::from_be_bytes(array_at(data, offset)?) as u32;
             offset += 4;
 
             // Read key length (varint)
+            bytes_at(data, offset, 1)?;
             let var_len_size = var_long_size_on_disk(data, offset);
+            bytes_at(data, offset, var_len_size)?;
             let (key_length, _) = read_var_long(data, offset);
             offset += var_len_size;
 
             // Read key bytes
-            let key_bytes = data[offset..offset + key_length as usize].to_vec();
-            offset += key_length as usize;
+            let key_bytes = bytes_at(data, offset, key_length as usize)?.to_vec();
+            offset += key_bytes.len();
 
             let key = if content_key_only {
                 // For meta index: key is just the content
@@ -991,18 +1037,13 @@ impl HFileReader {
         let mut offset = 0;
 
         // Read number of entries (4 bytes)
-        let num_entries = i32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let num_entries = i32::from_be_bytes(array_at(data, 0)?) as usize;
         offset += 4;
 
         // Read secondary index (offsets to entries)
-        let mut relative_offsets = Vec::with_capacity(num_entries + 1);
+        let mut relative_offsets = Vec::new();
         for _ in 0..=num_entries {
-            let rel_offset = i32::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as usize;
+            let rel_offset = i32::from_be_bytes(array_at(data, offset)?) as usize;
             relative_offsets.push(rel_offset);
             offset += 4;
         }
@@ -1010,34 +1051,20 @@ impl HFileReader {
         let base_offset = offset;
 
         // Read entries
-        for i in 0..num_entries {
-            // Read offset (8 bytes)
-            let block_offset = i64::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]) as u64;
-
-            // Read size (4 bytes)
-            let block_size = i32::from_be_bytes([
-                data[offset + 8],
-                data[offset + 9],
-                data[offset + 10],
-                data[offset + 11],
-            ]) as u32;
+        for next_relative_offset in relative_offsets.into_iter().skip(1) {
+            let block_offset = i64::from_be_bytes(array_at(data, offset)?) as u64;
+            let block_size = i32::from_be_bytes(array_at(data, offset + 8)?) as u32;
 
             // Key is from offset+12 to next entry
             let key_start = offset + 12;
-            let next_entry_start = base_offset + relative_offsets[i + 1];
-            let key_length = next_entry_start - key_start;
-
-            let key_bytes = data[key_start..key_start + key_length].to_vec();
-            let key = Key::new(&key_bytes, 0, key_bytes.len());
+            let next_entry_start = base_offset.saturating_add(next_relative_offset);
+            let key_bytes = data.get(key_start..next_entry_start).ok_or_else(|| {
+                HFileError::InvalidFormat(format!(
+                    "Index entry at offset {offset} does not end at a valid offset: \
+                     {next_entry_start}"
+                ))
+            })?;
+            let key = Key::new(key_bytes, 0, key_bytes.len());
 
             entries.push(BlockIndexEntry::new(key, None, block_offset, block_size));
             offset = next_entry_start;
@@ -1064,7 +1091,7 @@ impl HFileReader {
             self.trailer.meta_index_count as usize,
             true,
         )?;
-        let next_offset = start + block.header.on_disk_size_with_header();
+        let next_offset = start.saturating_add(block.header.on_disk_size_with_header());
 
         // Convert to string-keyed map
         let mut index_map = BTreeMap::new();
@@ -1095,8 +1122,7 @@ impl HFileReader {
 
         // Parse protobuf (length-delimited after magic)
         let proto_data = &block.data[4..];
-        let (length, consumed) = read_varint(proto_data);
-        let info_proto = InfoProto::decode(&proto_data[consumed..consumed + length as usize])?;
+        let info_proto = InfoProto::decode_length_delimited(proto_data)?;
 
         // Build file info map
         for entry in info_proto.map_entry {
@@ -1201,6 +1227,12 @@ impl HFileReader {
     /// Seek to the beginning of the file.
     pub fn seek_to_first(&mut self) -> Result<bool> {
         if self.trailer.entry_count == 0 {
+            if !self.data_block_index.is_empty() {
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile declares no entries but has {} data blocks",
+                    self.data_block_index.len()
+                )));
+            }
             self.cursor.eof = true;
             self.cursor.seeked = true;
             return Ok(false);
@@ -1210,9 +1242,10 @@ impl HFileReader {
         let first_entry = match self.data_block_index.first() {
             Some(entry) => entry.clone(),
             None => {
-                self.cursor.eof = true;
-                self.cursor.seeked = true;
-                return Ok(false);
+                return Err(HFileError::InvalidFormat(format!(
+                    "HFile declares {} entries but has no data blocks",
+                    self.trailer.entry_count
+                )));
             }
         };
 
@@ -1395,6 +1428,9 @@ impl HFileReader {
 
     /// Load a data block.
     fn load_data_block(&mut self, entry: &BlockIndexEntry) -> Result<()> {
+        // The cursor is between blocks until this one is loaded, so a failure
+        // ends the walk.
+        let eof = std::mem::replace(&mut self.cursor.eof, true);
         let block = self.read_block_at(entry.offset as usize, entry.size as usize)?;
         if block.block_type() != HFileBlockType::Data {
             return Err(HFileError::UnexpectedBlockType {
@@ -1402,7 +1438,8 @@ impl HFileReader {
                 actual: block.block_type().to_string(),
             });
         }
-        self.current_block = Some(DataBlock::from_block(block));
+        self.current_block = Some(DataBlock::from_block(block)?.checked()?);
+        self.cursor.eof = eof;
         Ok(())
     }
 
@@ -1539,10 +1576,17 @@ impl HFileReader {
     /// # }
     /// ```
     pub fn collect_records(&mut self) -> Result<Vec<HFileRecord>> {
-        let mut records = Vec::with_capacity(self.trailer.entry_count as usize);
+        let mut records = Vec::new();
         for result in self.iter()? {
             let kv = result?;
             records.push(Self::key_value_to_record(&kv));
+        }
+        if records.len() as u64 != self.trailer.entry_count {
+            return Err(HFileError::InvalidFormat(format!(
+                "HFile declares {} entries but {} were found",
+                self.trailer.entry_count,
+                records.len()
+            )));
         }
         Ok(records)
     }
@@ -1637,10 +1681,7 @@ impl HFileReader {
                 break;
             }
 
-            let next_block = self.data_block(&next_entry)?;
-            if !next_block.is_valid_offset(0) {
-                break;
-            }
+            let next_block = self.data_block(&next_entry)?.checked()?;
             let first_kv = next_block.read_key_value(0);
             if compare_keys(first_kv.key(), lookup_key) != std::cmp::Ordering::Equal {
                 break;
@@ -1769,25 +1810,6 @@ impl<'a> Iterator for HFileIterator<'a> {
     }
 }
 
-/// Read a varint from bytes. Returns (value, bytes_consumed).
-fn read_varint(bytes: &[u8]) -> (u64, usize) {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    let mut pos = 0;
-
-    while pos < bytes.len() {
-        let b = bytes[pos] as u64;
-        pos += 1;
-        result |= (b & 0x7F) << shift;
-        if b & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-
-    (result, pos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1813,6 +1835,236 @@ mod tests {
             expected
         );
         assert_eq!(reader.collect_records().unwrap(), expected);
+    }
+
+    /// `bytes` with each byte from `from` on changed in turn, to a few values
+    /// that make a length zero, huge, negative or slightly wrong.
+    fn damaged(bytes: &[u8], from: usize) -> impl Iterator<Item = (usize, Vec<u8>)> + '_ {
+        (from..bytes.len()).flat_map(move |at| {
+            let byte = bytes[at];
+            [0, 0x7F, 0x80, 0xFF, byte ^ 1]
+                .into_iter()
+                .filter(move |value| *value != byte)
+                .map(move |value| {
+                    let mut damaged = bytes.to_vec();
+                    damaged[at] = value;
+                    (at, damaged)
+                })
+        })
+    }
+
+    /// Whatever byte of a file is wrong, reading it gives records or an error,
+    /// not a panic.
+    #[test]
+    fn test_reading_a_damaged_file_does_not_panic() {
+        for codec in [CompressionCodec::None, CompressionCodec::Gzip] {
+            let mut writer = crate::hfile::writer::HFileBuilder::new(64)
+                .with_compression(codec)
+                .unwrap();
+            for i in 0..8 {
+                let key = format!("key-{i}");
+                writer.append(key.as_bytes(), b"some value").unwrap();
+            }
+            let bytes = writer.finish(BTreeMap::new()).unwrap();
+            let blocks = HFileReader::new(bytes.clone())
+                .unwrap()
+                .data_block_index
+                .len();
+            assert!(blocks > 1);
+            for (_, damaged) in damaged(&bytes, 0) {
+                if let Ok(mut reader) = HFileReader::new(damaged) {
+                    let _ = reader.collect_records();
+                    for entry in &reader.data_block_index {
+                        let _ = reader.records_in_block_matching(entry, &[b"key-1", b"key-6"]);
+                    }
+                }
+            }
+            for length in 0..bytes.len() {
+                assert!(HFileReader::new(bytes[..length].to_vec()).is_err());
+            }
+        }
+    }
+
+    /// A file whose index leaves out a block, or whose trailer says it is empty,
+    /// does not pass for a file with fewer records.
+    #[test]
+    fn test_records_missing_from_a_file_are_an_error() {
+        let mut writer = crate::hfile::writer::HFileBuilder::new(64);
+        for i in 0..8 {
+            writer
+                .append(format!("key-{i}").as_bytes(), b"some value")
+                .unwrap();
+        }
+        let bytes = writer.finish(BTreeMap::new()).unwrap();
+        let mut reader = HFileReader::new(bytes).unwrap();
+        assert_eq!(reader.collect_records().unwrap().len(), 8);
+
+        let last = reader.data_block_index.pop().unwrap();
+        let err = reader.collect_records().unwrap_err();
+        assert!(err.to_string().contains("declares 8 entries"), "{err}");
+
+        let index = std::mem::take(&mut reader.data_block_index);
+        let err = reader.collect_records().unwrap_err();
+        assert!(err.to_string().contains("has no data blocks"), "{err}");
+
+        reader.data_block_index = index;
+        reader.data_block_index.push(last);
+        reader.trailer.entry_count = 0;
+        let err = reader.collect_records().unwrap_err();
+        assert!(err.to_string().contains("declares no entries"), "{err}");
+    }
+
+    /// A data block emptied by damage is an error however it is read, so its
+    /// keys do not look absent.
+    #[tokio::test]
+    async fn test_every_read_of_an_emptied_block_is_an_error() {
+        let mut writer = crate::hfile::writer::HFileBuilder::new(64);
+        for i in 0..8 {
+            let key = format!("key-{i}");
+            writer.append(key.as_bytes(), b"some value").unwrap();
+        }
+        let mut bytes = writer.finish(BTreeMap::new()).unwrap();
+        let second = HFileReader::new(bytes.clone()).unwrap().data_block_index[1].clone();
+        // The uncompressed size, after the magic and the on-disk size.
+        let size_at = second.offset as usize + 12;
+        bytes[size_at..size_at + 4].fill(0);
+        let mut reader = HFileReader::new(bytes).unwrap();
+
+        let key = second.first_key.content();
+        assert!(reader.records_in_block(&second, |_| true).is_err());
+        assert!(reader.records_in_block_matching(&second, &[key]).is_err());
+        let entries = std::slice::from_ref(&second);
+        assert!(reader.read_records_batched(entries).await.is_err());
+        let admitted = reader.read_admitted_records_batched(entries, |_| true);
+        assert!(admitted.await.is_err());
+
+        // Going on after the error ends the walk.
+        let read: Vec<_> = reader.iter().unwrap().take(20).collect();
+        assert_eq!(read.iter().filter(|kv| kv.is_err()).count(), 1);
+        assert!(read.last().unwrap().is_err());
+    }
+
+    /// A data block index that names one block twice is an error: the trailer's
+    /// entry count still matches, but some records would repeat and others go
+    /// missing.
+    #[test]
+    fn test_a_data_index_that_repeats_a_block_is_an_error() {
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_16KB_NONE_5000.hfile");
+        let reader = HFileReader::new(bytes.clone()).unwrap();
+        assert_eq!(reader.trailer.num_data_index_levels, 1);
+        let first = reader.data_block_index[0].offset.to_be_bytes();
+        let second = &reader.data_block_index[1];
+        // A root index entry is the block's offset followed by its size.
+        let second_entry = [
+            second.offset.to_be_bytes().as_slice(),
+            second.size.to_be_bytes().as_slice(),
+        ]
+        .concat();
+        let root = reader.trailer.load_on_open_data_offset as usize;
+        let at = root
+            + bytes[root..]
+                .windows(second_entry.len())
+                .position(|window| window == second_entry)
+                .unwrap();
+
+        let mut damaged = bytes;
+        damaged[at..at + 8].copy_from_slice(&first);
+        let Err(err) = HFileReader::new(damaged) else {
+            panic!("the repeated block is refused");
+        };
+        assert!(err.to_string().contains("overlaps"), "{err}");
+    }
+
+    /// The levels of a ranged index are checked as those of a resident one are.
+    #[tokio::test]
+    async fn test_a_ranged_index_level_that_repeats_a_block_is_an_error() -> Result<()> {
+        let name = "hudi_1_0_hbase_2_4_13_1KB_GZ_10000_large_keys_deep_index.hfile";
+        let mut reader = HFileReader::open_ranged(&fixture_storage(), name).await?;
+        let file_len = reader.file_len() as u32;
+        let block = BlockIndexEntry::new(Key::from_bytes(vec![0, 1, b'a']), None, 0, file_len);
+        reader.data_block_index = vec![block.clone(), block];
+        let err = reader.load_multi_level_index_batched().await.unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+        Ok(())
+    }
+
+    /// Only index blocks are parsed as index levels.
+    #[test]
+    fn test_an_index_entry_for_a_data_block_is_an_error() {
+        let bytes =
+            read_test_hfile("hudi_1_0_hbase_2_4_13_1KB_GZ_10000_large_keys_deep_index.hfile");
+        let mut reader = HFileReader::new(bytes).unwrap();
+        reader.data_block_index.truncate(1);
+        assert!(matches!(
+            reader.load_multi_level_index(),
+            Err(HFileError::UnexpectedBlockType { .. })
+        ));
+    }
+
+    /// Index entries that repeat a block are refused before they multiply.
+    #[test]
+    fn test_an_index_level_that_repeats_a_block_is_an_error() {
+        let bytes =
+            read_test_hfile("hudi_1_0_hbase_2_4_13_1KB_GZ_10000_large_keys_deep_index.hfile");
+        let mut reader = HFileReader::new(bytes.clone()).unwrap();
+        let block = BlockIndexEntry::new(
+            Key::from_bytes(vec![0, 1, b'a']),
+            None,
+            0,
+            bytes.len() as u32,
+        );
+        reader.data_block_index = vec![block.clone()];
+        assert!(reader.check_index_level(&reader.data_block_index).is_ok());
+        reader.data_block_index.push(block);
+        let err = reader.load_multi_level_index().unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+    }
+
+    /// Each index level is checked against the file: an entry must end within it
+    /// and start after the entry before it ends, gaps allowed.
+    #[test]
+    fn test_check_index_level_bounds_and_order() {
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_16KB_NONE_5000.hfile");
+        let len = bytes.len() as u32;
+        let reader = HFileReader::new(bytes).unwrap();
+        let entry = |offset: u64, size: u32| {
+            BlockIndexEntry::new(Key::from_bytes(vec![0, 1, b'a']), None, offset, size)
+        };
+        let check = |entries: Vec<BlockIndexEntry>| reader.check_index_level(&entries);
+        assert!(check(vec![entry(0, 10), entry(10, 10), entry(30, len - 30)]).is_ok());
+        for (entries, expected) in [
+            (vec![entry(0, len + 1)], "-byte file"),
+            (vec![entry(u64::MAX, 1)], "-byte file"),
+            (vec![entry(0, 10), entry(9, 10)], "overlaps"),
+            (vec![entry(20, 10), entry(0, 10)], "precedes"),
+        ] {
+            let err = check(entries).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    /// A leaf index block whose counts and offsets point outside it is an error.
+    #[test]
+    fn test_parsing_a_damaged_leaf_index_does_not_panic() {
+        let key = [0, 1, b'a'];
+        let mut leaf = 2i32.to_be_bytes().to_vec();
+        for offset in [0i32, 15, 30] {
+            leaf.extend(offset.to_be_bytes());
+        }
+        for block_offset in [0i64, 100] {
+            leaf.extend(block_offset.to_be_bytes());
+            leaf.extend(100i32.to_be_bytes());
+            leaf.extend(key);
+        }
+        let bytes = read_test_hfile("hudi_1_0_hbase_2_4_9_no_entry.hfile");
+        let reader = HFileReader::new(bytes).unwrap();
+        assert_eq!(reader.parse_leaf_index_entries(&leaf).unwrap().len(), 2);
+        for (_, damaged) in damaged(&leaf, 0) {
+            let _ = reader.parse_leaf_index_entries(&damaged);
+        }
+        for length in 0..leaf.len() {
+            assert!(reader.parse_leaf_index_entries(&leaf[..length]).is_err());
+        }
     }
 
     fn test_data_dir() -> PathBuf {

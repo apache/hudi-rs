@@ -353,6 +353,31 @@ pub(crate) fn is_promotion(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+/// Whether `file` reads as `table` through [`evolve_array`] with promotions alone:
+/// `Some(true)` when at least one leaf is an [`is_promotion`] and every other one is
+/// equal, `Some(false)` when nothing is promoted, and `None` when any difference is
+/// not a promotion. Struct children must correspond one to one by name, and only
+/// lists and maps are descended, so nothing outside the allowlist is cast.
+pub(crate) fn promotion_only(file: &DataType, table: &DataType) -> Option<bool> {
+    use DataType::*;
+    if file == table {
+        return Some(false);
+    }
+    if is_promotion(file, table) {
+        return Some(true);
+    }
+    match (file, table) {
+        (Struct(file_fields), Struct(table_fields)) if file_fields.len() == table_fields.len() => {
+            table_fields.iter().try_fold(false, |promoted, t| {
+                let (_, f) = file_fields.find(t.name())?;
+                Some(promoted | promotion_only(f.data_type(), t.data_type())?)
+            })
+        }
+        (List(f), List(t)) | (Map(f, _), Map(t, _)) => promotion_only(f.data_type(), t.data_type()),
+        _ => None,
+    }
+}
+
 pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
     let st = src.data_type();
     let tt = target_field.data_type();
@@ -709,7 +734,7 @@ fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
 
 #[cfg(test)]
 mod tests {
-    use super::project_batch_to_schema;
+    use super::{project_batch_to_schema, promotion_only};
     use arrow_array::{
         Array, ArrayRef, Float32Array, Int32Array, RecordBatch, StringArray,
         TimestampMicrosecondArray, TimestampMillisecondArray,
@@ -1829,6 +1854,76 @@ mod tests {
             vec!["l".to_string()],
             "and so must one inside a list"
         );
+    }
+
+    #[test]
+    fn promotion_only_admits_nested_promotions_and_nothing_else() {
+        use DataType::*;
+        let field = |name: &str, t: DataType| Arc::new(Field::new(name, t, true));
+        let st = |children: Vec<(&str, DataType)>| {
+            Struct(children.into_iter().map(|(n, t)| field(n, t)).collect())
+        };
+        let list = |t: DataType| List(field("element", t));
+        let map = |value: DataType| {
+            let entries = vec![
+                Field::new("key", Utf8, false),
+                Field::new("value", value, true),
+            ];
+            let entries = Field::new("key_value", Struct(entries.into()), false);
+            Map(Arc::new(entries), false)
+        };
+        let described = Arc::new(Field::new("t", Utf8, true).with_metadata(
+            std::collections::HashMap::from([("avro::doc".to_string(), "d".to_string())]),
+        ));
+        let required = Arc::new(Field::new("t", Utf8, false));
+        let cases = [
+            (map(Binary), map(Utf8), Some(true)),
+            // Field metadata or nullability alone is a name-only difference.
+            (
+                st(vec![("t", Utf8)]),
+                Struct(vec![described].into()),
+                Some(false),
+            ),
+            (
+                st(vec![("t", Utf8)]),
+                Struct(vec![required].into()),
+                Some(false),
+            ),
+            (st(vec![("t", Binary)]), st(vec![("t", Utf8)]), Some(true)),
+            (
+                list(st(vec![("t", Binary)])),
+                list(st(vec![("t", Utf8)])),
+                Some(true),
+            ),
+            (Int32, Int64, Some(true)),
+            // Equal, or a list element named differently: nothing to promote.
+            (st(vec![("t", Utf8)]), st(vec![("t", Utf8)]), Some(false)),
+            (List(field("item", Utf8)), list(Utf8), Some(false)),
+            // A narrowing, a renamed or extra child, or another container: refused.
+            (
+                st(vec![("t", Binary), ("n", Int64)]),
+                st(vec![("t", Utf8), ("n", Int32)]),
+                None,
+            ),
+            (
+                st(vec![("t", Binary), ("Size", Int32)]),
+                st(vec![("t", Utf8), ("size", Int32)]),
+                None,
+            ),
+            (
+                st(vec![("t", Binary), ("x", Int32)]),
+                st(vec![("t", Utf8)]),
+                None,
+            ),
+            (
+                LargeList(field("element", Binary)),
+                LargeList(field("element", Utf8)),
+                None,
+            ),
+        ];
+        for (file, table, expected) in cases {
+            assert_eq!(promotion_only(&file, &table), expected, "{file} -> {table}");
+        }
     }
 
     /// `schema_needs_logical_type_repair` and the container arms of

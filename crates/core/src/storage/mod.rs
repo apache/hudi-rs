@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_recursion::async_recursion;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::path::Path as ObjPath;
 use object_store::{
     MultipartUpload, ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode, PutOptions,
@@ -561,12 +563,14 @@ impl Storage {
     /// Only the object metadata is fetched here; no file bytes are read until
     /// the caller reads.
     pub async fn get_streaming_storage_reader(&self, relative_path: &str) -> Result<StorageReader> {
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
         let obj_meta = obj_store.head(&obj_path).await?;
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)
-            .map_err(StorageError::ReaderError)?;
         Ok(
             StorageReader::new_streaming(obj_store, obj_meta, window_size)
                 .with_split_reads(self.splits_large_reads()),
@@ -590,8 +594,10 @@ impl Storage {
         let obj_url = join_url_segments(&self.base_url, &[relative_path])?;
         let obj_path = ObjPath::from_url_path(obj_url.path())?;
         let obj_store = self.object_store.clone();
-        let window_size = crate::storage::reader::stream_window_size(&self.hudi_configs)
-            .map_err(StorageError::ReaderError)?;
+        let window_size =
+            crate::storage::reader::stream_window_size(&self.hudi_configs).map_err(|e| {
+                StorageError::ReaderError(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })?;
         let first = object_store::GetOptions {
             range: Some(object_store::GetRange::Bounded(0..window_size)),
             ..Default::default()
@@ -666,6 +672,32 @@ impl Storage {
         Ok(list_res.common_prefixes)
     }
 
+    /// The names of the directories and of the files under `subdir`, from one
+    /// listing.
+    pub(crate) async fn list_dir_and_file_names(
+        &self,
+        subdir: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let prefix_url = join_url_segments(&self.base_url, &[subdir])?;
+        let prefix_path = ObjPath::from_url_path(prefix_url.path())?;
+        let listed = self
+            .object_store
+            .list_with_delimiter(Some(&prefix_path))
+            .await?;
+        let name = |path: &ObjPath| {
+            path.filename()
+                .map(str::to_string)
+                .ok_or_else(|| InvalidPath(format!("Failed to get file name from: {path:?}")))
+        };
+        let dirs = listed
+            .common_prefixes
+            .iter()
+            .map(name)
+            .collect::<Result<_>>()?;
+        let files = listed.objects.iter().map(|object| name(&object.location));
+        Ok((dirs, files.collect::<Result<_>>()?))
+    }
+
     pub async fn list_files(&self, subdir: Option<&str>) -> Result<Vec<FileMetadata>> {
         let (file_metadata, _) = self.list_files_with_latest_modified(subdir).await?;
         Ok(file_metadata)
@@ -699,6 +731,51 @@ impl Storage {
             file_metadata.push(FileMetadata::new(name.to_string(), obj_meta.size));
         }
         Ok((file_metadata, latest_modified))
+    }
+
+    /// Recursively stream files below a table subdirectory.
+    ///
+    /// Each item is a table-relative object path. Cloud object stores paginate
+    /// this stream internally, while local storage walks directory entries
+    /// incrementally. Unlike [`Self::list_files`], this does not materialize a
+    /// delimiter result containing every sibling prefix.
+    pub(crate) fn list_relative_paths_stream(
+        &self,
+        subdir: Option<&str>,
+    ) -> Result<BoxStream<'static, Result<String>>> {
+        let prefix_url = join_url_segments(&self.base_url, &[subdir.unwrap_or_default()])?;
+        let prefix_path = ObjPath::from_url_path(prefix_url.path())?;
+        let base_path = ObjPath::from_url_path(self.base_url.path())?;
+        let prefix = base_path.as_ref().trim_end_matches('/').to_string();
+
+        Ok(self
+            .object_store
+            .list(Some(&prefix_path))
+            .map(move |result| {
+                let object = result?;
+                let location = object.location.as_ref();
+                let suffix = location.strip_prefix(&prefix).ok_or_else(|| {
+                    InvalidPath(format!(
+                        "Object path '{location}' is not below table prefix '{prefix}'"
+                    ))
+                })?;
+                let relative_path = if prefix.is_empty() {
+                    suffix
+                } else {
+                    suffix.strip_prefix('/').ok_or_else(|| {
+                        InvalidPath(format!(
+                            "Object path '{location}' is not below table prefix '{prefix}'"
+                        ))
+                    })?
+                };
+                if relative_path.is_empty() {
+                    return Err(InvalidPath(format!(
+                        "Object path '{location}' has no path below table prefix '{prefix}'"
+                    )));
+                }
+                Ok(relative_path.to_string())
+            })
+            .boxed())
     }
 
     /// Resolve a relative path to an [`ObjPath`] under this storage's base URL.
@@ -797,12 +874,66 @@ impl Storage {
         }
     }
 
+    /// Delete files at paths relative to the table base path, as the store's
+    /// bulk delete where it has one (S3, Azure), in one stream.
+    ///
+    /// Every path is attempted whatever another one does. Returns the first
+    /// failure. A missing object counts as deleted, except on S3: its
+    /// `DeleteObjects` reports a missing key as deleted, so a not-found error
+    /// there means the request as a whole failed (a missing bucket, or an
+    /// endpoint without bulk delete) and deleted nothing, even for one key. The
+    /// other stores delete one object at a time, or report a failed batch as
+    /// another error, so their not-found names an object that is already gone.
+    pub(crate) async fn delete_files(&self, relative_paths: Vec<String>) -> Result<()> {
+        let mut first_error = None;
+        let mut locations = Vec::with_capacity(relative_paths.len());
+        // `s3://`, `s3a://` and the HTTPS URLs object_store routes to S3.
+        let s3 = matches!(
+            ObjectStoreScheme::parse(&self.base_url),
+            Ok((ObjectStoreScheme::AmazonS3, _))
+        );
+        for relative_path in &relative_paths {
+            match self.relative_obj_path(relative_path) {
+                Ok(location) => locations.push(Ok(location)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if !locations.is_empty() {
+            let mut deleted = self
+                .object_store
+                .delete_stream(futures::stream::iter(locations).boxed());
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) => {}
+                    Err(object_store::Error::NotFound { .. }) if !s3 => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error.into());
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Return true if an object exists at the relative path.
     pub async fn exists(&self, relative_path: &str) -> Result<bool> {
         let obj_path = self.relative_obj_path(relative_path)?;
         match self.object_store.head(&obj_path).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The store's last-modified time of the object at the relative path, or
+    /// `None` when there is no object.
+    pub(crate) async fn last_modified(&self, relative_path: &str) -> Result<Option<DateTime<Utc>>> {
+        let obj_path = self.relative_obj_path(relative_path)?;
+        match self.object_store.head(&obj_path).await {
+            Ok(meta) => Ok(Some(meta.last_modified)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -868,9 +999,69 @@ pub async fn get_leaf_dirs(storage: &Storage, subdir: Option<&str>) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::collections::HashSet;
     use std::fs::canonicalize;
     use std::path::Path;
+
+    /// A missing file counts as deleted, but on S3 a batch answered as not
+    /// found as a whole deleted nothing and fails, also for one key, since S3
+    /// reports a missing key as deleted.
+    #[tokio::test]
+    async fn delete_files_fails_when_the_whole_batch_is_not_found() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for s3_url in [
+            "s3://bucket/table/",
+            "https://bucket.s3.us-west-2.amazonaws.com/table/",
+        ] {
+            let s3_url = Url::parse(s3_url).unwrap();
+            let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            for name in ["a", "b"] {
+                memory
+                    .put(
+                        &ObjPath::from(format!("table/{name}")),
+                        b"x".to_vec().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let s3 = Storage::new_with_object_store(
+                s3_url.clone(),
+                Arc::new(crate::storage::fault::BatchNotFound(memory.clone())),
+                Arc::new(HudiConfigs::new([(
+                    HudiTableConfig::BasePath.as_ref(),
+                    s3_url.as_str(),
+                )])),
+            );
+            for batch in [names(&["a", "b"]), names(&["a"])] {
+                let error = s3.delete_files(batch).await.unwrap_err();
+                assert!(error.to_string().contains("not found"), "{s3_url}: {error}");
+            }
+            for name in ["a", "b"] {
+                assert!(
+                    memory
+                        .head(&ObjPath::from(format!("table/{name}")))
+                        .await
+                        .is_ok(),
+                    "{s3_url}"
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"x").unwrap();
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let local = Storage::new_with_object_store(
+            base_url.clone(),
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            Arc::new(HudiConfigs::new([(
+                HudiTableConfig::BasePath.as_ref(),
+                base_url.as_str(),
+            )])),
+        );
+        local.delete_files(names(&["a", "missing"])).await.unwrap();
+        assert!(!dir.path().join("a").exists());
+    }
 
     /// Opening a file from its start costs one ranged GET and no HEAD, and the
     /// reader then holds the file's whole size and bytes; an empty file falls
@@ -1356,6 +1547,61 @@ mod tests {
 
         assert!(!files.iter().any(|f| f.name.ends_with(".crc")));
         assert_eq!(files, vec![FileMetadata::new("a.parquet", 0)]);
+    }
+
+    #[tokio::test]
+    async fn storage_streams_table_relative_paths_recursively() {
+        use futures::TryStreamExt;
+
+        let base_url = Url::from_directory_path(
+            canonicalize(Path::new("tests/data/timeline/commits_stub")).unwrap(),
+        )
+        .unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        let paths: HashSet<String> = storage
+            .list_relative_paths_stream(None)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert!(paths.contains("a.parquet"));
+        assert!(paths.contains("part1/b.parquet"));
+        assert!(paths.contains("part2/part22/c.parquet"));
+        assert!(paths.contains("part3/part32/part33/d.parquet"));
+        assert!(paths.iter().all(|path| !path.starts_with('/')));
+
+        let subtree_paths: Vec<_> = storage
+            .list_relative_paths_stream(Some("part2"))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(subtree_paths, ["part2/part22/c.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn storage_recursive_stream_respects_non_empty_prefix_boundary() {
+        use futures::TryStreamExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let table_dir = temp_dir.path().join("table");
+        let sibling_dir = temp_dir.path().join("table-sibling");
+        std::fs::create_dir_all(table_dir.join("partition")).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(table_dir.join("partition/inside.parquet"), []).unwrap();
+        std::fs::write(sibling_dir.join("outside.parquet"), []).unwrap();
+
+        let base_url = Url::from_directory_path(&table_dir).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        let paths = storage
+            .list_relative_paths_stream(None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(paths, vec!["partition/inside.parquet"]);
     }
 
     #[tokio::test]

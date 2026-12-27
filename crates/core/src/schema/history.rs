@@ -47,7 +47,7 @@ pub(crate) async fn find_unsupported_schema_evolution(
 ) -> Result<Option<String>> {
     let committed: HashSet<&str> = completed_commits
         .iter()
-        .map(|instant| instant.timestamp.as_str())
+        .map(|instant| instant.requested_time.as_str())
         .collect();
     let latest = storage
         .list_files(Some(SCHEMA_HISTORY_DIR))

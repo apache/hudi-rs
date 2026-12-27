@@ -23,7 +23,9 @@
   </a>
 </p>
 <p align="center">
-  The native Rust implementation for Apache Hudi, with C++ & Python API bindings.
+  The native Rust implementation of Apache Hudi, with Python and C++ bindings.
+  Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes,
+  time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
   <br>
   <br>
   <a href="https://github.com/apache/hudi-rs/actions/workflows/ci.yml">
@@ -66,7 +68,7 @@ bindings. It creates, writes, and reads Hudi tables from Rust and Python in a si
 | Writes            | Create, append, upsert, update, delete (by predicate, key, or key columns), overwrite, dynamic partition overwrite |
 | Table services    | Merge-on-read compaction (experimental: on demand, inline, or in the background), rollback of failed writes, timeline archival |
 | Metadata table    | File listings, column and partition stats, record-level index, kept up to date on every write and compacted as it grows (on by default) |
-| Base file formats | Parquet (read and write), Lance (read), HFile (metadata table)                                                  |
+| Base file formats | Parquet (read and write), Lance (read, `lance` feature), HFile (metadata table)                                 |
 | Variant columns   | Read, shredded or not, and append and upsert on version 9 tables; see the [reader spec](docs/reader-spec.md#variant-columns) and [writer spec](docs/writer-spec.md#variant-writes) |
 | Storage           | Local file system, Amazon S3, Azure Blob Storage, Google Cloud Storage                                          |
 | APIs              | Rust and Python (read and write); C++ and a C ABI (`hudi-ffi`) for file-slice reads                              |
@@ -100,14 +102,14 @@ print(result.num_updates, result.num_inserts)  # 1 1
 table.delete("doc_id = 'doc3'")
 
 # Commits that completed after the first one.
-changed = table.read(
+changed = table.to_pyarrow_table(
     HudiReadOptions()
     .with_query_type(HudiQueryType.Incremental)
     .with_start_timestamp(first.completion_time)
 )
-print(sorted(pa.Table.from_batches(changed).column("doc_id").to_pylist()))  # ['doc2', 'doc4']
+print(sorted(changed.column("doc_id").to_pylist()))  # ['doc2', 'doc4']
 
-snapshot = pa.Table.from_batches(table.read())
+snapshot = table.to_pyarrow_table()
 print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 ```
 
@@ -184,17 +186,21 @@ under [Documentation](#documentation).
 
 - Python 3.10 or later. Wheels are published to PyPI.
 - Rust 1.95.0 or later.
-- The `hudi` crate carries two features: `datafusion` (off by default, see
-  [Apache DataFusion](#apache-datafusion)) and `spill-rocksdb` (on by default), the merge map's
+- The `hudi` crate carries three features: `datafusion` (off by default, see
+  [Apache DataFusion](#apache-datafusion)), `spill-rocksdb` (on by default), the merge map's
   on-disk tier, which a merge-on-read merge spills to when a file group's log records exceed
-  `hoodie.memory.merge.max.size`. RocksDB is built from source with `bindgen`, so it needs
-  `libclang` and a C++ toolchain; `default-features = false` drops it, and a merge that would have
-  spilled then fails instead.
+  `hoodie.memory.merge.max.size`, and `lance` (on by default), the Lance base file reader.
+  RocksDB is built from source with `bindgen`, so it needs `libclang` and a C++ toolchain;
+  `default-features = false` drops it, and a merge that would have spilled then fails instead.
+  Lance needs `protoc`; without the feature, reading a Lance base file fails with an error naming
+  it. A direct `hudi-core` dependency has `lance` off by default and must enable it to read Lance.
 
 ## Documentation
 
 - Quick start: the [Python and Rust quick start guide](https://hudi.apache.org/docs/python-rust-quick-start-guide)
   on the Hudi website, and the shorter [quick start above](https://github.com/apache/hudi-rs#quick-start).
+- Python user guide, one page per task (create, write, merge by key, update and delete, read,
+  time travel, incremental reads, maintenance): [`docs/python`](https://github.com/apache/hudi-rs/blob/main/docs/python/README.md).
 - Rust API reference: [docs.rs/hudi](https://docs.rs/hudi) (the `hudi` crate re-exports
   [`hudi-core`](https://docs.rs/hudi-core) and, with the `datafusion` feature,
   [`hudi-datafusion`](https://docs.rs/hudi-datafusion)).
@@ -225,17 +231,28 @@ Snapshot query reads the latest version of the data from the table. The table AP
 
 ```python
 from hudi import HudiReadOptions, HudiTableBuilder
-import pyarrow as pa
 
 hudi_table = HudiTableBuilder.from_base_uri("/tmp/trips_table").build()
-batches = hudi_table.read(
-    HudiReadOptions(filters=[("city", "=", "san_francisco")])
-)
+options = HudiReadOptions(filters=[("city", "=", "san_francisco")])
 
-# convert to PyArrow table
-arrow_table = pa.Table.from_batches(batches)
+# A pyarrow.Table, with the read's columns even when no row matches; or to_pandas().
+arrow_table = hudi_table.to_pyarrow_table(options)
 result = arrow_table.select(["rider", "city", "ts", "fare"])
 print(result)
+```
+
+`to_dataset(options)` returns a lazy `HudiDataset` that each query reads anew, merged on
+merge-on-read tables. It is not a `pyarrow.dataset.Dataset`, but it has that class's scanning
+methods and an Arrow C stream, which Polars `scan_pyarrow_dataset` and DuckDB scan (pyarrow 15
+or later):
+
+```python
+import duckdb
+import polars as pl
+
+trips = hudi_table.to_dataset(options)
+print(pl.scan_pyarrow_dataset(trips).filter(pl.col("fare") > 20).select("rider").collect())
+print(duckdb.sql("select rider, fare from trips where fare > 20").fetchall())
 ```
 
 #### Rust
@@ -292,7 +309,22 @@ batches = hudi_table.read(
     HudiReadOptions(filters=[("city", "=", "san_francisco")])
     .with_as_of_timestamp("20241231123456789")
 )
+
+# Each completed commit, newest first, with its version and row counts.
+for entry in hudi_table.get_history(limit=5):
+    print(entry["version"], entry["requested_time"], entry["operation_type"], entry["num_writes"])
+
+# The table after its first commit.
+first = hudi_table.read(HudiReadOptions().with_as_of_version(0))
 ```
+
+A version counts the table's completed commits from 0, compactions and clustering included.
+From table version 8 commits are numbered in the order they completed, so a version keeps its
+number and its rows until the table is restored, its latest commit is rolled back, or it is
+archived. Table version 6 records no completion times, so its commits are numbered in requested
+order, and commits requested after a still-pending one get no version until it completes. A
+table whose old commits were archived (by default once it has more than 30) cannot count them,
+and is read as of a timestamp instead.
 
 #### Rust
 
@@ -428,8 +460,7 @@ engines, where the plan provides file paths.
 ```python
 from hudi import HudiFileGroupReader
 
-reader = HudiFileGroupReader(
-    "/table/base/path", {"hoodie.read.start.timestamp": "0"})
+reader = HudiFileGroupReader("/table/base/path")
 
 # Returns a PyArrow RecordBatch
 record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
@@ -438,12 +469,12 @@ record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
 #### Rust
 
 ```rust,ignore
+use hudi::config::util::empty_options;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::ReadOptions;
 
 // Inside an async context
-let reader = FileGroupReader::new_with_options(
-    "/table/base/path", [("hoodie.read.start.timestamp", "0")]).await?;
+let reader = FileGroupReader::new_with_options("/table/base/path", empty_options()).await?;
 
 // Returns an Arrow RecordBatch
 let record_batch = reader
@@ -463,8 +494,7 @@ let record_batch = reader
 #include "arrow/c/abi.h"
 
 // Functions may throw rust::Error on failure
-auto reader = new_file_group_reader_with_options(
-    "/table/base/path", {"hoodie.read.start.timestamp=0"});
+auto reader = new_file_group_reader_with_options("/table/base/path", {});
 
 // Returns an ArrowArrayStream pointer
 std::vector<std::string> log_file_paths{};
@@ -700,7 +730,8 @@ println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_wr
 - Every write runs as a full Hudi transaction: instants are requested and
   completed with completion times, marker files enable automatic rollback of
   crashed writes, and the timeline is archived into the LSM history once it
-  grows past `hoodie.keep.max.commits`.
+  grows past `hoodie.keep.max.commits` and, with a metadata table, a compaction
+  of that table covers the oldest commits.
 - Writes update all metadata table partitions in the same transaction, so
   Spark readers with `hoodie.metadata.enable=true` see consistent listings
   and stats.
@@ -715,19 +746,21 @@ Hudi-rs provides APIs to support integration with query engines. The sections be
 
 Create a Hudi table instance using its constructor or the `TableBuilder` API.
 
-All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores three fields — `filters`, `projection`, and `hudi_options` — and exposes chainable `with_*` builders for the rest. The available knobs:
+All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. It stores four fields (`filters`, `projection`, `as_of_version` and `hudi_options`) and exposes chainable `with_*` builders for the rest. The available knobs:
 
-- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, and `get_file_slices`.
-- `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
+- `query_type` (`with_query_type`) — `Snapshot` (default) or `Incremental`. Drives dispatch in `read`, `read_stream`, `get_file_slices`, and `get_file_slices_stream`.
+- `filters` — column filters as `(field, op, value)` tuples. The field can be any column (partition or data). Used for partition pruning, file-level stats pruning (copy-on-write and read-optimized reads), file-group selection through the record-level index for `=`/`IN` filters on the record key, or through a secondary index for those on its string column if `hoodie.read.use.secondary.index` is set (latest snapshot, not read-optimized), predicate pushdown into the parquet reader, and row-level filtering.
 - `projection` — columns to return. Streaming pushes the projection down to the parquet reader; eager reads project after merging.
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).
-- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the beginning of the timeline…everything committed so far).
+- `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `get_history` numbers them.
+- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the first commit…everything committed so far). Once commits are archived, a window with no start, or one that starts before the active timeline, fails; [read a snapshot first](https://github.com/apache/hudi-rs/blob/main/docs/python/incremental-reads.md#read-the-whole-table-then-follow-changes).
 - `hudi_options` — Hudi configs for this read (e.g. `hoodie.read.use.read_optimized.mode`). A config that selects *which* read to perform — `hoodie.read.query.type` and the as-of/start/end timestamps — is per-read only and is dropped when set on the table. The rest describe *how* to read: set them on the table and override them here. See [Read configs](#read-configs).
 
 | Stage           | API                                                              | Description                                                                                              |
 |-----------------|------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | Query planning  | `get_file_slices(options)`                                       | Get the file slices the read targets, dispatched on `options.query_type`. To bucket for parallel reads, call `hudi::util::collection::split_into_chunks` on the result. |
+|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots find all partitions first, as `get_file_slices` does, then stream slices with bounded in-flight partition listings. Metadata-enabled plans, plans as of a version and the incremental touched-file-group lookup are materialized eagerly. |
 |                 | `compute_table_stats(options)`                                   | Estimated `(num_rows, byte_size)` for scan planning, derived from the metadata table. Snapshot only. Returns `None` for incremental queries, and whenever the estimate cannot be computed (no metadata table, non-Parquet base files, footer sampling failure). |
 | Query execution | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | Create a file group reader with the table's configs. In Python both args are optional; in Rust `read_options` is an `Option` and `extra_storage_overrides` takes a (possibly empty) iterator. Timestamps are resolved automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same options used for `get_file_slices`. |
 |                 | `read(options)` / `read_stream(options)`                         | Record-read APIs. Dispatch on `options.query_type`. `read_stream` errors on `Incremental` for now. Per-slice streaming lives on `FileGroupReader`. |
@@ -743,22 +776,24 @@ silently redirect every later read.
 |-----------------------------------------------------------------|---------------|---------------|--------------------------------------------------------------------------------------------------------------------------|
 | `hoodie.read.query.type`                                        | `snapshot`    | per read      | `snapshot` or `incremental`.                                                                                             |
 | `hoodie.read.as.of.timestamp`                                   | latest commit | per read      | Snapshot time-travel point.                                                                                              |
-| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. |
-| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1.        |
+| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. A start before the active timeline fails once commits are archived. |
+| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1. On MOR tables, version 1 is refused by compaction, by updates with a filter, and by deletes whose filter is not looked up by record key, such as one on another column. |
 | `hoodie.read.use.read_optimized.mode`                           | `false`       | table or read | Read base files only, skipping the log files, on MOR tables.                                                             |
 | `hoodie.read.stream.batch_size`                                 | `1024`        | table or read | Rows per batch for streaming reads.                                                                                      |
 | `hoodie.read.file.slice.read.concurrency`                       | `4`           | table or read | File slices read concurrently per DataFusion partition; a `Table` read defaults to the available cores.                  |
 | `hoodie.read.scan.max.memory.size`                              | unset         | table or read | Total bytes a whole scan may use for concurrent slice reads; when set, the concurrency is derived from it. Reaching the limit lowers throughput, it never fails the read. |
 | `hoodie.read.input.partitions`                                  | `0`           | table or read | How many partitions the DataFusion table provider buckets the file slices into. `0` defers to DataFusion's `target_partitions`. On the parquet-source path (copy-on-write, read-optimized merge-on-read) DataFusion may split a bucket further once it exceeds `datafusion.optimizer.repartition_file_min_size`, unless `datafusion.optimizer.repartition_file_scans` is off. |
 | `hoodie.merge.use.record.positions`                             | `false`       | table or read | Match a log record to the base row it updates by position rather than by record key. Honored by reader version 2 only; a log block written without positions is merged by key regardless. |
+| `hoodie.read.use.secondary.index`                               | `false`       | table or read | **Experimental.** Skip file groups with the table's secondary indexes. The record index keeps one location per record key, so for a key that was inserted more than once, the read may find only its rows in one file group. As with Spark's data skipping, the read misses rows the index does not lead to: see [File-group selection](docs/reader-spec.md#3-filter-expressions) for details. |
+| `hoodie.metadata.enable`                                        | unset         | table or read | `false` makes a read list storage instead of using the metadata table and its indexes, for example when that table is stale. Writes still update it. |
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
 neither reader has one, the read fails rather than returning wrong rows; set
 `hoodie.read.file.group.reader.version=1` to read it the way it was read before, unless its base
 files are HFile, which version 1 cannot read.
 
-Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`), and HFile (metadata
-tables only).
+Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`, with the `lance`
+feature), and HFile (metadata tables only).
 
 ### File Group API
 
@@ -770,12 +805,15 @@ Create a Hudi file group reader instance using its constructor or the Hudi table
 |                 | `read_file_slice_from_paths()`          | Read records from an explicit base file path and a list of log file paths. Pass an empty log path list to read just the base file.                                                 |
 |                 | `read_file_slice_stream()`              | Streaming version of `read_file_slice()`. A base-file-only or read-optimized slice streams straight from the base file. A MOR slice with log files streams merged chunks under file group reader version 2 (the default), and collapses to a single merged batch under version 1, whose merge has no incremental form. |
 |                 | `read_file_slice_from_paths_stream()`   | Streaming version of `read_file_slice_from_paths()`.                                                                                                                               |
+| Inspection      | `read_log_blocks()`                     | Describe the blocks of one log file in file order, corrupt and rollback blocks included, without decoding their records.                                                          |
 
 
 ### Apache DataFusion
 
 Enabling the `hudi` crate with `datafusion` feature will provide a [DataFusion](https://datafusion.apache.org/)
-extension to query Hudi tables.
+extension to query Hudi tables. Its table provider also runs `INSERT INTO` and `INSERT OVERWRITE`;
+name the data columns (`INSERT INTO t (id, city) VALUES ...`), since the writer assigns the
+`_hoodie_*` meta columns.
 
 Each hudi-rs release targets one DataFusion major, and with it one arrow major. The Rust `hudi`
 crate's `TableProvider` and the Python `hudi[datafusion]` extra both have to match the DataFusion
@@ -907,7 +945,7 @@ async fn main() -> Result<()> {
 | `cpp`               | The C++ binding (`cxx`)                                                     |
 | `crates/test`       | Shared test fixtures                                                        |
 | `benchmark`         | Benchmark harnesses                                                         |
-| `docs`              | Reader spec and writer design                                               |
+| `docs`              | Reader spec, writer design and spec, Python user guide                      |
 
 ## Contributing
 

@@ -83,7 +83,7 @@ async fn probe_with_reader_version(zip: &str, label: &str, reader_version: &str)
     // as-of filter does not exclude it either). That is an in-flight commit.
     let latest_ts = table
         .get_timeline()
-        .get_latest_commit_timestamp()
+        .get_latest_commit_time()
         .unwrap()
         .to_string();
     let orphan_instant = format!(

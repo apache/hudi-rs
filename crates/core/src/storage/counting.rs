@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -43,6 +44,7 @@ pub(crate) struct RequestCounts {
     gets: AtomicUsize,
     /// Metadata-only lookups.
     heads: AtomicUsize,
+    delimiter_lists: AtomicUsize,
     /// Reads in flight now, and the most that ever were at once.
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -52,6 +54,11 @@ pub(crate) struct RequestCounts {
     lists: AtomicUsize,
     /// Whole-object and multipart writes.
     puts: AtomicUsize,
+    /// Objects passed to a delete, one at a time or in a stream.
+    deletes: AtomicUsize,
+    /// Delete streams, each carrying one or more objects; a single-object
+    /// delete reaches the store as a stream of one.
+    delete_streams: AtomicUsize,
     /// Bytes returned by reads.
     bytes_read: AtomicUsize,
     /// Metadata lookups and reads per object, keyed by its path.
@@ -77,6 +84,10 @@ impl RequestCounts {
         self.heads.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn delimiter_lists(&self) -> usize {
+        self.delimiter_lists.load(Ordering::Relaxed)
+    }
+
     /// The most reads (of either kind) that were in flight at once.
     pub(crate) fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(Ordering::Relaxed)
@@ -95,6 +106,14 @@ impl RequestCounts {
 
     pub(crate) fn puts(&self) -> usize {
         self.puts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn deletes(&self) -> usize {
+        self.deletes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn delete_streams(&self) -> usize {
+        self.delete_streams.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bytes_read(&self) -> usize {
@@ -236,6 +255,13 @@ impl ObjectStore for CountingObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
+        self.counts.delete_streams.fetch_add(1, Ordering::Relaxed);
+        let counts = self.counts.clone();
+        let locations = locations
+            .inspect(move |_| {
+                counts.deletes.fetch_add(1, Ordering::Relaxed);
+            })
+            .boxed();
         self.inner.delete_stream(locations)
     }
 
@@ -245,6 +271,7 @@ impl ObjectStore for CountingObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.counts.delimiter_lists.fetch_add(1, Ordering::Relaxed);
         self.counts.lists.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut prefixes) = self.counts.listed_prefixes.lock() {
             prefixes.push(prefix.map(Path::to_string).unwrap_or_default());
