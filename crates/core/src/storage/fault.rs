@@ -1079,18 +1079,17 @@ mod tests {
         );
         assert_eq!(swap.apply(&swapped, false).as_ref(), encoded.as_ref());
 
-        let literal = Path::from(
+        let literal = Path::parse(
             "C:/Users/RUNNER~1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000001.requested",
-        );
-        let expected_literal = Path::from(
-            "C:/Users/RUNNER~1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000002.requested",
+        )
+        .unwrap();
+        let literal_swapped = swap.apply(&literal, true);
+        assert_eq!(
+            literal_swapped.as_ref(),
+            "C:/Users/RUNNER~1/AppData/Local/Temp/t/.hoodie/timeline/20260101000000002.requested"
         );
         assert_eq!(
-            swap.apply(&literal, true).as_ref(),
-            expected_literal.as_ref()
-        );
-        assert_eq!(
-            swap.apply(&expected_literal, false).as_ref(),
+            swap.apply(&literal_swapped, false).as_ref(),
             literal.as_ref()
         );
     }
