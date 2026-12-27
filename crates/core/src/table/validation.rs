@@ -19,22 +19,13 @@
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig::SkipConfigValidation;
 use crate::config::plan::HudiPlanConfig;
-use crate::config::table::HudiTableConfig;
 use crate::config::table::HudiTableConfig::{
     DropsPartitionFields, TableVersion, TimelineLayoutVersion,
 };
+use crate::config::table::{HudiTableConfig, READABLE_TABLE_VERSIONS};
 use crate::error::CoreError;
 use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
-
-/// The table versions (`hoodie.table.version`) this crate reads: 6 (written by Hudi 0.14 and
-/// 0.15), 8 (Hudi 1.0) and 9 (Hudi 1.1). Writes other than appends need table version 8 or 9.
-///
-/// Opening a table of any other version fails with [`CoreError::Unsupported`], unless config
-/// validation is skipped with `hoodie.internal.skip.config.validation`. To ask before
-/// opening, read the version with [`read_table_version`](crate::table::read_table_version) and
-/// check it with [`is_table_version_readable`].
-pub const READABLE_TABLE_VERSIONS: &[isize] = &[6, 8, 9];
 
 /// Whether this crate reads tables of the given `hoodie.table.version`; see
 /// [`READABLE_TABLE_VERSIONS`]. A readable table is not necessarily writable: writes other
@@ -97,6 +88,7 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
     }
 
     RecordMerger::validate_configs(hudi_configs)?;
+    crate::storage::reader::stream_window_size(hudi_configs)?;
 
     Ok(())
 }
@@ -265,5 +257,30 @@ mod tests {
             result.is_ok(),
             "HFile format should be allowed for metadata table: {result:?}"
         );
+    }
+
+    #[test]
+    fn test_invalid_dfs_buffer_max_size_returns_config_error() {
+        use crate::config::error::ConfigError;
+        use crate::storage::reader::CONFIG_DFS_BUFFER_MAX_SIZE;
+
+        for bad in ["abc", "0"] {
+            let mut options = HashMap::new();
+            options.insert(TableName.as_ref().to_string(), "test_table".to_string());
+            options.insert(TableType.as_ref().to_string(), "COPY_ON_WRITE".to_string());
+            options.insert(TableVersion.as_ref().to_string(), "8".to_string());
+            options.insert(TimelineLayoutVersion.as_ref().to_string(), "2".to_string());
+            options.insert(CONFIG_DFS_BUFFER_MAX_SIZE.to_string(), bad.to_string());
+
+            let err = validate_configs(&HudiConfigs::new(options)).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Config(ConfigError::InvalidValue(_))),
+                "expected CoreError::Config(InvalidValue) for '{bad}', got: {err:?}"
+            );
+            assert!(
+                format!("{err}").contains(CONFIG_DFS_BUFFER_MAX_SIZE),
+                "expected error to mention {CONFIG_DFS_BUFFER_MAX_SIZE}, got: {err}"
+            );
+        }
     }
 }

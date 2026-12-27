@@ -613,6 +613,138 @@ async fn parity_c_spark_services_on_rs_tables() {
 }
 
 // ---------------------------------------------------------------------------
+// Scenario M: rs writes while a Spark clustering is pending, then Spark runs it.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_m_rs_writes_around_a_pending_spark_clustering() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let mor = table_type == TableTypeValue::MergeOnRead;
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create(path, table_type, true).await;
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("sf"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table
+            .append([batch(&[
+                row("c", Some("nyc"), 1, 30),
+                row("d", Some("nyc"), 1, 40),
+            ])])
+            .await
+            .unwrap();
+        if mor {
+            // A log file in each group.
+            table
+                .upsert([batch(&[
+                    row("a", Some("sf"), 2, 11),
+                    row("c", Some("nyc"), 2, 33),
+                ])])
+                .await
+                .unwrap();
+        }
+        let a = if mor {
+            row("a", Some("sf"), 2, 11)
+        } else {
+            row("a", Some("sf"), 1, 10)
+        };
+
+        run_spark(
+            &env,
+            "spark_service.py",
+            &[
+                "--path",
+                &path.to_string_lossy(),
+                "--service",
+                "cluster-schedule",
+                "--partitions",
+                // rs writes hive-style partition paths by default.
+                "part=sf",
+            ],
+        );
+        let timeline: Vec<String> = std::fs::read_dir(path.join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let clustering = timeline
+            .iter()
+            .find_map(|name| name.strip_suffix(".clustering.requested"))
+            .unwrap_or_else(|| panic!("mor={mor}: spark scheduled no clustering: {timeline:?}"))
+            .to_string();
+
+        // Writes into the planned `sf` group are refused; the rest go ahead.
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        for refused in [
+            table
+                .upsert([batch(&[row("a", Some("sf"), 3, 12)])])
+                .await
+                .map(|_| ()),
+            table.delete("id = 'b'").await.map(|_| ()),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("pending clustering"), "mor={mor}: {error}");
+        }
+        table
+            .upsert([batch(&[
+                row("e", Some("sf"), 1, 50),
+                row("c", Some("nyc"), 3, 31),
+            ])])
+            .await
+            .unwrap();
+        if mor {
+            assert_eq!(table.compact().await.unwrap().num_file_groups, 1);
+        }
+
+        run_spark(
+            &env,
+            "spark_service.py",
+            &[
+                "--path",
+                &path.to_string_lossy(),
+                "--service",
+                "cluster-execute",
+            ],
+        );
+        let completed = std::fs::read_dir(path.join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .any(|name| {
+                name.starts_with(&format!("{clustering}_")) && name.ends_with(".replacecommit")
+            });
+        assert!(
+            completed,
+            "mor={mor}: spark did not complete clustering {clustering}"
+        );
+        // Every write rs made survives the clustering.
+        let expected = vec![
+            a,
+            row("b", Some("sf"), 1, 20),
+            row("c", Some("nyc"), 3, 31),
+            row("d", Some("nyc"), 1, 40),
+            row("e", Some("sf"), 1, 50),
+        ];
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "mor={mor}: spark read after the clustering"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "mor={mor}: rs read after the clustering"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Scenario D: interleaved writers.
 // ---------------------------------------------------------------------------
 #[tokio::test]
@@ -1567,4 +1699,207 @@ async fn rs_writes_spark_reads_variant() {
         "spark_read_variant.py",
         &[temp.path().to_str().unwrap()],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario L: rs archives on a table that Spark compacts the metadata table
+// of, then Spark archives the metadata timeline.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_l_rs_archival_keeps_commits_the_metadata_table_needs() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t");
+    let archival = [
+        "hoodie.clean.commits.retained=1",
+        "hoodie.keep.min.commits=2",
+        "hoodie.keep.max.commits=3",
+    ];
+    let mut spark_options = Vec::new();
+    for option in archival {
+        spark_options.extend(["--write-option", option]);
+    }
+    let compact_metadata = [
+        spark_options.as_slice(),
+        &[
+            "--write-option",
+            "hoodie.metadata.compact.max.delta.commits=1",
+        ],
+    ]
+    .concat();
+
+    // Spark compacts the metadata table inside its second commit, so the
+    // compacted base files do not hold that commit's file.
+    let mut expected = vec![row("a", Some("sf"), 1, 10), row("b", Some("nyc"), 1, 20)];
+    for written in &expected {
+        let written = std::slice::from_ref(written);
+        spark_write_with(
+            &env,
+            &path,
+            "upsert",
+            "cow",
+            true,
+            written,
+            &compact_metadata,
+        );
+    }
+    let requested = latest_completed_instant(&path);
+    let completed = completion_time(&path.join(".hoodie/timeline"), &requested).unwrap();
+    let metadata_timeline = path.join(".hoodie/metadata/.hoodie/timeline");
+    let compacted = std::fs::read_dir(&metadata_timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".commit"))
+        .map(|name| name.split_once('_').unwrap().0.to_string())
+        .max()
+        .unwrap();
+    assert!(
+        requested < compacted && compacted < completed,
+        "commit {requested}_{completed}, metadata compaction {compacted}"
+    );
+
+    for i in 0..5 {
+        let mut table = Table::new_with_options(path.to_str().unwrap(), archival.map(split_option))
+            .await
+            .unwrap();
+        let written = row(&format!("r{i}"), Some(&format!("p{i}")), 1, i);
+        table
+            .upsert([batch(std::slice::from_ref(&written))])
+            .await
+            .unwrap();
+        expected.push(written);
+    }
+    assert!(
+        completion_time(&path.join(".hoodie/timeline"), &requested).is_some(),
+        "rs archived the commit"
+    );
+    let last = row("z", Some("z"), 1, 90);
+    spark_write_with(
+        &env,
+        &path,
+        "upsert",
+        "cow",
+        true,
+        std::slice::from_ref(&last),
+        &spark_options,
+    );
+    expected.push(last);
+    expected.sort();
+
+    assert_eq!(spark_read(&env, &path), expected, "spark read");
+    assert_eq!(rs_read(&path).await, expected, "rs read");
+}
+
+fn split_option(option: &str) -> (&str, &str) {
+    option.split_once('=').unwrap()
+}
+
+/// The completion time of the instant requested at `requested`, while it is on
+/// the active timeline.
+fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
+    std::fs::read_dir(timeline).unwrap().find_map(|entry| {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let (time, _) = name
+            .strip_prefix(requested)?
+            .strip_prefix('_')?
+            .split_once('.')?;
+        Some(time.to_string())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Scenario N: savepoints across engines. N2: rs lists a Spark savepoint and
+// its archival stops at it.
+// ---------------------------------------------------------------------------
+
+fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
+    let path = path.to_string_lossy().to_string();
+    let mut all = vec!["--path", path.as_str(), "--op", op];
+    all.extend_from_slice(args);
+    run_spark(env, "spark_savepoint.py", &all);
+}
+
+fn timeline_names(path: &Path) -> Vec<String> {
+    std::fs::read_dir(path.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+fn is_active_commit(path: &Path, instant: &str) -> bool {
+    timeline_names(path).iter().any(|name| {
+        name.starts_with(&format!("{instant}_"))
+            && (name.ends_with(".commit") || name.ends_with(".deltacommit"))
+    })
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n2_spark_savepoint_rs_honours() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let upsert = |fare| {
+        let rows = [row("a", Some("sf"), 1, fare)];
+        spark_write(&env, path, "upsert", "cow", true, &rows);
+        latest_completed_instant(path)
+    };
+    let before = upsert(9);
+    let instant = upsert(10);
+    spark_savepoint(
+        &env,
+        path,
+        "create",
+        &[
+            "--instant",
+            instant.as_str(),
+            "--user",
+            "spark_user",
+            "--comments",
+            "tag=from_spark",
+        ],
+    );
+
+    let mut table = Table::new_with_options(
+        path.to_str().unwrap(),
+        [
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+            // Archival waits for the metadata table to compact.
+            (MDT_COMPACT_EVERY, "2"),
+        ],
+    )
+    .await
+    .unwrap();
+    let listed = table.savepoints().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].requested_time, instant);
+    assert_eq!(listed[0].user, "spark_user");
+    assert_eq!(listed[0].comments, "tag=from_spark");
+    assert!(listed[0].completion_time.is_some());
+
+    let mut expected = vec![row("a", Some("sf"), 1, 10)];
+    for i in 0..5 {
+        let key = format!("k{i}");
+        table
+            .append([batch(&[row(&key, Some("nyc"), 1, i)])])
+            .await
+            .unwrap();
+        expected.push(row(&key, Some("nyc"), 1, i));
+    }
+    expected.sort();
+    assert!(!is_active_commit(path, &before), "rs archival ran");
+    assert!(
+        is_active_commit(path, &instant),
+        "rs archival stopped at the spark savepoint"
+    );
+    assert_eq!(rs_read(path).await, expected);
+    assert_eq!(spark_read(&env, path), expected);
 }

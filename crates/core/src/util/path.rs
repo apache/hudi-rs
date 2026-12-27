@@ -19,9 +19,11 @@
 
 /// Check if the given path is a metadata table path.
 ///
-/// Detection is based on the path ending with `.hoodie/metadata`.
+/// Detection is based on the path ending with the directory `.hoodie/metadata`,
+/// so a table whose own directory name ends in `.hoodie` is not mistaken for one.
 pub fn is_metadata_table_path(path: &str) -> bool {
-    path.trim_end_matches('/').ends_with(".hoodie/metadata")
+    let path = path.trim_end_matches('/');
+    path == ".hoodie/metadata" || path.ends_with("/.hoodie/metadata")
 }
 
 #[cfg(test)]
@@ -36,5 +38,7 @@ mod tests {
         assert!(!is_metadata_table_path("/data/my_table"));
         assert!(!is_metadata_table_path("/data/my_table/.hoodie"));
         assert!(!is_metadata_table_path("/data/.hoodie/metadata/files"));
+        assert!(is_metadata_table_path(".hoodie/metadata"));
+        assert!(!is_metadata_table_path("/data/foo.hoodie/metadata"));
     }
 }

@@ -71,6 +71,8 @@ use datafusion::datasource::physical_plan::parquet::source::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::Operator;
+use datafusion::object_store::ObjectMeta;
+use datafusion::object_store::path::Path;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::DataFusionError::Execution;
 use datafusion_common::config::TableParquetOptions;
@@ -83,7 +85,7 @@ use log::warn;
 
 use crate::footer_cache::FooterCachingReaderFactory;
 use crate::hudi_exec::HudiScanExec;
-use crate::util::expr::exprs_to_filters;
+use crate::util::expr::{exprs_to_filters, literal_survives_text};
 use hudi_core::config::read::HudiReadConfig::{
     FileSliceReadConcurrency, InputPartitions, UseReadOptimizedMode,
 };
@@ -945,17 +947,16 @@ impl TableSnapshot {
                 !between.negated
                     && matches!(&*between.expr, Expr::Column(_))
                     && Self::is_supported_operand(schema, &between.expr)
-                    && matches!(&*between.low, Expr::Literal(..))
-                    && matches!(&*between.high, Expr::Literal(..))
+                    && matches!(&*between.low, Expr::Literal(lit, _) if literal_survives_text(lit))
+                    && matches!(&*between.high, Expr::Literal(lit, _) if literal_survives_text(lit))
             }
             Expr::InList(in_list) => {
                 !in_list.list.is_empty()
                     && matches!(in_list.expr.as_ref(), Expr::Column(_))
                     && Self::is_supported_operand(schema, &in_list.expr)
-                    && in_list
-                        .list
-                        .iter()
-                        .all(|expr| matches!(expr, Expr::Literal(..)))
+                    && in_list.list.iter().all(
+                        |expr| matches!(expr, Expr::Literal(lit, _) if literal_survives_text(lit)),
+                    )
             }
             _ => false,
         }
@@ -978,7 +979,7 @@ impl TableSnapshot {
             Expr::Column(col) => schema
                 .column_with_name(&col.name)
                 .is_some_and(|(_, f)| !hudi_core::schema::variant::contains_variant(f)),
-            Expr::Literal(..) => true,
+            Expr::Literal(lit, _) => literal_survives_text(lit),
             _ => false,
         }
     }
@@ -1172,7 +1173,17 @@ impl TableSnapshot {
                             "Base file {relative_path} has no known size"
                         ))
                     })?;
-                let mut partitioned_file = PartitionedFile::new(url.path(), size);
+                // The URL's path is percent-encoded. `PartitionedFile::new` would
+                // encode it again, so decode it into the object's location.
+                let location = Path::from_url_path(url.path())
+                    .map_err(|e| external_error("Failed to parse base file path", e))?;
+                let mut partitioned_file = PartitionedFile::new_from_meta(ObjectMeta {
+                    location,
+                    last_modified: Default::default(),
+                    size,
+                    e_tag: None,
+                    version: None,
+                });
                 let statistics = base_file_statistics.as_ref().and_then(|statistics| {
                     statistics[group_idx * slices_per_group + idx_in_group].clone()
                 });

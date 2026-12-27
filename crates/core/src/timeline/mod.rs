@@ -37,8 +37,10 @@ use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::metadata::clean::CleanMetadata;
+use crate::metadata::table::SOLO_COMMIT_TIMESTAMP;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
+    resolve_data_schema_of_commit,
 };
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
@@ -53,9 +55,9 @@ use futures::FutureExt;
 use instant::Instant;
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A [Timeline] contains transaction logs of all actions performed on the table at different [Instant]s of time.
 #[derive(Clone, Debug)]
@@ -71,12 +73,16 @@ pub struct Timeline {
     /// A data file whose instant sorts *below* this was written by a commit that
     /// has since been archived, and archived instants are committed by
     /// definition: archival only ever moves completed ones, and never moves past
-    /// the oldest pending instant. So it is the second half of
-    /// [`CompletionTimeView::is_committed`], mirroring Java's
-    /// `containsInstant(ts) || isBeforeTimelineStarts(ts)`
-    /// (`BaseHoodieTimeline.java:494`). `None` means the active timeline is
-    /// empty, so nothing can be treated as archived.
+    /// the oldest pending instant. `None` means the active timeline is empty, so
+    /// nothing can be treated as archived.
     pub(crate) earliest_active_instant: Option<String>,
+    /// As [`Self::earliest_active_instant`], leaving out the instants that build
+    /// a metadata table partition: they sort first whenever they are from, so
+    /// they do not show how far archival has come. `None` also when only builds
+    /// are active. It is the second half of [`CompletionTimeView::is_committed`],
+    /// as in Java's `containsInstant(ts) || isBeforeTimelineStarts(ts)`
+    /// (`BaseHoodieTimeline.java:494`), which does not leave the builds out.
+    pub(crate) earliest_active_non_build: Option<String>,
     /// Request timestamps of the active instants that have NOT completed —
     /// requested or inflight.
     ///
@@ -101,7 +107,7 @@ pub struct Timeline {
     /// reloads, since none of it changes once written.
     log_placement_cache: Arc<LogPlacementCache>,
     /// The listing [`Self::completed_commits`] came from, as the metadata
-    /// table's valid-instant set needs it: pending instants of every action,
+    /// table's valid-instant set needs it: pending and completed instants of every action,
     /// completed rollbacks and restores, and the latest instant time listed.
     /// Each listing is a new allocation, so its identity tells listings apart.
     pub(crate) listed: Arc<ListedInstants>,
@@ -116,10 +122,15 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Completed request times across all actions, including cleans whose
+    /// metadata delta commits may already have been archived.
+    pub completed: HashSet<String>,
     /// Request times of [`Self::pending`] instants of the actions that write
     /// metadata table index records: commits, delta commits, replace commits,
     /// compactions, clusterings and log compactions.
     pub pending_writes: HashSet<String>,
+    /// Request times of [`Self::pending`] clustering instants, ascending.
+    pub pending_clusterings: Vec<String>,
     /// Completed rollback and restore instants.
     pub rollbacks_and_restores: Vec<Instant>,
     /// The greatest requested or completion time listed, across every action.
@@ -131,6 +142,8 @@ pub(crate) struct ListedInstants {
     /// [`Self::latest_clean`]'s earliest commit to retain, decoded once: a
     /// DataFusion scan plans more than once per query.
     pub retained_by_latest_clean: Arc<tokio::sync::OnceCell<Option<String>>>,
+    /// Completed savepoints, in requested-time order.
+    pub savepoints: Vec<Instant>,
     /// The latest completed commit in this listing, which is also the last of
     /// [`Timeline::completed_commits`] unless a timeline narrowed that set
     /// while sharing the listing.
@@ -140,7 +153,22 @@ pub(crate) struct ListedInstants {
     latest_commit_metadata: Arc<tokio::sync::OnceCell<Arc<Map<String, Value>>>>,
     /// The data schema resolved from [`Self::latest_commit_metadata`].
     latest_data_schema: Arc<tokio::sync::OnceCell<SchemaRef>>,
+    /// The archived instants that can add rows to an incremental window, as
+    /// `(requested, completion)`, that ran past this listing's archival
+    /// boundary; see [`Timeline::archived_instant_completed_in`].
+    ///
+    /// Read once per listing: everything a listing shows as archived was in the
+    /// history before it left the active timeline, so later history adds
+    /// nothing a window on this listing can miss. A reload, which can raise the
+    /// boundary, starts over with its own listing.
+    archived_past_boundary: Arc<tokio::sync::OnceCell<Vec<(String, String)>>>,
+    /// The data schema of each earlier commit a time-travel read asked for, by
+    /// requested time. Planning and reading both need it.
+    data_schemas: Arc<Mutex<HashMap<String, CommitSchemaCell>>>,
 }
+
+/// A commit's data schema once resolved, `None` inside for one without any.
+type CommitSchemaCell = Arc<tokio::sync::OnceCell<Option<SchemaRef>>>;
 
 pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 
@@ -191,6 +219,7 @@ impl Timeline {
             archived_loader,
             completed_commits: Vec::new(),
             earliest_active_instant: None,
+            earliest_active_non_build: None,
             pending_instants: HashSet::new(),
             listed: Arc::default(),
             pending_compactions: HashSet::new(),
@@ -240,11 +269,20 @@ impl Timeline {
             None,
             None,
         )?;
+        let savepoints = TimelineSelector::actions_in_range(
+            &[Action::Savepoint],
+            &[State::Completed],
+            self.hudi_configs.clone(),
+            None,
+            None,
+        )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
-        let pending = TimelineLoader::pending_instant_times(&files);
+        let (pending, completed) = TimelineLoader::instant_times(&files);
         self.listed = Arc::new(ListedInstants {
             pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
+            pending_clusterings: TimelineLoader::pending_clustering_instant_times(&files, &pending),
             pending,
+            completed,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,
@@ -255,6 +293,7 @@ impl Timeline {
                 .into_iter()
                 .next(),
             retained_by_latest_clean: Arc::default(),
+            savepoints: TimelineLoader::instants_from_files(&files, &savepoints, false),
             // The same instant `set_active_instants` ends `completed_commits` with.
             latest_commit: admitted
                 .iter()
@@ -263,6 +302,8 @@ impl Timeline {
                 .cloned(),
             latest_commit_metadata: Arc::default(),
             latest_data_schema: Arc::default(),
+            archived_past_boundary: Arc::default(),
+            data_schemas: Arc::default(),
         });
         Ok(admitted)
     }
@@ -277,6 +318,12 @@ impl Timeline {
             .iter()
             .map(|instant| instant.requested_time.clone())
             .min();
+        self.earliest_active_non_build = all_active
+            .iter()
+            .map(|instant| &instant.requested_time)
+            .filter(|timestamp| !timestamp.starts_with(SOLO_COMMIT_TIMESTAMP))
+            .min()
+            .cloned();
         let (completed, pending): (Vec<Instant>, Vec<Instant>) = all_active
             .into_iter()
             .partition(|instant| instant.state == State::Completed);
@@ -312,6 +359,59 @@ impl Timeline {
     /// completed commits it holds do not start at the table's first.
     pub(crate) async fn has_archived_instants(&self) -> Result<bool> {
         self.active_loader.has_archived_instants().await
+    }
+
+    /// The archived instant that can add rows and completed last inside the
+    /// window (`after`, `up_to`], as `(requested, completion)`: one that ran
+    /// alongside instants the active timeline still holds. A compaction, log
+    /// compaction, clean, rollback, savepoint, restore or indexing does not
+    /// count. `after` is at or after the archival boundary,
+    /// [`Self::earliest_active_instant`]. Layout 1 records no completion times,
+    /// so there is none.
+    ///
+    /// Nothing is read when the window is empty or
+    /// [`lsm_tree::archive_lookup_start`] of `after` is at or after the
+    /// boundary. The first other window on a listing costs one listing of the
+    /// archive folder, and when it holds a history, the `_version_` and
+    /// manifest reads plus the two time columns and `action` of each history
+    /// file from about a day before the boundary on, and the `plan` column of
+    /// a file holding a `commit` or `deltacommit` past the boundary. Later
+    /// windows on that listing are answered from memory.
+    pub(crate) async fn archived_instant_completed_in(
+        &self,
+        after: &str,
+        up_to: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(boundary) = self.earliest_active_instant.as_deref() else {
+            return Ok(None);
+        };
+        // Compared as strings, as the selector compares completion times.
+        if !self.is_layout_two()
+            || after >= up_to
+            || lsm_tree::archive_lookup_start(after).as_str() >= boundary
+        {
+            return Ok(None);
+        }
+        let past_boundary = self
+            .listed
+            .archived_past_boundary
+            .get_or_try_init(|| async {
+                if !self.has_archived_instants().await? {
+                    return Ok(Vec::new());
+                }
+                Box::pin(lsm_tree::archived_instants_completed_after(
+                    &self.storage,
+                    &lsm_tree::history_dir(&self.hudi_configs),
+                    boundary,
+                ))
+                .await
+            })
+            .await?;
+        Ok(past_boundary
+            .iter()
+            .filter(|(_, completion)| completion.as_str() > after && completion.as_str() <= up_to)
+            .max_by(|a, b| a.1.cmp(&b.1))
+            .cloned())
     }
 
     /// Whether this timeline is on layout 2, which records completion times.
@@ -655,8 +755,9 @@ impl Timeline {
             &self.completed_commits,
             excludes,
             &self.hudi_configs,
-            self.earliest_active_instant.clone(),
+            self.earliest_active_non_build.clone(),
         )
+        .with_pending_instants(self.pending_instants.clone())
         .with_pending_compactions(self.pending_compactions.clone());
         // Timeline layout 1 records no completion times, archived or active.
         if !self.active_loader.is_layout_two_active() {
@@ -783,6 +884,29 @@ impl Timeline {
         Ok(schema.as_ref().clone())
     }
 
+    /// The data schema `instant` recorded, or that of a data file it wrote,
+    /// without Hudi meta fields. `None` when it has neither.
+    ///
+    /// Resolved once per listing.
+    pub(crate) async fn get_schema_at(&self, instant: &Instant) -> Result<Option<SchemaRef>> {
+        let cell = self
+            .listed
+            .data_schemas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(instant.requested_time.clone())
+            .or_default()
+            .clone();
+        let resolve = || async {
+            let commit_metadata = self.get_instant_metadata(instant).await?;
+            let schema =
+                resolve_data_schema_of_commit(&commit_metadata, self.storage.clone()).await?;
+            Ok::<_, CoreError>(schema.map(SchemaRef::new))
+        };
+        // Boxed for the same layout-depth reason as `get_instant_metadata`.
+        cell.get_or_try_init(resolve).boxed().await.cloned()
+    }
+
     /// Get all completed instants (commit/deltacommit/replacecommit) whose
     /// request timestamp is ≤ `timestamp`, sorted ascending by timestamp.
     pub(crate) fn get_completed_instants_at_or_before(
@@ -876,6 +1000,7 @@ impl Timeline {
             archived_loader: self.archived_loader.clone(),
             completed_commits,
             earliest_active_instant: self.earliest_active_instant.clone(),
+            earliest_active_non_build: self.earliest_active_non_build.clone(),
             pending_instants: self.pending_instants.clone(),
             pending_compactions: self.pending_compactions.clone(),
             completed_compactions: self.completed_compactions.clone(),
@@ -1753,5 +1878,44 @@ mod tests {
             .map(|i| i.requested_time.as_str())
             .collect();
         assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
+    }
+
+    /// An active partition build of the metadata table does not hide archived
+    /// instants. What has not completed is not committed, and neither is a commit
+    /// left out of a derived timeline.
+    #[tokio::test]
+    async fn test_view_counts_archived_instants_as_committed_beside_a_partition_build() {
+        use crate::timeline::completion_time::CompletionTimeView;
+        let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
+        let mut timeline = create_test_timeline(base_url).await;
+        let instant = |timestamp: &str, action: Action, state: State| Instant {
+            requested_time: timestamp.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        let (build, archived) = ("00000000000000000", "20240101000000000");
+        let compaction = "20240102000000000";
+        let (first, second) = ("20240103000000000", "20240104000000000");
+        timeline.set_active_instants(vec![
+            instant(build, Action::DeltaCommit, State::Requested),
+            instant(compaction, Action::Compaction, State::Requested),
+            instant(first, Action::DeltaCommit, State::Completed),
+            instant(second, Action::DeltaCommit, State::Completed),
+        ]);
+
+        let view = timeline.create_view_as_of(second).await.unwrap();
+        for committed in [archived, first, second] {
+            assert!(view.is_committed(committed), "{committed}");
+        }
+        for pending in [build, compaction] {
+            assert!(!view.is_committed(pending), "{pending}");
+        }
+
+        let derived = timeline.with_completed_commits(vec![timeline.completed_commits[1].clone()]);
+        let view = derived.create_view_as_of(second).await.unwrap();
+        assert!(view.is_committed(archived));
+        assert!(!view.is_committed(first));
     }
 }

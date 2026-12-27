@@ -548,6 +548,43 @@ pub fn decode_record_index_entry(
     RecordIndexDecoder::new(writer_schema)?.decode(key, bytes)
 }
 
+/// Decodes the secondary index payloads of one container.
+pub(crate) struct SecondaryIndexDecoder<'a> {
+    schema: &'a Schema,
+}
+
+impl<'a> SecondaryIndexDecoder<'a> {
+    /// `writer_schema` as for [`decode_record_index_entry`].
+    pub(crate) fn new(writer_schema: Option<&'a Schema>) -> Result<Self> {
+        Ok(Self {
+            schema: match writer_schema {
+                Some(schema) => schema,
+                None => metadata_schema()?,
+            },
+        })
+    }
+
+    /// Whether `bytes` marks its key as deleted.
+    pub(crate) fn is_deleted(&self, bytes: &[u8]) -> Result<bool> {
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        if let Value::Record(fields) = decode_metadata_payload(self.schema, bytes)?
+            && let Some((_, Value::Union(_, metadata))) = fields
+                .into_iter()
+                .find(|(name, _)| name == "SecondaryIndexMetadata")
+            && let Value::Record(metadata) = *metadata
+            && let Some((_, Value::Boolean(deleted))) =
+                metadata.into_iter().find(|(name, _)| name == "isDeleted")
+        {
+            return Ok(deleted);
+        }
+        Err(CoreError::MetadataTable(
+            "secondary index payload has no SecondaryIndexMetadata".to_string(),
+        ))
+    }
+}
+
 /// Decodes the record-index payloads of one container.
 ///
 /// The fields a location is made of are read straight from the Avro bytes and
@@ -636,14 +673,19 @@ impl RecordIndexInfo {
 
 /// The record-index info of a payload through the generic Avro decoder; `None`
 /// when the payload carries none.
+fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
+    decode_record_index_value(decode_metadata_payload(schema, bytes)?)
+}
+
+/// Decode an index payload through the generic Avro decoder.
 ///
 /// Decodes with an empty schemata list so `apache-avro` skips rebuilding a full
-/// `ResolvedSchema` per record: record-index payloads leave `ColumnStatsMetadata`
-/// null and do not visit its `Schema::Ref` wrappers. Falls back to
-/// `from_avro_datum` on `SchemaResolutionError` if a payload or writer schema
-/// reaches a named reference.
-fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<RecordIndexInfo>> {
-    let value =
+/// `ResolvedSchema` per record: index payloads leave `ColumnStatsMetadata` null
+/// and do not visit its `Schema::Ref` wrappers. Falls back to `from_avro_datum`
+/// on `SchemaResolutionError` if a payload or writer schema reaches a named
+/// reference.
+fn decode_metadata_payload(schema: &Schema, bytes: &[u8]) -> Result<Value> {
+    Ok(
         match apache_avro::from_avro_datum_schemata(schema, Vec::new(), &mut &bytes[..], None) {
             Ok(value) => value,
             Err(err)
@@ -655,8 +697,8 @@ fn read_record_index_info(schema: &Schema, bytes: &[u8]) -> Result<Option<Record
                 apache_avro::from_avro_datum(schema, &mut &bytes[..], None)?
             }
             Err(err) => return Err(err.into()),
-        };
-    decode_record_index_value(value)
+        },
+    )
 }
 
 fn decode_record_index_value(value: Value) -> Result<Option<RecordIndexInfo>> {
