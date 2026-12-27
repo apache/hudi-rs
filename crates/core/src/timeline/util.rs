@@ -144,10 +144,14 @@ fn datetime_to_timeline_format(dt: &DateTime<impl TimeZone>) -> String {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+    #[cfg(not(windows))]
     use hudi_test::util::in_child_with_timezone;
 
     /// Runs the named test of this module in a child process whose local time is Singapore's
     /// (UTC+8), and returns whether this is that child.
+    // These tests fix the timezone via the POSIX `TZ` environment variable, which `chrono`/OS
+    // local time honors on Unix but not on Windows (same pattern as `timeline/instant.rs`).
+    #[cfg(not(windows))]
     fn in_singapore(test: &str) -> bool {
         in_child_with_timezone(&format!("timeline::util::tests::{test}"), "Asia/Singapore")
     }
@@ -169,6 +173,7 @@ mod tests {
         assert!(parse_timeline_format("").is_err()); // Empty
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_parse_epoch_time() {
         if !in_singapore("test_parse_epoch_time") {
@@ -201,6 +206,7 @@ mod tests {
         assert!(parse_epoch_time("-1", &TimelineTimezoneValue::UTC).is_err());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_parse_rfc3339_format() {
         if !in_singapore("test_parse_rfc3339_format") {
@@ -274,6 +280,7 @@ mod tests {
         assert_eq!(result, "20240315142530");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_format_timestamp_epoch_time() {
         if !in_singapore("test_format_timestamp_epoch_time") {
@@ -296,6 +303,7 @@ mod tests {
         assert_eq!(result, "20240315222530123");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_format_timestamp_rfc3339() {
         if !in_singapore("test_format_timestamp_rfc3339") {
@@ -324,6 +332,7 @@ mod tests {
         assert_eq!(result, "20240315222530123");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_format_timestamp_comprehensive() {
         if !in_singapore("test_format_timestamp_comprehensive") {
@@ -423,6 +432,7 @@ mod tests {
         assert_eq!(result, "20240315142530000");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_timezone_conversion_consistency() {
         if !in_singapore("test_timezone_conversion_consistency") {
@@ -447,6 +457,7 @@ mod tests {
         assert_eq!(epoch_local, "20240315222530000"); // Singapore time
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_edge_cases() {
         if !in_singapore("test_edge_cases") {
