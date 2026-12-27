@@ -1760,6 +1760,12 @@ mod tests {
 
         assert!(index_compacted_after_snapshot(&handle).await);
         assert_eq!(key_read(&handle, "c").await, (3, 1));
+        let error = handle
+            .read_metadata_table_partition_arrow("record_index", &["c"])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("archived instants"), "{error}");
 
         // The compaction archived as well, after the partition was listed.
         archive_metadata_instants(path, |_| true);
