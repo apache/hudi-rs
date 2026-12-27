@@ -26,6 +26,7 @@ use crate::Result;
 use crate::config::read::HudiReadConfig;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::base_file::hfile::blocks_for_predicate;
 use crate::file_group::base_file::reader::{KeyMatcher, KeyPredicate};
 use crate::file_group::log_file::LogFile;
 use crate::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner};
@@ -499,7 +500,7 @@ pub(super) async fn read_index_shards<F: IndexEntries>(
                         .map_err(|e| {
                             CoreError::HFile(format!("failed to open {partition} base: {e:?}"))
                         })?;
-                let blocks = reader.blocks_for_predicate(predicate);
+                let blocks = blocks_for_predicate(&reader, predicate);
                 // A scattered batch can select most blocks of a large shard, so
                 // they are fetched a window at a time. A resident file is under
                 // the keyed whole-read bound and needs no windows.
