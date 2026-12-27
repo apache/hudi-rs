@@ -42,6 +42,7 @@ mod cdc;
 
 use crate::cdc::ChangelogBatch;
 use crate::file_group::file_slice::FileSlicePaths;
+use crate::file_group::incremental::require_commit_metadata;
 use crate::metadata::meta_field::Operation;
 use crate::timeline::selector::InstantRange;
 
@@ -143,7 +144,12 @@ impl FileGroupReader {
         unmerged: bool,
     ) -> Result<BoxStream<'static, Result<(RecordBatch, bool)>>> {
         let range = self.create_instant_range_for_log_file_scan()?;
-        let bounded = (!unmerged || slice.log_files.is_empty())
+        let filters_rows = !unmerged || slice.log_files.is_empty();
+        // A `skip_merge` read of log files alone selects by log block, not by row.
+        if (filters_rows || slice.base_file.is_some()) && range.is_bounded_below() {
+            require_commit_metadata(&self.hudi_configs)?;
+        }
+        let bounded = filters_rows
             && bool::from(
                 self.hudi_configs
                     .get_or_default(super::HudiTableConfig::PopulatesMetaFields),
