@@ -807,8 +807,9 @@ impl Timeline {
     /// instants, with their completion times, of the current version of the LSM
     /// history, as Java's `ArchivedTimelineV2` reads them. On either layout an
     /// archived instant whose action [`Action`] does not name, such as an
-    /// indexing or log compaction, is skipped, and so is, with a warning, one
-    /// whose time cannot be read.
+    /// indexing (or, on layout 1, a log compaction, which layout 2 archives as
+    /// the delta commit it completes as), is skipped, and so is, with a
+    /// warning, one whose time cannot be read.
     ///
     /// # Errors
     ///

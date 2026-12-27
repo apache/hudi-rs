@@ -52,9 +52,10 @@ pub(crate) async fn read_layout_two_archive(
 /// when it was archived without metadata.
 ///
 /// The history files whose name range holds the instant are read first, and
-/// the others only when those miss it: the upgrade from layout 1 writes its
-/// batches in the legacy archive's order, newest file first, so a file can be
-/// named for a range that leaves out instants it holds.
+/// the others only when those miss it: a name with its newer instant first,
+/// as the upgrade from layout 1 can write, counts as holding every instant,
+/// but an ordered name can still leave out instants its file holds, when the
+/// upgrade copied unsorted rows or Java compacted such files.
 pub(crate) async fn read_layout_two_archived_metadata(
     storage: &Storage,
     history_dir: &str,
@@ -697,9 +698,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_metadata_is_found_in_a_file_named_for_another_range() {
+    async fn test_metadata_is_found_in_a_file_named_newer_instant_first() {
         // As the upgrade from layout 1 names a batch spanning two legacy
-        // archive files: newer file's first instant, older file's last.
+        // archive files: newer file's first instant, older file's last. Such a
+        // name counts as holding every instant.
         let table = table_with_files(&[(
             "20240105000000000_20240102000000000_0.parquet",
             history_file(&[
@@ -725,6 +727,37 @@ mod tests {
                 .await
                 .unwrap(),
             r#"{"ratio":2.0}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_is_found_in_a_file_whose_ordered_name_leaves_it_out() {
+        // Only the fallback over the files not named for the instant finds it.
+        let table = table_with_files(&[(
+            "20240101000000000_20240102000000000_0.parquet",
+            history_file(&[
+                (
+                    "20240101000000000",
+                    Some("20240101000000500"),
+                    Some("commit"),
+                    None,
+                ),
+                (
+                    "20240103000000000",
+                    Some("20240103000000500"),
+                    Some("commit"),
+                    Some(&avro_payload(3.0)),
+                ),
+            ]),
+        )]);
+        let configs = configs_for(&table);
+        let instant = Instant::from_str("20240103000000000_20240103000000500.commit").unwrap();
+        assert_eq!(
+            archived_loader(&configs)
+                .load_archived_instant_metadata_as_json(&instant)
+                .await
+                .unwrap(),
+            r#"{"ratio":3.0}"#
         );
     }
 
