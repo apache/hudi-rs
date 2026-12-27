@@ -1136,9 +1136,19 @@ mod tests {
         let timeline = timeline_for(&table, "6", "true").await.unwrap();
         assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
 
-        // A 17-digit bound ending in 000 reads as the 14-digit time below it
-        // does, and a metadata table's 20-digit time reads to the second, as
-        // its 17-digit base does at most; so only a start above the bound's
+        // An instant building a metadata table partition sorts first whenever
+        // it is from, so it does not bound what archival has moved.
+        let table = table_of(&[
+            "00000000000000000.deltacommit.requested",
+            "20250301000000123.commit",
+        ]);
+        let timeline = timeline_for(&table, "6", "true").await.unwrap();
+        assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
+        assert!(!reads_archive(&timeline, commits, Some("20250301000000123"), None).await);
+
+        // A 17-digit bound ending in 000 sorts as the 14-digit time below it
+        // does, and a metadata table's 20-digit bound sorts above its 17-digit
+        // base, which is below it; so only a start above the bound's
         // millisecond skips the archive.
         for (bound, below) in [
             ("20250101000000000", "20241231235959999"),

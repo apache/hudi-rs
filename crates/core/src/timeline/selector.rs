@@ -259,9 +259,10 @@ impl TimelineSelector {
     }
 
     /// The inclusive lower bound on an instant's requested time that
-    /// [`Self::try_create_instant`] applies.
-    pub(crate) fn start_datetime(&self) -> Option<DateTime<Utc>> {
-        self.start_datetime
+    /// [`Self::try_create_instant`] applies, compared by
+    /// [`instant_time_sort_key`]; `None` when it admits every time.
+    pub(crate) fn requested_time_lower_bound(&self) -> Option<&str> {
+        lower_bound(self.start_timestamp.as_deref())
     }
 
     /// The actions selected; empty selects every action.

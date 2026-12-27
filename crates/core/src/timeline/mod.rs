@@ -48,13 +48,12 @@ use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State};
+use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader, sort_and_dedup};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
 use crate::timeline::view::TimelineView;
 use arrow_schema::{Schema, SchemaRef};
-use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use instant::Instant;
 
@@ -192,29 +191,24 @@ pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 pub const DEFAULT_LOADING_ACTIONS: &[Action] =
     &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit];
 
-/// Whether a selector starting at `start` admits no instant time that sorts
-/// below `bound`.
+/// Whether a selector whose requested-time lower bound is `start` admits no
+/// instant time that sorts below `bound`.
 ///
-/// A 14-digit time reads to the second, and a 17-digit or 20-digit one (a
-/// metadata table's 17-digit time with an operation suffix) to the
-/// millisecond, by its first 17 digits. So a time sorting below the bound
-/// reads at most as the bound's first 17 digits do, and exactly as they do
-/// only when it begins with those digits, or when it is the 14-digit time a
-/// 17-digit bound ending in 000 begins with.
-fn starts_above(start: DateTime<Utc>, bound: &str, timezone: &str) -> bool {
-    if !bound.bytes().all(|b| b.is_ascii_digit()) {
+/// The selector admits a time whose [`instant_time_sort_key`] is at or above
+/// that of `start`, and no time sorting below `bound` has a key above the
+/// bound's. One has the same key only when the bound is a 17-digit time ending
+/// in 000, whose 14-digit prefix sorts below it. A bound that is not a 14, 17
+/// or 20-digit instant time bounds nothing.
+fn starts_above(start: &str, bound: &str, timezone: &str) -> bool {
+    if !matches!(bound.len(), 14 | 17 | 20)
+        || !bound.bytes().all(|b| b.is_ascii_digit())
+        || Instant::parse_datetime(bound, timezone).is_err()
+    {
         return false;
     }
-    let (prefix, shared) = match bound.len() {
-        14 => (bound, false),
-        17 => (bound, bound.ends_with("000")),
-        20 => (&bound[..17], true),
-        _ => return false,
-    };
-    let Ok(at) = Instant::parse_datetime(prefix, timezone) else {
-        return false;
-    };
-    start > at || (start == at && !shared)
+    let (start_key, bound_key) = (instant_time_sort_key(start), instant_time_sort_key(bound));
+    let shared = bound.len() == 17 && bound.ends_with("000");
+    start_key > bound_key || (start_key == bound_key && !shared)
 }
 
 /// Selects the active timeline in every state: the instants of
@@ -612,7 +606,7 @@ impl Timeline {
         selector: &TimelineSelector,
         files: &[FileMetadata],
     ) -> Result<bool> {
-        let Some(start) = selector.start_datetime() else {
+        let Some(start) = selector.requested_time_lower_bound() else {
             return Ok(true);
         };
         let commit_group_only = !selector.actions().is_empty()
@@ -628,12 +622,17 @@ impl Timeline {
         if !commit_group_only || TimelineLoader::has_savepoint(files) {
             return Ok(true);
         }
-        // The same boundary as `Timeline::earliest_active_instant`, from this
-        // listing.
+        // The same boundary as `Timeline::earliest_active_non_build`, from this
+        // listing, leaving out compactions too: an instant that builds a
+        // metadata table partition sorts first whenever it is from, so it does
+        // not show how far archival has come.
         let active = active_instants_selector(self.hudi_configs.clone())?;
         let bound = TimelineLoader::instants_from_files(files, &active, false)
             .into_iter()
-            .filter(|instant| instant.action != Action::Compaction)
+            .filter(|instant| {
+                instant.action != Action::Compaction
+                    && !instant.requested_time.starts_with(SOLO_COMMIT_TIMESTAMP)
+            })
             .map(|instant| instant.requested_time)
             .min();
         Ok(!bound.is_some_and(|bound| starts_above(start, &bound, selector.timezone())))
@@ -1276,28 +1275,31 @@ mod tests {
 
     #[test]
     fn test_starts_above_admits_no_time_below_the_bound() {
-        let at = |t: &str| Instant::parse_datetime(t, "UTC").unwrap();
         for (start, bound, expected) in [
-            // A 14-digit bound: every time below it reads before its second.
+            // A 14-digit bound: every time below it has a smaller key.
             ("20250101000000", "20250101000000", true),
+            ("20250101000000000", "20250101000000", true),
             ("20241231235959999", "20250101000000", false),
-            // A 17-digit bound: below it is earlier, unless it ends in 000,
-            // whose 14-digit prefix reads the same.
+            // A 17-digit bound: below it is a smaller key, unless it ends in
+            // 000, whose 14-digit prefix has the same key.
             ("20250101000000123", "20250101000000123", true),
             ("20250101000000122", "20250101000000123", false),
             ("20250101000000000", "20250101000000000", false),
+            ("20250101000000", "20250101000000000", false),
             ("20250101000000001", "20250101000000000", true),
-            // A 20-digit bound reads as its 17-digit base, which sorts below it,
-            // and so does a 20-digit time with that base and a smaller suffix.
+            // A 20-digit bound: its 17-digit base and a 20-digit time with that
+            // base and a smaller suffix sort below it.
             ("20250101000000123", "20250101000000123001", false),
+            ("20250101000000123000", "20250101000000123001", false),
             ("20250101000000050", "20250101000000123001", false),
+            ("20250101000000123001", "20250101000000123001", true),
             ("20250101000000124", "20250101000000123001", true),
             // Anything else bounds nothing.
             ("20990101000000000", "2025010100000012", false),
             ("20990101000000000", "2025010100000x123", false),
         ] {
             assert_eq!(
-                starts_above(at(start), bound, "UTC"),
+                starts_above(start, bound, "UTC"),
                 expected,
                 "{start} above {bound}"
             );
