@@ -362,7 +362,7 @@ impl TableCreateBuilder {
         if self.table_version < 9
             && self.record_key_fields.len() == 1
             && self.partition_fields.len() > 1
-            && crate::write::complex_keygen_validation_enabled(|key| {
+            && crate::keygen::complex_keygen_validation_enabled(|key| {
                 self.options.get(key).map(String::as_str)
             })
         {
@@ -371,7 +371,7 @@ impl TableCreateBuilder {
                  fields uses the complex key generator, which Java writers refuse below table \
                  version 9 unless {}=false",
                 self.table_version,
-                crate::write::keygen::COMPLEX_KEYGEN_VALIDATION
+                crate::keygen::COMPLEX_KEYGEN_VALIDATION
             )));
         }
         if self.table_version >= 8 && self.timeline_layout_version != 2 {
