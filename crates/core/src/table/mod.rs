@@ -1836,8 +1836,9 @@ impl Table {
         self.ensure_readable_schema_history().await?;
         let estimator = self.get_or_init_estimator(timestamp).await;
         let (timeline_view, touched) = if incremental {
-            let window_end = Self::incremental_window_end(&prepared)?;
-            let timeline = self.timeline.as_of_completion_time(window_end)?;
+            let timeline = self
+                .timeline
+                .as_of_completion_time(Self::incremental_window_end(&prepared)?)?;
             let groups = timeline
                 .get_file_groups_between(prepared.start_timestamp(), Some(timestamp), estimator)
                 .await?;
@@ -1848,8 +1849,8 @@ impl Table {
                     .or_default()
                     .insert(group.file_id);
             }
-            let view = timeline.create_window_view(timestamp, window_end).await?;
-            (view, Some(touched))
+            let view = timeline.create_view_as_of(timestamp).await?;
+            (view.of_window(base_file_only), Some(touched))
         } else {
             (self.timeline.create_view_as_of(timestamp).await?, None)
         };
@@ -2015,8 +2016,9 @@ impl Table {
         file_slices
     }
 
-    /// The file slices the timeline view sees, pruned by `filters`, and narrowed
-    /// by the record-level index at `timestamp` when `key_lookup` allows it.
+    /// The file slices the timeline view as of `timestamp` sees, pruned by
+    /// `filters`, and narrowed by the record-level index when `key_lookup`
+    /// allows it.
     ///
     /// `timeline_view` resolves to that view. It is a future so that building
     /// the view overlaps the metadata table open and the schema reads.
@@ -2418,7 +2420,9 @@ impl Table {
         // about log files appended after it — so a slice assembled from range
         // metadata alone is missing either its base file or its newest logs.
         //
-        // Read the slice that is live at the end of the window instead. The
+        // Read the slice that is live at the end of the range instead, as a
+        // snapshot read of `timeline` at `end_timestamp` would, with the log
+        // files of the range that a later compaction's slice holds. The
         // commit-time mask then narrows its rows back to the window.
         let touched: HashSet<(&str, &str)> = file_groups
             .iter()
@@ -2431,8 +2435,9 @@ impl Table {
             .collect();
 
         let timeline_view = timeline
-            .create_window_view(end_timestamp, window_end)
-            .await?;
+            .create_view_as_of(end_timestamp)
+            .await?
+            .of_window(base_file_only);
         let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
             end_timestamp,
             async { Ok(&timeline_view) },

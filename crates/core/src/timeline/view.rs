@@ -33,6 +33,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::TimelineLayoutVersion;
 use crate::file_group::FileGroup;
+use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::timeline::completion_time::CompletionTimeView;
 use crate::timeline::instant::Instant;
@@ -49,7 +50,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TimelineView {
     /// The "as of" timestamp for the snapshot query.
-    /// For incremental queries, see `Timeline::create_window_view`.
+    /// It is also the end timestamp for incremental queries.
     as_of_timestamp: String,
 
     /// The start timestamp when the view is used for incremental queries.
@@ -93,13 +94,16 @@ pub struct TimelineView {
     /// What placing log files of archived delta commits reads, on timeline
     /// layout 2.
     log_placement: Option<LogPlacementReader>,
+
+    /// Whether [`Self::file_slice_of`] plans an incremental window.
+    of_window: bool,
 }
 
 impl TimelineView {
     /// Create a new timeline view.
     ///
     /// # Arguments
-    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; for incremental queries, the time that file slices are planned as of
+    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; also the end timestamp for incremental queries
     /// * `start_timestamp` - The start timestamp for incremental queries
     /// * `completed_commits` - Iterator over completed commit instants to build the view from
     /// * `excluding_file_groups` - File groups to exclude (e.g., replaced by clustering)
@@ -168,13 +172,26 @@ impl TimelineView {
             pending_instants: HashSet::new(),
             pending_compactions: HashSet::new(),
             log_placement: None,
+            of_window: false,
         }
     }
 
-    /// Take file slices as of `timestamp`, and leave the excluded file groups.
-    pub(crate) fn with_as_of_timestamp(mut self, timestamp: String) -> Self {
-        self.as_of_timestamp = timestamp;
+    /// Plan an incremental window, whose latest commit this view is as of.
+    /// A read of base files alone takes no log files from later slices.
+    pub(crate) fn of_window(mut self, base_file_only: bool) -> Self {
+        self.of_window = !base_file_only;
         self
+    }
+
+    /// The slice of `file_group` that this view reads.
+    pub(crate) fn file_slice_of(&self, file_group: &FileGroup) -> Option<FileSlice> {
+        if self.of_window {
+            file_group.window_slice(&self.as_of_timestamp)
+        } else {
+            file_group
+                .get_file_slice_as_of(&self.as_of_timestamp)
+                .cloned()
+        }
     }
 
     /// Set the active instants that have not completed.
