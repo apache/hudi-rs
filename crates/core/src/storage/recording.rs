@@ -23,8 +23,8 @@
 //! created on the calling thread go through it, which reaches code that builds
 //! its own storage, such as opening a table. Each recorded request is delayed,
 //! so requests that run one after another cannot overlap by accident.
-//! [`record_all_storage_requests`] also records and delays each PUT and DELETE,
-//! for a test of a write.
+//! [`record_all_storage_requests`] also records and delays each PUT, DELETE
+//! and recursive LIST, for a test of a write.
 //! [`record_storage_requests_around_first_list`] also fixes the order of
 //! concurrent requests, to replay a writer acting between them, and can report
 //! GET last-modified times at whole seconds, as an HTTP `Last-Modified` header
@@ -306,12 +306,13 @@ impl ObjectStore for RecordingObjectStore {
         if !self.recorder.writes {
             return self.inner.delete_stream(locations);
         }
-        // One request per location, as the single-object deletes of a write
-        // are; a bulk delete would batch them.
+        // One request per location, all in flight together, so a stream of
+        // deletes takes one round trip, as it does on the stores that batch
+        // deletes (S3, Azure).
         let inner = self.inner.clone();
         let recorder = self.recorder.clone();
         locations
-            .then(move |location| {
+            .map(move |location| {
                 let inner = inner.clone();
                 let recorder = recorder.clone();
                 async move {
@@ -333,11 +334,34 @@ impl ObjectStore for RecordingObjectStore {
                     result
                 }
             })
+            .buffer_unordered(usize::MAX)
             .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        if !self.recorder.writes {
+            return self.inner.list(prefix);
+        }
+        // One request however many objects it returns, as a store pages a
+        // listing of a few hundred markers in one response.
+        let inner = self.inner.clone();
+        let recorder = self.recorder.clone();
+        let prefix = prefix.cloned();
+        futures::stream::once(async move {
+            let start = now();
+            tokio::time::sleep(recorder.delay).await;
+            let listed: Vec<Result<ObjectMeta>> = inner.list(prefix.as_ref()).collect().await;
+            recorder.log.push(Request {
+                kind: RequestKind::List,
+                head: false,
+                path: prefix.map(|p| p.to_string()).unwrap_or_default(),
+                start,
+                end: now(),
+            });
+            futures::stream::iter(listed)
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

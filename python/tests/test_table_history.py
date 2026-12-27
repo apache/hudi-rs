@@ -184,7 +184,11 @@ def test_bad_versions_raise(tmp_path):
 
 
 def test_archived_commits_leave_versions_uncounted(tmp_path):
-    keep = {"hoodie.keep.min.commits": "1", "hoodie.keep.max.commits": "2"}
+    keep = {
+        "hoodie.keep.min.commits": "1",
+        "hoodie.keep.max.commits": "2",
+        "hoodie.metadata.compact.max.delta.commits": "1",
+    }
     table, results = written_table(tmp_path / "trips", "cow", keep)
     history = table.get_history()
 

@@ -32,8 +32,9 @@ use crate::storage::error::StorageError::{InvalidPath, UrlParseError};
 /// file system, so `lake/t`, `./lake/t` and `../lake/t` work like an absolute path. Folding is
 /// lexical: `link/..` is the current directory even when `link` is a symbolic link. A string
 /// with a scheme that fails to parse, such as `s3://bucket:bad/t`, is an error, not a path.
+/// On Windows, a path that starts with a drive letter, such as `C:\lake\t`, is a local path.
 pub fn parse_uri(uri: &str) -> Result<Url> {
-    let mut url = match Url::parse(uri) {
+    let mut url = match parse_url(uri) {
         Ok(url) => url,
         Err(e @ url::ParseError::RelativeUrlWithoutBase) => {
             local_directory_url(uri).ok_or(UrlParseError(e))?
@@ -49,15 +50,27 @@ pub fn parse_uri(uri: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Parses a URL, taking a Windows path that starts with a drive letter as no URL. No URL
+/// scheme in use is a single letter, but `C:\lake\t` parses as a URL with the scheme `c`.
+fn parse_url(uri: &str) -> std::result::Result<Url, url::ParseError> {
+    match uri.as_bytes() {
+        [drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => {
+            Err(url::ParseError::RelativeUrlWithoutBase)
+        }
+        _ => Url::parse(uri),
+    }
+}
+
 /// Returns a table base URI that does not depend on the current directory: a relative local
 /// path becomes the `file://` URL [`parse_uri`] resolves it to, and anything else is returned
-/// as given.
+/// as given. On Windows, an absolute local path becomes a `file://` URL too, since callers that
+/// parse the result as a URL would take the drive letter for a scheme.
 ///
 /// A table resolves its base URI once, where it is created or opened, so changing the current
 /// directory later does not move it. A path that cannot be resolved is returned as given, and
 /// [`parse_uri`] reports the error when storage is built from it.
 pub fn absolute_base_uri(uri: &str) -> String {
-    if Url::parse(uri).is_ok() || Path::new(uri).is_absolute() {
+    if parse_url(uri).is_ok() || (cfg!(not(windows)) && Path::new(uri).is_absolute()) {
         return uri.to_string();
     }
     parse_uri(uri).map_or_else(|_| uri.to_string(), |url| url.to_string())
@@ -206,6 +219,24 @@ mod tests {
             expected.as_str().trim_end_matches('/')
         );
         for unchanged in ["/lake/t", "file:///lake/t", "s3://bucket/lake/t", ""] {
+            assert_eq!(absolute_base_uri(unchanged), unchanged);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_a_local_path() {
+        for (path, expected) in [
+            (r"C:\lake\t", "file:///C:/lake/t"),
+            ("C:/lake/t", "file:///C:/lake/t"),
+            (r"c:\lake\t\", "file:///C:/lake/t"),
+            (r"C:\lake\x\..\my t", "file:///C:/lake/my%20t"),
+            (r"\\server\share\t", "file://server/share/t"),
+        ] {
+            assert_eq!(parse_uri(path).unwrap().as_str(), expected, "{path}");
+            assert_eq!(absolute_base_uri(path), expected, "{path}");
+        }
+        for unchanged in ["file:///C:/lake/t", "s3://bucket/lake/t"] {
             assert_eq!(absolute_base_uri(unchanged), unchanged);
         }
     }

@@ -52,6 +52,7 @@ async fn test_archival_never_passes_replacecommit() {
         .with_record_key_fields(["id"])
         .with_option("hoodie.keep.min.commits", "4")
         .with_option("hoodie.keep.max.commits", "6")
+        .with_option("hoodie.metadata.compact.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
