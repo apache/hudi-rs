@@ -212,11 +212,14 @@ removing both, when any other file has its instant time. Two cases stay open: a
 write verb does not see an instant of another action whose first file is stored
 after the listing at its start, and `start_commit` does not see a write verb's
 stored after its own. Both take two processes and the same millisecond. The
-later write is then refused only at its commit, and on a table without a
-metadata table readers count the rows of its data files, before that and after,
-since its instant time is that of a completed commit. A rollback of an instant
-of `start_commit` is then refused as well, for the same reason, so those rows
-stay.
+write that completes second is then refused only at its commit, and on a table
+without a metadata table readers count the rows of its data files, before that
+and after, since its instant time is that of a completed commit. A rollback of
+an instant of `start_commit` is then refused as well, for the same reason, so
+those rows stay. `recommit` is not refused: it takes any completed instant at
+its instant time for its own, without comparing the action, and returns success
+although its write was never committed. On a table with a metadata table its
+rows are then missing without an error.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a

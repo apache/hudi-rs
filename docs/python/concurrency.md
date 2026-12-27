@@ -75,11 +75,13 @@ The setting also has an older key, `hoodie.cleaner.policy.failed.writes`, and th
 wins when both are set. If the table stores one value and you pass another, opening it therefore
 depends on the keys:
 
-- The table stores the current key: opening raises an error that names both values. If you pass the
-  older key, it does so only when one of the two values is `LAZY`; otherwise the table opens, since
-  every other value leaves the detection off.
-- The table stores the older key: opening raises the same error if you pass the older key too. If you
-  pass the current key, the table opens and your value is used.
+- Both use the same key, current or older: any difference, except in upper and lower case, raises an
+  error that names both values.
+- The table stores the current key and you pass the older one: opening raises that error only when
+  one of the two values is `LAZY`. Otherwise the table opens, since every other value leaves the
+  detection off.
+- The table stores the older key and you pass the current one: the table opens and your value is
+  used.
 
 This is rare: neither hudi-rs nor Spark stores the setting by itself, only when someone passes it to
 `HudiTable.create` or adds it to the table's properties.

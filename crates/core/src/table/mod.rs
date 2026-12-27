@@ -3445,7 +3445,10 @@ impl Table {
     /// write verb such as [`Self::append`], on any handle in this process,
     /// fails with [`CoreError::WriteConflict`] rather than roll it back. By
     /// default a table has one writer process: a write verb in another process
-    /// rolls the instant back, and its commit then fails.
+    /// rolls the instant back, and its commit then usually fails. The call
+    /// fails with [`CoreError::WriteConflict`], and leaves nothing on the
+    /// timeline, when it finds another instant at the instant time it was
+    /// given, as another process can create; call it again.
     ///
     /// With `hoodie.clean.failed.writes.policy` set to `LAZY` in this handle's
     /// options, the instant also keeps a heartbeat at
@@ -3649,8 +3652,8 @@ impl Table {
 
     /// [`Self::commit`] after a restart, from the statuses the caller
     /// checkpointed for `instant`. An instant that already completed keeps
-    /// its commit and has its markers deleted. Fails if a status's file does
-    /// not exist.
+    /// its commit and has its markers deleted, without a check that this
+    /// writer completed it. Fails if a status's file does not exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the

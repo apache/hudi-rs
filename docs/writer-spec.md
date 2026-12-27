@@ -223,10 +223,10 @@ following Java's write client:
    clones are dropped. While it is open, a write verb on any handle of the
    process refuses to roll it back; after that, the next one rolls it back and
    deletes its staged files, once its heartbeat has expired if it keeps one.
-   Beside the inflight file, it lists the timeline, and fails with
-   `WriteConflict` when another instant has its instant time. When that listing
-   or the inflight file's store fails, or it finds such an instant, it deletes
-   both files.
+   When the inflight file's store fails, it deletes both files. Unless
+   `hoodie.clean.failed.writes.policy` is `LAZY`, it lists the timeline beside
+   the inflight file, and fails with `WriteConflict` when another instant has its
+   instant time. It then deletes both files, as when that listing fails.
    Under `hoodie.clean.failed.writes.policy=LAZY`, as in Java, it also stores
    the instant's heartbeat, `.hoodie/.heartbeat/<instant>`, before the
    requested file, and keeps refreshing it
@@ -237,7 +237,9 @@ following Java's write client:
    `WriteConflict` when another writer's pending instant is open in the process
    or has a live heartbeat, and when the timeline, listed again once its
    fencing files are stored, shows another pending write; it then removes its
-   fencing files. Unlike a verb, it rolls back no failed write, since the
+   fencing files. When this later listing fails, the call fails and leaves them:
+   the instant stays pending, without a heartbeat, for the next write verb to
+   roll back. Unlike a verb, it rolls back no failed write, since the
    caller may start an instant before it recommits the ones it checkpointed:
    pending writes that were not open in the process and whose heartbeats were
    missing or expired at the start, and the other open instants of the same
@@ -378,7 +380,10 @@ following Java's write client:
    the coordinator does (`restartHeartbeat`), so no write of this process, nor
    a writer that reads the heartbeat after that, rolls the instant back. It fails
    if a status's file is missing, before it touches the metadata table. On a
-   completed instant, it only deletes the markers and the heartbeat. The table
+   completed instant, it only deletes the markers and the heartbeat, and returns
+   success. It does not check that the completed instant is its own: one of
+   another action that another process completed at the same instant time is
+   taken for it. The table
    lock is in-process, so `recommit` requires the writer that started the
    instant to have stopped.
 7. `rollback(instant)` rolls back one pending write instant

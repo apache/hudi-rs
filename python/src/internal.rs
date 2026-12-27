@@ -2152,6 +2152,10 @@ impl HudiTable {
     ///         or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
     ///         partitioned table, or is not empty on an unpartitioned table. No
     ///         instant is created.
+    ///     HudiWriteConflictError: If another process created an instant at the same
+    ///         instant time; call it again. Also if it finds another write running in
+    ///         this process or, when this table was opened with
+    ///         ``hoodie.clean.failed.writes.policy`` set to ``LAZY``, in another one.
     #[pyo3(signature = (operation, *, partition_paths=None))]
     fn start_commit(
         &mut self,
