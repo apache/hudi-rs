@@ -48,13 +48,16 @@ The binding raises built-in exceptions for invalid Python arguments:
 | Exception | Raised for |
 |---|---|
 | `ValueError` | an unknown `table_type`; an `update` dict whose key is not a column or whose value does not fit the column |
-| `TypeError` | an argument of the wrong Python type, such as a list as an `IN` filter value |
+| `TypeError` | an argument of the wrong Python type, such as a number in an `IN` filter list |
 | `RuntimeError` | a call on a `HudiTable` another thread is writing through (see [Concurrency](concurrency.md#threads)) |
 
-Subclasses of `HudiCoreError` per kind of failure are not yet available.
+Some kinds of failure raise a subclass of `HudiCoreError`, such as `HudiWriteConflictError` when
+another write on the table is still running (see
+[One writer per table](concurrency.md#one-writer-per-table)). The docstrings in
+[`_internal.pyi`](../../python/hudi/_internal.pyi) describe each one.
 
 A write that fails before its last step leaves no commit behind: readers keep seeing the table
-as before, and the next write rolls back the partial files (see
+as before, and a later write rolls back the partial files (see
 [Maintenance](maintenance.md#failed-writes), which covers the version 6 exception). The last
 step stores the completed instant, and storage can report that write as failed after keeping
 it, so the commit may be visible after all. Retrying an `upsert`, an `update`, an overwrite or
@@ -151,7 +154,7 @@ or as options when opening it. The main ones hudi-rs reads:
 |---|---|---|
 | `hoodie.parquet.max.file.size` | 120 MB | largest Parquet file a write produces |
 | `hoodie.parquet.small.file.limit` | 100 MB | upserts add new rows to files smaller than this first |
-| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed`, in any case; an unrecognized value writes `zstd` without an error |
+| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `lz4_raw`, `brotli`, `uncompressed`, in any case. An unrecognized value writes `zstd` without an error. Java readers need Parquet 1.13 or later to read `lz4_raw` files. |
 | `hoodie.write.task.parallelism` | twice the CPU count | data files encoded and stored at once |
 | `hoodie.compact.inline` | `false` | compact a merge-on-read table in the write call |
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |

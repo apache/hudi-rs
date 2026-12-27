@@ -28,8 +28,8 @@ use crate::timeline::instant::{Action, Instant};
 use crate::timeline::layout_one_archive::avro_value_to_json;
 use crate::timeline::loader::check_archived_time;
 use crate::timeline::lsm_tree::{
-    HistoryColumns, HistoryRow, LsmFileEntry, files_holding, read_history_file,
-    with_current_manifest,
+    HistoryColumns, HistoryRow, LsmFileEntry, files_holding, read_current_history,
+    read_history_file,
 };
 use crate::timeline::selector::TimelineSelector;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
@@ -40,7 +40,7 @@ pub(crate) async fn read_layout_two_archive(
     storage: &Storage,
     history_dir: &str,
 ) -> Result<Vec<HistoryRow>> {
-    with_current_manifest(storage, history_dir, |manifest| async move {
+    read_current_history(storage, history_dir, |manifest| async move {
         let files: Vec<&LsmFileEntry> = manifest.files.iter().collect();
         rows_in(storage, history_dir, &files, HistoryColumns::Instants, None).await
     })
@@ -61,7 +61,7 @@ pub(crate) async fn read_layout_two_archived_metadata(
     requested_time: &str,
     action: &str,
 ) -> Result<Option<Option<Vec<u8>>>> {
-    with_current_manifest(storage, history_dir, |manifest| async move {
+    read_current_history(storage, history_dir, |manifest| async move {
         let holding = files_holding(&manifest, requested_time);
         let others: Vec<&LsmFileEntry> = manifest
             .files
@@ -95,7 +95,7 @@ pub(crate) enum ArchivedRow {
     Selected(Instant),
     /// An instant the selector does not admit.
     NotSelected,
-    /// A row of an action [`Action`] does not name, such as a savepoint, which
+    /// A row of an action [`Action`] does not name, such as `indexing`, which
     /// is skipped as on timeline layout 1.
     Unsupported(String),
     /// A row the active timeline could not read either: no action, or a time
@@ -424,7 +424,7 @@ mod tests {
                     (
                         "20240101000002000",
                         Some("20240101000002500"),
-                        Some("savepoint"),
+                        Some("indexing"),
                         None,
                     ),
                     ("20240101000003000", Some("20240101000003500"), None, None),
@@ -629,6 +629,13 @@ mod tests {
         assert_eq!(
             class(
                 row("20240101000000000", "20240101000000000", Some("savepoint")),
+                &every
+            ),
+            "selected 20240101000000000_20240101000000000.savepoint"
+        );
+        assert_eq!(
+            class(
+                row("20240101000000000", "20240101000000000", Some("indexing")),
                 &every
             ),
             "unsupported"

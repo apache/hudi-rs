@@ -28,6 +28,8 @@ use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use std::collections::HashMap;
 
+use crate::config::error::{ConfigError, Result as ConfigResult};
+
 /// Context for detecting delete records in the merge pipeline.
 ///
 /// Built from table properties and schema. Tells the buffer
@@ -96,18 +98,21 @@ impl DeleteContext {
     /// - Extracts custom delete marker from properties (DELETE_KEY, DELETE_MARKER).
     /// - Checks if `_hoodie_is_deleted` field exists in the table schema.
     /// - `hoodie_operation_pos` is NOT set here (set in `with_reader_schema`).
-    pub fn new(props: &HashMap<String, String>, table_schema: &SchemaRef) -> Self {
-        let custom_delete_marker = Self::get_custom_delete_marker(props);
+    ///
+    /// Fails when only half of the custom delete marker is configured; see
+    /// [`Self::get_custom_delete_marker`].
+    pub fn new(props: &HashMap<String, String>, table_schema: &SchemaRef) -> ConfigResult<Self> {
+        let custom_delete_marker = Self::get_custom_delete_marker(props)?;
         let has_built_in_delete_field = table_schema
             .column_with_name("_hoodie_is_deleted")
             .is_some();
 
-        Self {
+        Ok(Self {
             custom_delete_marker,
             has_built_in_delete_field,
             hoodie_operation_pos: None,
             reader_schema: table_schema.clone(),
-        }
+        })
     }
 
     /// Create a `DeleteContext` from table properties only (no schema yet).
@@ -118,16 +123,16 @@ impl DeleteContext {
     /// through to runtime column lookups rather than skipping checks.
     ///
     /// Call `with_reader_schema()` later to provide actual schema info.
-    pub fn from_props(props: &HashMap<String, String>) -> Self {
-        let custom_delete_marker = Self::get_custom_delete_marker(props);
-        Self {
+    pub fn from_props(props: &HashMap<String, String>) -> ConfigResult<Self> {
+        let custom_delete_marker = Self::get_custom_delete_marker(props)?;
+        Ok(Self {
             custom_delete_marker,
             // Conservative: assume the field might exist. Delete detection will
             // do a runtime column lookup and handle absence gracefully.
             has_built_in_delete_field: true,
             hoodie_operation_pos: None,
             reader_schema: arrow_schema::Schema::empty().into(),
-        }
+        })
     }
 
     /// Phase 2: Enrich with the reader schema.
@@ -157,11 +162,14 @@ impl DeleteContext {
     ///    `AWSDmsAvroPayload` / `MySqlDebeziumAvroPayload` / `PostgresDebeziumAvroPayload`
     ///    payloads are SYNTHESIZED from the payload class (they are not stored).
     ///
-    /// Both the key and marker must be present and non-empty (matching Java's
-    /// `DELETE_MARKER should be configured with DELETE_KEY` invariant).
+    /// Both the key and marker must be present and non-empty. When only one of
+    /// them resolves and no legacy payload supplies the pair, this fails with
+    /// [`ConfigError::InvalidValue`], as Java's
+    /// `Either custom delete key or marker is not specified` does: ignoring the
+    /// half config would leave the rows meant as deletes visible.
     pub(crate) fn get_custom_delete_marker(
         props: &HashMap<String, String>,
-    ) -> Option<(String, String)> {
+    ) -> ConfigResult<Option<(String, String)>> {
         // (1) Prefixed (as persisted) or bare Java delete key/marker.
         let lookup = |suffix: &str| {
             props
@@ -170,12 +178,24 @@ impl DeleteContext {
                 .filter(|v| !v.is_empty())
                 .cloned()
         };
-        if let (Some(key), Some(marker)) = (lookup(DELETE_KEY_PROP), lookup(DELETE_MARKER_PROP)) {
-            return Some((key, marker));
-        }
+        let (key, marker) = match (lookup(DELETE_KEY_PROP), lookup(DELETE_MARKER_PROP)) {
+            (Some(key), Some(marker)) => return Ok(Some((key, marker))),
+            halves => halves,
+        };
 
         // (2) Legacy-payload synthesis for tables below version NINE.
-        Self::synthesize_legacy_delete_marker(props)
+        if let Some(synthesized) = Self::synthesize_legacy_delete_marker(props) {
+            return Ok(Some(synthesized));
+        }
+
+        let (set, value, missing) = match (key, marker) {
+            (Some(key), None) => (DELETE_KEY_PROP, key, DELETE_MARKER_PROP),
+            (None, Some(marker)) => (DELETE_MARKER_PROP, marker, DELETE_KEY_PROP),
+            _ => return Ok(None),
+        };
+        Err(ConfigError::InvalidValue(format!(
+            "{set}={value} is set without {missing}; a custom delete marker needs both"
+        )))
     }
 
     /// Synthesize the delete key/marker from the payload class for tables below
@@ -257,7 +277,7 @@ mod tests {
                 "D".to_string(),
             ),
         ]);
-        let ctx = DeleteContext::new(&props, &schema());
+        let ctx = DeleteContext::new(&props, &schema()).unwrap();
         assert_eq!(
             ctx.custom_delete_marker,
             Some(("Op".to_string(), "D".to_string())),
@@ -270,7 +290,9 @@ mod tests {
             ("hoodie.payload.delete.marker".to_string(), "D".to_string()),
         ]);
         assert_eq!(
-            DeleteContext::new(&bare, &schema()).custom_delete_marker,
+            DeleteContext::new(&bare, &schema())
+                .unwrap()
+                .custom_delete_marker,
             Some(("Op".to_string(), "D".to_string()))
         );
 
@@ -286,7 +308,9 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            DeleteContext::new(&old_keys, &schema()).custom_delete_marker,
+            DeleteContext::new(&old_keys, &schema())
+                .unwrap()
+                .custom_delete_marker,
             None,
             "the non-Java (old hudi-rs) keys must NOT configure a delete marker"
         );
@@ -305,7 +329,9 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            DeleteContext::new(&aws_v6, &schema()).custom_delete_marker,
+            DeleteContext::new(&aws_v6, &schema())
+                .unwrap()
+                .custom_delete_marker,
             Some(("Op".to_string(), "D".to_string())),
             "AWS DMS payload (v6) synthesizes Op/D"
         );
@@ -318,7 +344,9 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            DeleteContext::new(&pg_v6, &schema()).custom_delete_marker,
+            DeleteContext::new(&pg_v6, &schema())
+                .unwrap()
+                .custom_delete_marker,
             Some(("_change_operation_type".to_string(), "d".to_string())),
             "Postgres Debezium payload (v6) synthesizes _change_operation_type/d"
         );
@@ -332,9 +360,78 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            DeleteContext::new(&aws_v9, &schema()).custom_delete_marker,
+            DeleteContext::new(&aws_v9, &schema())
+                .unwrap()
+                .custom_delete_marker,
             None,
             "v9+ does not synthesize; the marker is persisted as a merge property"
+        );
+    }
+
+    /// Only one half of the custom delete marker configured is a config error,
+    /// as Java's `Either custom delete key or marker is not specified`. A legacy
+    /// payload that supplies the pair is not.
+    #[test]
+    fn test_get_custom_delete_marker_half_config_is_refused() {
+        let props = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        for (half, set, missing) in [
+            (
+                props(&[("hoodie.payload.delete.field", "Op")]),
+                "hoodie.payload.delete.field=Op",
+                "hoodie.payload.delete.marker",
+            ),
+            (
+                props(&[("hoodie.payload.delete.marker", "D")]),
+                "hoodie.payload.delete.marker=D",
+                "hoodie.payload.delete.field",
+            ),
+            (
+                props(&[(
+                    "hoodie.record.merge.property.hoodie.payload.delete.field",
+                    "Op",
+                )]),
+                "hoodie.payload.delete.field=Op",
+                "hoodie.payload.delete.marker",
+            ),
+            (
+                props(&[
+                    ("hoodie.payload.delete.field", "Op"),
+                    ("hoodie.payload.delete.marker", ""),
+                ]),
+                "hoodie.payload.delete.field=Op",
+                "hoodie.payload.delete.marker",
+            ),
+        ] {
+            let err = DeleteContext::get_custom_delete_marker(&half).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::InvalidValue(msg)
+                    if msg.contains(&format!("{set} is set without {missing}"))),
+                "unexpected error for {half:?}: {err}"
+            );
+            assert!(DeleteContext::new(&half, &schema()).is_err());
+            assert!(DeleteContext::from_props(&half).is_err());
+        }
+
+        assert_eq!(
+            DeleteContext::get_custom_delete_marker(&props(&[])).unwrap(),
+            None
+        );
+        let legacy = props(&[
+            ("hoodie.table.version", "6"),
+            (
+                "hoodie.compaction.payload.class",
+                "org.apache.hudi.common.model.AWSDmsAvroPayload",
+            ),
+            ("hoodie.payload.delete.field", "Op"),
+        ]);
+        assert_eq!(
+            DeleteContext::get_custom_delete_marker(&legacy).unwrap(),
+            Some(("Op".to_string(), "D".to_string()))
         );
     }
 }

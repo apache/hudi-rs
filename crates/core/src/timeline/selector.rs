@@ -259,9 +259,10 @@ impl TimelineSelector {
     }
 
     /// The inclusive lower bound on an instant's requested time that
-    /// [`Self::try_create_instant`] applies.
-    pub(crate) fn start_datetime(&self) -> Option<DateTime<Utc>> {
-        self.start_datetime
+    /// [`Self::try_create_instant`] applies, compared by
+    /// [`instant_time_sort_key`]; `None` when it admits every time.
+    pub(crate) fn requested_time_lower_bound(&self) -> Option<&str> {
+        lower_bound(self.start_timestamp.as_deref())
     }
 
     /// The actions selected; empty selects every action.
@@ -509,7 +510,7 @@ impl TimelineSelector {
     /// is bounded by `hoodie.keep.min/max.commits`, so this is a short scan.
     ///
     /// Commits archived below the active timeline cannot be considered at all;
-    /// `Table::warn_if_window_predates_active_timeline` reports that shortfall.
+    /// `Table::refuse_window_predating_active_timeline` refuses such a window.
     fn select_by_completion_time(&self, timeline: &Timeline) -> Vec<Instant> {
         timeline
             .completed_commits
@@ -596,7 +597,7 @@ impl TimelineSelector {
 /// (`00000000000002`) sort below it, so as a bound it would leave that commit out. A start
 /// of another width, such as the short instants of some tests, stays a bound, compared as
 /// a string the way Java compares it.
-fn lower_bound(start: Option<&str>) -> Option<&str> {
+pub(crate) fn lower_bound(start: Option<&str>) -> Option<&str> {
     start.filter(|start| {
         let key = instant_time_sort_key(start);
         key.len() != EARLIEST_START_TIMESTAMP.len() || key.as_ref() > EARLIEST_START_TIMESTAMP
@@ -781,6 +782,17 @@ mod tests {
             actions: actions.to_vec(),
             timeline_layout_version: 1, // Default to layout v1 for tests
         }
+    }
+
+    #[test]
+    fn test_try_create_instant_longer_than_17_digits_keeps_milliseconds() {
+        let selector = create_test_selector(&[Action::Commit], &[State::Completed], None, None);
+        let instant = selector
+            .try_create_instant("20240101000000123001.commit")
+            .unwrap();
+
+        assert_eq!(instant.requested_time, "20240101000000123001");
+        assert_eq!(instant.epoch_millis, 1_704_067_200_123);
     }
 
     #[test]
