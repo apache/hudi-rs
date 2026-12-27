@@ -240,11 +240,23 @@ mod tests {
     /// Requests decode a path, so a character and its escape name one table.
     #[tokio::test]
     async fn test_escaped_characters_share_a_lock() {
-        for (one, other) in [
-            ("/lock-test/t@prod", "file:///lock-test/t%40prod"),
-            ("/lock-test/a=b,(c)", "file:///lock-test/a%3Db%2C%28c%29"),
-            ("s3://lock-test/t@prod", "s3://lock-test/%74%40prod"),
-        ] {
+        let same_pairs = if cfg!(windows) {
+            [
+                (r"C:\lock-test\t@prod", "file:///C:/lock-test/t%40prod"),
+                (
+                    r"C:\lock-test\a=b,(c)",
+                    "file:///C:/lock-test/a%3Db%2C%28c%29",
+                ),
+                ("s3://lock-test/t@prod", "s3://lock-test/%74%40prod"),
+            ]
+        } else {
+            [
+                ("/lock-test/t@prod", "file:///lock-test/t%40prod"),
+                ("/lock-test/a=b,(c)", "file:///lock-test/a%3Db%2C%28c%29"),
+                ("s3://lock-test/t@prod", "s3://lock-test/%74%40prod"),
+            ]
+        };
+        for (one, other) in same_pairs {
             let held = InProcessLockProvider::new(one);
             let _lease = held.lock().await.unwrap();
             let other_provider = InProcessLockProvider::new(other);
