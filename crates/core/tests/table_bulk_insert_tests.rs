@@ -24,9 +24,12 @@ use arrow::array::{Int32Array, StringArray};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
 use hudi_core::error::CoreError;
 use hudi_core::error::Result;
 use hudi_core::table::{QueryType, ReadOptions, Table};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
 use tempfile::tempdir;
 
 fn write_table_properties(base_dir: &std::path::Path) -> Result<()> {
@@ -337,6 +340,39 @@ fn id_name_batch(ids: Vec<i32>, names: Vec<&str>) -> RecordBatch {
         ],
     )
     .expect("valid batch")
+}
+
+#[tokio::test]
+async fn test_append_with_lz4_raw_codec_reads_back() -> Result<()> {
+    let temp_dir = tempdir()?;
+    let path = temp_dir.path().to_str().expect("valid temp path");
+    Table::create(path)
+        .with_table_name("codec_test")
+        .with_record_key_fields(["id"])
+        .create()
+        .await?;
+    let mut table =
+        Table::new_with_options(path, [("hoodie.parquet.compression.codec", "lz4_raw")]).await?;
+    let written = id_name_batch(vec![1, 2], vec!["alice", "bob"]);
+    table.append([written.clone()]).await?;
+
+    let reopened = Table::new(path).await?;
+    let slices = reopened.get_file_slices(&ReadOptions::new()).await?;
+    assert_eq!(slices.len(), 1);
+    let base_file = slices[0].base_file_relative_path()?.expect("base file");
+    let bytes = tokio::fs::read(temp_dir.path().join(base_file)).await?;
+    let parquet = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
+    for row_group in parquet.metadata().row_groups() {
+        for column in row_group.columns() {
+            assert_eq!(column.compression(), Compression::LZ4_RAW);
+        }
+    }
+
+    let read = reopened
+        .read(&ReadOptions::new().with_projection(["id", "name"]))
+        .await?;
+    assert_eq!(concat_batches(&written.schema(), &read)?, written);
+    Ok(())
 }
 
 #[tokio::test]
