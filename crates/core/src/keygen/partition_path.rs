@@ -20,7 +20,7 @@
 //! Partition path rendering shared by the writer and staged writes, so a row's
 //! path equals the one a Java key generator derives for it.
 
-use arrow::array::{Array, StringArray, StringBuilder};
+use arrow::array::{Array, LargeStringArray, StringArray, StringBuilder, StringViewArray};
 use arrow::record_batch::RecordBatch;
 
 use crate::Result;
@@ -48,8 +48,9 @@ use crate::keygen::{DEFAULT_PARTITION_PATH, key_generator_kind};
 ///
 /// [`CoreError::Unsupported`] for a key generator the writer does not
 /// reproduce (timestamp-based, custom, or user-provided) or a partition column
-/// that is not `Utf8`, `Int32` or `Int64`. [`CoreError::Schema`] for a missing
-/// partition column. [`CoreError::Write`] for paths over 2 GiB in one batch.
+/// that is not `Utf8`, `LargeUtf8`, `Utf8View`, `Int32` or `Int64`.
+/// [`CoreError::Schema`] for a missing partition column. [`CoreError::Write`]
+/// for paths over 2 GiB in one batch.
 ///
 /// # Example
 ///
@@ -200,6 +201,12 @@ fn array_value_as_string(array: &dyn Array, row: usize) -> Result<String> {
     if let Some(strings) = array.as_any().downcast_ref::<StringArray>() {
         return Ok(strings.value(row).to_string());
     }
+    if let Some(strings) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return Ok(strings.value(row).to_string());
+    }
+    if let Some(strings) = array.as_any().downcast_ref::<StringViewArray>() {
+        return Ok(strings.value(row).to_string());
+    }
     use arrow::array::{Int32Array, Int64Array};
     if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
         return Ok(values.value(row).to_string());
@@ -208,7 +215,8 @@ fn array_value_as_string(array: &dyn Array, row: usize) -> Result<String> {
         return Ok(values.value(row).to_string());
     }
     Err(CoreError::Unsupported(
-        "partition field types currently support Utf8, Int32, and Int64".to_string(),
+        "partition field types currently support Utf8, LargeUtf8, Utf8View, Int32, and Int64"
+            .to_string(),
     ))
 }
 
@@ -218,6 +226,25 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::ArrayRef;
+
+    #[test]
+    fn test_partition_paths_support_large_and_view_strings() {
+        let configs = HudiConfigs::new([("hoodie.table.partition.fields", "region")]);
+        for (values, expected) in [
+            (
+                Arc::new(LargeStringArray::from(vec!["large"])) as ArrayRef,
+                "large",
+            ),
+            (
+                Arc::new(StringViewArray::from(vec!["view"])) as ArrayRef,
+                "view",
+            ),
+        ] {
+            let batch = RecordBatch::try_from_iter([("region", values)]).unwrap();
+            let paths = partition_path_column(&configs, &batch).unwrap();
+            assert_eq!(paths.value(0), expected);
+        }
+    }
 
     #[test]
     fn test_partition_paths_past_the_byte_limit_error() {
