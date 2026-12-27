@@ -173,16 +173,10 @@ fn entirely_null_or_empty_message(key: &str, fields: &[String]) -> String {
 /// Java `KeyGenUtils.getRecordKeyFields`: the configured record key fields,
 /// trimmed, with empty entries dropped. Empty means auto-generated keys.
 pub(crate) fn configured_record_key_fields(hudi_configs: &HudiConfigs) -> Result<Vec<String>> {
-    let fields: Vec<String> = hudi_configs
+    Ok(hudi_configs
         .try_get(RecordKeyFields)?
         .map(Into::into)
-        .unwrap_or_default();
-    Ok(fields
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .map(str::to_string)
-        .collect())
+        .unwrap_or_default())
 }
 
 /// Builds the `_hoodie_record_key` column of `batch` from the table's record
