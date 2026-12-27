@@ -648,17 +648,19 @@ async fn test_rollback_metadata_log_delete_failure_preserves_instant_for_retry()
     let dir = tempfile::tempdir().unwrap();
     let storage =
         Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
-    let failed = ".hoodie/metadata/files/.a_123.log.1_0-0-0";
-    let other = ".hoodie/metadata/files/.b_123.log.1_0-0-0";
+    let a = ".hoodie/metadata/files/.a_123.log.1_0-0-0";
+    let b = ".hoodie/metadata/files/.b_123.log.1_0-0-0";
     let inflight = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
     let requested = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.requested";
-    for path in [failed, other, inflight, requested] {
+    for path in [a, b, inflight, requested] {
         storage.put_file(path, vec![1]).await.unwrap();
     }
+    // Listing order varies. Fail the first log so a fail-fast loop would leave both.
+    static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let failing = Storage::new_with_object_store(
         storage.base_url.as_ref().clone(),
         Arc::new(DeleteFails(storage.object_store.clone(), |path| {
-            path.ends_with(".a_123.log.1_0-0-0")
+            path.contains("_123.log.") && FAILED.get_or_init(|| path.to_owned()) == path
         })),
         storage.hudi_configs.clone(),
     );
@@ -667,15 +669,22 @@ async fn test_rollback_metadata_log_delete_failure_preserves_instant_for_retry()
             .await
             .is_err()
     );
-    assert!(!storage.exists(other).await.unwrap());
-    for path in [failed, inflight, requested] {
+    let failed = FAILED.get().unwrap();
+    for path in [a, b] {
+        assert_eq!(
+            storage.exists(path).await.unwrap(),
+            failed.ends_with(path),
+            "{path}"
+        );
+    }
+    for path in [inflight, requested] {
         assert!(storage.exists(path).await.unwrap(), "{path}");
     }
 
     super::rollback::rollback_orphan_mdt_writes(&storage, "123")
         .await
         .unwrap();
-    for path in [failed, inflight, requested] {
+    for path in [a, b, inflight, requested] {
         assert!(!storage.exists(path).await.unwrap(), "{path}");
     }
 }
