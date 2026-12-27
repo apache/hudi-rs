@@ -111,8 +111,10 @@ fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String 
 
 /// The endpoint or account in `options` that the store at `url` connects to,
 /// as `key=value` pairs under the option's canonical name; `None` when they
-/// set none. An account the URL names is the one `object_store` uses, so the
-/// option is left out then, and an endpoint's trailing `/` doesn't count.
+/// set none. Keys are matched as `object_store` matches them, in any case, and
+/// an S3-specific endpoint wins over the general one, as it does there. An
+/// account the URL names is the one `object_store` uses, so the option is left
+/// out then, and an endpoint's trailing `/` doesn't count.
 fn store_endpoint(
     url: &url::Url,
     options: &std::collections::HashMap<String, String>,
@@ -121,31 +123,46 @@ fn store_endpoint(
     use object_store::aws::AmazonS3ConfigKey;
     use object_store::azure::AzureConfigKey;
 
-    let scheme = ObjectStoreScheme::parse(url).ok()?.0;
-    // `az://container` names none; `abfss://container@account.dfs...` and
-    // `https://account.blob...` name it in the host.
-    let url_names_account = url.host_str().is_some_and(|host| host.contains('.'));
-    let mut pairs: Vec<String> = options
-        .iter()
-        .filter_map(|(key, value)| {
-            let name = match scheme {
-                ObjectStoreScheme::AmazonS3 => match key.parse::<AmazonS3ConfigKey>().ok()? {
-                    key @ AmazonS3ConfigKey::Endpoint => key.as_ref().to_string(),
-                    _ => return None,
-                },
-                ObjectStoreScheme::MicrosoftAzure => match key.parse::<AzureConfigKey>().ok()? {
-                    AzureConfigKey::AccountName if url_names_account => return None,
-                    key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
-                        key.as_ref().to_string()
+    let value_of = |value: &String| value.trim().trim_end_matches('/').to_string();
+    let pairs: Vec<String> = match ObjectStoreScheme::parse(url).ok()?.0 {
+        ObjectStoreScheme::AmazonS3 => {
+            let (mut s3_endpoint, mut endpoint) = (None, None);
+            for (key, value) in options {
+                match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
+                    Ok(AmazonS3ConfigKey::S3Endpoint) => s3_endpoint = Some(value_of(value)),
+                    Ok(AmazonS3ConfigKey::Endpoint) => endpoint = Some(value_of(value)),
+                    _ => {}
+                }
+            }
+            let name = AmazonS3ConfigKey::Endpoint.as_ref();
+            s3_endpoint
+                .or(endpoint)
+                .map(|value| format!("{name}={value}"))
+                .into_iter()
+                .collect()
+        }
+        ObjectStoreScheme::MicrosoftAzure => {
+            // `az://container` names no account; `abfss://container@account.dfs...`
+            // and `https://account.blob...` name it in the host.
+            let url_names_account = url.host_str().is_some_and(|host| host.contains('.'));
+            let mut pairs: Vec<String> = options
+                .iter()
+                .filter_map(|(key, value)| {
+                    match key.to_ascii_lowercase().parse::<AzureConfigKey>().ok()? {
+                        AzureConfigKey::AccountName if url_names_account => None,
+                        key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
+                            Some(format!("{}={}", key.as_ref(), value_of(value)))
+                        }
+                        _ => None,
                     }
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            Some(format!("{name}={}", value.trim().trim_end_matches('/')))
-        })
-        .collect();
-    pairs.sort();
+                })
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            pairs
+        }
+        _ => return None,
+    };
     (!pairs.is_empty()).then(|| pairs.join(","))
 }
 
@@ -1614,11 +1631,30 @@ mod tests {
             one,
             key("s3://bucket/t", &[("aws_endpoint", "http://two:9000")])
         );
-        assert_eq!(
-            one,
-            key("s3://bucket/t", &[("aws_endpoint", "http://one:9000/")])
-        );
         assert_ne!(one, key("s3://bucket/t", &[]));
+        // Every way of naming the endpoint `one` is one entry.
+        for options in [
+            &[("aws_endpoint", "http://one:9000/")][..],
+            &[("aws_endpoint_url", "http://one:9000")],
+            &[("AWS_ENDPOINT_URL", "http://one:9000")],
+            &[("aws_endpoint_url_s3", "http://one:9000")],
+            &[
+                ("AWS_ENDPOINT_URL_S3", "http://one:9000"),
+                ("aws_endpoint", "http://two:9000"),
+            ],
+        ] {
+            assert_eq!(one, key("s3://bucket/t", options), "{options:?}");
+        }
+        for options in [
+            &[("AWS_ENDPOINT_URL", "http://two:9000")][..],
+            &[("aws_endpoint_url_s3", "http://two:9000")],
+            &[
+                ("aws_endpoint_url_s3", "http://two:9000"),
+                ("aws_endpoint", "http://one:9000"),
+            ],
+        ] {
+            assert_ne!(one, key("s3://bucket/t", options), "{options:?}");
+        }
         let abfss = "abfss://c@acct.dfs.core.windows.net/t";
         assert_eq!(
             key(abfss, &[]),
