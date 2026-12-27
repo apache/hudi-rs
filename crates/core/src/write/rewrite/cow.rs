@@ -642,7 +642,18 @@ impl MergePlan {
                     // `row_record_keys` refuses a null key, so every row is valid.
                     let old_keys = row_record_keys(configs, &old)?;
                     let keep: BooleanArray = (0..old.num_rows())
-                        .map(|row| Some(!evictions.contains_key(old_keys.value(row))))
+                        .map(|row| {
+                            let key = old_keys.value(row);
+                            if let Some(kind) = evictions.get(key) {
+                                evicted_deletes += 1;
+                                if *kind == EvictionKind::DeleteMarker {
+                                    evicted_marker_deletes += 1;
+                                }
+                                Some(false)
+                            } else {
+                                Some(true)
+                            }
+                        })
                         .collect();
                     filter_record_batch(&old, &keep)?
                 };
@@ -786,10 +797,15 @@ impl MergePlan {
                 };
                 (merged, matched)
             }
-            GroupOp::DeleteKeys { exact, keys_only } => {
+            GroupOp::DeleteKeys {
+                exact,
+                keys_only,
+                evictions,
+            } => {
                 let old_keys = row_record_keys(configs, &old)?;
                 let old_partitions = row_partition_paths(configs, &old, &self.partition)?;
-                let mut keep = Vec::with_capacity(old.num_rows());
+                let evict_only = !evictions.is_empty();
+                let mut selected = Vec::with_capacity(old.num_rows());
                 for row in 0..old.num_rows() {
                     let key = old_keys.value(row);
                     let partition = old_partitions.value(row);

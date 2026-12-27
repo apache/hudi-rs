@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -4450,6 +4450,33 @@ fn flagged_batch(rows: Vec<(&str, &str, i64, bool)>) -> RecordBatch {
     .unwrap()
 }
 
+fn flagged_int32_batch(rows: Vec<(&str, &str, Option<i32>, bool)>) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("value", DataType::Int32, true),
+        Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
 /// A delete marker deletes the stored row even in a partial upsert that does
 /// not select it, whether or not the input names the stored partition.
 #[tokio::test]
@@ -4582,6 +4609,9 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
         // `a` is deleted in place and `c` is deleted when it moves partitions.
         assert_eq!(result.num_deletes, 2, "{table_type:?}");
         assert_eq!(result.num_updates, 0, "{table_type:?}");
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(result.num_writes, 1, "{table_type:?}");
+        }
         let instant = table.timeline.completed_commits.last().unwrap().clone();
         let json = table
             .timeline
@@ -4685,11 +4715,17 @@ async fn test_upsert_moved_delete_marker_counts_old_group_delete_stat() {
             .unwrap();
 
         let result = table
-            .upsert([flagged_batch(vec![("a", "nyc", 2, true)])])
+            .upsert([flagged_batch(vec![
+                ("a", "nyc", 2, true),
+                ("missing", "nyc", 2, true),
+            ])])
             .await
             .unwrap();
         assert_eq!(result.num_updates, 0, "{table_type:?}");
         assert_eq!(result.num_deletes, 1, "{table_type:?}");
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(result.num_writes, 0, "{table_type:?}");
+        }
 
         let instant = table.timeline.completed_commits.last().unwrap().clone();
         let json = table
@@ -4728,6 +4764,59 @@ async fn test_upsert_moved_delete_marker_counts_old_group_delete_stat() {
             assert_eq!(sf_stats[0]["numWrites"].as_i64(), Some(0), "{table_type:?}");
         }
         assert!(rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_mor_moved_delete_marker_uses_reader_ordering_defaults() {
+    for value in [Some(0), None] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["value"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([flagged_int32_batch(vec![("a", "sf", Some(10), false)])])
+            .await
+            .unwrap();
+
+        let result = table
+            .upsert([flagged_int32_batch(vec![("a", "nyc", value, true)])])
+            .await
+            .unwrap();
+
+        assert_eq!(result.num_deletes, 1, "ordering value: {value:?}");
+        assert_eq!(result.num_writes, 0, "ordering value: {value:?}");
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            0,
+            "ordering value: {value:?}"
+        );
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
+            .tag_location(
+                &table,
+                &[HoodieKey {
+                    record_key: "a".to_string(),
+                    partition_path: "city=sf".to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            located[&HoodieKey {
+                record_key: "a".to_string(),
+                partition_path: "city=sf".to_string(),
+            }]
+                .is_none(),
+            "ordering value: {value:?}"
+        );
     }
 }
 
@@ -4780,6 +4869,9 @@ async fn test_upsert_in_place_delete_marker_counts_only_as_delete_in_write_stats
             Some(0),
             "{table_type:?}"
         );
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(sf_stats[0]["numWrites"].as_i64(), Some(0), "{table_type:?}");
+        }
     }
 }
 

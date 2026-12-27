@@ -443,10 +443,11 @@ pub async fn upsert_batches(
     // partition value MOVES — evicted from the group in its old partition and
     // inserted where its values say. Anything else leaves rows whose stored
     // partition columns disagree with the path they physically live in.
-    let mut evictions_by_group: HashMap<FileGroupKey, HashSet<String>> = HashMap::new();
+    let mut evictions_by_group: HashMap<FileGroupKey, HashMap<String, EvictionKind>> =
+        HashMap::new();
     // Merge-before-move (Java parity): find the cross-partition updates whose
     // incoming row loses the event-time merge; they stay in their old group.
-    let mut moved_candidates: HashMap<FileGroupKey, Vec<String>> = HashMap::new();
+    let mut moved_candidates: HashMap<FileGroupKey, Vec<HoodieKey>> = HashMap::new();
     for hoodie_key in &incoming_hoodie_keys {
         if let Some(location) = locations.get(hoodie_key).and_then(Option::as_ref)
             && location.partition_path != hoodie_key.partition_path
@@ -456,7 +457,7 @@ pub async fn upsert_batches(
                 moved_candidates
                     .entry(group)
                     .or_default()
-                    .push(hoodie_key.record_key.clone());
+                    .push(hoodie_key.clone());
             }
         }
     }
@@ -521,17 +522,23 @@ pub async fn upsert_batches(
         }
         let target = match located {
             Some(location) if location.partition_path == route_key.partition_path => {
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 Some(file_group_key(location))
             }
             // Losing cross-partition update: route to the OLD group as a
             // plain update; the event-time merge keeps the old row.
             Some(location) if rejected_moves.contains(&hoodie_key.record_key) => {
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 Some(file_group_key(location))
             }
             Some(location) => {
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 evictions_by_group
                     .entry(file_group_key(location))
                     .or_default()
@@ -569,13 +576,8 @@ pub async fn upsert_batches(
             ))
         })?;
         let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
-<<<<<<< HEAD
-        let evictions =
-            std::sync::Arc::new(evictions_by_group.remove(&file_id).unwrap_or_default());
-=======
-        let evict_keys = std::sync::Arc::new(evictions_by_group.remove(&group).unwrap_or_default());
+        let evictions = std::sync::Arc::new(evictions_by_group.remove(&group).unwrap_or_default());
         let (partition, file_id) = group;
->>>>>>> main
         plans.push(MergePlan {
             partition,
             file_id,

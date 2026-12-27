@@ -1655,8 +1655,9 @@ pub struct WriteResult {
     /// row; merge-on-read writes one tombstone per record key the index locates
     /// and counts those keys, so the count matches the rows a later scan removes
     /// while the index is accurate. A filter or key list matching no row makes
-    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
-    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
+    /// no commit and reports zero. Upserts count `_hoodie_is_deleted` markers
+    /// that remove existing rows on both table types; markers for missing keys
+    /// or rows that lose event-time ordering are not counted.
     pub num_deletes: usize,
 }
 
