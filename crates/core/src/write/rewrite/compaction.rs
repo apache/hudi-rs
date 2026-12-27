@@ -535,12 +535,7 @@ async fn execute_compaction(
             });
     }
     if let Some(error) = first_error {
-        let mut all_deleted = true;
-        for path in &written_paths {
-            if storage.delete_file(path).await.is_err() {
-                all_deleted = false;
-            }
-        }
+        let all_deleted = storage.delete_files(written_paths.clone()).await.is_ok();
         // As in the copy-on-write driver: the fencing files and markers are
         // the trail a rollback follows, so they stay while a data file does.
         if all_deleted {

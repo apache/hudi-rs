@@ -711,9 +711,7 @@ async fn mor_upsert_rows(
     let updated = match updated {
         Ok(updated) => updated,
         Err(error) => {
-            for path in &written_paths {
-                let _ = storage.delete_file(path).await;
-            }
+            let _ = storage.delete_files(written_paths.clone()).await;
             return Err(error);
         }
     };
@@ -1057,15 +1055,11 @@ async fn mor_delete_copies(
     let updated = match (first_error, updated) {
         (None, Some(Ok(updated))) => updated,
         (Some(error), _) | (None, Some(Err(error))) => {
-            for path in written_paths {
-                let _ = storage.delete_file(&path).await;
-            }
+            let _ = storage.delete_files(written_paths).await;
             return Err(error);
         }
         (None, None) => {
-            for path in written_paths {
-                let _ = storage.delete_file(&path).await;
-            }
+            let _ = storage.delete_files(written_paths).await;
             return Err(CoreError::Write(
                 "a delete log task ended before its block was built".to_string(),
             ));

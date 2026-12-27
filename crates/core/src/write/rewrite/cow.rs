@@ -227,9 +227,7 @@ pub(super) async fn rewrite(
         }
     }
     if let Some(error) = first_error {
-        for path in &written_paths {
-            let _ = storage.delete_file(path).await;
-        }
+        let _ = storage.delete_files(written_paths.clone()).await;
         return Err(error);
     }
 
@@ -1139,12 +1137,7 @@ pub(super) async fn commit_merge_plans(
         }
     }
     if let Some(error) = first_error {
-        let mut all_deleted = true;
-        for path in &written_paths {
-            if storage.delete_file(path).await.is_err() {
-                all_deleted = false;
-            }
-        }
+        let all_deleted = storage.delete_files(written_paths.clone()).await.is_ok();
         // Abort only when nothing this write produced is left behind: the
         // markers and fencing files are the trail a rollback follows, so
         // removing them while a data file survives orphans that file forever.
