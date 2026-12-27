@@ -512,26 +512,26 @@ impl Timeline {
             None,
         )?;
         let instants = self.load_instants_inner(&selector, desc).await?;
+        let is_clustering =
+            bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| async {
+                let metadata = self.get_instant_metadata(instant).await?;
+                let op_type = metadata
+                    .get("operationType")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        CoreError::CommitMetadata("Failed to get operation type".to_string())
+                    })?;
 
-        let metadata = bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| {
-            self.get_instant_metadata(instant)
-        })
-        .await?;
+                // Java writes the `WriteOperationType` enum name, not its lower-case value.
+                Ok(op_type == "CLUSTER")
+            })
+            .await?;
 
-        let mut clustering_instants = Vec::new();
-        for (instant, metadata) in instants.into_iter().zip(metadata) {
-            let op_type = metadata
-                .get("operationType")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CoreError::CommitMetadata("Failed to get operation type".to_string())
-                })?;
-
-            // Java writes the `WriteOperationType` enum name, not its lower-case value.
-            if op_type == "CLUSTER" {
-                clustering_instants.push(instant);
-            }
-        }
+        let clustering_instants = instants
+            .into_iter()
+            .zip(is_clustering)
+            .filter_map(|(instant, is_clustering)| is_clustering.then_some(instant))
+            .collect();
 
         Ok(clustering_instants)
     }
@@ -816,16 +816,17 @@ impl Timeline {
             Some(timestamp),
         )?;
         let instants = selector.select(self)?;
-        let metadata = bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| {
-            self.get_instant_metadata(instant)
-        })
-        .await?;
+        let replaced_file_groups =
+            bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| async {
+                let metadata = self.get_instant_metadata(instant).await?;
+                replaced_file_groups_from_replace_commit(&metadata)
+            })
+            .await?;
 
         let mut file_groups: HashSet<FileGroup> = HashSet::new();
-        for commit_metadata in metadata {
-            file_groups.extend(replaced_file_groups_from_replace_commit(&commit_metadata)?);
+        for replaced in replaced_file_groups {
+            file_groups.extend(replaced);
         }
-        // TODO: return file group and instants, and handle multi-writer fg id conflicts
         Ok(file_groups)
     }
 
@@ -947,20 +948,29 @@ impl Timeline {
             &self.hudi_configs,
         );
 
-        let metadata = bounded_in_order(&commits, TIMELINE_READ_CONCURRENCY, |commit| {
-            self.get_instant_metadata(commit)
+        let contributions = bounded_in_order(&commits, TIMELINE_READ_CONCURRENCY, |commit| async {
+            let metadata = self.get_instant_metadata(commit).await?;
+
+            let contribution = file_groups_from_commit_metadata_with_estimator(
+                &metadata,
+                &completion_time_view,
+                estimator,
+            )?;
+
+            let replaced = if commit.is_replacecommit() {
+                Some(replaced_file_groups_from_replace_commit(&metadata)?)
+            } else {
+                None
+            };
+
+            Ok((contribution, replaced))
         })
         .await?;
 
         let mut file_groups: HashSet<FileGroup> = HashSet::new();
         let mut replaced_file_groups: HashSet<FileGroup> = HashSet::new();
 
-        for (commit, commit_metadata) in commits.iter().zip(metadata) {
-            let contribution = file_groups_from_commit_metadata_with_estimator(
-                &commit_metadata,
-                &completion_time_view,
-                estimator,
-            )?;
+        for (contribution, replaced) in contributions {
             file_groups.merge(contribution.file_groups)?;
 
             // A delta commit that only appends names no base file, so it
@@ -974,9 +984,8 @@ impl Timeline {
                 }
             }
 
-            if commit.is_replacecommit() {
-                replaced_file_groups
-                    .extend(replaced_file_groups_from_replace_commit(&commit_metadata)?);
+            if let Some(replaced) = replaced {
+                replaced_file_groups.extend(replaced);
             }
         }
 
@@ -998,11 +1007,12 @@ mod tests {
 
     use url::Url;
 
-    use hudi_test::{SampleTable, assert_arrow_field_names_eq, assert_avro_field_names_eq};
-
     use crate::config::table::HudiTableConfig;
     use crate::metadata::meta_field::MetaField;
     use crate::timeline::instant::{Action, State};
+    use hudi_test::{
+        SampleTable, TableFormat, assert_arrow_field_names_eq, assert_avro_field_names_eq,
+    };
     #[tokio::test]
     async fn test_timeline_v8_nonpartitioned() {
         let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
@@ -1019,7 +1029,8 @@ mod tests {
         use std::time::Duration;
 
         let recording = record_storage_requests(Duration::from_millis(20), false);
-        let timeline = create_test_timeline(SampleTable::V8Nonpartitioned.url_to_cow()).await;
+        let timeline =
+            create_test_timeline(SampleTable::V9TxnsSimpleNometa.url_to_mor_avro()).await;
         let request_count = recording.log.all_requests().len();
 
         let file_groups = timeline.get_file_groups_between(None, None, None).await?;
@@ -1051,6 +1062,52 @@ mod tests {
             }),
             "metadata GETs did not overlap: {reads:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_replaced_file_groups_reads_metadata_concurrently() -> crate::Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use std::time::Duration;
+
+        let recording = record_storage_requests(Duration::from_millis(20), false);
+        let timeline =
+            create_test_timeline(SampleTable::V9TxnsSimpleNometa.url_to_mor_avro()).await;
+        let request_count = recording.log.all_requests().len();
+
+        let replaced = timeline
+            .get_replaced_file_groups_as_of("20260307162649840")
+            .await?;
+
+        assert!(
+            !replaced.is_empty(),
+            "expected replaced file groups from fixture"
+        );
+
+        let reads: Vec<_> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .skip(request_count)
+            .filter(|request| {
+                request.kind == RequestKind::Get && request.path.ends_with(".replacecommit")
+            })
+            .collect();
+
+        assert!(
+            reads.len() >= 2,
+            "expected multiple replacecommit metadata GETs: {reads:?}"
+        );
+
+        assert!(
+            reads.iter().enumerate().any(|(index, read)| {
+                reads[index + 1..]
+                    .iter()
+                    .any(|other| read.start < other.end && other.start < read.end)
+            }),
+            "replacecommit metadata GETs did not overlap: {reads:?}"
+        );
+
         Ok(())
     }
 
@@ -1173,7 +1230,33 @@ mod tests {
         timeline.completed_commits = timeline.load_instants(&selector, false).await.unwrap();
         timeline
     }
+    async fn add_clustering_commit(
+        table_path: &str,
+        requested_time: &str,
+        completion_time: &str,
+        partition: &str,
+        file_id: &str,
+    ) -> Result<()> {
+        use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 
+        let metadata = HoodieReplaceCommitMetadata {
+            operation_type: Some("CLUSTER".to_string()),
+            partition_to_replace_file_ids: Some(HashMap::from([(
+                partition.to_string(),
+                vec![file_id.to_string()],
+            )])),
+            ..Default::default()
+        };
+
+        let bytes = metadata.to_avro_bytes()?;
+        let timeline_dir = Path::new(table_path).join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline_dir)?;
+
+        let path = timeline_dir.join(format!("{requested_time}_{completion_time}.replacecommit"));
+        std::fs::write(path, bytes)?;
+
+        Ok(())
+    }
     /// Only timeline layout 2 records completion times, so only its views
     /// read archived ones.
     #[tokio::test]
@@ -1563,6 +1646,131 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_clustering_commits_reads_metadata_concurrently() -> crate::Result<()> {
+        use crate::storage::recording::{RequestKind, record_storage_requests};
+        use std::time::Duration;
+
+        let table_path = SampleTable::V9TxnsSimpleNometa.path_fresh(TableFormat::MorAvro);
+
+        add_clustering_commit(
+            &table_path,
+            "20260307170000000",
+            "20260307170001000",
+            "",
+            "synthetic-cluster-file",
+        )
+        .await?;
+
+        let base_url =
+            Url::from_directory_path(&table_path).expect("table path should convert to a file URL");
+
+        let recording = record_storage_requests(Duration::from_millis(20), false);
+        let timeline = create_test_timeline(base_url).await;
+        let request_count = recording.log.all_requests().len();
+
+        let clustering = timeline.get_completed_clustering_commits(false).await?;
+
+        let timestamps: Vec<_> = clustering
+            .iter()
+            .map(|instant| instant.requested_time.as_str())
+            .collect();
+
+        assert_eq!(timestamps, ["20260307135840454", "20260307170000000"]);
+
+        let reads: Vec<_> = recording
+            .log
+            .all_requests()
+            .into_iter()
+            .skip(request_count)
+            .filter(|request| {
+                request.kind == RequestKind::Get && request.path.ends_with(".replacecommit")
+            })
+            .collect();
+
+        assert!(
+            reads.len() >= 2,
+            "expected multiple replacecommit metadata GETs: {reads:?}"
+        );
+
+        assert!(
+            reads.iter().enumerate().any(|(index, read)| {
+                reads[index + 1..]
+                    .iter()
+                    .any(|other| read.start < other.end && other.start < read.end)
+            }),
+            "clustering metadata GETs did not overlap: {reads:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clustering_and_overwrite_commits_together() -> Result<()> {
+        let table_path = SampleTable::V9TxnsSimpleOverwrite.path_fresh(TableFormat::Cow);
+
+        let base_url = Url::from_directory_path(&table_path)
+            .expect("fixture path should convert to a file URL");
+
+        // Capture the overwrite's replaced file groups before adding clustering commits.
+        let original_timeline = create_test_timeline(base_url.clone()).await;
+        let original_replaced = original_timeline
+            .get_replaced_file_groups_as_of("20260307170000000")
+            .await?;
+
+        add_clustering_commit(
+            &table_path,
+            "20260307170000000",
+            "20260307170000100",
+            "partition1",
+            "cluster-file-1",
+        )
+        .await?;
+
+        add_clustering_commit(
+            &table_path,
+            "20260307170000200",
+            "20260307170000300",
+            "partition1",
+            "cluster-file-2",
+        )
+        .await?;
+
+        let timeline = create_test_timeline(base_url).await;
+
+        let ascending = timeline.get_completed_clustering_commits(false).await?;
+        let descending = timeline.get_completed_clustering_commits(true).await?;
+
+        let ascending_times: Vec<_> = ascending
+            .iter()
+            .map(|instant| instant.requested_time.as_str())
+            .collect();
+
+        let descending_times: Vec<_> = descending
+            .iter()
+            .map(|instant| instant.requested_time.as_str())
+            .collect();
+
+        assert_eq!(ascending_times, ["20260307170000000", "20260307170000200"]);
+        assert_eq!(descending_times, ["20260307170000200", "20260307170000000"]);
+
+        let replaced = timeline
+            .get_replaced_file_groups_as_of("20260307170000400")
+            .await?;
+
+        assert!(original_replaced.is_subset(&replaced));
+        assert!(replaced.contains(&FileGroup::new(
+            "cluster-file-1".to_string(),
+            "partition1".to_string(),
+        )));
+        assert!(replaced.contains(&FileGroup::new(
+            "cluster-file-2".to_string(),
+            "partition1".to_string(),
+        )));
+
+        Ok(())
     }
 
     #[tokio::test]
