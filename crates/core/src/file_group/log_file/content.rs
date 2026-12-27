@@ -29,7 +29,7 @@ use crate::file_group::record_batches::RecordBatches;
 use crate::hfile::record_key::fill_empty_entry_keys;
 use crate::hfile::{BlockIndexEntry, HFileReader, HFileRecord};
 use crate::schema::avro_names::resolve_null_namespace_references;
-use crate::schema::delete::delete_record_list_schema_json;
+use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_record_list_schema_json};
 use crate::schema::extended_promotion::record_needs_rewrite_for_extended_promotion;
 use crate::schema::parquet_list_norm::normalize_parquet_metadata;
 use crate::schema::resolver::avro_json_to_arrow_schema;
@@ -266,7 +266,16 @@ fn unwrap_ordering_values(ordering: &ArrayRef) -> Result<ArrayRef> {
     let indices: arrow_array::Int32Array = (0..union.len())
         .map(|i| (union.type_id(i) == scalar).then(|| union.value_offset(i) as i32))
         .collect();
-    arrow::compute::take(values.as_ref(), &indices, None).map_err(CoreError::ArrowError)
+    let values = arrow::compute::take(values.as_ref(), &indices, None)?;
+    if scalar == TIMESTAMP_MICROS_WRAPPER {
+        // Keep the unit after unwrapping so both readers can distinguish
+        // these values from a LongWrapper when the ordering field is millis.
+        return Ok(arrow_cast::cast(
+            &values,
+            &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+        )?);
+    }
+    Ok(values)
 }
 
 /// The most rows an Avro data block is decoded into per batch.
@@ -2523,15 +2532,12 @@ mod tests {
         AvroValue::Union(0, Box::new(AvroValue::Null))
     }
 
-    fn array_wrapper() -> AvroValue {
+    fn array_wrapper(values: Vec<AvroValue>) -> AvroValue {
         AvroValue::Union(
             12,
             Box::new(AvroValue::Record(vec![(
                 "wrappedValues".to_string(),
-                AvroValue::Union(
-                    1,
-                    Box::new(AvroValue::Array(vec![long_wrapper(9), long_wrapper(1)])),
-                ),
+                AvroValue::Union(1, Box::new(AvroValue::Array(values))),
             )])),
         )
     }
@@ -2608,7 +2614,10 @@ mod tests {
         use crate::file_group::reader_v2::record_context::RecordContext;
 
         let batches = decode_delete_block(vec![
-            delete_record_with_ordering("k0", array_wrapper()),
+            delete_record_with_ordering(
+                "k0",
+                array_wrapper(vec![long_wrapper(9), long_wrapper(1)]),
+            ),
             delete_record_with_ordering("k1", long_wrapper(7)),
         ])?;
 
@@ -2629,6 +2638,40 @@ mod tests {
             )
         );
         assert_eq!(entries[1], ("k1".to_string(), Some(OrderingValue::Long(7))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_delete_block_composite_timestamp_uses_its_own_ordering_unit() -> Result<()> {
+        use crate::file_group::reader_v2::buffered_record::OrderingValue::{Composite, Long};
+        use crate::file_group::reader_v2::record_context::RecordContext;
+        use arrow_schema::TimeUnit;
+
+        let timestamp = AvroValue::Union(
+            11,
+            Box::new(AvroValue::Record(vec![(
+                "value".into(),
+                AvroValue::Long(19_000),
+            )])),
+        );
+        let batch = decode_delete_block(vec![delete_record_with_ordering(
+            "k",
+            array_wrapper(vec![long_wrapper(19_000), timestamp]),
+        )])?;
+        let mut context = RecordContext {
+            ordering_field_names: vec!["version".into(), "ts".into()],
+            ..Default::default()
+        };
+        context.bind_ordering_units(&Schema::new(vec![
+            Field::new("version", DataType::Int64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                false,
+            ),
+        ]));
+        let entries = context.delete_batch_to_keys_with_ordering(&batch.delete_batches[0].0)?;
+        assert_eq!(entries[0].1, Some(Composite(vec![Long(19_000), Long(19)])));
         Ok(())
     }
 
