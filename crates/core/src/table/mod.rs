@@ -882,6 +882,7 @@ impl Table {
         crate::keygen::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
+        crate::write::archival::cleaner_retention(&self.hudi_configs)?;
         crate::write::metadata::metadata_hfile_codec_for(self)?;
         crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
             self.hudi_configs.raw_options(),

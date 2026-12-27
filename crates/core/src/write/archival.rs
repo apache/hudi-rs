@@ -95,13 +95,15 @@ pub(crate) fn cleaner_retention(
 ) -> Result<CleanerRetention> {
     let options = hudi_configs.raw_options();
     let get = |key: &str, alternative: &str| options.get(key).or_else(|| options.get(alternative));
-    let count = |key: &str, alternative: &str, default: i64| -> Result<i64> {
-        get(key, alternative).map_or(Ok(default), |value| {
+    // Read as `i32`, as Java does, which also keeps the hours in range of a date.
+    let count = |key: &str, alternative: &str, default: i32| -> Result<i64> {
+        get(key, alternative).map_or(Ok(default.into()), |value| {
             value
                 .trim()
-                .parse::<i64>()
+                .parse::<i32>()
                 .ok()
                 .filter(|n| *n >= 0)
+                .map(i64::from)
                 .ok_or_else(|| CoreError::Write(format!("{key}={value} is not a count")))
         })
     };
@@ -194,10 +196,14 @@ fn hours_before(instant: &str, hours: i64, utc: bool) -> Option<String> {
     let (seconds, millis) = instant.split_at(instant.len().min(14));
     let naive = NaiveDateTime::parse_from_str(seconds, "%Y%m%d%H%M%S").ok()?;
     let naive = naive + chrono::Duration::milliseconds(millis.parse::<i64>().unwrap_or(0));
+    let hours = chrono::Duration::try_hours(hours)?;
     let shifted = if utc {
-        naive - chrono::Duration::hours(hours)
+        naive.checked_sub_signed(hours)?
     } else {
-        (Local.from_local_datetime(&naive).earliest()? - chrono::Duration::hours(hours))
+        Local
+            .from_local_datetime(&naive)
+            .earliest()?
+            .checked_sub_signed(hours)?
             .naive_local()
     };
     Some(shifted.format("%Y%m%d%H%M%S%3f").to_string())
@@ -845,7 +851,39 @@ mod lifecycle_tests {
         let kept = commits_left(("hoodie.clean.policy", "KEEP_LATEST_FILE_VERSIONS")).await;
         assert!(
             kept <= 6,
-            "kept {kept} commits, more than hoodie.keep.max.commits=3"
+            "kept {kept} commits, more than hoodie.keep.max.commits=6"
+        );
+    }
+
+    /// An invalid cleaner setting fails before anything is written: at create,
+    /// and at a write before its commit, rather than in archival after it.
+    #[tokio::test]
+    async fn test_an_invalid_cleaner_setting_fails_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let created = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.clean.commits.retained", "ten")
+            .create()
+            .await;
+        assert!(created.is_err());
+        assert!(!dir.path().join(".hoodie").exists());
+
+        Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut table = Table::new_with_options(path, [("hoodie.cleaner.policy", "KEEP_NOTHING")])
+            .await
+            .unwrap();
+        let error = table.append([batch("k", 1)]).await.unwrap_err();
+        assert!(error.to_string().contains("KEEP_NOTHING"), "{error}");
+        assert_eq!(
+            completed_commit_count(&dir.path().join(".hoodie/timeline")),
+            0
         );
     }
 
@@ -1706,6 +1744,34 @@ mod cleaner_tests {
         );
         assert!(read(&[("hoodie.clean.policy", "KEEP_NOTHING")]).is_err());
         assert!(read(&[("hoodie.clean.commits.retained", "-1")]).is_err());
+        // Counts are Java ints.
+        assert!(read(&[("hoodie.clean.hours.retained", "2147483648")]).is_err());
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.hours.retained", "2147483647"),
+                ("hoodie.table.timeline.timezone", "UTC")
+            ])
+            .unwrap(),
+            CleanerRetention::Hours {
+                hours: i64::from(i32::MAX),
+                utc: true
+            }
+        );
+    }
+
+    /// The largest count of hours still names a time, so every commit is kept.
+    #[test]
+    fn test_hours_before_takes_the_largest_count() {
+        let owned = instants(3);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for utc in [true, false] {
+            let hours = i64::from(i32::MAX);
+            assert!(hours_before(commits[2], hours, utc).is_some());
+            assert_eq!(
+                earliest_commit_to_retain(&commits, None, CleanerRetention::Hours { hours, utc }),
+                Some(commits[0])
+            );
+        }
     }
 
     /// Without a policy, Java infers it from the one retention setting that is
