@@ -1170,11 +1170,11 @@ async fn mor_delete_copies(
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
 /// against the located slices (strictly lower ordering; ties move).
-pub(super) async fn moved_keys_rejected_by_event_time(
+pub(super) async fn moved_keys_rejected_by_event_time<K: Clone + Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
-    moved: &HashMap<String, Vec<String>>, // file_id -> record keys moved from it
-    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    moved: &HashMap<K, Vec<String>>, // group -> record keys moved from it
+    slices: &HashMap<K, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<String>> {
     if moved.is_empty() || ordering_fields.is_empty() {
@@ -1188,7 +1188,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
         .collect();
     let moved_rows = moved
         .iter()
-        .map(|(file_id, moved_keys)| {
+        .map(|(group, moved_keys)| {
             let rows_by_key = moved_keys
                 .iter()
                 .filter_map(|key| {
@@ -1196,7 +1196,7 @@ pub(super) async fn moved_keys_rejected_by_event_time(
                     Some((key.clone(), vec![*row]))
                 })
                 .collect();
-            (file_id.clone(), rows_by_key)
+            (group.clone(), rows_by_key)
         })
         .collect();
     let rejected =
@@ -1209,13 +1209,13 @@ pub(super) async fn moved_keys_rejected_by_event_time(
 
 /// The rows of `incoming` that LOSE the event-time merge against the stored
 /// copy of their key in the file group they are written to (strictly lower
-/// ordering). `rows_by_group` maps a file id and record key to those rows; the
+/// ordering). `rows_by_group` maps a file group and record key to those rows; the
 /// rows of one key in one file group win or lose together.
-async fn rows_rejected_by_event_time(
+async fn rows_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
-    rows_by_group: &HashMap<String, HashMap<String, Vec<usize>>>,
-    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    rows_by_group: &HashMap<K, HashMap<String, Vec<usize>>>,
+    slices: &HashMap<K, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<usize>> {
     let mut rejected = HashSet::new();
@@ -1226,8 +1226,8 @@ async fn rows_rejected_by_event_time(
         return Ok(rejected);
     };
     let reader = table.create_file_group_reader_for_write().await?;
-    for (file_id, rows_by_key) in rows_by_group {
-        let Some(slice) = slices.get(file_id) else {
+    for (group, rows_by_key) in rows_by_group {
+        let Some(slice) = slices.get(group) else {
             continue;
         };
         let old = reader.read_file_slice(slice, &ReadOptions::new()).await?;

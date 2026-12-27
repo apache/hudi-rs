@@ -309,6 +309,7 @@ fn parquet_compression(codec: Option<&str>) -> parquet::basic::Compression {
         "snappy" => Compression::SNAPPY,
         "gzip" | "gz" => Compression::GZIP(GzipLevel::try_new(6).unwrap_or_default()),
         "lz4" => Compression::LZ4,
+        "lz4_raw" => Compression::LZ4_RAW,
         "brotli" => Compression::BROTLI(Default::default()),
         _ => Compression::ZSTD(ZstdLevel::try_new(1).unwrap_or_default()),
     }
@@ -1174,6 +1175,7 @@ mod tests {
         assert_eq!(parquet_compression(None), zstd1);
         assert_eq!(parquet_compression(Some("zstd")), zstd1);
         assert_eq!(parquet_compression(Some("ZSTD")), zstd1);
+        assert_eq!(parquet_compression(Some("snapy")), zstd1);
         // A named codec wins over the default.
         assert_eq!(parquet_compression(Some("snappy")), Compression::SNAPPY);
         assert_eq!(parquet_compression(Some("SNAPPY")), Compression::SNAPPY);
@@ -1183,6 +1185,13 @@ mod tests {
             Compression::GZIP(GzipLevel::try_new(6).unwrap())
         );
         assert_eq!(parquet_compression(Some("lz4")), Compression::LZ4);
+    }
+
+    #[test]
+    fn test_parquet_compression_accepts_lz4_raw() {
+        use parquet::basic::Compression;
+        assert_eq!(parquet_compression(Some("lz4_raw")), Compression::LZ4_RAW);
+        assert_eq!(parquet_compression(Some("LZ4_RAW")), Compression::LZ4_RAW);
     }
 
     #[test]
