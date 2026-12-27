@@ -278,8 +278,7 @@ log files in slices without a base file below the archival boundary (unless
 `hoodie.fail.on.timeline.archiving=false` is passed as a table option, since it
 is a Java writer setting not stored in the table): it checks range-bounded
 completion times first, searches rollback metadata only for instants missing
-from that lookup (skipping history files whose later instant precedes the
-earliest target), and checks every history file for a completed entry before
+from that lookup, and checks every history file for a completed entry before
 dropping any matched instant (because Hudi 0.15 -> 1.x upgrades can place an
 older completed resize in a file whose name range starts after it). The MDT's
 own
