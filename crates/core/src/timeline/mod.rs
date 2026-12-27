@@ -694,13 +694,19 @@ impl Timeline {
     /// file groups stay those as of `last_commit`, as in Java's
     /// `MergeOnReadIncrementalRelationV2`: a commit in the window may have
     /// written to one that was replaced later.
+    ///
+    /// A `last_commit` that sorts after `window_end` takes its place.
+    /// On timeline layout 1, `window_end` can be spelled with fewer digits than
+    /// the instant it admits. On layout 2, a commit can have completed before its
+    /// requested time: Java's upgrade to table version 8 takes completion times
+    /// from file modification times.
     pub(crate) async fn create_window_view(
         &self,
         last_commit: &str,
         window_end: &str,
     ) -> Result<TimelineView> {
         let view = self.create_view_as_of(last_commit).await?;
-        Ok(view.with_as_of_timestamp(window_end.to_string()))
+        Ok(view.with_as_of_timestamp(last_commit.max(window_end).to_string()))
     }
 
     /// Refuse a time-travel timestamp the latest completed clean may have

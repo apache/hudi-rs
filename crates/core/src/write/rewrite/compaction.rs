@@ -1410,14 +1410,22 @@ mod tests {
             .unwrap()
     }
 
-    /// `(id, city, ts, v)` of an incremental read of `(start, end]`, by id. The
-    /// slices that the read, the eager plan and the streamed plan take agree.
-    async fn window(table: &Table, start: &str, end: &str) -> Vec<(String, String, i64, i64)> {
-        use futures::TryStreamExt;
-        let options = ReadOptions::new()
+    fn window_options(start: &str, end: &str) -> ReadOptions {
+        ReadOptions::new()
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(start)
-            .with_end_timestamp(end);
+            .with_end_timestamp(end)
+    }
+
+    /// The base file and the log files of each slice that the eager and the
+    /// streamed plan of `(start, end]` agree on.
+    async fn window_files(
+        table: &Table,
+        start: &str,
+        end: &str,
+    ) -> Vec<(Option<String>, Vec<String>)> {
+        use futures::TryStreamExt;
+        let options = window_options(start, end);
         let files = |slices: Vec<FileSlice>| {
             let mut files: Vec<_> = slices
                 .iter()
@@ -1429,10 +1437,16 @@ mod tests {
             files.sort();
             files
         };
-        let eager = table.get_file_slices(&options).await.unwrap();
+        let eager = files(table.get_file_slices(&options).await.unwrap());
         let stream = table.get_file_slices_stream(&options).await.unwrap();
-        assert_eq!(files(eager), files(stream.try_collect().await.unwrap()));
-        data_only(&snapshot_with(table, &options).await)
+        assert_eq!(eager, files(stream.try_collect().await.unwrap()));
+        eager
+    }
+
+    /// `(id, city, ts, v)` of an incremental read of `(start, end]`, by id.
+    async fn window(table: &Table, start: &str, end: &str) -> Vec<(String, String, i64, i64)> {
+        window_files(table, start, end).await;
+        data_only(&snapshot_with(table, &window_options(start, end)).await)
     }
 
     /// A merge-on-read table of `version` that holds `a` and `b` in one file
@@ -1510,6 +1524,97 @@ mod tests {
             );
             assert_eq!(data_only(&snapshot(&table).await)[0], a);
         }
+    }
+
+    /// A window that ends before a compaction completes reads the slice before
+    /// the compaction, also once the compaction has completed.
+    #[tokio::test]
+    async fn test_a_window_that_ends_before_a_compaction_completes_reads_the_slice_before_it() {
+        for (version, metadata_table) in [(8, false), (9, false), (8, true), (9, true)] {
+            let case = format!("table version {version}, metadata table {metadata_table}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut table, slice) =
+                table_for_unlocked_commits(dir.path(), version, metadata_table).await;
+            let first = slice.base_instant_time().to_string();
+            let early =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 2, 11)])).await;
+            finish_delta_commit_unlocked(&table, early).await;
+            let late =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 3, 22)])).await;
+            let late_time = late.instant.clone();
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            finish_delta_commit_unlocked(&table, late).await;
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+
+            let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let [first, late, compaction] =
+                [&first, &late_time, &compaction].map(|time| completion_time(&table, time));
+            assert!(late < compaction);
+            let files = window_files(&table, &first, &late).await;
+            assert_eq!(files.len(), 1, "{case}");
+            assert_eq!(
+                files[0].0,
+                slice.base_file.as_ref().map(BaseFile::file_name),
+                "{case}"
+            );
+            assert_eq!(files[0].1.len(), 2, "{case}");
+            assert_eq!(
+                window(&table, &first, &late).await,
+                [
+                    ("a".to_string(), "sf".to_string(), 2, 11),
+                    ("b".to_string(), "sf".to_string(), 3, 22),
+                ],
+                "{case}"
+            );
+        }
+    }
+
+    /// A window reads a commit that completed before its requested time, as
+    /// Java's upgrade to table version 8 can leave one.
+    #[tokio::test]
+    async fn test_a_window_reads_a_commit_completed_before_its_requested_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut table = Table::create(path.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_table_version(8)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let commits = completed_commits(path);
+        let times: Vec<(&str, &str)> = commits
+            .iter()
+            .map(|name| name.split('.').next().unwrap().split_once('_').unwrap())
+            .collect();
+        let [(first, between), (second, _)] = times[..] else {
+            panic!("two commits: {commits:?}");
+        };
+        assert!(first < between && between < second);
+        let timeline = path.join(".hoodie/timeline");
+        for (name, requested, completion) in
+            [(&commits[0], first, first), (&commits[1], second, between)]
+        {
+            let renamed = timeline.join(format!("{requested}_{completion}.commit"));
+            std::fs::rename(timeline.join(name), renamed).unwrap();
+        }
+
+        let table = Table::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            window(&table, first, between).await,
+            [("a".to_string(), "sf".to_string(), 2, 11)]
+        );
     }
 
     /// A window keeps the rows of a delta commit whose file group is replaced by

@@ -1440,6 +1440,53 @@ mod v6_tables {
             }
             Ok(())
         }
+
+        /// Give the instant `from` the time `to`, in the names of its files and in
+        /// the commit metadata.
+        fn rename_instant(dir: &std::path::Path, from: &str, to: &str) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rename_instant(&path, from, to);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                if name.contains(".commit") || name.ends_with(".inflight") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, text.replace(from, to)).unwrap();
+                }
+                if name.contains(from) {
+                    std::fs::rename(&path, path.with_file_name(name.replace(from, to))).unwrap();
+                }
+            }
+        }
+
+        /// A window that ends at a commit reads the commit's files, whether the
+        /// end is spelled to the second or to the millisecond.
+        #[tokio::test]
+        async fn test_the_precision_of_the_window_end_does_not_change_the_plan() -> Result<()> {
+            let commit = "20240418173551000";
+            let base = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+            rename_instant(std::path::Path::new(&base), "20240418173551906", commit);
+            let table = Table::new(&base).await?;
+            for end in ["20240418173551", commit] {
+                let options = ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_start_timestamp("20240418173550988")
+                    .with_end_timestamp(end);
+                let eager = table.get_file_slices(&options).await?;
+                let stream = table.get_file_slices_stream(&options).await?;
+                let streamed: Vec<_> = stream.map(|slice| slice.unwrap()).collect().await;
+                for slices in [eager, streamed] {
+                    let instants: Vec<_> = slices
+                        .iter()
+                        .map(|slice| slice.base_instant_time())
+                        .collect();
+                    assert_eq!(instants, [commit], "end {end}");
+                }
+            }
+            Ok(())
+        }
     }
 }
 

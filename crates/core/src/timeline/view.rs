@@ -49,7 +49,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TimelineView {
     /// The "as of" timestamp for the snapshot query.
-    /// It is also the end of the window for incremental queries.
+    /// For incremental queries, see `Timeline::create_window_view`.
     as_of_timestamp: String,
 
     /// The start timestamp when the view is used for incremental queries.
@@ -95,7 +95,7 @@ impl TimelineView {
     /// Create a new timeline view.
     ///
     /// # Arguments
-    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; also the end of the window for incremental queries
+    /// * `as_of_timestamp` - The "as of" timestamp for the snapshot and time-travel query; for incremental queries, the time that file slices are planned as of
     /// * `start_timestamp` - The start timestamp for incremental queries
     /// * `completed_commits` - Iterator over completed commit instants to build the view from
     /// * `excluding_file_groups` - File groups to exclude (e.g., replaced by clustering)
