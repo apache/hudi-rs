@@ -363,6 +363,33 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     Ok(())
 }
 
+/// A version-6 window bounds requested times and its start is exclusive, so a
+/// window starting at the earliest active instant would leave that commit out.
+/// The refusal of a window reaching archived commits names only the snapshot
+/// route there.
+#[tokio::test]
+async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let err = table
+        .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        matches!(err, CoreError::Unsupported(_))
+            && message.contains("has no start")
+            && message.contains("snapshot read")
+            && !message.contains("start the window at"),
+        "{message}"
+    );
+    Ok(())
+}
+
 /// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
 /// and an object store can list the folder's marker object as a file named
 /// `history`. Only LSM timeline files mean commits were archived, so versions
@@ -4370,6 +4397,8 @@ mod incremental_over_append_only_delta_commits {
 /// than against its own incumbent reader.
 mod incremental_windows_match_hudi {
     use super::*;
+    use hudi_core::cdc::CdcFileSplit;
+    use hudi_core::file_group::file_slice::FileSlicePaths;
 
     /// Both reader versions, so the comparison covers the reader being shipped
     /// as well as the one it replaces.
@@ -4419,6 +4448,50 @@ mod incremental_windows_match_hudi {
                     "window '{window}', reader version '{reader_version}': {e}"
                 ))
             })?;
+        }
+        Ok(())
+    }
+
+    /// These used to be ignored, so the read returned the whole table.
+    #[tokio::test]
+    async fn a_window_given_with_the_keys_spark_uses_is_refused() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.path()).await?;
+        let slice = &table.get_file_slices(&ReadOptions::new()).await?[0];
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?;
+        let paths = FileSlicePaths {
+            base_file: slice.base_file_relative_path()?,
+            log_files: vec![],
+        };
+        let split = CdcFileSplit::ReplaceCommit(paths.clone());
+        for (key, value) in [
+            ("hoodie.datasource.query.type", "incremental"),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "20260807223524868",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "20260807223530767",
+            ),
+        ] {
+            let options = ReadOptions::new().with_hudi_option(key, value);
+            for error in [
+                table.read(&options).await.err(),
+                table.read_stream(&options).await.err(),
+                reader.read_file_slice(slice, &options).await.err(),
+                reader.read_file_slice_stream(slice, &options).await.err(),
+                reader.read_changelog_stream(&paths, &options).await.err(),
+                reader
+                    .read_cdc_file_split_stream("20260807223524868", &split, &options)
+                    .await
+                    .err(),
+            ] {
+                let error = error.unwrap().to_string();
+                assert!(error.contains(key), "{error}");
+            }
         }
         Ok(())
     }
@@ -4991,6 +5064,100 @@ mod schema_on_write_evolution {
                 .await?;
             assert_eq!(slices.len(), 1, "metadata {metadata_enabled}");
         }
+        Ok(())
+    }
+}
+
+/// Debezium sends a placeholder for a large (TOAST) column that an update did
+/// not change. Hudi Java names that placeholder in the table config, and the
+/// merge keeps the stored value.
+mod postgres_debezium_tables {
+    use super::*;
+    use arrow::compute::concat_batches;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    /// Completion time of the table's first commit, the insert of `a` and `b`.
+    const INSERT_COMPLETED: &str = "20261225070937174";
+
+    fn extract(table: &str) -> String {
+        let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../test/data/postgres_debezium/{table}.zip"));
+        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
+        path.to_str().unwrap().to_string()
+    }
+
+    async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
+        let batches = Table::new(uri).await?.read(&options).await?;
+        let batch = concat_batches(&batches[0].schema(), &batches)?;
+        let ids = batch["id"].as_string::<i32>();
+        let ns = batch["n"].as_primitive::<Int32Type>();
+        let bigs = batch["big"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i).into(), ns.value(i), bigs.value(i).into()))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// Reads the table with and without a projection, before and after `compact()`.
+    /// `a` and `b` are the `n` and `big` that Spark returns for the same table.
+    async fn check_reads_and_compact(
+        table: &str,
+        num_log_files: usize,
+        a: (i32, &str),
+        b: (i32, &str),
+    ) -> Result<()> {
+        let uri = &extract(table);
+        let expected = vec![
+            ("a".to_string(), a.0, a.1.to_string()),
+            ("b".to_string(), b.0, b.1.to_string()),
+        ];
+        let projected = || ReadOptions::new().with_projection(["id", "n", "big"]);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+
+        let result = Table::new(uri).await?.compact().await?;
+        assert_eq!(result.num_log_files, num_log_files);
+        assert_eq!(rows(uri, projected()).await?, expected);
+        assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_read_and_compact() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_mor", 1, (1, "x"), (20, "y")).await
+    }
+
+    /// The placeholder keeps the value of the log update before it, not the base row's.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_value_of_an_earlier_log_update() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_two_updates", 2, (1, "x"), (30, "y2")).await
+    }
+
+    /// The log record holding the placeholder was written before `extra` was added,
+    /// so it has fewer columns than the table.
+    #[tokio::test]
+    async fn test_unavailable_value_keeps_stored_value_after_a_column_is_added() -> Result<()> {
+        check_reads_and_compact("postgres_debezium_added_column", 2, (10, "x2"), (20, "y")).await
+    }
+
+    /// The window leaves out the insert, so the update has no stored value to
+    /// keep and returns the placeholder, as Spark does.
+    #[tokio::test]
+    async fn test_incremental_read_of_only_the_update_returns_unavailable_value() -> Result<()> {
+        let options = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(INSERT_COMPLETED)
+            .with_projection(["id", "n", "big"]);
+        assert_eq!(
+            rows(&extract("postgres_debezium_mor"), options).await?,
+            vec![(
+                "b".to_string(),
+                20,
+                "__debezium_unavailable_value".to_string()
+            )]
+        );
         Ok(())
     }
 }
