@@ -86,9 +86,10 @@ pub(crate) enum CleanerRetention {
     Hours { hours: i64, utc: bool },
 }
 
-/// Java `hoodie.clean.policy` (default `KEEP_LATEST_COMMITS`) with the
-/// retention it reads, under the current keys or their `hoodie.cleaner.*`
-/// alternatives.
+/// Java `hoodie.clean.policy` with the retention it reads, under the current
+/// keys or their `hoodie.cleaner.*` alternatives. Without a policy, Java infers
+/// it from the one retention setting that is set, and takes
+/// `KEEP_LATEST_COMMITS` when none or several are.
 pub(crate) fn cleaner_retention(
     hudi_configs: &crate::config::HudiConfigs,
 ) -> Result<CleanerRetention> {
@@ -104,8 +105,27 @@ pub(crate) fn cleaner_retention(
                 .ok_or_else(|| CoreError::Write(format!("{key}={value} is not a count")))
         })
     };
-    let policy = get("hoodie.clean.policy", "hoodie.cleaner.policy")
-        .map_or("KEEP_LATEST_COMMITS", |value| value.trim());
+    let is_set = |key: &str, alternative: &str| get(key, alternative).is_some();
+    let inferred = match (
+        is_set(
+            "hoodie.clean.commits.retained",
+            "hoodie.cleaner.commits.retained",
+        ),
+        is_set(
+            "hoodie.clean.hours.retained",
+            "hoodie.cleaner.hours.retained",
+        ),
+        is_set(
+            "hoodie.clean.fileversions.retained",
+            "hoodie.cleaner.fileversions.retained",
+        ),
+    ) {
+        (false, true, false) => "KEEP_LATEST_BY_HOURS",
+        (false, false, true) => "KEEP_LATEST_FILE_VERSIONS",
+        _ => "KEEP_LATEST_COMMITS",
+    };
+    let policy =
+        get("hoodie.clean.policy", "hoodie.cleaner.policy").map_or(inferred, |value| value.trim());
     match policy {
         "KEEP_LATEST_COMMITS" => Ok(CleanerRetention::Commits(count(
             "hoodie.clean.commits.retained",
@@ -146,7 +166,9 @@ fn earliest_commit_to_retain<'a>(
             if commits.len() <= retained {
                 return None;
             }
-            let nth = commits[commits.len() - retained];
+            // With 0 retained there is no such commit, as Java's `nthInstant`
+            // past the last instant is empty.
+            let nth = *commits.get(commits.len() - retained)?;
             match earliest_pending {
                 // Never later than the earliest pending commit.
                 Some(pending) if nth > pending => commits.iter().copied().rfind(|c| *c < pending),
@@ -1684,5 +1706,67 @@ mod cleaner_tests {
         );
         assert!(read(&[("hoodie.clean.policy", "KEEP_NOTHING")]).is_err());
         assert!(read(&[("hoodie.clean.commits.retained", "-1")]).is_err());
+    }
+
+    /// Without a policy, Java infers it from the one retention setting that is
+    /// set (`HoodieCleanConfig.CLEANER_POLICY`), and keeps the default when
+    /// several are.
+    #[test]
+    fn test_cleaner_policy_is_inferred_from_the_retention_set() {
+        let read = |pairs: &[(&str, &str)]| {
+            cleaner_retention(&HudiConfigs::new(
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            read(&[
+                ("hoodie.cleaner.hours.retained", "5"),
+                ("hoodie.table.timeline.timezone", "UTC")
+            ]),
+            CleanerRetention::Hours {
+                hours: 5,
+                utc: true
+            }
+        );
+        assert_eq!(
+            read(&[("hoodie.clean.fileversions.retained", "3")]),
+            CleanerRetention::None
+        );
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.commits.retained", "4"),
+                ("hoodie.clean.hours.retained", "5")
+            ]),
+            CleanerRetention::Commits(4)
+        );
+        // A policy that is set wins over the inference.
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.policy", "KEEP_LATEST_COMMITS"),
+                ("hoodie.clean.hours.retained", "5")
+            ]),
+            CleanerRetention::Commits(10)
+        );
+    }
+
+    /// With 0 commits retained, Java's `nthInstant` past the last commit is
+    /// empty: the cleaner names no commit, and archival keeps its own range.
+    #[test]
+    fn test_zero_commits_retained_names_no_commit() {
+        let owned = instants(5);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(
+            earliest_commit_to_retain(&commits, None, CleanerRetention::Commits(0)),
+            None
+        );
+        assert_eq!(
+            earliest_commit_to_retain(&commits, Some(commits[2]), CleanerRetention::Commits(0)),
+            None
+        );
+        assert_eq!(
+            keep_range_for_cleaner(&commits, None, CleanerRetention::Commits(0), 2, 3),
+            (2, 3)
+        );
     }
 }
