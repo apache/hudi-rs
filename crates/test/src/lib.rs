@@ -188,7 +188,9 @@ impl std::fmt::Display for FreshTable {
 /// planned file group of `p1`, keys `c` and `d` in the one file group of `p2`.
 /// `mor` selects the merge-on-read copy, which also has a log file in each
 /// group. See `data/pending_clustering/README.md`.
-pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
+///
+/// The returned [`FreshTable`] owns the temp copy and deletes it on drop.
+pub fn pending_clustering_table_fresh(mor: bool) -> FreshTable {
     let (zip, table) = if mor {
         ("mor.zip", "b3_mor")
     } else {
@@ -949,6 +951,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_joined_fresh_table_keeps_the_extraction_until_dropped() {
+        let extraction = crate::pending_clustering_table_fresh(false);
+        let extraction_root = extraction
+            .as_path()
+            .parent()
+            .expect("a joined fixture has the extraction as its parent")
+            .to_path_buf();
+
+        // The helper dropped the extraction it joined from; the joined value
+        // keeps it alive.
+        assert!(
+            extraction
+                .as_path()
+                .join(".hoodie/hoodie.properties")
+                .is_file()
+        );
+        assert!(extraction_root.is_dir());
+
+        // Dropping the last value holding the extraction removes the folder.
+        drop(extraction);
+        assert!(!extraction_root.exists());
     }
 
     fn assert_lance_fixture_valid(table_dir: &std::path::Path) {
