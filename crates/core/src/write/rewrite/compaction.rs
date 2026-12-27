@@ -88,15 +88,56 @@ fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
 
 /// The table's entry in the background-compaction registry: its base path,
 /// and its store when that was injected, since handles over different injected
-/// stores at one URI are different tables to their callers.
+/// stores at one URI are different tables to their callers. A store built from
+/// options is told apart by the endpoint or account it connects to, which the
+/// URL leaves out. These go in this key only: one endpoint can be written in
+/// several ways, which in the lock's key could give one table two locks.
 fn async_compaction_key(table: &Table) -> String {
     let base_path = table_base_path(table);
     if table.storage.object_store_injected {
         let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
         format!("{base_path}#{store:p}")
     } else {
-        base_path
+        match store_endpoint(&table.storage.base_url, &table.storage.options) {
+            Some(endpoint) => format!("{base_path}#{endpoint}"),
+            None => base_path,
+        }
     }
+}
+
+/// The endpoint or account in `options` that the store at `url` connects to,
+/// as `key=value` pairs under the option's canonical name; `None` when they
+/// set none.
+fn store_endpoint(
+    url: &url::Url,
+    options: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    use object_store::ObjectStoreScheme;
+    use object_store::aws::AmazonS3ConfigKey;
+    use object_store::azure::AzureConfigKey;
+
+    let scheme = ObjectStoreScheme::parse(url).ok()?.0;
+    let mut pairs: Vec<String> = options
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = match scheme {
+                ObjectStoreScheme::AmazonS3 => match key.parse::<AmazonS3ConfigKey>().ok()? {
+                    key @ AmazonS3ConfigKey::Endpoint => key.as_ref().to_string(),
+                    _ => return None,
+                },
+                ObjectStoreScheme::MicrosoftAzure => match key.parse::<AzureConfigKey>().ok()? {
+                    key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
+                        key.as_ref().to_string()
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(format!("{name}={}", value.trim()))
+        })
+        .collect();
+    pairs.sort();
+    (!pairs.is_empty()).then(|| pairs.join(","))
 }
 
 /// Whether a background compaction of the table is still running, through
@@ -1499,6 +1540,40 @@ mod tests {
             .expect("the first handle's compaction");
         assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
         assert_eq!(table.await_compaction().await.unwrap(), None);
+    }
+
+    /// Stores at one URL on two endpoints or accounts are two tables, so neither
+    /// gets the other's compaction. `s3a://` on one endpoint and `s3://` on
+    /// another share a base path key, so only the endpoint tells them apart.
+    #[test]
+    fn test_store_endpoint_tells_stores_at_one_url_apart() {
+        let endpoint = |url: &str, options: &[(&str, &str)]| {
+            let options = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            store_endpoint(&url::Url::parse(url).unwrap(), &options)
+        };
+        let one = endpoint("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        let two = endpoint("s3a://bucket/t", &[("aws_endpoint", "http://two:9000")]);
+        assert!(one.is_some());
+        assert_ne!(one, two);
+        assert_eq!(
+            one,
+            endpoint("s3a://bucket/t", &[("endpoint", "http://one:9000")])
+        );
+        assert_ne!(
+            endpoint("az://container/t", &[("azure_storage_account_name", "one")]),
+            endpoint("az://container/t", &[("azure_storage_account_name", "two")]),
+        );
+        assert_eq!(
+            endpoint("s3://bucket/t", &[("aws_region", "us-east-1")]),
+            None
+        );
+        assert_eq!(
+            endpoint("file:///t", &[("aws_endpoint", "http://one:9000")]),
+            None
+        );
     }
 
     /// The background compaction opens the table by its configured base path. At

@@ -83,10 +83,14 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 /// `s3a://` becomes `s3://`, as in Java `FSUtils.normalizeBasePathForLocking`: both
 /// open the same table.
 ///
+/// Storage reads only the path, so a query string or fragment is left out.
+///
 /// Some keys are resolved twice, and `parse_uri` removes one trailing slash per
 /// call, so all of them are removed here.
 fn resolved_base_path(base_path: String) -> String {
     parse_uri(&base_path).map_or(base_path, |mut url| {
+        url.set_query(None);
+        url.set_fragment(None);
         if let Ok(decoded) = ObjPath::from_url_path(url.path()) {
             let path = decoded.as_ref().replace('%', "%25").replace('\\', "%5C");
             // Without the leading `/`, a path starting with `#` or `?` is dropped.
@@ -98,6 +102,14 @@ fn resolved_base_path(base_path: String) -> String {
             None => path.to_string(),
         }
     })
+}
+
+/// The key under which this process shares one table between its handles, for the
+/// table at `base_path`: two spellings of one table, such as `s3://` and `s3a://`,
+/// have one key. Integrations that keep their own per-table state use it too.
+#[doc(hidden)]
+pub fn table_lock_key(base_path: &str) -> String {
+    resolved_base_path(base_path.to_string())
 }
 
 /// A held table lock; releases on drop.
@@ -227,6 +239,7 @@ mod tests {
             "/tmp/a#b?c d",
             "s3://bucket/t%2540",
             "file:///tmp/a%5Cb",
+            "s3://bucket/t/?x=1",
         ] {
             let resolved = resolved_base_path(base_path.to_string());
             assert_eq!(
@@ -302,6 +315,8 @@ mod tests {
         for (one, other) in [
             ("s3://lock-test/a table", "s3a://lock-test/a table"),
             ("s3a://lock-test/t", "s3://lock-test/t/"),
+            ("s3://lock-test/q", "s3://lock-test/q?x=1"),
+            ("s3://lock-test/r/", "s3://lock-test/r#x"),
         ] {
             let held = InProcessLockProvider::new(one);
             let _lease = held.lock().await.unwrap();
