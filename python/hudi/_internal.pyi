@@ -93,7 +93,8 @@ class HudiSchemaMismatchError(HudiCoreError):
 class HudiUnsupportedError(HudiCoreError):
     """
     The table, config or operation is valid Hudi but not supported here, such as an
-    upsert with ``update_columns`` on a merge-on-read table.
+    upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose
+    window reaches archived commits.
     """
 
 class HudiWriteConflictError(HudiCoreError):
@@ -114,8 +115,8 @@ class HudiWriteConflictError(HudiCoreError):
     do not recommit it: finish a pending rollback with ``rollback`` and write again
     under a new instant.
     ``"conflicting_write"``: the instant is still the caller's, but another
-    writer's commit changed a file group it writes, so roll it back and write again
-    against the table's current state, or give up.
+    writer's commit changed a file group it writes or the table's schema, so roll it
+    back and write again against the table's current state, or give up.
     """
 
     reason: Literal["instant_lost", "conflicting_write"]
@@ -250,6 +251,17 @@ class HudiReadOptions:
         :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
         the commits after a given write. On earlier table versions it bounds the requested
         time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+
+        Archived commits are not read, so on a table with archived commits a window that
+        starts before the active timeline, or has no start, raises
+        :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+        version 8 and later, a window starting there reads the active commits, but a window
+        starting there or later is refused when an archived commit that wrote rows completed
+        inside it (an archived compaction, clean or rollback does not count).
+        As in Java, the lookup assumes that no instant runs for more than about a day, so
+        one that ran for longer may be missed without an error. To read the
+        whole table, take a snapshot read and start the next incremental read at the
+        :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
         """
         ...
     def with_end_timestamp(self, timestamp: str) -> "HudiReadOptions":
@@ -293,7 +305,7 @@ class HudiReadOptions:
 
     # Typed accessors read from hudi_options.
     def query_type(self) -> HudiQueryType:
-        """The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type."""
+        """The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type. Raises ``HudiUnsupportedError`` if the options hold ``hoodie.datasource.query.type``, ``hoodie.datasource.read.begin.instanttime`` or ``hoodie.datasource.read.end.instanttime``."""
         ...
     def as_of_timestamp(self) -> Optional[str]:
         """The snapshot (time-travel) timestamp as stored, or ``None`` if unset."""
@@ -479,10 +491,16 @@ class HudiFileSlice:
             created it.
         base_file_name (str): The name of the base file, or an empty string when the slice has none.
         base_file_size (int): The on-disk size of the base file in bytes.
-        base_file_byte_size (int): The in-memory size of the base file in bytes.
+        base_file_byte_size (int): The in-memory size of the base file in bytes. It is estimated
+            from ``base_file_size`` when the plan does not read the file's footer (see
+            :meth:`HudiTable.get_file_slices`), and 0 when the slice has no base file or
+            nothing is known about the file.
         log_file_names (List[str]): The names of the ordered log files.
         log_file_sizes (List[int]): On-disk sizes of the log files, parallel to ``log_file_names``.
-        num_records (int): The number of records in the file slice.
+        num_records (int): The number of records in the base file; rows that are only in log
+            files are not counted. It is estimated from ``base_file_size`` when the plan does
+            not read the file's footer (see :meth:`HudiTable.get_file_slices`), and 0 when the
+            slice has no base file or nothing is known about the file.
     """
 
     file_id: str
@@ -860,8 +878,10 @@ class HudiTable:
         """
         The schema of the batches a read with ``options`` returns, known before reading.
 
-        It is the table's current schema, with the ``_hoodie_*`` meta fields in front when
-        the table populates them, narrowed to ``options.projection`` in its order. A table
+        It is the table's current schema, or for a snapshot read as of a timestamp or
+        version the schema of the last commit that read includes, with the ``_hoodie_*``
+        meta fields in front when the table populates them, narrowed to
+        ``options.projection`` in its order. A table
         with no commit and no create schema has an empty read schema whatever the
         projection. Otherwise, raises ``HudiCoreError`` when the projection names a
         column the table does not have.
@@ -1052,6 +1072,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
+            HudiUnsupportedError: On a merge-on-read table, when
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1065,6 +1087,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: No commit is created when nothing matches.
+
+        Raises:
+            HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+                by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":
@@ -1127,8 +1153,9 @@ class HudiTable:
         """
         Compact a merge-on-read table (experimental): every file group whose latest
         file slice carries log files gets a new base file holding its merged rows, under one
-        compaction instant that completes as a commit. Rows keep their commit time,
-        so incremental reads see no new rows from a compaction.
+        compaction instant that completes as a commit. A file group a pending clustering
+        plans is left out. Rows keep their commit time, so incremental reads see no new
+        rows from a compaction.
 
         Compaction also runs on its own after a delta commit when the table was
         opened with ``hoodie.compact.inline`` (in the write call) or
@@ -1141,7 +1168,8 @@ class HudiTable:
             HudiCompactionResult: No commit is created when no file group has log files.
 
         Raises:
-            HudiCoreError: If the table is copy-on-write.
+            HudiCoreError: If the table is copy-on-write, or if
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
@@ -1168,13 +1196,21 @@ class HudiTable:
         recorded on it for :meth:`commit`. An insert overwrite, insert overwrite
         table or partition delete starts a replacecommit; the other operations
         start a commit. Other pending instants stay pending, so
-        the next instant can start before this one commits, but the eager rollback
-        of any other write, such as :meth:`append` and the other write methods,
-        deletes the staged files of every pending instant. Supports copy-on-write
-        tables at version 8 or 9 whose metadata table, if enabled, indexes only
-        ``files``: a table with ``record_index``, ``column_stats`` or
-        ``partition_stats`` is refused (create it with ``record_index_enabled=False``
-        and ``column_stats_enabled=False``, which also turns off ``partition_stats``).
+        the next instant can start before this one commits. Any other write, such as
+        :meth:`append` and the other write methods, raises
+        ``HudiWriteConflictError`` while a pending write's heartbeat is live,
+        including an instant started here and not yet committed or rolled back. A
+        pending write whose heartbeat is missing or expired is rolled back by such a
+        write, which deletes its staged files.
+
+        Supports tables at version 8 or 9. A metadata table with a
+        ``record_index``, ``column_stats`` or ``partition_stats`` partition allows
+        only ordinary commits on a copy-on-write table: a commit on a merge-on-read
+        table and a replacecommit on either table type are refused. To avoid that,
+        create the table with ``record_index_enabled=False`` and
+        ``column_stats_enabled=False``, which also turns off ``partition_stats``.
+        A record index is also refused when ``hoodie.populate.meta.fields`` is
+        ``false``.
 
         Start worker processes that build write handles with the ``spawn`` or
         ``forkserver`` start method: a forked child inherits this process's async
@@ -1200,8 +1236,8 @@ class HudiTable:
 
         Raises:
             ValueError: If ``operation`` is not a write operation.
-            HudiCoreError: If the table is not supported, such as a merge-on-read
-                table or the metadata table index above; if ``partition_paths`` is
+            HudiCoreError: If the table is not supported, such as for a metadata
+                table index described above; if ``partition_paths`` is
                 non-empty for an operation other than ``"insert_overwrite"`` and
                 ``"delete_partition"``, or is missing or empty for ``"delete_partition"``;
                 or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
@@ -1577,7 +1613,9 @@ class HudiAppendHandle:
     Stages one log file of a merge-on-read file group, with at most one data block
     and one delete block.
 
-    :meth:`HudiTable.commit` does not yet complete merge-on-read instants.
+    :meth:`HudiTable.commit` completes merge-on-read instants, except on a table
+    whose metadata table has a ``record_index``, ``column_stats`` or
+    ``partition_stats`` partition, which :meth:`HudiTable.start_commit` refuses.
     """
 
     def __init__(

@@ -24,7 +24,9 @@ use std::sync::Arc;
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::properties::escape_property;
-use crate::config::table::{HudiTableConfig, TableTypeValue, TimelineTimezoneValue};
+use crate::config::table::{
+    HudiTableConfig, TableTypeValue, TimelineTimezoneValue, WRITABLE_TABLE_VERSIONS,
+};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
@@ -290,7 +292,11 @@ impl TableCreateBuilder {
     /// record index and `column_stats` need the metadata table, `partition_stats` needs
     /// `column_stats`), or only one of `hoodie.payload.delete.field` and
     /// `hoodie.payload.delete.marker` is set.
-    pub async fn create(mut self) -> Result<Table> {
+    pub async fn create(self) -> Result<Table> {
+        crate::util::boxed(self.create_inner()).await
+    }
+
+    async fn create_inner(mut self) -> Result<Table> {
         // The builder derives the metadata table layout, key generator and
         // checksum from these, so an override would persist a table that
         // disagrees with what was initialized.
@@ -345,7 +351,7 @@ impl TableCreateBuilder {
         let partition_stats_enabled =
             self.partition_stats_enabled && !self.partition_fields.is_empty();
 
-        if !(8..=9).contains(&self.table_version) {
+        if !WRITABLE_TABLE_VERSIONS.contains(&self.table_version) {
             return Err(CoreError::Unsupported(format!(
                 "creating table version {} is not supported; supported versions are 8 and 9",
                 self.table_version
@@ -356,7 +362,7 @@ impl TableCreateBuilder {
         if self.table_version < 9
             && self.record_key_fields.len() == 1
             && self.partition_fields.len() > 1
-            && crate::write::complex_keygen_validation_enabled(|key| {
+            && crate::keygen::complex_keygen_validation_enabled(|key| {
                 self.options.get(key).map(String::as_str)
             })
         {
@@ -365,7 +371,7 @@ impl TableCreateBuilder {
                  fields uses the complex key generator, which Java writers refuse below table \
                  version 9 unless {}=false",
                 self.table_version,
-                crate::write::keygen::COMPLEX_KEYGEN_VALIDATION
+                crate::keygen::COMPLEX_KEYGEN_VALIDATION
             )));
         }
         if self.table_version >= 8 && self.timeline_layout_version != 2 {

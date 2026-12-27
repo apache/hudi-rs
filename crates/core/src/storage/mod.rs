@@ -672,6 +672,32 @@ impl Storage {
         Ok(list_res.common_prefixes)
     }
 
+    /// The names of the directories and of the files under `subdir`, from one
+    /// listing.
+    pub(crate) async fn list_dir_and_file_names(
+        &self,
+        subdir: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let prefix_url = join_url_segments(&self.base_url, &[subdir])?;
+        let prefix_path = ObjPath::from_url_path(prefix_url.path())?;
+        let listed = self
+            .object_store
+            .list_with_delimiter(Some(&prefix_path))
+            .await?;
+        let name = |path: &ObjPath| {
+            path.filename()
+                .map(str::to_string)
+                .ok_or_else(|| InvalidPath(format!("Failed to get file name from: {path:?}")))
+        };
+        let dirs = listed
+            .common_prefixes
+            .iter()
+            .map(name)
+            .collect::<Result<_>>()?;
+        let files = listed.objects.iter().map(|object| name(&object.location));
+        Ok((dirs, files.collect::<Result<_>>()?))
+    }
+
     pub async fn list_files(&self, subdir: Option<&str>) -> Result<Vec<FileMetadata>> {
         let (file_metadata, _) = self.list_files_with_latest_modified(subdir).await?;
         Ok(file_metadata)

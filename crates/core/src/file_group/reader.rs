@@ -35,7 +35,7 @@ use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
 use crate::file_group::file_slice::FileSlice;
-use crate::file_group::incremental::{exact_instant_range, set_instants};
+use crate::file_group::incremental::{exact_instant_range, require_commit_metadata, set_instants};
 use crate::file_group::log_file::reader::{LogFileReader, error_at};
 use crate::file_group::log_file::scanner::{LogFileScanner, ScanResult};
 use crate::file_group::log_file::summary::LogBlockSummary;
@@ -58,6 +58,7 @@ use crate::table::{BOOTSTRAP_BASE_PATH, ReadOptions, is_bootstrap_skeleton};
 use crate::timeline::selector::InstantRange;
 use crate::timeline::util::{format_timestamp, parse_timeline_format};
 use crate::util::arrow::project_batch_by_names;
+use crate::util::boxed;
 use arrow::compute::and;
 use arrow::compute::filter_record_batch;
 use arrow_array::{BooleanArray, RecordBatch};
@@ -318,7 +319,7 @@ impl FileGroupReader {
         V: Into<String>,
     {
         let mut resolver = OptionResolver::new_with_options(base_uri, options);
-        let storage = resolver.resolve_options_with_storage(None).await?;
+        let storage = boxed(resolver.resolve_options_with_storage(None)).await?;
         let hudi_configs = Arc::new(HudiConfigs::new(resolver.hudi_options));
         Self::reject_scan_budget(&hudi_configs)?;
         let storage = storage.derive(Arc::new(resolver.storage_options), hudi_configs.clone())?;
@@ -471,6 +472,7 @@ impl FileGroupReader {
     }
 
     fn resolve_read_options(&self, options: &ReadOptions) -> Result<ReadOptions> {
+        options.refuse_connector_keys()?;
         options.with_defaults_from(&self.hudi_configs)
     }
 
@@ -987,12 +989,12 @@ impl FileGroupReader {
             .map(|metadata| metadata.size);
         // A slice with no base file reads entirely from its logs; the engine
         // takes an empty base path for that.
-        self.read_file_slice_from_paths_inner(
+        boxed(self.read_file_slice_from_paths_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
             known_base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1178,7 +1180,8 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None)
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_inner(base_file_path, log_file_paths, options, None))
             .await
     }
 
@@ -1376,12 +1379,12 @@ impl FileGroupReader {
             vec![]
         };
 
-        self.read_file_slice_from_paths_stream_inner(
+        boxed(self.read_file_slice_from_paths_stream_inner(
             base_file_path.as_deref().unwrap_or(""),
             log_file_paths,
             options,
             known_base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1406,8 +1409,14 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_stream_inner(base_file_path, log_file_paths, options, None)
-            .await
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_stream_inner(
+            base_file_path,
+            log_file_paths,
+            options,
+            None,
+        ))
+        .await
     }
 
     /// [`Self::read_file_slice_from_paths_stream`] for a caller that already
@@ -1427,12 +1436,13 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.read_file_slice_from_paths_stream_inner(
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(self.read_file_slice_from_paths_stream_inner(
             base_file_path,
             log_file_paths,
             options,
             base_file_size,
-        )
+        ))
         .await
     }
 
@@ -1535,9 +1545,13 @@ impl FileGroupReader {
                     )
                     .await?
             } else {
-                let batch = reader
-                    .read_file_slice_from_paths(base_file_path, log_file_paths, &options)
-                    .await?;
+                let read = reader.read_file_slice_from_paths_inner(
+                    base_file_path,
+                    log_file_paths,
+                    &options,
+                    None,
+                );
+                let batch = read.await?;
                 (futures::stream::once(async { Ok(batch) }).boxed(), true)
             };
         if already_projected && projected.is_empty() {
@@ -1848,15 +1862,18 @@ impl FileGroupReader {
     /// # }
     /// ```
     pub async fn read_log_blocks(&self, log_file_path: &str) -> Result<Vec<LogBlockSummary>> {
-        LogFileReader::new_streaming(
-            self.hudi_configs.clone(),
-            self.storage.clone(),
-            log_file_path,
-        )
-        .await?
-        .read_block_summaries()
+        boxed(async {
+            LogFileReader::new_streaming(
+                self.hudi_configs.clone(),
+                self.storage.clone(),
+                log_file_path,
+            )
+            .await?
+            .read_block_summaries()
+            .await
+            .map_err(|e| error_at(log_file_path, e))
+        })
         .await
-        .map_err(|e| error_at(log_file_path, e))
     }
 
     // =========================================================================
@@ -1880,12 +1897,29 @@ impl FileGroupReader {
     }
 }
 
+fn owned_paths<I, S>(paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    paths.into_iter().map(|s| s.as_ref().to_string()).collect()
+}
+
+/// Whether the read keeps only the rows of some commits, which it tells apart
+/// by `_hoodie_commit_time`.
+///
+/// # Errors
+///
+/// [`CoreError::Unsupported`] when the read asks for that and the table does not
+/// populate the meta fields. `Table` refuses such a read before it gets here; a
+/// reader built without a `Table` must not answer it with every row of the file.
 fn commit_time_filter_applies(configs: &HudiConfigs) -> Result<bool> {
-    Ok(
-        bool::from(configs.get_or_default(HudiTableConfig::PopulatesMetaFields))
-            && (configs.contains(HudiInternalConfig::IncrementalInstantTimes.as_ref())
-                || configs.try_get(HudiReadConfig::StartTimestamp)?.is_some()),
-    )
+    let selects_commits = configs.contains(HudiInternalConfig::IncrementalInstantTimes.as_ref())
+        || configs.try_get(HudiReadConfig::StartTimestamp)?.is_some();
+    if selects_commits {
+        require_commit_metadata(configs)?;
+    }
+    Ok(selects_commits)
 }
 
 pub(crate) fn commit_time_membership_mask(
@@ -3259,12 +3293,28 @@ mod tests {
         let base_uri = get_base_uri_with_valid_props_minimum();
         let records = create_test_record_batch()?;
 
-        // Test case 1: Disable populating the meta fields
+        // Test case 1: Without the meta fields nothing says which commit wrote a
+        // row, so a start timestamp is refused rather than answered with no mask.
         let reader = FileGroupReader::new_with_options(
             &base_uri,
             [
                 (HudiTableConfig::PopulatesMetaFields.as_ref(), "false"),
                 (HudiReadConfig::StartTimestamp.as_ref(), "2"),
+            ],
+        )
+        .await?;
+        let err = create_commit_time_filter_mask(&reader.hudi_configs, &records).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(msg) if msg.contains("hoodie.populate.meta.fields")),
+            "{err:?}"
+        );
+
+        // An end timestamp alone selects no commits, so it stays supported.
+        let reader = FileGroupReader::new_with_options(
+            &base_uri,
+            [
+                (HudiTableConfig::PopulatesMetaFields.as_ref(), "false"),
+                (HudiReadConfig::EndTimestamp.as_ref(), "4"),
             ],
         )
         .await?;
@@ -3457,7 +3507,7 @@ mod tests {
             .expect_err("the fixture path names no real file")
             .to_string();
         assert!(
-            error_msg.contains("not found") || error_msg.contains("No such file"),
+            error_msg.contains("ObjectStoreError(NotFound"),
             "the read must reach storage and fail on the missing object, got: {error_msg}"
         );
 
@@ -3522,30 +3572,14 @@ mod tests {
         (base_url.as_str().to_string(), first)
     }
 
-    /// A bounded instant range excludes a base file whose commit falls outside
-    /// it, leaving the log records that do not.
-    ///
-    /// The gate is whole-file: `apply_instant_range_filter` keeps every batch or
-    /// none, decided by the base file's single commit instant. Observing it needs
-    /// a slice where excluding the base leaves something behind, which is why
-    /// this fixture's log records **insert** under keys the base does not hold.
-    /// Every other merge-on-read fixture here updates base keys, so excluding the
-    /// base leaves the updates with nothing to update and the read returns
-    /// nothing whether the gate fired or not — which is why the gate could be
-    /// disabled outright with the whole suite still green.
-    ///
-    /// Meta fields are turned off deliberately. With them on,
-    /// `create_commit_time_filter_mask` removes the same rows at row level after
-    /// the merge, so both mechanisms agree and neither is isolated. Off, that
-    /// mask returns `None` — and that is the real configuration in which this
-    /// gate is the only thing enforcing an instant window.
+    /// Without meta fields a start timestamp is refused, even on this slice,
+    /// where the file gate and the log scan alone would give the right 40 rows.
     #[tokio::test]
-    async fn a_bounded_instant_range_drops_the_base_file_and_keeps_the_log() -> Result<()> {
+    async fn a_start_timestamp_is_refused_on_a_log_slice_without_meta_fields() -> Result<()> {
         const BASE: &str =
             "f00000000-0000-0000-0000-000000000000-0_0-1-0_20250101000000000.parquet";
         const LOG: &str = ".f00000000-0000-0000-0000-000000000000-0_20250101000000000.log.1_0-2-0";
         // Between the base file's commit (…0101…) and the log records' (…0102…).
-        // A bound outside that span would admit or exclude both and prove nothing.
         const START: &str = "20250101120000000";
 
         // Canonicalized: object_store rejects a path containing "..".
@@ -3582,11 +3616,10 @@ mod tests {
 
         let mut bounded = meta_off;
         bounded.push(("hoodie.read.start.timestamp", START));
-        let filtered = rows(&table, &fs, bounded).await?;
-        assert_eq!(
-            filtered, 40,
-            "the base file's commit is outside the range, so only the log records \
-             remain; {unbounded} means the whole base survived the gate"
+        let err = rows(&table, &fs, bounded).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(msg) if msg.contains("hoodie.populate.meta.fields")),
+            "{err:?}"
         );
         Ok(())
     }

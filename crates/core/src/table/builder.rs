@@ -151,10 +151,12 @@ impl TableBuilder {
     /// per-reader storage overrides then do not change where I/O goes.
     ///
     /// The base URI may use any scheme, including one `object_store` does not
-    /// recognise. For each object, `store` receives the object URL's path as
-    /// `ObjPath::from_url_path(url.path())` gives it, that is the full URL path
-    /// without its leading `/`: `a/b/.hoodie/hoodie.properties` for a table at
-    /// `s3://bucket/a/b`, and `container/t/...` for a path-style URL such as
+    /// recognise. On Windows the scheme needs two or more characters, because
+    /// one letter and a colon start a local path. For each object, `store`
+    /// receives the object URL's path as `ObjPath::from_url_path(url.path())`
+    /// gives it, that is the full URL path without its leading `/`:
+    /// `a/b/.hoodie/hoodie.properties` for a table at `s3://bucket/a/b`, and
+    /// `container/t/...` for a path-style URL such as
     /// `https://acct.blob.core.windows.net/container/t`. `hudi-defaults.conf`
     /// (under `HUDI_CONF_DIR`, or `/etc/hudi/conf`) is a local file, so opening
     /// the table reads it from the local filesystem, not through `store`.
@@ -190,11 +192,11 @@ impl TableBuilder {
     pub async fn build(&mut self) -> Result<Table> {
         let shared_storage = self.resolve_shared_storage()?;
         let mut option_resolver = self.option_resolver.clone();
-        Self::build_with_resolver(
+        crate::util::boxed(Self::build_with_resolver(
             &mut option_resolver,
             shared_storage.as_deref(),
             ConflictCheck::Enforce,
-        )
+        ))
         .await
     }
 
@@ -386,7 +388,7 @@ impl OptionResolver {
     /// Resolve all options by combining the ones from hoodie.properties, user-provided options,
     /// env vars, and global Hudi configs. The precedence order is as follows:
     ///
-    /// 1. hoodie.properties
+    /// 1. hoodie.properties, except a base path stored there, which is ignored
     /// 2. User-provided options
     ///    - Explicit Hudi options provided by the user
     ///    - Generic options provided by the user
@@ -397,7 +399,9 @@ impl OptionResolver {
     ///
     /// Note: an error may occur when 1 and 2 have conflicts.
     pub async fn resolve_options(&mut self) -> Result<()> {
-        self.resolve_options_with_storage(None).await.map(|_| ())
+        crate::util::boxed(self.resolve_options_with_storage(None))
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::resolve_options`], returning the `Storage` the table properties
@@ -553,9 +557,13 @@ impl OptionResolver {
 
     fn merge_table_properties(
         options: &mut HashMap<String, String>,
-        table_properties: HashMap<String, String>,
+        mut table_properties: HashMap<String, String>,
         conflict_check: ConflictCheck,
     ) -> Result<()> {
+        // The path the caller opened is the base path. A stored one would send
+        // every later read and write to whatever table it names.
+        table_properties.remove(HudiTableConfig::BasePath.as_ref());
+
         if conflict_check == ConflictCheck::Enforce {
             Self::validate_no_conflicts_with_table_properties(options, &table_properties)?;
         }
@@ -1101,13 +1109,20 @@ mod tests {
 
     #[test]
     fn test_merge_skip_lets_table_properties_win_without_error() {
-        let mut options = map(&[("hoodie.table.type", "MERGE_ON_READ")]);
-        let table_properties = map(&[("hoodie.table.type", "COPY_ON_WRITE")]);
+        let mut options = map(&[
+            ("hoodie.table.type", "MERGE_ON_READ"),
+            ("hoodie.base.path", "/opened"),
+        ]);
+        let table_properties = map(&[
+            ("hoodie.table.type", "COPY_ON_WRITE"),
+            ("hoodie.base.path", "/stored"),
+        ]);
 
         OptionResolver::merge_table_properties(&mut options, table_properties, ConflictCheck::Skip)
             .unwrap();
 
         assert_eq!(options["hoodie.table.type"], "COPY_ON_WRITE");
+        assert_eq!(options["hoodie.base.path"], "/opened");
     }
 
     #[test]

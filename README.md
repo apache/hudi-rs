@@ -460,8 +460,7 @@ engines, where the plan provides file paths.
 ```python
 from hudi import HudiFileGroupReader
 
-reader = HudiFileGroupReader(
-    "/table/base/path", {"hoodie.read.start.timestamp": "0"})
+reader = HudiFileGroupReader("/table/base/path")
 
 # Returns a PyArrow RecordBatch
 record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
@@ -470,12 +469,12 @@ record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
 #### Rust
 
 ```rust,ignore
+use hudi::config::util::empty_options;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::ReadOptions;
 
 // Inside an async context
-let reader = FileGroupReader::new_with_options(
-    "/table/base/path", [("hoodie.read.start.timestamp", "0")]).await?;
+let reader = FileGroupReader::new_with_options("/table/base/path", empty_options()).await?;
 
 // Returns an Arrow RecordBatch
 let record_batch = reader
@@ -495,8 +494,7 @@ let record_batch = reader
 #include "arrow/c/abi.h"
 
 // Functions may throw rust::Error on failure
-auto reader = new_file_group_reader_with_options(
-    "/table/base/path", {"hoodie.read.start.timestamp=0"});
+auto reader = new_file_group_reader_with_options("/table/base/path", {});
 
 // Returns an ArrowArrayStream pointer
 std::vector<std::string> log_file_paths{};
@@ -732,7 +730,8 @@ println!("{} {} {}", result.num_file_groups, result.num_log_files, result.num_wr
 - Every write runs as a full Hudi transaction: instants are requested and
   completed with completion times, marker files enable automatic rollback of
   crashed writes, and the timeline is archived into the LSM history once it
-  grows past `hoodie.keep.max.commits`.
+  grows past `hoodie.keep.max.commits` and, with a metadata table, a compaction
+  of that table covers the oldest commits.
 - Writes update all metadata table partitions in the same transaction, so
   Spark readers with `hoodie.metadata.enable=true` see consistent listings
   and stats.
@@ -755,13 +754,13 @@ All read APIs accept a `ReadOptions` (Rust) / `HudiReadOptions` (Python) value. 
 - `batch_size` (`with_batch_size`) — rows per batch (streaming only; eager reads return one batch per file slice).
 - `as_of_timestamp` (`with_as_of_timestamp`) — snapshot/time-travel timestamp (defaults to latest commit).
 - `as_of_version` (`with_as_of_version`): the snapshot/time-travel version, the table after its `n`-th completed commit, numbered as `get_history` numbers them.
-- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the beginning of the timeline…everything committed so far).
+- `start_timestamp` / `end_timestamp` (`with_start_timestamp` / `with_end_timestamp`) — incremental range, bounding completion times on table version 8 and later (defaults to the first commit…everything committed so far). Once commits are archived, a window with no start, or one that starts before the active timeline, fails; [read a snapshot first](https://github.com/apache/hudi-rs/blob/main/docs/python/incremental-reads.md#read-the-whole-table-then-follow-changes).
 - `hudi_options` — Hudi configs for this read (e.g. `hoodie.read.use.read_optimized.mode`). A config that selects *which* read to perform — `hoodie.read.query.type` and the as-of/start/end timestamps — is per-read only and is dropped when set on the table. The rest describe *how* to read: set them on the table and override them here. See [Read configs](#read-configs).
 
 | Stage           | API                                                              | Description                                                                                              |
 |-----------------|------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
 | Query planning  | `get_file_slices(options)`                                       | Get the file slices the read targets, dispatched on `options.query_type`. To bucket for parallel reads, call `hudi::util::collection::split_into_chunks` on the result. |
-|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots list root directories once, exclude metadata directories, and recursively stream the remaining subtrees with bounded in-flight partition listings. Discovery retains the root-directory list and unique emitted partition paths. Discovery visits every object in the data subtrees, so planning cost follows file count. Metadata-enabled plans, plans as of a version and the incremental touched-file-group lookup are materialized eagerly. |
+|                 | `get_file_slices_stream(options)` (Rust)                         | Stream targeted file slices as partition planning completes. Global order is unspecified. Storage-backed snapshots find all partitions first, as `get_file_slices` does, then stream slices with bounded in-flight partition listings. Metadata-enabled plans, plans as of a version and the incremental touched-file-group lookup are materialized eagerly. |
 |                 | `compute_table_stats(options)`                                   | Estimated `(num_rows, byte_size)` for scan planning, derived from the metadata table. Snapshot only. Returns `None` for incremental queries, and whenever the estimate cannot be computed (no metadata table, non-Parquet base files, footer sampling failure). |
 | Query execution | `create_file_group_reader_with_options(read_options, extra_storage_overrides)` | Create a file group reader with the table's configs. In Python both args are optional; in Rust `read_options` is an `Option` and `extra_storage_overrides` takes a (possibly empty) iterator. Timestamps are resolved automatically (e.g. `AsOfTimestamp` → `EndTimestamp`), so callers can pass the same options used for `get_file_slices`. |
 |                 | `read(options)` / `read_stream(options)`                         | Record-read APIs. Dispatch on `options.query_type`. `read_stream` errors on `Incremental` for now. Per-slice streaming lives on `FileGroupReader`. |
@@ -777,15 +776,16 @@ silently redirect every later read.
 |-----------------------------------------------------------------|---------------|---------------|--------------------------------------------------------------------------------------------------------------------------|
 | `hoodie.read.query.type`                                        | `snapshot`    | per read      | `snapshot` or `incremental`.                                                                                             |
 | `hoodie.read.as.of.timestamp`                                   | latest commit | per read      | Snapshot time-travel point.                                                                                              |
-| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. |
-| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1.        |
+| `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. A start before the active timeline fails once commits are archived. |
+| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1. On MOR tables, version 1 is refused by compaction, by updates with a filter, and by deletes whose filter is not looked up by record key, such as one on another column. |
 | `hoodie.read.use.read_optimized.mode`                           | `false`       | table or read | Read base files only, skipping the log files, on MOR tables.                                                             |
 | `hoodie.read.stream.batch_size`                                 | `1024`        | table or read | Rows per batch for streaming reads.                                                                                      |
 | `hoodie.read.file.slice.read.concurrency`                       | `4`           | table or read | File slices read concurrently per DataFusion partition; a `Table` read defaults to the available cores.                  |
 | `hoodie.read.scan.max.memory.size`                              | unset         | table or read | Total bytes a whole scan may use for concurrent slice reads; when set, the concurrency is derived from it. Reaching the limit lowers throughput, it never fails the read. |
 | `hoodie.read.input.partitions`                                  | `0`           | table or read | How many partitions the DataFusion table provider buckets the file slices into. `0` defers to DataFusion's `target_partitions`. On the parquet-source path (copy-on-write, read-optimized merge-on-read) DataFusion may split a bucket further once it exceeds `datafusion.optimizer.repartition_file_min_size`, unless `datafusion.optimizer.repartition_file_scans` is off. |
 | `hoodie.merge.use.record.positions`                             | `false`       | table or read | Match a log record to the base row it updates by position rather than by record key. Honored by reader version 2 only; a log block written without positions is merged by key regardless. |
-| `hoodie.read.use.secondary.index`                               | `false`       | table or read | Skip file groups with the table's secondary indexes. Such a read misses rows that the index does not lead to, as Spark's data skipping does: see [File-group selection](docs/reader-spec.md#3-filter-expressions) for when that happens. |
+| `hoodie.read.use.secondary.index`                               | `false`       | table or read | **Experimental.** Skip file groups with the table's secondary indexes. The record index keeps one location per record key, so for a key that was inserted more than once, the read may find only its rows in one file group. As with Spark's data skipping, the read misses rows the index does not lead to: see [File-group selection](docs/reader-spec.md#3-filter-expressions) for details. |
+| `hoodie.metadata.enable`                                        | unset         | table or read | `false` makes a read list storage instead of using the metadata table and its indexes, for example when that table is stale. Writes still update it. |
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
 neither reader has one, the read fails rather than returning wrong rows; set
