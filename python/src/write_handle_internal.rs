@@ -500,7 +500,9 @@ impl HudiMergeHandle {
 /// Stages one log file of a merge-on-read file group, with at most one data block
 /// and one delete block.
 ///
-/// :meth:`HudiTable.commit` does not yet complete merge-on-read instants.
+/// :meth:`HudiTable.commit` completes merge-on-read instants, except on a table
+/// whose metadata table has a ``record_index``, ``column_stats`` or
+/// ``partition_stats`` partition, which :meth:`HudiTable.start_commit` refuses.
 #[cfg(not(tarpaulin_include))]
 #[pyclass(frozen, module = "hudi._internal")]
 pub struct HudiAppendHandle {

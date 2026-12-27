@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from hudi import HudiCoreError, HudiFileGroupReader, HudiTable
+from hudi import HudiFileGroupReader, HudiStorageError, HudiTable
 
 
 def test_read_log_blocks_describes_a_data_block(v8_trips_table):
@@ -67,5 +67,5 @@ def test_read_log_blocks_reports_a_corrupt_block(v8_trips_table, tmp_path):
 
 
 def test_read_log_blocks_raises_for_a_missing_file(v8_trips_table):
-    with pytest.raises(HudiCoreError, match="missing.log"):
+    with pytest.raises(HudiStorageError, match="missing.log"):
         HudiFileGroupReader(v8_trips_table).read_log_blocks("missing.log")

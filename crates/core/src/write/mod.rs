@@ -34,6 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
+pub(crate) mod clustering;
 mod create;
 mod file;
 pub(crate) mod heartbeat;
@@ -49,16 +50,14 @@ mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
+pub(crate) mod savepoint;
 pub(crate) mod sizing;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
-pub(crate) use keygen::{
-    complex_keygen_validation_enabled, ensure_complex_keygen_validated,
-    ensure_supported_key_generator,
-};
+pub(crate) use keygen::ensure_supported_key_generator;
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
 pub use rewrite::handles::{
@@ -71,9 +70,11 @@ pub(crate) use rewrite::{
     upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub use savepoint::Savepoint;
 pub use transaction::{CommitOptions, StartCommitOptions};
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use crate::Result;
@@ -81,6 +82,7 @@ use crate::error::CoreError;
 use crate::file_group::log_file::writer::LogFileWriter;
 use crate::file_group::log_file::{BlockMetadataKey, BlockType};
 use crate::metadata::meta_field::MetaField;
+use crate::metadata::table::records::MetadataPartitionType;
 use crate::schema::delete::delete_record_list_avro_schema_json;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
@@ -109,6 +111,36 @@ pub(crate) async fn ensure_partition_metadata(
          partitionDepth={depth}\n"
     );
     storage.put_file(&meta_rel, body.into_bytes()).await?;
+    Ok(())
+}
+
+/// Ensure `.hoodie_partition_metadata` exists for each partition in
+/// `partition_paths`, running the checks together at a bounded concurrency
+/// rather than one after another, so the round trips do not grow with the
+/// number of partitions a write touches (see #1444).
+///
+/// Duplicate partition paths are checked once. A single failure aborts the
+/// write: without the metadata a Spark FS read would not list the partition.
+pub(crate) async fn ensure_partition_metadata_bulk(
+    storage: &Storage,
+    partition_paths: impl IntoIterator<Item = impl AsRef<str>>,
+    instant: &str,
+    concurrency: usize,
+) -> Result<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unique: Vec<String> = Vec::new();
+    for partition_path in partition_paths {
+        let partition_path = partition_path.as_ref();
+        if !partition_path.is_empty() && seen.insert(partition_path.to_string()) {
+            unique.push(partition_path.to_string());
+        }
+    }
+    for chunk in unique.chunks(concurrency.max(1)) {
+        let running = chunk
+            .iter()
+            .map(|partition_path| ensure_partition_metadata(storage, partition_path, instant));
+        futures::future::try_join_all(running).await?;
+    }
     Ok(())
 }
 
@@ -915,20 +947,27 @@ pub(crate) async fn post_complete_bookkeeping(
     if listed_at_start && table.timeline.completed_commits.len() < max_keep {
         return Ok(());
     }
-    // Not held behind the latest MDT compaction as Java's archiver is: an
-    // archived instant's MDT log blocks stay valid through its MDT
-    // deltacommit, which the MDT keeps active until a compaction covers it.
-    archival::archive_timeline_if_needed(
-        storage,
-        &crate::write::append::timeline_dir(table),
-        &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
-        min_keep,
-        max_keep,
-    )
-    .await?;
-    // The MDT's own timeline is NOT archived: like Java, MDT archival is
-    // bounded by the latest MDT compaction (file slices need every instant
-    // since the last base file), and we do not compact the MDT yet.
+    // `hoodie.archive.automatic=false` skips archival on write (Java's
+    // `autoArchiveOnCommit` early return), right next to the archival call
+    // so the check moves with it if the call is relocated.
+    if archival::archive_automatic_enabled(&table.hudi_configs) {
+        // A handle can enable the metadata table of a table that never built one.
+        let files = MetadataPartitionType::Files.partition_name().to_string();
+        let metadata_timeline = (table.is_metadata_table_enabled()
+            && table.get_metadata_table_partitions().contains(&files))
+        .then_some(metadata_compaction::MDT_TIMELINE);
+        archival::archive_timeline_if_needed(
+            storage,
+            &crate::write::append::timeline_dir(table),
+            &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
+            metadata_timeline,
+            min_keep,
+            max_keep,
+        )
+        .await?;
+    }
+    // The metadata table's own timeline is not archived. Java's writers archive
+    // it as far as the data table's active timeline.
     Ok(())
 }
 
@@ -1436,45 +1475,106 @@ pub(crate) async fn complete_updated_write(
     table.heartbeats.ensure_not_expired(instant)?;
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
+    let is_staged = staged.is_some();
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
-    let metadata_commit = async {
-        if fences_metadata_commit || fenced_with_instant {
-            metadata::complete_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone)
-                .await
-        } else if table.is_metadata_table_enabled() {
-            metadata::write_metadata_commit(storage.as_ref(), instant, mdt_stats, &timezone).await
-        } else {
-            Ok(())
-        }
-    };
-    if let Err(error) = metadata_commit.await {
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
-        return Err(error);
-    }
-    let completion = if append::is_layout_two(table) {
-        Some(append::generate_instant_time(&timezone).await)
-    } else {
-        None
-    };
-    transaction::ensure_not_rolled_back(table, instant, &action, written_paths).await?;
-    let completed = Instant::new_completed(instant.to_string(), action, completion.clone())?;
-    let commit_relative_path = completed.relative_path_with_base(&append::timeline_dir(table))?;
+    let timeline_dir = append::timeline_dir(table);
     let commit_bytes = bytes::Bytes::from(commit_bytes);
-    // Counted before the put, which can land and still report a failure, and
-    // again after it, so a write that read the count while the put was under
-    // way, and may have listed without this commit, finds it moved on.
     let completed_writes = lock::completed_write_count(table);
-    let completed_before = completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let put = storage
-        .put_file_if_absent(&commit_relative_path, commit_bytes.clone())
+    // Keep the heartbeat running in the client if the caller stops waiting once
+    // completion starts, so one spawned task holds the table lock across the
+    // metadata delta commit, rollback check, and data commit put.
+    table.heartbeats.mark_completing(instant);
+    let task_table = table.clone();
+    let task_storage = storage.clone();
+    let instant_owned = instant.to_string();
+    let written_paths_owned = written_paths.to_vec();
+    let commit_bytes_for_put = commit_bytes.clone();
+    let completion_task = tokio::spawn(async move {
+        let result = async {
+            let metadata_commit = if fences_metadata_commit || fenced_with_instant {
+                metadata::complete_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else if task_table.is_metadata_table_enabled() {
+                metadata::write_metadata_commit(
+                    task_storage.as_ref(),
+                    &instant_owned,
+                    mdt_stats,
+                    &timezone,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = metadata_commit {
+                for path in &written_paths_owned {
+                    let _ = task_storage.delete_file(path).await;
+                }
+                return Err(error);
+            }
+            let completion = if append::is_layout_two(&task_table) {
+                Some(append::generate_instant_time(&timezone).await)
+            } else {
+                None
+            };
+            transaction::ensure_not_rolled_back(
+                &task_table,
+                &instant_owned,
+                &action,
+                &written_paths_owned,
+            )
+            .await?;
+            let completed =
+                Instant::new_completed(instant_owned.clone(), action, completion.clone())?;
+            let commit_relative_path = completed.relative_path_with_base(&timeline_dir)?;
+            // Counted before the put, which can land and still report a failure, and
+            // again after it, so a write that read the count while the put was under
+            // way, and may have listed without this commit, finds it moved on.
+            let completed_before =
+                completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let put = task_storage
+                .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
+                .await;
+            completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            put?;
+            Ok((completed, completed_before))
+        }
         .await;
-    completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    put?;
+        match result {
+            Ok((completed, completed_before)) => {
+                let heartbeats = task_table.heartbeats.clone();
+                let stop_heartbeat = tokio::spawn(async move {
+                    heartbeats.stop(&instant_owned).await;
+                });
+                Ok((
+                    completed,
+                    completed_before,
+                    critical_section,
+                    stop_heartbeat,
+                ))
+            }
+            Err(error) => {
+                // A staged commit stays open for recommit when a step fails,
+                // so keep its heartbeat running even if the caller stopped waiting.
+                if !is_staged {
+                    task_table.heartbeats.stop(&instant_owned).await;
+                }
+                Err(error)
+            }
+        }
+    });
+    let (completed, completed_before, critical_section, stop_heartbeat) =
+        completion_task
+            .await
+            .map_err(|e| CoreError::Write(format!("commit task failed: {e}")))??;
+    let completion = completed.completion_time.clone();
     // The commit is durable, so nothing from here on fails the write. The
     // next plan reads this commit for the table schema.
     if let Err(error) = table
@@ -1492,9 +1592,8 @@ pub(crate) async fn complete_updated_write(
         && table.completed_writes_before_listing == Some(completed_before);
     // Bookkeeping retries on the next write. The write's markers, which
     // nothing below reads, are deleted meanwhile, and so is the heartbeat: it
-    // goes once the commit is durable, so a writer that finds it gone and
-    // lists the timeline after that finds the instant completed.
-    let heartbeats = table.heartbeats.clone();
+    // was spawned once the commit was durable, and keeps running even if the
+    // caller stops waiting.
     let bookkeeping = async {
         if let Err(error) =
             post_complete_bookkeeping(table, storage.as_ref(), listed_at_start).await
@@ -1502,7 +1601,8 @@ pub(crate) async fn complete_updated_write(
             log::warn!("post-commit bookkeeping for {instant} failed: {error}");
         }
         // Under the lock: a compaction instant minted here sorts above every
-        // metadata log block written so far and below every one written later.
+        // metadata log block this process wrote so far and below every one it
+        // writes later.
         if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
             && let Err(error) =
                 metadata_compaction::compact_metadata_table_if_needed(table, codec).await
@@ -1514,13 +1614,16 @@ pub(crate) async fn complete_updated_write(
         let _ = table.timeline.reload_completed_commits().await;
     };
     let delete_markers = async {
-        if staged.is_some() {
-            markers::delete_marker_dir(storage.as_ref(), instant).await;
+        if let Some(staged) = staged {
+            markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }
     };
-    futures::join!(delete_markers, heartbeats.stop(instant), bookkeeping);
+    let stop_heartbeat = async {
+        let _ = stop_heartbeat.await;
+    };
+    futures::join!(delete_markers, stop_heartbeat, bookkeeping);
     table.clear_read_caches();
     Ok(CompletedWrite {
         completion_time: completion,
@@ -1814,6 +1917,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&meta).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_partition_metadata_bulk_creates_each_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        // Empty path and a duplicate are skipped; the rest each get metadata.
+        ensure_partition_metadata_bulk(
+            &storage,
+            ["city=sf", "", "city=nyc", "city=sf"],
+            "20260101000000000",
+            4,
+        )
+        .await
+        .unwrap();
+        for partition in ["city=sf", "city=nyc"] {
+            let meta = dir
+                .path()
+                .join(partition)
+                .join(".hoodie_partition_metadata");
+            let body = std::fs::read_to_string(&meta).unwrap();
+            assert!(body.contains("commitTime=20260101000000000"), "{partition}");
+        }
+        assert!(!dir.path().join(".hoodie_partition_metadata").exists());
     }
 
     /// Inflight commit metadata bytes: Avro OCF for layout v2, JSON for v1.
