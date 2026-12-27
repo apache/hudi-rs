@@ -55,6 +55,8 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
   updates and deletes into the planned file group are refused, other writes
   and rs compaction go around it, and after Spark runs the clustering both
   engines read every write rs made
+- **N** — savepoints across engines: rs lists a Spark savepoint with its user
+  and comments, and its archival stops at it
 
 Spark snapshot reads always run twice — with and without
 `hoodie.metadata.enable` — and fail on mismatch, so MDT interop bugs surface

@@ -70,6 +70,9 @@ pub async fn append_batches(
     // Ahead of the version dispatch: the version 6 path never reaches the
     // checks every other write takes.
     crate::write::ensure_parquet_base_file_format(table)?;
+    crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+        table.hudi_configs.raw_options(),
+    )?;
     let version = table_version(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
@@ -727,7 +730,7 @@ async fn ensure_no_metadata_table(table: &Table) -> Result<()> {
         .await?
         .iter()
         .any(|dir| dir == "metadata");
-    if partitions.iter().any(|p| !p.is_empty()) || has_metadata_dir {
+    if !partitions.is_empty() || has_metadata_dir {
         return Err(CoreError::Unsupported(
             "append below table version 8 supports only tables without a metadata table"
                 .to_string(),
