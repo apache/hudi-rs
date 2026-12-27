@@ -127,6 +127,9 @@ pub enum HudiReadConfig {
     /// Which implementation of the file group reader serves a read: `2`
     /// (default) or `1`.
     ///
+    /// Version 1 is deprecated and will be removed in a later release (#1465);
+    /// setting it logs a warning.
+    ///
     /// A read version 2 cannot serve is served by version 1 instead, so neither
     /// value can make a working read fail. Set `1` explicitly to opt out of the
     /// newer reader entirely.

@@ -1426,21 +1426,18 @@ mod tests {
     }
 
     /// A CUSTOM merge mode whose payload class has no merger here, on a table
-    /// whose base file is HFile -- the one combination where the CUSTOM refusal's
-    /// own advice does not work.
+    /// whose base file is HFile.
     ///
-    /// That refusal tells the reader to set file group reader version 1. For an
-    /// HFile table that remedy fails, because version 1 has no HFile base file
-    /// reader and its log decoder refuses HFile blocks. The test asserts both
-    /// halves: that version 2 names HFile in its refusal, and that the fallback
-    /// it used to recommend really does fail. Asserting only the message would
-    /// pass even if the advice were sound.
+    /// The refusal points to read-optimized mode, which reads the base file
+    /// without the log files that need the merger. The test asserts both
+    /// halves: that the refusal names it, and that the remedy really reads the
+    /// slice. Asserting only the message would pass even if the advice failed.
     ///
     /// Reachable only since an HFile base file stopped being refused outside the
     /// metadata table; before that this table could not be constructed.
     #[tokio::test]
-    async fn a_custom_merge_mode_without_a_merger_names_hfile_in_its_refusal() -> crate::Result<()>
-    {
+    async fn a_custom_merge_mode_without_a_merger_points_to_read_optimized_mode()
+    -> crate::Result<()> {
         use crate::file_group::reader::FileGroupReader;
         use crate::table::ReadOptions;
 
@@ -1454,34 +1451,30 @@ mod tests {
              hoodie.compaction.payload.class=com.example.NoSuchPayload\n",
         );
 
-        let by_v2 = FileGroupReader::new_with_options(&url, crate::config::util::empty_options())
+        let refused = FileGroupReader::new_with_options(&url, crate::config::util::empty_options())
             .await?
             .read_file_slice_from_paths(BASE, vec![LOG], &ReadOptions::new())
             .await
             .expect_err("a CUSTOM mode with no merger must be refused");
-        let msg = by_v2.to_string();
+        let msg = refused.to_string();
         assert!(
             msg.contains("CUSTOM record merge mode"),
             "the CUSTOM gate must be the one refusing, got: {msg}"
         );
         assert!(
-            msg.contains("HFile"),
-            "the refusal must say the version 1 remedy does not work for HFile, got: {msg}"
+            msg.contains("hoodie.read.use.read_optimized.mode=true"),
+            "the refusal must name read-optimized mode, got: {msg}"
         );
 
-        // The other half: the remedy the message qualifies really is a dead end.
-        let by_v1 = FileGroupReader::new_with_options(
+        // The other half: the remedy the message names reads the base file.
+        let read = FileGroupReader::new_with_options(
             &url,
-            [("hoodie.read.file.group.reader.version", "1")],
+            [("hoodie.read.use.read_optimized.mode", "true")],
         )
         .await?
         .read_file_slice_from_paths(BASE, vec![LOG], &ReadOptions::new())
-        .await
-        .expect_err("version 1 cannot read an HFile log block");
-        assert!(
-            by_v1.to_string().contains("HFile records"),
-            "version 1 must fail on the HFile log block, got: {by_v1}"
-        );
+        .await?;
+        assert!(read.num_rows() > 0);
         Ok(())
     }
 

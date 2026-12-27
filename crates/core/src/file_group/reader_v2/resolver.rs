@@ -393,8 +393,8 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
             }
             other => Err(CoreError::Unsupported(format!(
                 "Record merge mode '{other}' is not supported. Set \
-                 hoodie.read.file.group.reader.version=1 to read with the \
-                 reader that served this table before"
+                 hoodie.read.use.read_optimized.mode=true to read the table's \
+                 base files only"
             ))),
         };
     }
@@ -415,9 +415,8 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
         }
         InferredMode::Custom => Err(CoreError::Unsupported(
             "This table merges with a merger of its own, which the merge-on-read \
-             reader cannot reproduce. Set hoodie.read.file.group.reader.version=1 \
-             to read with the reader that served it before, which merges without \
-             that merger"
+             reader cannot reproduce. Set hoodie.read.use.read_optimized.mode=true \
+             to read its base files only, without the log files that need the merger"
                 .to_string(),
         )),
     }
@@ -529,7 +528,7 @@ mod tests {
             resolve_reader_context(&HudiConfigs::new(options), true, /* base */ None).unwrap_err();
         assert!(
             err.to_string()
-                .contains("hoodie.read.file.group.reader.version=1"),
+                .contains("hoodie.read.use.read_optimized.mode=true"),
             "the error must name the way back, got: {err}"
         );
     }
@@ -550,7 +549,7 @@ mod tests {
         let err = resolve_reader_context(&configs, true, /* base */ None).unwrap_err();
         assert!(
             err.to_string()
-                .contains("hoodie.read.file.group.reader.version=1"),
+                .contains("hoodie.read.use.read_optimized.mode=true"),
             "the error must name the way back, got: {err}"
         );
     }

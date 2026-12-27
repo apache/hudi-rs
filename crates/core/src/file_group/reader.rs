@@ -1028,7 +1028,12 @@ impl FileGroupReader {
             .try_get(HudiReadConfig::FileGroupReaderVersion)?
         {
             Some(value) => {
-                FileGroupReaderVersion::try_from(usize::from(value)).map_err(CoreError::Config)
+                let version = FileGroupReaderVersion::try_from(usize::from(value))
+                    .map_err(CoreError::Config)?;
+                if version == FileGroupReaderVersion::One {
+                    warn_reader_version_one_deprecated();
+                }
+                Ok(version)
             }
             None => Ok(FileGroupReaderVersion::default()),
         }
@@ -1083,9 +1088,8 @@ impl FileGroupReader {
             return Err(CoreError::Unsupported(
                 "A table with a CUSTOM record merge mode needs its own merger, \
                  which no reader here implements for this table's payload class. \
-                 Set hoodie.read.file.group.reader.version=1 to read it with the \
-                 reader that served it before, which merges without that merger -- \
-                 unless the base file is HFile, which that reader cannot read at all"
+                 Set hoodie.read.use.read_optimized.mode=true to read its base \
+                 files only, without the log files that need the merger"
                     .to_string(),
             ));
         }
@@ -2039,6 +2043,18 @@ fn apply_filter_mask(
     }
     filter_record_batch(&batch, &mask)
         .map_err(|e| ReadFileSliceError(format!("Failed to apply filter mask: {e:?}")))
+}
+
+/// Warns once per process that file group reader version 1 is deprecated (#1465).
+fn warn_reader_version_one_deprecated() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        log::warn!(
+            "hoodie.read.file.group.reader.version=1 is deprecated and will be removed \
+             in a later release; version 2, the default, returns the rows Spark does in \
+             cases where version 1 does not"
+        );
+    });
 }
 
 #[cfg(test)]
@@ -5003,7 +5019,7 @@ mod file_group_reader_version_tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("hoodie.read.file.group.reader.version=1"),
+                .contains("hoodie.read.use.read_optimized.mode=true"),
             "the error must name the way back, got: {err}"
         );
         Ok(())
