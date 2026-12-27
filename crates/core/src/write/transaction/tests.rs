@@ -2035,6 +2035,39 @@ async fn test_start_commit_inflight_put_failure_leaves_no_instant() {
     }
 }
 
+/// A failed listing beside the inflight file fails the start and leaves nothing
+/// on the timeline, so the next start succeeds.
+#[tokio::test]
+async fn test_start_commit_listing_failure_leaves_no_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let store = table.file_system_view.storage.object_store.clone();
+    set_store(
+        &mut table,
+        Arc::new(crate::storage::fault::GetFails(store.clone(), |path| {
+            path.ends_with("/.hoodie/timeline")
+        })),
+    );
+    let error = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("list failed"), "{error}");
+    let left: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+
+    set_store(&mut table, store);
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(table.pending_commits().await.unwrap(), [instant]);
+}
+
 #[tokio::test]
 async fn test_commit_unknown_instant_fails() {
     let dir = tempfile::tempdir().unwrap();

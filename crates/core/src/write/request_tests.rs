@@ -472,6 +472,22 @@ async fn test_requests_of_detecting_other_writers() {
             2 * start_counts.iter().sum::<usize>(),
             "{options:?} {report_of}"
         );
+        if options.is_empty() {
+            // A listing that starts before the requested file is stored can miss
+            // another writer that misses this file in turn.
+            let requests = |matches: fn(&Request) -> bool| {
+                let mut found: Vec<&Request> =
+                    started.iter().filter(|request| matches(request)).collect();
+                found.sort_by_key(|request| request.start);
+                found
+            };
+            let requested = requests(|request| request.path.ends_with(".requested"));
+            let listings = requests(|request| request.kind == RequestKind::List);
+            assert_eq!((requested.len(), listings.len()), (2, 2), "{report_of}");
+            for (requested, listing) in requested.iter().zip(listings) {
+                assert!(listing.start >= requested.end, "{report_of}");
+            }
+        }
     }
 }
 
