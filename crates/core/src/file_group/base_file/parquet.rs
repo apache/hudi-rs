@@ -4035,13 +4035,17 @@ mod estimator_footer_tests {
 
         let sample_path = temp_dir.path().join("sample.parquet");
         write_single_row_parquet_file(&sample_path);
-        let estimator = estimate_from_footer(&storage, "sample.parquet", None).await.unwrap();
+        let estimator = estimate_from_footer(&storage, "sample.parquet", None)
+            .await
+            .unwrap();
         let (_, rows) = estimator.estimate(1024);
         assert!(rows > 0);
 
         let empty_path = temp_dir.path().join("empty.parquet");
         write_empty_parquet_file(&empty_path);
-        let empty_estimator = estimate_from_footer(&storage, "empty.parquet", None).await.unwrap();
+        let empty_estimator = estimate_from_footer(&storage, "empty.parquet", None)
+            .await
+            .unwrap();
         let (estimated_size, estimated_rows) = empty_estimator.estimate(1024);
         assert_eq!(estimated_size, 1024);
         assert_eq!(estimated_rows, 0);
@@ -4059,7 +4063,9 @@ mod estimator_footer_tests {
         write_parquet_file_with_rows(&path, &[1, 2, 3, 4, 5]);
         let file_size = std::fs::metadata(&path).unwrap().len();
 
-        let estimator = estimate_from_footer(&storage, "small.parquet", None).await.unwrap();
+        let estimator = estimate_from_footer(&storage, "small.parquet", None)
+            .await
+            .unwrap();
         let (_, num_records) = estimator.estimate(file_size);
         assert_eq!(num_records, 5);
     }
@@ -4091,8 +4097,12 @@ mod estimator_footer_tests {
             .unwrap()
             .len();
 
-        let from_small = estimate_from_footer(&storage, "small.parquet", None).await.unwrap();
-        let from_large = estimate_from_footer(&storage, "large.parquet", None).await.unwrap();
+        let from_small = estimate_from_footer(&storage, "small.parquet", None)
+            .await
+            .unwrap();
+        let from_large = estimate_from_footer(&storage, "large.parquet", None)
+            .await
+            .unwrap();
 
         assert_eq!(from_small.estimate(small_size).1, small_rows);
         assert_eq!(from_large.estimate(large_size).1, large_rows);
@@ -4124,7 +4134,9 @@ mod estimator_footer_tests {
             let looked_up = estimate_from_footer(&storage, name, None).await.unwrap();
 
             let (heads, gets) = (counts.heads(), counts.gets());
-            let recorded = estimate_from_footer(&storage, name, Some(size)).await.unwrap();
+            let recorded = estimate_from_footer(&storage, name, Some(size))
+                .await
+                .unwrap();
             assert_eq!(counts.heads() - heads, 0, "{name}");
             assert_eq!(counts.gets() - gets, footer_gets, "{name}");
             assert_eq!(recorded, looked_up, "{name}");
@@ -4155,7 +4167,9 @@ mod estimator_footer_tests {
         ] {
             let looked_up = estimate_from_footer(&storage, name, None).await.unwrap();
             let heads = counts.heads();
-            let estimator = estimate_from_footer(&storage, name, Some(wrong)).await.unwrap();
+            let estimator = estimate_from_footer(&storage, name, Some(wrong))
+                .await
+                .unwrap();
             assert_eq!(counts.heads() - heads, 1, "{name} recorded at {wrong}");
             assert_eq!(estimator, looked_up, "{name} recorded at {wrong}");
         }
@@ -4169,7 +4183,9 @@ mod estimator_footer_tests {
         let (storage, counts) =
             CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
 
-        let err = estimate_from_footer(&storage, "gone.parquet", Some(4096)).await.unwrap_err();
+        let err = estimate_from_footer(&storage, "gone.parquet", Some(4096))
+            .await
+            .unwrap_err();
         assert_eq!((counts.heads(), counts.gets()), (0, 1), "{err:?}");
         assert!(format!("{err:?}").contains("NotFound"), "{err:?}");
     }
