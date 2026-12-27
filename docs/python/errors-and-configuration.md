@@ -154,7 +154,7 @@ or as options when opening it. The main ones hudi-rs reads:
 |---|---|---|
 | `hoodie.parquet.max.file.size` | 120 MB | largest Parquet file a write produces |
 | `hoodie.parquet.small.file.limit` | 100 MB | upserts add new rows to files smaller than this first |
-| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `brotli`, `uncompressed`, in any case; an unrecognized value writes `zstd` without an error |
+| `hoodie.parquet.compression.codec` | `zstd` | Parquet compression: `zstd`, `snappy`, `gzip`, `lz4`, `lz4_raw`, `brotli`, `uncompressed`, in any case. An unrecognized value writes `zstd` without an error. Java readers need Parquet 1.13 or later to read `lz4_raw` files. |
 | `hoodie.write.task.parallelism` | twice the CPU count | data files encoded and stored at once |
 | `hoodie.compact.inline` | `false` | compact a merge-on-read table in the write call |
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |

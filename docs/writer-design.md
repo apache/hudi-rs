@@ -225,17 +225,19 @@ before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
-`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
-deltacommit is trusted unless its data instant is *pending* on the data
-timeline, plus the MDT bootstrap prefix and rolled-back instants. Because the
-writer fences the data instant before touching the MDT, a crash between the
-MDT deltacommit and the data commit leaves a pending data instant, and that MDT
-commit stays invisible until rollback removes it. The valid set has the same
-sources as Java's and never reads the archived timeline: an archived data
-instant is never pending, and this writer never archives the MDT timeline, so
-the MDT deltacommit source already admits it. If another writer archives that
-deltacommit too, readers skip its log blocks until an MDT compaction merges
-them (§5.1).
+`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
+reader admits completed actions on the active data timeline, including cleans,
+and completed MDT deltacommits whose data instant is not pending. It also
+accounts for bootstrap, rollback and restore instants. A crash between the MDT
+deltacommit and the data commit leaves the data instant pending, so the reader
+ignores that MDT update.
+
+The reader builds this set without opening either archive. A completed clean
+on the active data timeline still makes its file deletions visible if another
+writer archives its MDT deltacommit before compaction. Conversely, an active
+MDT deltacommit can admit an archived data instant because archival only moves
+completed instants. If both timelines have archived the instant, readers skip
+its unmerged log blocks (§5.1).
 
 ### 3.4 Markers and rollback
 

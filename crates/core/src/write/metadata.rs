@@ -2168,8 +2168,8 @@ impl CommittedInstants {
     }
 }
 
-/// Metadata partitions listed at once to plan a compaction.
-const MAX_CONCURRENT_LISTS: usize = 16;
+/// Metadata partitions listed at once during compaction or rollback.
+pub(super) const MAX_CONCURRENT_LISTS: usize = 16;
 
 /// The latest slices of each of `partitions` as a compaction at `instant` merges
 /// them: with the log files whose delta commit completed before it, as in

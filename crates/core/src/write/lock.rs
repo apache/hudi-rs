@@ -44,6 +44,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::future::BoxFuture;
+use object_store::path::Path as ObjPath;
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -72,8 +73,12 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 }
 
 /// The URL that storage resolves `base_path` to, so a local path and its `file://`
-/// URL are the same key. A URL keeps an escape it doesn't need, as in `%74` for `t`,
-/// and is then another key. A path that doesn't resolve has no storage, and stays as given.
+/// URL are the same key. A path that doesn't resolve has no storage, and stays as given.
+///
+/// Requests decode the path, so `@` and `%40` name one table. The path is decoded and
+/// written back with only the escapes a URL needs. `%` itself stays escaped, so that
+/// resolving the key again doesn't decode it further, and so does `\`, which a
+/// `file:` URL would otherwise read as a separator.
 ///
 /// `s3a://` becomes `s3://`, as in Java `FSUtils.normalizeBasePathForLocking`: both
 /// open the same table.
@@ -81,7 +86,12 @@ pub(crate) fn table_base_path(table: &Table) -> String {
 /// Some keys are resolved twice, and `parse_uri` removes one trailing slash per
 /// call, so all of them are removed here.
 fn resolved_base_path(base_path: String) -> String {
-    parse_uri(&base_path).map_or(base_path, |url| {
+    parse_uri(&base_path).map_or(base_path, |mut url| {
+        if let Ok(decoded) = ObjPath::from_url_path(url.path()) {
+            let path = decoded.as_ref().replace('%', "%25").replace('\\', "%5C");
+            // Without the leading `/`, a path starting with `#` or `?` is dropped.
+            url.set_path(&format!("/{path}"));
+        }
         let path = url.as_str().trim_end_matches('/');
         match path.strip_prefix("s3a://") {
             Some(rest) => format!("s3://{rest}"),
@@ -213,12 +223,50 @@ mod tests {
             "file:///",
             "s3://bucket/",
             "s3a://bucket/t/",
+            "/tmp/a%40b",
+            "/tmp/a#b?c d",
+            "s3://bucket/t%2540",
+            "file:///tmp/a%5Cb",
         ] {
             let resolved = resolved_base_path(base_path.to_string());
             assert_eq!(
                 resolved_base_path(resolved.clone()),
                 resolved,
                 "{base_path}"
+            );
+        }
+    }
+
+    /// Requests decode a path, so a character and its escape name one table.
+    #[tokio::test]
+    async fn test_escaped_characters_share_a_lock() {
+        for (one, other) in [
+            ("/lock-test/t@prod", "file:///lock-test/t%40prod"),
+            ("/lock-test/a=b,(c)", "file:///lock-test/a%3Db%2C%28c%29"),
+            ("s3://lock-test/t@prod", "s3://lock-test/%74%40prod"),
+        ] {
+            let held = InProcessLockProvider::new(one);
+            let _lease = held.lock().await.unwrap();
+            let other_provider = InProcessLockProvider::new(other);
+            assert!(
+                futures::FutureExt::now_or_never(other_provider.lock()).is_none(),
+                "{other} takes another lock than {one}"
+            );
+        }
+
+        // A directory really named `u%40prod` is not the table at `u@prod`, a `\`
+        // in a name is not a separator, and `#` can start a name.
+        for (one, other) in [
+            ("/lock-test/u@prod", "/lock-test/u%40prod"),
+            ("file:///lock-test/v/w", "file:///lock-test/v%5Cw"),
+            ("s3://lock-test/%23a", "s3://lock-test/%23b"),
+        ] {
+            let held = InProcessLockProvider::new(one);
+            let _lease = held.lock().await.unwrap();
+            let other_provider = InProcessLockProvider::new(other);
+            assert!(
+                futures::FutureExt::now_or_never(other_provider.lock()).is_some(),
+                "{other} takes the lock of {one}"
             );
         }
     }

@@ -35,13 +35,13 @@ use crate::config::HudiConfigs;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
-use crate::file_group::estimator::FileStatsEstimator;
 use crate::file_group::reader_v2::reader_context::CompletionGateInputs;
 use crate::metadata::clean::CleanMetadata;
 use crate::schema::resolver::{
     resolve_avro_schema_from_commit_metadata, resolve_data_schema_from_commit_metadata,
     resolve_data_schema_of_commit,
 };
+use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State};
@@ -102,7 +102,7 @@ pub struct Timeline {
     /// reloads, since none of it changes once written.
     log_placement_cache: Arc<LogPlacementCache>,
     /// The listing [`Self::completed_commits`] came from, as the metadata
-    /// table's valid-instant set needs it: pending instants of every action,
+    /// table's valid-instant set needs it: pending and completed instants of every action,
     /// completed rollbacks and restores, and the latest instant time listed.
     /// Each listing is a new allocation, so its identity tells listings apart.
     pub(crate) listed: Arc<ListedInstants>,
@@ -117,6 +117,9 @@ pub(crate) struct ListedInstants {
     /// [`Timeline::pending_instants`], which covers only
     /// [`DEFAULT_LOADING_ACTIONS`].
     pub pending: HashSet<String>,
+    /// Completed request times across all actions, including cleans whose
+    /// metadata delta commits may already have been archived.
+    pub completed: HashSet<String>,
     /// Request times of [`Self::pending`] instants of the actions that write
     /// metadata table index records: commits, delta commits, replace commits,
     /// compactions, clusterings and log compactions.
@@ -268,11 +271,12 @@ impl Timeline {
             None,
         )?;
         let admitted = TimelineLoader::instants_from_files(&files, selector, false);
-        let pending = TimelineLoader::pending_instant_times(&files);
+        let (pending, completed) = TimelineLoader::instant_times(&files);
         self.listed = Arc::new(ListedInstants {
             pending_writes: TimelineLoader::pending_write_instant_times(&files, &pending),
             pending_clusterings: TimelineLoader::pending_clustering_instant_times(&files, &pending),
             pending,
+            completed,
             rollbacks_and_restores: TimelineLoader::instants_from_files(
                 &files,
                 &rollbacks_and_restores,

@@ -53,7 +53,7 @@ use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
-use crate::file_group::estimator::FileStatsEstimator;
+use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, CompletionGateInputs};
@@ -69,6 +69,7 @@ use crate::schema::resolver::{
     resolve_data_schema_from_create_schema, resolve_schema,
 };
 use crate::statistics::BaseFileColumnStats;
+use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
@@ -966,13 +967,11 @@ impl Table {
 
         self.cached_estimator
             .get_or_try_init(|| async {
-                let storage = &self.file_system_view.storage;
-                match recorded_size {
-                    Some(size) => {
-                        FileStatsEstimator::from_parquet_footer_of_size(storage, &path, size).await
-                    }
-                    None => FileStatsEstimator::from_parquet_footer(storage, &path).await,
-                }
+                let (parquet_meta, file_size) =
+                    ParquetBaseFileReader::new(self.file_system_view.storage.clone())
+                        .fetch_metadata_with_size_fallback(&path, recorded_size)
+                        .await?;
+                Ok::<_, CoreError>(FileStatsEstimator::from_metadata(&parquet_meta, file_size))
             })
             .await
             .map(Some)

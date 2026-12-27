@@ -24,9 +24,12 @@ use arrow::array::{Int32Array, StringArray};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
 use hudi_core::error::CoreError;
 use hudi_core::error::Result;
 use hudi_core::table::{QueryType, ReadOptions, Table};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
 use tempfile::tempdir;
 
 fn write_table_properties(base_dir: &std::path::Path) -> Result<()> {
@@ -340,6 +343,39 @@ fn id_name_batch(ids: Vec<i32>, names: Vec<&str>) -> RecordBatch {
 }
 
 #[tokio::test]
+async fn test_append_with_lz4_raw_codec_reads_back() -> Result<()> {
+    let temp_dir = tempdir()?;
+    let path = temp_dir.path().to_str().expect("valid temp path");
+    Table::create(path)
+        .with_table_name("codec_test")
+        .with_record_key_fields(["id"])
+        .create()
+        .await?;
+    let mut table =
+        Table::new_with_options(path, [("hoodie.parquet.compression.codec", "lz4_raw")]).await?;
+    let written = id_name_batch(vec![1, 2], vec!["alice", "bob"]);
+    table.append([written.clone()]).await?;
+
+    let reopened = Table::new(path).await?;
+    let slices = reopened.get_file_slices(&ReadOptions::new()).await?;
+    assert_eq!(slices.len(), 1);
+    let base_file = slices[0].base_file_relative_path()?.expect("base file");
+    let bytes = tokio::fs::read(temp_dir.path().join(base_file)).await?;
+    let parquet = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
+    for row_group in parquet.metadata().row_groups() {
+        for column in row_group.columns() {
+            assert_eq!(column.compression(), Compression::LZ4_RAW);
+        }
+    }
+
+    let read = reopened
+        .read(&ReadOptions::new().with_projection(["id", "name"]))
+        .await?;
+    assert_eq!(concat_batches(&written.schema(), &read)?, written);
+    Ok(())
+}
+
+#[tokio::test]
 async fn append_only_rejects_zero_rows_and_table_schema_mismatch() -> Result<()> {
     for write_properties in [write_table_properties, write_layout_v2_table_properties] {
         let temp_dir = tempdir()?;
@@ -630,6 +666,68 @@ async fn append_only_version_6_commits_support_time_travel_and_refuse_incrementa
         matches!(&err, CoreError::Unsupported(msg) if msg.contains("hoodie.populate.meta.fields")),
         "{err:?}"
     );
+
+    Ok(())
+}
+
+/// A `FileGroupReader` built from options has no `Table` in front of it to
+/// refuse the read, and that is how the Python, C++ and FFI bindings build one.
+/// With meta fields off it used to return every row of the file for a start
+/// timestamp, so the reader has to refuse it itself.
+#[tokio::test]
+async fn file_group_reader_refuses_a_start_timestamp_without_meta_fields() -> Result<()> {
+    use futures::TryStreamExt;
+    use hudi_core::config::read::HudiReadConfig;
+    use hudi_core::file_group::reader::FileGroupReader;
+
+    let temp_dir = tempdir()?;
+    write_table_properties(temp_dir.path())?;
+    let uri = temp_dir.path().to_str().expect("valid temp path");
+    let mut table = Table::new(uri).await?;
+    let first = table
+        .append([id_name_batch(vec![1, 2], vec!["alice", "bob"])])
+        .await?;
+    let start = first.requested_time.as_deref().expect("append commits");
+
+    let base_file = fs::read_dir(temp_dir.path())?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(".parquet"))
+        .expect("the append wrote a base file");
+    let no_log_files = Vec::<&str>::new();
+    let options = ReadOptions::new();
+
+    // Without a start timestamp the slice reads as before.
+    let reader = FileGroupReader::new_with_options(uri, Vec::<(&str, &str)>::new()).await?;
+    let batch = reader
+        .read_file_slice_from_paths(&base_file, no_log_files.clone(), &options)
+        .await?;
+    assert_eq!(batch.num_rows(), 2);
+
+    let reader =
+        FileGroupReader::new_with_options(uri, [(HudiReadConfig::StartTimestamp.as_ref(), start)])
+            .await?;
+    let eager = reader
+        .read_file_slice_from_paths(&base_file, no_log_files.clone(), &options)
+        .await
+        .map(|_| ());
+    let streamed = match reader
+        .read_file_slice_from_paths_stream(&base_file, no_log_files, &options)
+        .await
+    {
+        Ok(stream) => stream.try_collect::<Vec<_>>().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    for (entry_point, result) in [("eager read", eager), ("stream read", streamed)] {
+        match result {
+            Err(CoreError::Unsupported(msg)) => assert!(
+                msg.contains("hoodie.populate.meta.fields"),
+                "{entry_point}: the error must name the config: {msg}"
+            ),
+            Err(e) => panic!("{entry_point}: expected Unsupported, got {e:?}"),
+            Ok(()) => panic!("{entry_point}: a start timestamp must be refused"),
+        }
+    }
 
     Ok(())
 }
