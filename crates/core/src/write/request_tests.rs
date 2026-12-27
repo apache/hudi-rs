@@ -586,7 +586,7 @@ async fn test_create_puts_metadata_partition_base_files_together() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_rollback_lists_metadata_partitions_together() {
+async fn test_rollback_batches_metadata_partition_listings_and_log_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let recording = record_all_storage_requests(DELAY);
     let storage = crate::storage::Storage::new_with_base_url(
@@ -606,9 +606,18 @@ async fn test_rollback_lists_metadata_partitions_together() {
     let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
     storage.put_file(instant, vec![1]).await.unwrap();
 
+    // Count streams before the recorder splits them into individual deletes.
+    let (store, counts) =
+        crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+    let storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
     super::rollback::rollback_orphan_mdt_writes(&storage, "123")
         .await
         .unwrap();
+    assert_eq!(counts.delete_streams(), 2); // One log batch, then the instant.
 
     let lists: Vec<_> = partitions
         .iter()
@@ -625,10 +634,50 @@ async fn test_rollback_lists_metadata_partitions_together() {
     assert_eq!(deletes.len(), partitions.len() + 1);
     let (instant_delete, logs) = deletes.split_last().unwrap();
     assert!(instant_delete.path.ends_with(instant));
+    assert_eq!(serial_round_trips(logs), 1, "{logs:?}");
     let listings_done = lists.iter().map(|r| r.end).max().unwrap();
     assert!(logs.iter().all(|r| r.start >= listings_done), "{deletes:?}");
     let logs_done = logs.iter().map(|r| r.end).max().unwrap();
     assert!(instant_delete.start >= logs_done, "{deletes:?}");
+}
+
+#[tokio::test]
+async fn test_rollback_metadata_log_delete_failure_preserves_instant_for_retry() {
+    use crate::storage::{Storage, fault::DeleteFails};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage =
+        Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let failed = ".hoodie/metadata/files/.a_123.log.1_0-0-0";
+    let other = ".hoodie/metadata/files/.b_123.log.1_0-0-0";
+    let inflight = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    let requested = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.requested";
+    for path in [failed, other, inflight, requested] {
+        storage.put_file(path, vec![1]).await.unwrap();
+    }
+    let failing = Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        Arc::new(DeleteFails(storage.object_store.clone(), |path| {
+            path.ends_with(".a_123.log.1_0-0-0")
+        })),
+        storage.hudi_configs.clone(),
+    );
+    assert!(
+        super::rollback::rollback_orphan_mdt_writes(&failing, "123")
+            .await
+            .is_err()
+    );
+    assert!(!storage.exists(other).await.unwrap());
+    for path in [failed, inflight, requested] {
+        assert!(storage.exists(path).await.unwrap(), "{path}");
+    }
+
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+    for path in [failed, inflight, requested] {
+        assert!(!storage.exists(path).await.unwrap(), "{path}");
+    }
 }
 
 #[tokio::test]
