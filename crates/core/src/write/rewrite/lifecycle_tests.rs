@@ -2035,6 +2035,90 @@ async fn test_write_planned_before_a_dropped_handle_started_an_instant_is_refuse
     assert_eq!(reader.pending_commits().await.unwrap(), [started]);
 }
 
+/// A write whose instant time a listed instant of another action already has, as
+/// after a clock set back, is refused before it stores anything. The other
+/// action's fencing files do not collide with its own, so without a metadata
+/// table only the listing tells.
+#[tokio::test]
+async fn test_write_at_the_instant_time_of_a_listed_instant_is_refused() {
+    use crate::timeline::instant::Action;
+    for options in [&[][..], &[DETECT_WRITERS]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first =
+            seeded_table_of(dir.path(), TableTypeValue::CopyOnWrite, false, options).await;
+        let taken = first
+            .overwrite([batch(&[("a", "sf", 1, 0)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        drop(first);
+        let files = || {
+            let mut names: Vec<String> = [".hoodie/timeline", ".hoodie/.heartbeat"]
+                .iter()
+                .filter_map(|path| std::fs::read_dir(dir.path().join(path)).ok())
+                .flatten()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let lock = crate::write::lock::lock_provider_for(&table);
+        let error = crate::write::WriteFence::new(&table, false)
+            .unwrap()
+            .fence(
+                &taken,
+                Action::Commit,
+                Vec::new(),
+                Vec::new(),
+                lock.lock().await.unwrap(),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&taken)),
+            "{options:?}: {error}"
+        );
+        assert_eq!(files(), before, "{options:?}");
+
+        // `start_commit` mints its instant time itself, so the handle's listing
+        // holds every time of the next minute.
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let zone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+        let now = chrono::Utc::now();
+        let completed = (0..60_000)
+            .map(|millis| {
+                let time = now + chrono::TimeDelta::milliseconds(millis);
+                let format = "%Y%m%d%H%M%S%3f";
+                if zone.eq_ignore_ascii_case("utc") {
+                    time.format(format).to_string()
+                } else {
+                    time.with_timezone(&chrono::Local)
+                        .format(format)
+                        .to_string()
+                }
+            })
+            .collect();
+        let mut listed = crate::timeline::ListedInstants::clone(&table.timeline.listed);
+        listed.completed = completed;
+        table.timeline.listed = Arc::new(listed);
+        let error = table
+            .start_commit(crate::write::WriteOperationType::Upsert)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already has an instant at the same time"),
+            "{options:?}: {error}"
+        );
+        assert_eq!(files(), before, "{options:?}");
+    }
+}
+
 /// A write that mints the instant time another write already fenced, as two
 /// processes can within one millisecond, is refused without stopping or
 /// deleting the heartbeat, which is the other write's too, so a writer that

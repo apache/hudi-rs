@@ -218,6 +218,7 @@ pub(crate) async fn start_commit(
         &table.hudi_configs,
     ))
     .await;
+    fence.ensure_instant_time_is_free(&instant)?;
     let mut started = AbandonOnDrop {
         heartbeats: &table.heartbeats,
         instant: Some(instant.clone()),

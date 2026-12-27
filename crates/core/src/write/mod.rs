@@ -554,6 +554,7 @@ pub(crate) struct WriteFence {
     completed_writes_before_listing: Option<u64>,
     /// Requested times of the completed commits the write plans from.
     planned_from: std::collections::HashSet<String>,
+    listed: std::sync::Arc<crate::timeline::ListedInstants>,
     /// Whether a completed `commit` is a compaction, which completes beside a
     /// write on a merge-on-read table.
     commit_is_compaction: bool,
@@ -588,6 +589,7 @@ impl WriteFence {
                 .iter()
                 .map(|instant| instant.requested_time.clone())
                 .collect(),
+            listed: table.timeline.listed.clone(),
             commit_is_compaction: table.is_mor(),
             fences_metadata_commit,
             staged_start: None,
@@ -606,6 +608,16 @@ impl WriteFence {
         })
     }
 
+    pub(crate) fn ensure_instant_time_is_free(&self, instant: &str) -> Result<()> {
+        if self.listed.completed.contains(instant) || self.listed.pending.contains(instant) {
+            return Err(CoreError::instant_lost(format!(
+                "instant {instant} was not committed because the timeline already has an instant \
+                 at the same time; write again"
+            )));
+        }
+        Ok(())
+    }
+
     /// Start the heartbeat of `instant`, store its fencing files as
     /// [`fence_timeline_instant_and`] does with `beside`, release
     /// `critical_section`, then refuse the write if the timeline shows another
@@ -622,6 +634,7 @@ impl WriteFence {
         critical_section: lock::LockLease,
         beside: impl Future<Output = Result<()>>,
     ) -> Result<()> {
+        self.ensure_instant_time_is_free(instant)?;
         let started = self
             .heartbeats
             .start(

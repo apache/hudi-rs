@@ -67,6 +67,16 @@ fn failed_writes_policy(options: &HashMap<String, String>) -> Option<(&'static s
         .find_map(|key| Some((*key, options.get(*key)?.as_str())))
 }
 
+pub(crate) fn overridden_policy<'a>(
+    passed: &'a HashMap<String, String>,
+    stored: &'a HashMap<String, String>,
+) -> Option<[(&'static str, &'a str); 2]> {
+    let used = failed_writes_policy(passed)?;
+    let [current, _] = DETECT_WRITERS_KEYS;
+    let stored = (current, stored.get(current)?.as_str());
+    (used.0 != current && !used.1.eq_ignore_ascii_case(stored.1)).then_some([used, stored])
+}
+
 fn detects_other_writers(options: &HashMap<String, String>) -> bool {
     failed_writes_policy(options).is_some_and(|(_, value)| value.eq_ignore_ascii_case("LAZY"))
 }

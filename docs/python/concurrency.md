@@ -28,8 +28,9 @@ the same time is not supported. By default nothing detects it:
 - When two processes write at once, both writes can report success although the rows of one are
   lost.
 - A write rolls back every pending write it finds from another process, also one still running
-  there, whose commit then usually raises `HudiWriteConflictError`. A Spark or Flink writer that
-  sees a running hudi-rs write does the same.
+  there, whose commit then usually raises `HudiWriteConflictError`. If that commit was already
+  finishing, it can report success and still lose its rows, because the rollback deletes its files.
+  A Spark or Flink writer that sees a running hudi-rs write does the same.
 
 Writes that overlap in one process are detected on a table of version 8 or later: through separate
 handles on the same path, at least one of them raises `HudiWriteConflictError`.
@@ -70,7 +71,7 @@ On a table of version 8 or later, a handle with this setting behaves as follows:
 - Each write waits for a few more storage requests: on S3, one to store the heartbeat and one to
   list the timeline again.
 
-If the table already stores another value under the same name, opening it with `LAZY` raises an error
+If the table already stores another value for this setting, opening it with `LAZY` raises an error
 that names both values. This is rare: neither hudi-rs nor Spark stores the setting by itself, only
 when someone passes it to `HudiTable.create` or adds it to the table's properties.
 

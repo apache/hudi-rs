@@ -199,24 +199,33 @@ finding another. On table version 8 and later:
   costs a request only when a write is pending.
 
 So two processes that write at once can both succeed with the rows of one lost,
-as in Java, and a write rolls back an instant another process has open. Two
-processes that mint the same instant time for different actions do not collide
-on a file name and are not refused at their start.
+as in Java, and a write rolls back an instant another process has open. If that
+instant's commit is already past its completion check, it reports success, and
+the rollback deletes its data files.
+
+A write whose new instant time is that of an instant the handle has listed, of
+any action, fails with `WriteConflict` before it stores anything, as can happen
+after a clock is set back. Fencing files of different actions do not collide on
+a file name, so an instant another process stored after that listing at the same
+time for a different action does not refuse the write at its start.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
 heartbeat, and makes the post-fence check on every write. The older key,
 `hoodie.cleaner.policy.failed.writes`, is read when the current one is not set,
-as in Java. Any value but `EAGER` and `LAZY`, Java's `NEVER` included, works as
-`EAGER`, so a table that stores one stays writable. Each write verb and
-`start_commit` logs a warning, which no binding shows, as none installs a
-logger. Java writers read the value from `hoodie.properties` too, and under
-`LAZY` a Java writer neither rolls back nor refuses a pending write when it
-starts, and as a single writer checks no conflict when it commits. A Java write
-that starts while a hudi-rs write runs can then complete beside it, with the
-rows of one lost, where under `EAGER` it rolls the hudi-rs write back, whose
-commit then fails. So the policy belongs in the options of each hudi-rs writer,
-not in the properties of a table that Java writes to.
+as in Java. Opening a table fails when the caller passes the older key and the
+table stores another value under the current one, which would win. A key in
+`hudi-defaults.conf` is ignored when the caller or the table sets either. Any
+value but `EAGER` and `LAZY`, Java's `NEVER` included, works as `EAGER`, so a
+table that stores one stays writable. Each write verb and `start_commit` logs a
+warning, which no binding shows, as none installs a logger. Java writers read
+the value from `hoodie.properties` too, and under `LAZY` a Java writer neither
+rolls back nor refuses a pending write when it starts, and as a single writer
+checks no conflict when it commits. A Java write that starts while a hudi-rs
+write runs can then complete beside it, with the rows of one lost, where under
+`EAGER` it rolls the hudi-rs write back, whose commit then fails. So the policy
+belongs in the options of each hudi-rs writer, not in the properties of a table
+that Java writes to.
 
 - **Heartbeat.** The request section stores an empty
   `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
