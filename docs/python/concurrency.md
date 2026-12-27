@@ -65,13 +65,14 @@ On a table of version 8 or later, a handle with this setting behaves as follows:
   overlap, both can fail.
 - Each write keeps a heartbeat, a file under `.hoodie/.heartbeat`, and refreshes it while it runs.
   A pending write whose heartbeat is missing, or older than 10 minutes by default, is rolled back as
-  failed. That includes a write still running in Spark with its default settings or in hudi-rs
-  before 0.8.0, since those keep no heartbeat.
+  failed. That includes a write still running in a hudi-rs process that did not set `LAZY`, in Spark
+  with its default settings or in hudi-rs before 0.8.0, since those keep no heartbeat.
 - Each write waits for a few more storage requests: on S3, one to store the heartbeat and one to
   list the timeline again.
 
-If the table already stores another value for this setting, opening it with `LAZY` raises an error
-that names both values.
+If the table already stores another value under the same name, opening it with `LAZY` raises an error
+that names both values. This is rare: neither hudi-rs nor Spark stores the setting by itself, only
+when someone passes it to `HudiTable.create` or adds it to the table's properties.
 
 Check the spelling: any value other than `LAZY`, in either case, leaves the detection off without an
 error. hudi-rs logs a warning for a value it does not know, but Python and C++ do not show it today.

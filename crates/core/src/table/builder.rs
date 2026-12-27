@@ -667,6 +667,8 @@ impl OptionResolver {
             }
             if let Some(user_raw) = user_options.get(key)
                 && user_raw != table_raw
+                && !(crate::write::heartbeat::is_failed_writes_policy_key(key)
+                    && user_raw.eq_ignore_ascii_case(table_raw))
             {
                 conflicts.push((key.clone(), user_raw.clone(), table_raw.clone()));
             }

@@ -57,6 +57,10 @@ const DETECT_WRITERS_KEYS: [&str; 2] = [
 #[cfg(test)]
 pub(crate) const DETECT_WRITERS: (&str, &str) = (DETECT_WRITERS_KEYS[0], "LAZY");
 
+pub(crate) fn is_failed_writes_policy_key(key: &str) -> bool {
+    DETECT_WRITERS_KEYS.contains(&key)
+}
+
 fn failed_writes_policy(options: &HashMap<String, String>) -> Option<(&'static str, &str)> {
     DETECT_WRITERS_KEYS
         .iter()
@@ -75,8 +79,8 @@ pub(crate) fn unsupported_policy_warning(configs: &HudiConfigs) -> Option<String
         .any(|policy| value.eq_ignore_ascii_case(policy));
     (!supported).then(|| {
         format!(
-            "{key}={value} is not supported and is treated as EAGER: this write rolls back failed \
-             writes, and does not detect writers in other processes"
+            "{key}={value} is not supported and is treated as EAGER: writers in other processes \
+             are not detected, and their running writes can be rolled back"
         )
     })
 }

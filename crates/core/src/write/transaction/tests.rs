@@ -7547,12 +7547,17 @@ async fn test_failed_writes_policy_is_stored_in_upper_case() {
             properties.lines().any(|line| line == format!("{key}=LAZY")),
             "{properties}"
         );
-        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let instant = table
-            .start_commit(WriteOperationType::Upsert)
-            .await
-            .unwrap();
-        assert_eq!(heartbeat_files(dir.path()), [instant.as_str()], "{key}");
+        for options in [vec![], vec![(key, "lazy")], vec![(key, "LAZY")]] {
+            let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{options:?}: {e}"));
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            assert_eq!(heartbeat_files(dir.path()), [instant.as_str()], "{key}");
+            table.rollback(&instant).await.unwrap();
+        }
     }
 }
 

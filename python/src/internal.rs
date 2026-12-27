@@ -2108,7 +2108,7 @@ impl HudiTable {
     /// ``HudiWriteConflictError`` while an instant started here is not yet
     /// committed or rolled back, unless this ``HudiTable`` has been garbage collected:
     /// keep it until then, or the next write rolls the instant back and deletes its
-    /// staged files. So does a write in another process, unless both tables are opened
+    /// staged files. So does a write in another process, unless this table was opened
     /// with ``hoodie.clean.failed.writes.policy`` set to ``LAZY`` and the instant's
     /// heartbeat is live.
     ///

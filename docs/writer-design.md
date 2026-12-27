@@ -204,18 +204,19 @@ processes that mint the same instant time for different actions do not collide
 on a file name and are not refused at their start.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
-writer in another process that keeps a heartbeat, and fail. It adds a heartbeat,
-and makes the post-fence check on every write. The older key,
-`hoodie.cleaner.policy.failed.writes`, is read when the current one is not set, as
-in Java. Any value but `EAGER` and `LAZY`, Java's `NEVER` included, works as
-`EAGER`, so a table that stores one stays writable; each write logs a warning,
-which no binding shows, as none installs a logger. Java writers read the value from `hoodie.properties` too, and under
+writer in another process that keeps a heartbeat, and fail. It adds a
+heartbeat, and makes the post-fence check on every write. The older key,
+`hoodie.cleaner.policy.failed.writes`, is read when the current one is not set,
+as in Java. Any value but `EAGER` and `LAZY`, Java's `NEVER` included, works as
+`EAGER`, so a table that stores one stays writable. Each write verb and
+`start_commit` logs a warning, which no binding shows, as none installs a
+logger. Java writers read the value from `hoodie.properties` too, and under
 `LAZY` a Java writer neither rolls back nor refuses a pending write when it
 starts, and as a single writer checks no conflict when it commits. A Java write
-that starts while a hudi-rs write runs can then complete beside it, with the rows
-of one lost, where under `EAGER` it rolls the hudi-rs write back, whose commit then
-fails. So the policy belongs in the options of each hudi-rs writer, not in the
-properties of a table that Java writes to.
+that starts while a hudi-rs write runs can then complete beside it, with the
+rows of one lost, where under `EAGER` it rolls the hudi-rs write back, whose
+commit then fails. So the policy belongs in the options of each hudi-rs writer,
+not in the properties of a table that Java writes to.
 
 - **Heartbeat.** The request section stores an empty
   `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
@@ -256,12 +257,12 @@ too, but rolls back no failed write: it passes over pending writes that the
 process does not have open and whose heartbeats it found missing or expired,
 and the other open instants of its own `Table` handle, and counts a completed
 write only at its own instant time (`writer-spec.md`, Commit).
-It does not cover table services: a compaction of the table, or of its
-metadata table, keeps no heartbeat and makes no post-fence check, so one run
-by another process can still race a write. A writer killed without cleanup
-leaves a heartbeat that blocks other writers until it expires. Writers that
-keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
-by, and still roll back, the writers that do.
+It does not cover table services: a compaction of the table, or of its metadata
+table, keeps no heartbeat and makes no post-fence check, so one run by another
+process can still race a write. A writer killed without cleanup leaves a
+heartbeat that blocks other writers until it expires. Writers that keep no
+heartbeat (hudi-rs without `LAZY`, Java in `EAGER` mode, older hudi-rs) are
+still rolled back by, and still roll back, the writers that do.
 
 ### 3.3 Ordering and fencing
 
