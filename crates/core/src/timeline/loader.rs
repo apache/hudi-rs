@@ -217,16 +217,20 @@ fn instant_file_times(name: &str) -> Option<(&str, Option<&str>, bool)> {
         Some((requested, completion)) => (requested, Some(completion)),
         None => (timestamp_part, None),
     };
-    if requested.is_empty() {
+    let is_time = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !is_time(requested) || !completion.is_none_or(is_time) {
         return None;
     }
-    // `{ts}.inflight` with no action is a legacy commit inflight.
-    let state = suffix.rsplit_once('.').map_or(suffix, |(_, state)| state);
-    Some((
-        requested,
-        completion,
-        matches!(state, "requested" | "inflight"),
-    ))
+    // Only an exact completed extension can clear a pending instant. A leftover
+    // `{ts}.clean.requested.<uuid>` must not expose the clean's metadata update.
+    let pending = match suffix {
+        "commit" | "deltacommit" | "replacecommit" | "clean" | "rollback" | "restore"
+        | "savepoint" | "indexing" | "schemacommit" => false,
+        // A bare `{ts}.inflight` is a legacy commit inflight.
+        _ if matches!(suffix.rsplit('.').next()?, "requested" | "inflight") => true,
+        _ => return None,
+    };
+    Some((requested, completion, pending))
 }
 
 impl TimelineLoader {
@@ -340,18 +344,13 @@ impl TimelineLoader {
     /// completed one, for **any** action.
     ///
     /// Deliberately not built on `TimelineSelector`, which resolves the action
-    /// through [`Action`](crate::timeline::instant::Action) and so can only see
-    /// the three commit actions the enum names. Java's `getValidInstantTimestamps`
+    /// through [`Action`](crate::timeline::instant::Action) and so misses actions
+    /// such as indexing. Java's `getValidInstantTimestamps`
     /// takes its `datasetPendingInstants` from `filterInflightsAndRequested()`
     /// over the whole active timeline, which includes compaction, clean,
     /// clustering, indexing and savepoint. A metadata delta commit whose data
     /// instant is a `.compaction.inflight` is one Java excludes and a
     /// commit-action-only view admits.
-    ///
-    /// Only the timestamp is needed, never the action, so the file name is
-    /// parsed structurally instead: the state is the suffix, and the instant
-    /// time is what precedes the first `.` — minus the completion time that
-    /// timeline layout 2 appends after a `_`.
     pub async fn list_pending_instant_times(&self) -> Result<HashSet<String>> {
         let dir = match self.layout {
             TimelineLayout::V1Active => HUDI_METADATA_DIR.to_string(),
@@ -363,9 +362,7 @@ impl TimelineLoader {
             }
         };
 
-        Ok(Self::pending_instant_times(
-            &self.storage.list_files(Some(&dir)).await?,
-        ))
+        Ok(Self::instant_times(&self.storage.list_files(Some(&dir)).await?).0)
     }
 
     /// Whether instants have been archived out of the active timeline: the
@@ -395,8 +392,8 @@ impl TimelineLoader {
         }
     }
 
-    /// [`Self::list_pending_instant_times`] over a listing already taken.
-    pub(crate) fn pending_instant_times(files: &[FileMetadata]) -> HashSet<String> {
+    /// Pending and completed request times across all actions in one listing.
+    pub(crate) fn instant_times(files: &[FileMetadata]) -> (HashSet<String>, HashSet<String>) {
         let mut pending: HashSet<String> = HashSet::new();
         let mut completed: HashSet<String> = HashSet::new();
         for file_info in files {
@@ -413,10 +410,11 @@ impl TimelineLoader {
         // An instant is listed once per state file it has, so one that completed
         // also has a requested and an inflight file. Pending means it reached no
         // completed state at all.
-        &pending - &completed
+        pending.retain(|time| !completed.contains(time));
+        (pending, completed)
     }
 
-    /// The `pending` instant times, from [`Self::pending_instant_times`], of
+    /// The `pending` instant times, from [`Self::instant_times`], of
     /// the actions that write metadata table index records; `{ts}.inflight`
     /// is a commit's inflight file in both timeline layouts.
     pub(crate) fn pending_write_instant_times(
@@ -443,6 +441,25 @@ impl TimelineLoader {
             .collect()
     }
 
+    /// The `pending` instant times of clusterings, ascending. Table version 8
+    /// names a clustering's pending files `.clustering`; it completes as a
+    /// replacecommit.
+    pub(crate) fn pending_clustering_instant_times(
+        files: &[FileMetadata],
+        pending: &HashSet<String>,
+    ) -> Vec<String> {
+        let clusterings: std::collections::BTreeSet<String> = files
+            .iter()
+            .filter_map(|file_info| {
+                let (timestamp, _, is_pending) = instant_file_times(&file_info.name)?;
+                let action = file_info.name.split('.').nth(1)?;
+                (is_pending && pending.contains(timestamp) && action == "clustering")
+                    .then(|| timestamp.to_string())
+            })
+            .collect();
+        clusterings.into_iter().collect()
+    }
+
     /// The greatest requested or completion time in a listing of the active
     /// timeline, across every action.
     pub(crate) fn latest_instant_time(files: &[FileMetadata]) -> Option<String> {
@@ -450,7 +467,6 @@ impl TimelineLoader {
             .iter()
             .filter_map(|file_info| instant_file_times(&file_info.name))
             .flat_map(|(requested, completion, _)| std::iter::once(requested).chain(completion))
-            .filter(|time| time.bytes().all(|b| b.is_ascii_digit()))
             .max()
             .map(str::to_string)
     }
@@ -542,9 +558,8 @@ impl TimelineLoader {
     /// file per instant, so that listing yields nothing either.
     ///
     /// Callers must therefore not treat an empty result as "no archived instants
-    /// in range" — see `Table::warn_if_window_predates_active_timeline`, which
-    /// reports the shortfall rather than letting a range query return quietly
-    /// short.
+    /// in range"; see `Table::refuse_window_predating_active_timeline`, which
+    /// refuses such a range rather than letting a query return quietly short.
     ///
     /// # Arguments
     ///
@@ -1106,11 +1121,14 @@ mod tests {
         std::fs::create_dir_all(base.join(".hoodie")).unwrap();
 
         for name in [
-            // Pending, under actions the Action enum does not name.
+            "hoodie.properties",
+            "20240101000000002.clean.requested.9ac2",
+            "20240101000000002.clean.inflight.tmp",
+            "20240101000000008.unknown",
+            // Pending across multiple actions, including indexing.
             "20240101000000001.compaction.inflight",
             "20240101000000002.clean.requested",
             "20240101000000003.indexing.inflight",
-            // Pending, under actions it does.
             "20240101000000004.deltacommit.requested",
             // A legacy bare inflight, which means a commit.
             "20240101000000005.inflight",
@@ -1133,7 +1151,15 @@ mod tests {
         let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
         let loader = TimelineLoader::new_layout_one_active(configs, storage);
 
-        let pending = loader.list_pending_instant_times().await.unwrap();
+        let files = loader.list_active_files().await.unwrap();
+        let (pending, completed) = TimelineLoader::instant_times(&files);
+        assert_eq!(
+            completed,
+            HashSet::from([
+                "20240101000000006".to_string(),
+                "20240101000000007".to_string()
+            ])
+        );
         assert_eq!(
             pending,
             [
@@ -1164,6 +1190,8 @@ mod tests {
             "20240101000000001.deltacommit.inflight",
             "20240101000000001.deltacommit.requested",
             "20240101000000002.compaction.inflight",
+            "20240101000000002_bad.commit",
+            "20240101000000002_20240101000000010.commit.tmp",
         ] {
             std::fs::write(base.join(".hoodie/timeline").join(name), "{}").unwrap();
         }

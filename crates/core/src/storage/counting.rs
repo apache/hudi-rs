@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
@@ -43,7 +44,6 @@ pub(crate) struct RequestCounts {
     gets: AtomicUsize,
     /// Metadata-only lookups.
     heads: AtomicUsize,
-    recursive_prefixes: Mutex<Vec<Option<Path>>>,
     delimiter_lists: AtomicUsize,
     /// Reads in flight now, and the most that ever were at once.
     in_flight: AtomicUsize,
@@ -54,6 +54,11 @@ pub(crate) struct RequestCounts {
     lists: AtomicUsize,
     /// Whole-object and multipart writes.
     puts: AtomicUsize,
+    /// Objects passed to a delete, one at a time or in a stream.
+    deletes: AtomicUsize,
+    /// Delete streams, each carrying one or more objects; a single-object
+    /// delete reaches the store as a stream of one.
+    delete_streams: AtomicUsize,
     /// Bytes returned by reads.
     bytes_read: AtomicUsize,
     /// Metadata lookups and reads per object, keyed by its path.
@@ -79,10 +84,6 @@ impl RequestCounts {
         self.heads.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn recursive_prefixes(&self) -> Vec<Option<Path>> {
-        self.recursive_prefixes.lock().unwrap().clone()
-    }
-
     pub(crate) fn delimiter_lists(&self) -> usize {
         self.delimiter_lists.load(Ordering::Relaxed)
     }
@@ -105,6 +106,14 @@ impl RequestCounts {
 
     pub(crate) fn puts(&self) -> usize {
         self.puts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn deletes(&self) -> usize {
+        self.deletes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn delete_streams(&self) -> usize {
+        self.delete_streams.load(Ordering::Relaxed)
     }
 
     pub(crate) fn bytes_read(&self) -> usize {
@@ -246,15 +255,17 @@ impl ObjectStore for CountingObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
+        self.counts.delete_streams.fetch_add(1, Ordering::Relaxed);
+        let counts = self.counts.clone();
+        let locations = locations
+            .inspect(move |_| {
+                counts.deletes.fetch_add(1, Ordering::Relaxed);
+            })
+            .boxed();
         self.inner.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.counts
-            .recursive_prefixes
-            .lock()
-            .unwrap()
-            .push(prefix.cloned());
         self.counts.lists.fetch_add(1, Ordering::Relaxed);
         self.inner.list(prefix)
     }

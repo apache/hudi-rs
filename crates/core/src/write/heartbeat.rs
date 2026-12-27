@@ -184,6 +184,9 @@ struct Heartbeat {
     refresher: AbortOnDrop<()>,
     /// The write verb that started the heartbeat, if any.
     scope: Option<Weak<()>>,
+    /// Whether the instant has entered its completion task, so dropping the
+    /// write future leaves its heartbeat running until that task finishes.
+    completing: bool,
 }
 
 impl std::fmt::Debug for Heartbeat {
@@ -241,6 +244,7 @@ impl HeartbeatClient {
                 stop,
                 refresher,
                 scope,
+                completing: false,
             },
         );
         Ok(true)
@@ -312,6 +316,14 @@ impl HeartbeatClient {
             .is_some_and(|heartbeat| heartbeat.scope.is_some() == scoped)
     }
 
+    /// Mark the heartbeat of `instant` as completing so dropping the write
+    /// future leaves it running for the completion task.
+    pub(crate) fn mark_completing(&self, instant: &str) {
+        if let Some(heartbeat) = locked(&self.state).running.get_mut(instant) {
+            heartbeat.completing = true;
+        }
+    }
+
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
     /// A refresh under way is awaited first, so it cannot store the heartbeat
     /// again after the delete. A failed delete is logged: the heartbeat then
@@ -327,7 +339,7 @@ impl HeartbeatClient {
     /// [`Self::stop`] for every heartbeat the write verb `scope` started.
     pub(crate) async fn stop_started_in(&self, scope: &Weak<()>) {
         let stops: Vec<_> = self
-            .take_started_in(scope)
+            .take_started_in(scope, false)
             .into_iter()
             .map(|(instant, heartbeat)| tokio::spawn(heartbeat.stop_and_delete(instant)))
             .collect();
@@ -341,7 +353,7 @@ impl HeartbeatClient {
     /// are gone this handle reads them as expired; without a runtime to
     /// delete them on, they expire on their own.
     pub(crate) fn abandon_started_in(&self, scope: &Weak<()>) {
-        self.abandon_all(self.take_started_in(scope));
+        self.abandon_all(self.take_started_in(scope, true));
     }
 
     /// [`Self::abandon_started_in`] for the heartbeat of `instant`, whose
@@ -371,12 +383,15 @@ impl HeartbeatClient {
         locked(&self.state).abandoned.remove(instant)
     }
 
-    fn take_started_in(&self, scope: &Weak<()>) -> Vec<(String, Heartbeat)> {
+    fn take_started_in(&self, scope: &Weak<()>, skip_completing: bool) -> Vec<(String, Heartbeat)> {
         let mut state = locked(&self.state);
         let instants: Vec<String> = state
             .running
             .iter()
-            .filter(|(_, heartbeat)| heartbeat.scope.as_ref().is_some_and(|s| s.ptr_eq(scope)))
+            .filter(|(_, heartbeat)| {
+                heartbeat.scope.as_ref().is_some_and(|s| s.ptr_eq(scope))
+                    && !(skip_completing && heartbeat.completing)
+            })
             .map(|(instant, _)| instant.clone())
             .collect();
         instants
