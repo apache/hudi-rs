@@ -585,6 +585,83 @@ async fn test_create_puts_metadata_partition_base_files_together() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_rollback_lists_metadata_partitions_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = record_all_storage_requests(DELAY);
+    let storage = crate::storage::Storage::new_with_base_url(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let partitions = ["files", "column_stats", "record_index", "partition_stats"];
+    for partition in partitions {
+        storage
+            .put_file(
+                &format!(".hoodie/metadata/{partition}/.id_123.log.1_0-0-0"),
+                vec![1],
+            )
+            .await
+            .unwrap();
+    }
+    let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    storage.put_file(instant, vec![1]).await.unwrap();
+
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+
+    let lists: Vec<_> = partitions
+        .iter()
+        .map(|partition| {
+            let mut lists = recording
+                .log
+                .matching(RequestKind::List, &format!("metadata/{partition}"));
+            assert_eq!(lists.len(), 1, "{lists:?}");
+            lists.pop().unwrap()
+        })
+        .collect();
+    assert_eq!(serial_round_trips(&lists), 1, "{lists:?}");
+    let deletes = recording.log.matching(RequestKind::Delete, "");
+    assert_eq!(deletes.len(), partitions.len() + 1);
+    let (instant_delete, logs) = deletes.split_last().unwrap();
+    assert!(instant_delete.path.ends_with(instant));
+    let listings_done = lists.iter().map(|r| r.end).max().unwrap();
+    assert!(logs.iter().all(|r| r.start >= listings_done), "{deletes:?}");
+    let logs_done = logs.iter().map(|r| r.end).max().unwrap();
+    assert!(instant_delete.start >= logs_done, "{deletes:?}");
+}
+
+#[tokio::test]
+async fn test_rollback_metadata_list_failure_preserves_instant() {
+    use crate::storage::recording::record_storage_requests_failing_first_list_of;
+    let dir = tempfile::tempdir().unwrap();
+    let _recording = record_storage_requests_failing_first_list_of(DELAY, "metadata/files");
+    let storage = crate::storage::Storage::new_with_base_url(
+        url::Url::from_directory_path(dir.path()).unwrap(),
+    )
+    .unwrap();
+    let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    let log = ".hoodie/metadata/column_stats/.id_123.log.1_0-0-0";
+    storage
+        .put_file(".hoodie/metadata/files/keep", vec![1])
+        .await
+        .unwrap();
+    storage.put_file(instant, vec![1]).await.unwrap();
+    storage.put_file(log, vec![1]).await.unwrap();
+    assert!(
+        super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+            .await
+            .is_err()
+    );
+    assert!(storage.exists(instant).await.unwrap());
+    assert!(storage.exists(log).await.unwrap());
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+    assert!(!storage.exists(log).await.unwrap());
+    assert!(!storage.exists(instant).await.unwrap());
+}
+
 /// A write that finds a failed write lists the timeline again under the table
 /// lock before rolling back, again after it reads the failed write's
 /// heartbeat (since a write that completed meanwhile has deleted its heartbeat),
