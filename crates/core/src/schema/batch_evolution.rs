@@ -995,13 +995,9 @@ mod tests {
             )],
             vec![Arc::new(TimestampMicrosecondArray::from(vec![US]))],
         );
-        // Offset-based tz ("+00:00"): arrow_cast parses the target tz, and named
-        // zones ("UTC") need the chrono-tz feature which this build omits. The
-        // reinterpret arm only relabels so it accepts any string, but this pairing
-        // must NOT reach it — it goes through arrow_cast, so use an offset tz.
         let target: SchemaRef = Arc::new(Schema::new(vec![Field::new(
             "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             true,
         )]));
         let out = project_batch_to_schema(&b, &target).unwrap();
