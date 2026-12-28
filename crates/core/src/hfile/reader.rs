@@ -556,7 +556,7 @@ impl HFileReader {
     /// still filter the records it gets back.
     #[deprecated(
         since = "0.8.0",
-        note = "Use HFileReader::blocks_for_keys or HFileReader::blocks_for_prefix instead"
+        note = "Use HFileReader::blocks_for_keys or HFileReader::blocks_for_prefix instead. Merge and deduplicate results for multiple prefixes by offset."
     )]
     pub fn blocks_for_predicate(
         &self,
@@ -3685,6 +3685,54 @@ mod key_pushdown_tests {
             3_200,
         ),
     ];
+
+    /// The deprecated API remains equivalent to the key lookup and to the union
+    /// of prefix lookups, with overlapping blocks deduplicated in file order.
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_blocks_for_predicate_matches_new_lookup_helpers() {
+        use crate::file_group::base_file::reader::KeyPredicate;
+
+        let (bytes, _) = spanning_key_hfile_with(3, CompressionCodec::None);
+        let reader = HFileReader::new(bytes).unwrap();
+
+        let keys = vec!["key-a".to_string(), "key-k".to_string()];
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let deprecated_keys = reader.blocks_for_predicate(&KeyPredicate::Keys(keys));
+        let new_keys = reader.blocks_for_keys(&key_refs);
+        assert_eq!(
+            deprecated_keys.iter().map(|entry| entry.offset).collect::<Vec<_>>(),
+            new_keys.iter().map(|entry| entry.offset).collect::<Vec<_>>()
+        );
+
+        let prefixes = vec![
+            "key-".to_string(),
+            "key-k".to_string(),
+            "key-m".to_string(),
+        ];
+        let deprecated_prefixes =
+            reader.blocks_for_predicate(&KeyPredicate::Prefixes(prefixes.clone()));
+        let all_prefix_offsets: Vec<u64> = prefixes
+            .iter()
+            .flat_map(|prefix| reader.blocks_for_prefix(prefix))
+            .map(|entry| entry.offset)
+            .collect();
+        let mut merged_prefix_offsets = all_prefix_offsets.clone();
+        merged_prefix_offsets.sort_unstable();
+        merged_prefix_offsets.dedup();
+
+        assert!(
+            all_prefix_offsets.len() > merged_prefix_offsets.len(),
+            "overlapping prefixes must exercise duplicate block results"
+        );
+        assert_eq!(
+            deprecated_prefixes
+                .iter()
+                .map(|entry| entry.offset)
+                .collect::<Vec<_>>(),
+            merged_prefix_offsets
+        );
+    }
 
     /// Read every record of a fixture, and what that cost.
     async fn full_scan(path: &str) -> Result<(Vec<HFileRecord>, u64)> {
