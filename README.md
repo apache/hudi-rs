@@ -23,9 +23,7 @@
   </a>
 </p>
 <p align="center">
-  The native Rust implementation of Apache Hudi, with Python and C++ bindings.
-  Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes,
-  time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
+  hudi-rs (<code>pip install hudi</code> / <code>cargo add hudi</code>) reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow.
   <br>
   <br>
   <a href="https://github.com/apache/hudi-rs/actions/workflows/ci.yml">
@@ -45,8 +43,8 @@
   </a>
 </p>
 
-hudi-rs is a native Rust implementation of [Apache Hudi](https://github.com/apache/hudi) with Python and C++
-bindings. It creates, writes, and reads Hudi tables from Rust and Python in a single process, with no JVM.
+hudi-rs is the native Rust implementation of [Apache Hudi](https://github.com/apache/hudi), with Python and C++
+bindings.
 
 | Source                  | Downloads                   | Installation Command |
 |-------------------------|-----------------------------|----------------------|
