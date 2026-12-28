@@ -477,16 +477,6 @@ impl TimelineLoader {
             .map(str::to_string)
     }
 
-    /// Whether a listing of the active timeline holds a savepoint file, in any
-    /// state; the active-instant selector does not select savepoints.
-    pub(crate) fn has_savepoint(files: &[FileMetadata]) -> bool {
-        files.iter().any(|file_info| {
-            file_info.name.split_once('.').is_some_and(|(_, suffix)| {
-                suffix == "savepoint" || suffix.starts_with("savepoint.")
-            })
-        })
-    }
-
     /// One listing of the active timeline directory, every action and state.
     pub(crate) async fn list_active_files(&self) -> Result<Vec<FileMetadata>> {
         let dir = match self.layout {
