@@ -587,3 +587,49 @@ async fn test_get_file_groups_of_a_file_group_in_two_pending_plans() -> Result<(
     );
     Ok(())
 }
+
+/// Base files get the same estimated size and record count as
+/// `get_file_slices` gives the latest slices, with the metadata table on and
+/// off. `get_file_groups` runs first, so it builds the estimate itself.
+#[tokio::test]
+async fn test_get_file_groups_estimates_base_file_stats() -> Result<()> {
+    let path = SampleTable::V9TxnsSimpleMeta.path_fresh(TableFormat::MorAvro);
+    for metadata_table in [true, false] {
+        let table = open(&path, metadata_table).await?;
+        let file_groups = table.get_file_groups(None).await?;
+        let listed: Vec<_> = file_groups
+            .iter()
+            .flat_map(|fg| fg.file_slices.values())
+            .filter_map(|slice| slice.base_file.as_ref())
+            .map(|base| {
+                let meta = base.file_metadata.as_ref().expect("estimated metadata");
+                (base.file_name(), meta.byte_size, meta.num_records)
+            })
+            .collect();
+        let latest: Vec<_> = table
+            .get_file_slices(&ReadOptions::new())
+            .await?
+            .into_iter()
+            .filter_map(|slice| slice.base_file)
+            .map(|base| {
+                let name = base.file_name();
+                let meta = base.file_metadata.expect("estimated metadata");
+                (name, meta.byte_size, meta.num_records)
+            })
+            .collect();
+        assert!(!latest.is_empty(), "metadata table {metadata_table}");
+        for (name, byte_size, num_records) in &listed {
+            assert!(
+                *byte_size > 0 && *num_records > 0,
+                "{name} metadata table {metadata_table}"
+            );
+        }
+        for entry in &latest {
+            assert!(
+                listed.contains(entry),
+                "{entry:?} metadata table {metadata_table}"
+            );
+        }
+    }
+    Ok(())
+}

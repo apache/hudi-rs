@@ -624,20 +624,22 @@ impl FileSystemView {
     /// those a replace commit replaced, are kept. A file group in
     /// `pending_compactions` gets a slice at the compaction's instant before
     /// the log files of archived delta commits are placed, so one that
-    /// completed after the compaction was scheduled lands in it.
+    /// completed after the compaction was scheduled lands in it. With an
+    /// `estimator`, base files get estimated `byte_size` and `num_records`.
     pub(crate) async fn get_file_groups(
         &self,
         partition_path: Option<&str>,
         timeline_view: &TimelineView,
         files_partition_records: Option<&HashMap<String, FilesPartitionRecord>>,
         pending_compactions: &PendingFileGroups,
+        estimator: Option<&FileStatsEstimator>,
     ) -> Result<Vec<FileGroup>> {
         let mut file_groups: Vec<FileGroup> = match files_partition_records {
             Some(records) => file_groups_from_files_partition_records(
                 records,
                 self.configured_base_file_format()?.as_ref(),
                 timeline_view,
-                None,
+                estimator,
             )?
             .into_iter()
             .flat_map(|(_, file_groups)| file_groups)
@@ -651,11 +653,15 @@ impl FileSystemView {
                 match partition_path {
                     Some(partition_path) => {
                         lister
-                            .list_file_groups_for_partition(partition_path, timeline_view, None)
+                            .list_file_groups_for_partition(
+                                partition_path,
+                                timeline_view,
+                                estimator,
+                            )
                             .await?
                     }
                     None => lister
-                        .list_file_groups_for_relevant_partitions(timeline_view, None)
+                        .list_file_groups_for_relevant_partitions(timeline_view, estimator)
                         .await?
                         .into_iter()
                         .flat_map(|(_, file_groups)| file_groups)

@@ -797,6 +797,17 @@ async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
                     .await
                     .map(|_| ()),
             ),
+            (
+                "get_file_groups",
+                metadata_table.get_file_groups(None).await.map(|_| ()),
+            ),
+            (
+                "get_file_group",
+                metadata_table
+                    .get_file_group("files", "files-0000-0")
+                    .await
+                    .map(|_| ()),
+            ),
             ("read", metadata_table.read(&options).await.map(|_| ())),
             (
                 "read_stream",

@@ -883,9 +883,13 @@ class HudiTable:
         partitions, any leading or trailing ``/`` ignored), sorted by partition path and file id.
 
         Listing uses the metadata table when it is enabled, and storage otherwise, as
-        :meth:`get_file_slices` does. Only files of committed instants are listed. A file group a
-        completed replace commit replaced is kept until the cleaner deletes its files, with
+        :meth:`get_file_slices` does. Only files of committed instants are listed, except on table
+        version 6, where a log file's name carries only the base instant of its slice, so a log file
+        that a delta commit which never completed appended to an existing slice is listed too. A file
+        group a completed replace commit replaced is kept until the cleaner deletes its files, with
         ``replaced_instant`` set.
+
+        Like :meth:`get_file_slices`, it refuses a metadata table opened as a table.
 
         A file group under a pending compaction gets a slice at the compaction's instant with no
         base file, as in Java's file system view; ``pending_compaction_instant`` and

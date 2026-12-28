@@ -1912,11 +1912,14 @@ impl Table {
     /// table, or the partition at `partition_path` (empty for a table with no
     /// partitions), with any leading or trailing `/` ignored.
     ///
-    /// Each slice holds its base file and log files. Listing uses the
-    /// metadata table when it is enabled and readable as of the snapshot, and
-    /// storage otherwise, as [`Self::get_file_slices`] does. Only files of
-    /// committed instants are listed: a log file of an instant that never
-    /// completed is not in any slice.
+    /// Each slice holds its base file and log files, with the base file's
+    /// estimated `byte_size` and `num_records` as [`Self::get_file_slices`]
+    /// gives them. Listing uses the metadata table when it is enabled and
+    /// readable as of the snapshot, and storage otherwise, as
+    /// [`Self::get_file_slices`] does. Only files of committed instants are
+    /// listed, except on table version 6, where a log file's name carries
+    /// only the base instant of its slice, so a log file that a delta commit
+    /// which never completed appended to an existing slice is listed too.
     ///
     /// A file group a completed replace commit replaced is kept until the
     /// cleaner deletes its files, as Java's `show fsview all` lists it, with
@@ -1936,23 +1939,35 @@ impl Table {
     /// in two pending clustering plans, or in two pending compaction plans
     /// with different operations for it, which Java's file system view refuses
     /// too. Of two identical compaction operations, the later plan's instant is kept.
+    /// Like [`Self::get_file_slices`], it refuses a metadata table opened as a
+    /// table.
     ///
     /// Besides the listing, when an instant is pending this lists the active
     /// timeline once and reads the plan of each pending compaction and
     /// clustering. It reads the metadata of each completed replace commit
-    /// twice, once for the timeline view and once for the flags.
+    /// twice, once for the timeline view and once for the flags. Until the
+    /// table has estimated its file stats once, it also reads commit metadata
+    /// newest first to find a base file and reads that file's footer.
     pub async fn get_file_groups(&self, partition_path: Option<&str>) -> Result<Vec<FileGroup>> {
+        self.refuse_metadata_table_read()?;
         // The listing and the flag lookups key on the partition path as stored.
         let partition_path = partition_path.map(|path| path.trim_matches('/'));
         let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
             return Ok(Vec::new());
         };
-        let (timeline_view, files_partition_records, (compactions, clusterings), replaced) = futures::try_join!(
+        let (
+            timeline_view,
+            files_partition_records,
+            (compactions, clusterings),
+            replaced,
+            estimator,
+        ) = futures::try_join!(
             self.timeline.create_view_as_of(timestamp),
             self.files_partition_records_for(partition_path),
             self.timeline.pending_table_service_file_groups(),
             self.timeline
                 .get_replaced_file_group_instants_as_of(timestamp),
+            async { Ok(self.get_or_init_estimator(timestamp).await) },
         )?;
         let mut file_groups = self
             .file_system_view
@@ -1961,6 +1976,7 @@ impl Table {
                 &timeline_view,
                 files_partition_records.as_ref(),
                 &compactions,
+                estimator,
             )
             .await?;
         for file_group in &mut file_groups {
