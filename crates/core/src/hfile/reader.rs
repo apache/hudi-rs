@@ -3711,13 +3711,9 @@ mod key_pushdown_tests {
                 .collect::<Vec<_>>()
         );
 
-        let prefixes = vec![
-            "key-".to_string(),
-            "key-k".to_string(),
-            "key-m".to_string(),
-        ];
-        let deprecated_prefixes = reader
-            .blocks_for_predicate(&KeyPredicate::Prefixes(prefixes.clone()));
+        let prefixes = vec!["key-".to_string(), "key-k".to_string(), "key-m".to_string()];
+        let deprecated_prefixes =
+            reader.blocks_for_predicate(&KeyPredicate::Prefixes(prefixes.clone()));
         let all_prefix_offsets: Vec<u64> = prefixes
             .iter()
             .flat_map(|prefix| reader.blocks_for_prefix(prefix))
