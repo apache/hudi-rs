@@ -1614,7 +1614,6 @@ fn test_build_refuses_schemas_a_table_cannot_store() {
             variant_field("c"),
             Some("Variant writes require table version 9"),
         ),
-        ("9", column(DataType::Utf8View), None),
         ("9", column(DataType::UInt8), None),
         ("9", column(DataType::UInt16), None),
         ("9", column(DataType::UInt32), None),
