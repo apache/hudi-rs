@@ -602,10 +602,16 @@ pub(crate) async fn encode_parquet(
     let meta_column = parquet::schema::types::ColumnPath::from(MetaField::FileName.as_ref());
     let row_size = average_row_size(&batches, props.dictionary_enabled(&meta_column));
     if encodes_in_one_job(&props, rows, num_fields, row_size) {
+        // `ArrowWriter` cuts row groups by a byte limit from the whole batches.
+        let cut_by_rows = props.max_row_group_bytes().is_none();
         let encode = move || {
             let mut writer = ParquetFileWriter::with_bloom(schema, props, bloom, collect_ranges)?;
-            for batch in &batches {
-                writer.write(batch)?;
+            if cut_by_rows {
+                write_by_row_group(&mut writer, &batches, max_rows)?;
+            } else {
+                for batch in &batches {
+                    writer.write(batch)?;
+                }
             }
             writer.finish_parquet(false)
         };
@@ -657,6 +663,27 @@ pub(crate) async fn encode_parquet(
         .await?
         .pop()
         .ok_or_else(|| CoreError::Write("parquet file was not assembled".to_string()))
+}
+
+/// Writes `batches` in slices that each end where a row group of `max_rows`
+/// rows ends. `ArrowWriter` cuts them at the same rows, but nests a call for
+/// every row group a batch spans, which can overflow the stack.
+fn write_by_row_group(
+    writer: &mut ParquetFileWriter,
+    batches: &[RecordBatch],
+    max_rows: usize,
+) -> Result<()> {
+    let mut rows = 0;
+    for batch in batches {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = (batch.num_rows() - offset).min(max_rows - rows);
+            writer.write(&batch.slice(offset, len))?;
+            offset += len;
+            rows = (rows + len) % max_rows;
+        }
+    }
+    Ok(())
 }
 
 fn append_row_group(
@@ -1148,9 +1175,36 @@ mod tests {
                 .build();
             assert_eq!(encodes_in_one_job(&props, rows, columns + 1, 64), one_job);
             let bloom = Some(BloomFilterConfig::default());
-            let written = assert_encodes_like_arrow_writer(&props, vec![batch], bloom).await?;
+            // Batches that end inside a row group do not cut it short.
+            let batches = vec![
+                batch.slice(0, 100),
+                batch.slice(100, 30),
+                batch.slice(130, rows - 130),
+            ];
+            let written = assert_encodes_like_arrow_writer(&props, batches, bloom).await?;
             assert_eq!(written, row_groups);
         }
+        Ok(())
+    }
+
+    /// One batch that spans thousands of row groups is written without nesting
+    /// a call per row group, which would overflow the stack.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_encode_parquet_writes_a_batch_of_many_row_groups_without_nesting() -> Result<()> {
+        let batch = record_key_batch(2, 20_001)?;
+        let batches = vec![batch.slice(0, 1), batch.slice(1, 20_000)];
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        assert!(encodes_in_one_job(&props, 20_001, 3, 64));
+        let encoded = encode_parquet(props, None, batches, false).await?;
+        assert_eq!(encoded.num_records(), 20_001);
+        let reader = SerializedFileReader::new(Bytes::from(encoded.into_bytes()))?;
+        let row_groups = reader.metadata().row_groups();
+        assert_eq!(row_groups.len(), 10_001);
+        let (last, full) = row_groups.split_last().expect("the file has row groups");
+        assert!(full.iter().all(|group| group.num_rows() == 2));
+        assert_eq!(last.num_rows(), 1);
         Ok(())
     }
 
