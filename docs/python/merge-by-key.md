@@ -61,6 +61,7 @@ With `ordering_fields`, the row with the highest ordering value wins, whether th
 rows arrive in one batch or in different commits. An input row with a lower value than the
 stored row is dropped. The input is deduplicated by key first, so `num_updates` counts the
 distinct input keys that matched a stored key, including ones that lost to the stored row.
+Within one batch, a row whose ordering value is null loses to a row that has a value.
 
 ```python
 result = table.upsert(pa.table({

@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -4583,19 +4583,16 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
 }
 
 /// Two versions of a key merge the same way in one upsert as in two, also when
-/// the ordering value is null: a delete marker then always applies, and a live
-/// row compares as zero.
+/// one is a delete marker without an ordering value, which always applies.
 #[tokio::test]
 async fn test_upsert_merges_two_versions_of_a_key_as_two_upserts_do() {
     type Version = (Option<i64>, bool);
-    let cases: [(&[Version], Option<Option<i64>>); 7] = [
+    let cases: [(&[Version], Option<Option<i64>>); 5] = [
         (&[(Some(10), false), (None, true)], None),
         (&[(None, true), (Some(10), false)], Some(Some(10))),
         (&[(Some(10), false), (Some(0), true)], Some(Some(10))),
         (&[(Some(10), false), (Some(10), true)], None),
         (&[(Some(10), false), (None, false)], Some(Some(10))),
-        (&[(Some(-5), false), (None, false)], Some(None)),
-        (&[(None, false), (Some(-5), false)], Some(None)),
     ];
     let to_batch = |versions: &[Version]| {
         let schema = Arc::new(Schema::new(vec![
@@ -4654,6 +4651,69 @@ async fn test_upsert_merges_two_versions_of_a_key_as_two_upserts_do() {
                     values,
                     Vec::from_iter(expected),
                     "{table_type:?}, {versions:?} in {num_upserts} upserts"
+                );
+            }
+        }
+    }
+}
+
+/// Within one upsert, a live row with a null ordering value does not replace a
+/// row that has one, whatever the column type and whichever comes first.
+#[tokio::test]
+async fn test_upsert_keeps_the_row_with_an_ordering_value_over_a_null_one() {
+    fn array<A: Array + From<Vec<Option<T>>> + 'static, T>(
+        first: Option<T>,
+        second: Option<T>,
+    ) -> ArrayRef {
+        Arc::new(A::from(vec![first, second]))
+    }
+    let inputs = [
+        array::<StringArray, _>(Some("10"), None),
+        array::<StringArray, _>(None, Some("10")),
+        array::<Int64Array, _>(Some(-5), None),
+        array::<Int64Array, _>(None, Some(-5)),
+    ];
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for values in &inputs {
+            for null_is_delete in [false, true] {
+                let deleted = (0..2).map(|row| Some(null_is_delete && values.is_null(row)));
+                let input = RecordBatch::try_from_iter_with_nullable([
+                    (
+                        "id",
+                        Arc::new(StringArray::from(vec!["k", "k"])) as ArrayRef,
+                        false,
+                    ),
+                    ("value", values.clone(), true),
+                    (
+                        "_hoodie_is_deleted",
+                        Arc::new(BooleanArray::from_iter(deleted)),
+                        true,
+                    ),
+                ])
+                .unwrap();
+                let dir = tempdir().unwrap();
+                let mut table = Table::create(dir.path().to_str().unwrap())
+                    .with_table_name("t")
+                    .with_table_type(table_type.clone())
+                    .with_record_key_fields(["id"])
+                    .with_ordering_fields(["value"])
+                    .create()
+                    .await
+                    .unwrap();
+                table.upsert([input]).await.unwrap();
+
+                let batches = table.read(&ReadOptions::new()).await.unwrap();
+                let num_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+                let num_nulls: usize = batches
+                    .iter()
+                    .map(|batch| batch.column_by_name("value").unwrap().null_count())
+                    .sum();
+                // A null delete marker that comes last removes the key.
+                let expected_rows = usize::from(!(null_is_delete && values.is_null(1)));
+                assert_eq!(
+                    (num_rows, num_nulls),
+                    (expected_rows, 0),
+                    "{table_type:?}, {values:?}, null is a delete: {null_is_delete}"
                 );
             }
         }
