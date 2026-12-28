@@ -920,7 +920,12 @@ mod tests {
 
     #[test]
     fn test_builder_resolve_user_provided_options_should_apply_precedence_order() {
-        let mut builder = TableBuilder::from_base_uri("/tmp/hudi_data")
+        let (base_uri, expected_base_path) = if cfg!(windows) {
+            (r"C:\tmp\hudi_data", "file:///C:/tmp/hudi_data")
+        } else {
+            ("/tmp/hudi_data", "/tmp/hudi_data")
+        };
+        let mut builder = TableBuilder::from_base_uri(base_uri)
             .with_hudi_option("hoodie.option1", "value1")
             .with_option("hoodie.option2", "'value2")
             .with_hudi_options([
@@ -943,7 +948,10 @@ mod tests {
         resolver.resolve_user_provided_options();
 
         assert_eq!(resolver.hudi_options.len(), 4);
-        assert_eq!(resolver.hudi_options["hoodie.base.path"], "/tmp/hudi_data");
+        assert_eq!(
+            resolver.hudi_options["hoodie.base.path"],
+            expected_base_path
+        );
         assert_eq!(resolver.hudi_options["hoodie.option1"], "value1-2");
         assert_eq!(resolver.hudi_options["hoodie.option2"], "value2-1");
         assert_eq!(resolver.hudi_options["hoodie.option3"], "value3");
