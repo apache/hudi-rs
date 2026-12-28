@@ -23,12 +23,12 @@ The table URI's scheme picks the storage backend:
 
 | Storage | URI |
 |---|---|
-| Local file system | an absolute path (`/data/trips`) or `file:///data/trips` |
+| Local file system | a path (`/data/trips`, or `trips` in the current directory) or `file:///data/trips` |
 | Amazon S3 and S3-compatible stores | `s3://bucket/path`, `s3a://bucket/path` |
 | Google Cloud Storage | `gs://bucket/path` |
 | Azure Blob Storage and ADLS Gen2 | `az://container/path`, `abfss://container@account.dfs.core.windows.net/path` |
 
-Relative paths and other schemes (`hdfs://`, `wasbs://`, `gcs://`) are not supported. I/O
+Other schemes (`hdfs://`, `wasbs://`, `gcs://`) are not supported. I/O
 goes through the Rust [`object_store`](https://docs.rs/object_store) crate, which also takes
 the storage settings below.
 
