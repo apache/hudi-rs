@@ -33,7 +33,7 @@ use crate::metadata::replace_commit::{
 };
 use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
 use crate::table::{QueryType, ReadOptions, Table};
-use crate::write::heartbeat::DETECT_WRITERS;
+use crate::write::heartbeat::{DETECT_WRITERS, store_policy};
 use crate::write::{
     AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType,
     WriteStatus,
@@ -69,11 +69,12 @@ async fn create_table_with(
     create_table_from(builder, metadata, partitioned, table_type).await
 }
 
-/// [`create_table`] whose writers, in any process, detect each other.
+/// [`create_table`] that stores the policy under which its writers, in any
+/// process, detect each other.
 async fn detecting_table(dir: &Path, metadata: bool) -> Table {
-    let builder =
-        Table::create(dir.to_str().unwrap()).with_option(DETECT_WRITERS.0, DETECT_WRITERS.1);
-    create_table_from(builder, metadata, true, TableTypeValue::CopyOnWrite).await
+    create_table(dir, metadata).await;
+    store_policy(dir, DETECT_WRITERS);
+    Table::new(dir.to_str().unwrap()).await.unwrap()
 }
 
 async fn create_table_from(
@@ -1812,8 +1813,7 @@ async fn metadata_table_layout(dir: &Path, layout: &str) -> Table {
         .with_table_name("t")
         .with_table_type(TableTypeValue::CopyOnWrite)
         .with_record_key_fields(["id"])
-        .with_partition_fields(["city"])
-        .with_option(DETECT_WRITERS.0, DETECT_WRITERS.1);
+        .with_partition_fields(["city"]);
     let builder = match layout {
         "files" => builder
             .with_record_index_enabled(false)
@@ -1823,7 +1823,9 @@ async fn metadata_table_layout(dir: &Path, layout: &str) -> Table {
         "all_v8" => builder.with_table_version(8),
         _ => builder,
     };
-    builder.create().await.unwrap()
+    builder.create().await.unwrap();
+    store_policy(dir, DETECT_WRITERS);
+    Table::new(dir.to_str().unwrap()).await.unwrap()
 }
 
 /// Fails the first put `fails` matches, given the path and the instant's
@@ -7650,20 +7652,59 @@ async fn test_another_process_rolls_back_an_open_instant_by_default() {
     }
 }
 
-/// The policy is stored as Java parses it, in upper case, under either key,
-/// and a handle opened without options then detects other writers.
+/// `Table::create` applies a policy it is given, under either key and in either
+/// case, to the handle it returns and stores none, so a later open chooses its
+/// own.
 #[tokio::test]
-async fn test_failed_writes_policy_is_stored_in_upper_case() {
+async fn test_create_does_not_store_the_failed_writes_policy() {
+    const OLDER: &str = "hoodie.cleaner.policy.failed.writes";
+    for (key, value, other) in [
+        (DETECT_WRITERS.0, "LAZY", "EAGER"),
+        (DETECT_WRITERS.0, "EAGER", "LAZY"),
+        (OLDER, "lazy", "EAGER"),
+    ] {
+        let ctx = format!("{key}={value}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let builder = Table::create(uri).with_option(key, value);
+        let created = create_table_from(builder, true, true, TableTypeValue::CopyOnWrite).await;
+        for properties in [
+            ".hoodie/hoodie.properties",
+            ".hoodie/metadata/.hoodie/hoodie.properties",
+        ] {
+            let stored = std::fs::read_to_string(dir.path().join(properties)).unwrap();
+            assert!(!stored.contains("failed.writes"), "{ctx}: {stored}");
+        }
+
+        let unset = Table::new(uri).await.unwrap();
+        let reopened = Table::new_with_options(uri, [(key, other)]).await.unwrap();
+        for (mut table, detects) in [
+            (created, value.eq_ignore_ascii_case("LAZY")),
+            (unset, false),
+            (reopened, other == "LAZY"),
+        ] {
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            assert_eq!(
+                heartbeat_files(dir.path()).contains(&instant),
+                detects,
+                "{ctx}"
+            );
+            table.rollback(&instant).await.unwrap();
+        }
+    }
+}
+
+/// A handle opened without options detects other writers when the table stores
+/// the policy, under either key, and one that passes the same value opens.
+#[tokio::test]
+async fn test_a_stored_failed_writes_policy_applies_to_every_handle() {
     for key in [DETECT_WRITERS.0, "hoodie.cleaner.policy.failed.writes"] {
         let dir = tempfile::tempdir().unwrap();
-        let builder = Table::create(dir.path().to_str().unwrap()).with_option(key, "lazy");
-        create_table_from(builder, false, true, TableTypeValue::CopyOnWrite).await;
-        let properties =
-            std::fs::read_to_string(dir.path().join(".hoodie/hoodie.properties")).unwrap();
-        assert!(
-            properties.lines().any(|line| line == format!("{key}=LAZY")),
-            "{properties}"
-        );
+        create_table(dir.path(), false).await;
+        store_policy(dir.path(), (key, "LAZY"));
         for options in [vec![], vec![(key, "lazy")], vec![(key, "LAZY")]] {
             let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options.clone())
                 .await
@@ -7684,9 +7725,9 @@ async fn test_failed_writes_policy_is_stored_in_upper_case() {
 #[tokio::test]
 async fn test_table_that_stores_never_stays_writable() {
     let dir = tempfile::tempdir().unwrap();
-    let builder =
-        Table::create(dir.path().to_str().unwrap()).with_option(DETECT_WRITERS.0, "NEVER");
-    let mut starter = create_table_from(builder, false, true, TableTypeValue::CopyOnWrite).await;
+    create_table(dir.path(), false).await;
+    store_policy(dir.path(), (DETECT_WRITERS.0, "NEVER"));
+    let mut starter = Table::new(dir.path().to_str().unwrap()).await.unwrap();
     starter
         .start_commit(WriteOperationType::Upsert)
         .await

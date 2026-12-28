@@ -57,6 +57,15 @@ const DETECT_WRITERS_KEYS: [&str; 2] = [
 #[cfg(test)]
 pub(crate) const DETECT_WRITERS: (&str, &str) = (DETECT_WRITERS_KEYS[0], "LAZY");
 
+/// Adds `key=value` to the properties of the table at `base`, which
+/// `Table::create` does not store but a table can carry.
+#[cfg(test)]
+pub(crate) fn store_policy(base: &std::path::Path, (key, value): (&str, &str)) {
+    let path = base.join(".hoodie/hoodie.properties");
+    let properties = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{}\n{key}={value}\n", properties.trim_end())).unwrap();
+}
+
 pub(crate) fn is_failed_writes_policy_key(key: &str) -> bool {
     DETECT_WRITERS_KEYS.contains(&key)
 }
@@ -97,15 +106,6 @@ pub(crate) fn unsupported_policy_warning(configs: &HudiConfigs) -> Option<String
              are not detected, and their running writes can be rolled back"
         )
     })
-}
-
-/// Java parses the stored value with `Enum.valueOf`, which is case-sensitive.
-pub(crate) fn uppercase_policy(options: &mut HashMap<String, String>) {
-    for key in DETECT_WRITERS_KEYS {
-        if let Some(value) = options.get_mut(key) {
-            value.make_ascii_uppercase();
-        }
-    }
 }
 
 type Clients = HashMap<String, Vec<Weak<HeartbeatClient>>>;

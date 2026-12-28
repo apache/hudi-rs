@@ -1823,14 +1823,15 @@ mod tests {
             }
             let dir = tempfile::tempdir().unwrap();
             let uri = dir.path().to_str().unwrap();
-            let builder = Table::create(uri)
+            Table::create(uri)
                 .with_table_name("t")
-                .with_record_key_fields(["id"]);
-            let builder = match stored {
-                Some((key, value)) => builder.with_option(key, value),
-                None => builder,
-            };
-            builder.create().await.unwrap();
+                .with_record_key_fields(["id"])
+                .create()
+                .await
+                .unwrap();
+            if let Some(policy) = stored {
+                crate::write::heartbeat::store_policy(dir.path(), policy);
+            }
             match Table::new_with_options(uri, [passed]).await {
                 Ok(table) => {
                     let settings = crate::write::heartbeat::HeartbeatSettings::from_configs(

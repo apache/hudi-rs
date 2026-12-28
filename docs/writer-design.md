@@ -231,13 +231,17 @@ table stores the current one, which would win, and only one of the two is
 sets either. Any value but `EAGER` and `LAZY`, Java's `NEVER` included, works
 as `EAGER`, so a table that stores one stays writable. Each write verb and
 `start_commit` logs a warning, which no binding shows, as none installs a
-logger. Java writers read the value from `hoodie.properties` too, and under
-`LAZY` a Java writer neither rolls back nor refuses a pending write when it
-starts, and as a single writer checks no conflict when it commits. A Java write
-that starts while a hudi-rs write runs can then complete beside it, with the
-rows of one lost, where under `EAGER` it rolls the hudi-rs write back, whose
-commit then fails. So the policy belongs in the options of each hudi-rs writer,
-not in the properties of a table that Java writes to.
+logger.
+
+The policy belongs to a writer, not to the table: `Table::create` applies the
+one it is given to the handle it returns and does not store it, and each writer
+passes its own when it opens the table. The rules above for a stored policy are
+for a table that already carries one in `hoodie.properties`. Spark writers read
+it from there, and under `LAZY` a Java writer neither rolls back nor refuses a
+pending write when it starts, and as a single writer checks no conflict when it
+commits. A Java write that starts while a hudi-rs write runs can then complete
+beside it, with the rows of one lost, where under `EAGER` it rolls the hudi-rs
+write back, whose commit then fails.
 
 - **Heartbeat.** The request section stores an empty
   `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's

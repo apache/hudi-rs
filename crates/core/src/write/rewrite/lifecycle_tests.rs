@@ -348,7 +348,7 @@ async fn test_replace_verbs_exclude_log_only_mor_groups() {
 use crate::config::table::TableTypeValue;
 use crate::error::CoreError;
 use crate::table::{ReadOptions, Table, UpsertOptions};
-use crate::write::heartbeat::DETECT_WRITERS;
+use crate::write::heartbeat::{DETECT_WRITERS, store_policy};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
@@ -1653,18 +1653,14 @@ async fn detecting_table(dir: &std::path::Path, table_type: TableTypeValue) -> T
     seeded_table_of(dir, table_type, true, &[DETECT_WRITERS]).await
 }
 
+/// [`seeded_table_with`] that stores the failed-writes policies `stored`.
 async fn seeded_table_of(
     dir: &std::path::Path,
     table_type: TableTypeValue,
     metadata: bool,
-    options: Options<'_>,
+    stored: Options<'_>,
 ) -> Table {
-    let builder = Table::create(dir.to_str().unwrap());
-    let mut table = options
-        .iter()
-        .fold(builder, |builder, (key, value)| {
-            builder.with_option(*key, *value)
-        })
+    Table::create(dir.to_str().unwrap())
         .with_table_name("t")
         .with_table_type(table_type)
         .with_record_key_fields(["id"])
@@ -1674,6 +1670,10 @@ async fn seeded_table_of(
         .create()
         .await
         .unwrap();
+    for policy in stored {
+        store_policy(dir, *policy);
+    }
+    let mut table = Table::new(dir.to_str().unwrap()).await.unwrap();
     table
         .append([batch(&[("seed", "sf", 1, 0)])])
         .await
@@ -3034,15 +3034,16 @@ async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let uri = url::Url::from_directory_path(dir.path()).unwrap();
     let uri = uri.as_str();
-    let mut table = Table::create(uri)
+    Table::create(uri)
         .with_table_name("t")
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
         .with_ordering_fields(["ts"])
-        .with_option(DETECT_WRITERS.0, DETECT_WRITERS.1)
         .create()
         .await
         .unwrap();
+    store_policy(dir.path(), DETECT_WRITERS);
+    let mut table = Table::new(uri).await.unwrap();
     table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
 
     let storage = table.file_system_view.storage.clone();

@@ -991,6 +991,9 @@ class HudiTable:
                 ``hoodie.properties``. Read options belong on the reader, not here. The write
                 option ``hoodie.hfile.compression.algorithm`` is not stored; it applies to the
                 metadata table's initial files and to writes through the returned table.
+                Neither is ``hoodie.clean.failed.writes.policy``, nor its older name
+                ``hoodie.cleaner.policy.failed.writes``: it applies to writes through the
+                returned table only.
             storage_options (Optional[Dict[str, str]]): Storage options such as cloud credentials.
 
         Returns:

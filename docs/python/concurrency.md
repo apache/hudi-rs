@@ -55,8 +55,12 @@ HudiTable.create(uri, record_key="id")  # or use a table that exists already
 table = HudiTable(uri, {"hoodie.clean.failed.writes.policy": "LAZY"})
 ```
 
-**Do not store it in a table that Spark also writes.** `HudiTable.create` saves its `hudi_options`
-with the table, and Spark then uses `LAZY` too. Spark under `LAZY` does not stop for a hudi-rs write
+The setting is not saved with the table. `HudiTable.create` accepts it in `hudi_options`, but it then
+applies only to the table object that `create` returns, so pass it each time you open the table to
+write.
+
+**Do not add it to `.hoodie/hoodie.properties` of a table that Spark also writes.** Spark reads it
+from there and then uses `LAZY` too. Spark under `LAZY` does not stop for a hudi-rs write
 that is running, so both can report success while the rows of one are lost. With its default
 setting, Spark rolls the hudi-rs write back, and that write usually fails with an error.
 
@@ -83,8 +87,8 @@ depends on the keys:
 - The table stores the older key and you pass the current one: the table opens and your value is
   used.
 
-This is rare: neither hudi-rs nor Spark stores the setting by itself, only when someone passes it to
-`HudiTable.create` or adds it to the table's properties.
+This is rare: a table stores the setting only when someone added it to the table's properties, or
+passed it to `HudiTable.create` in hudi-rs 0.7.0 or earlier.
 
 Check the spelling: any value other than `LAZY`, in either case, leaves the detection off without an
 error. hudi-rs logs a warning for a value it does not know, but Python and C++ do not show it today.
