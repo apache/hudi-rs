@@ -1157,7 +1157,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
         if old.num_rows() == 0 {
             continue;
         }
-        let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
+        let old_keys = row_record_keys(&table.hudi_configs, &old)?;
         let wanted: HashSet<&str> = moved_keys
             .iter()
             .map(|key| key.record_key.as_str())
@@ -1174,8 +1174,8 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
         };
         let (old_delete_markers, new_delete_markers) =
             (delete_marker_rows(&old), delete_marker_rows(incoming));
-        for (old_row, old_key) in old_keys.iter().enumerate() {
-            if !wanted.contains(old_key.as_str()) {
+        for (old_row, old_key) in old_keys.iter().flatten().enumerate() {
+            if !wanted.contains(old_key) {
                 continue;
             }
             let Some(&new_row) = incoming_row_by_key.get(old_key) else {
@@ -1185,7 +1185,7 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
                 (old_delete_markers[old_row], old_ordering[old_row].as_ref()),
                 (new_delete_markers[new_row], new_ordering[new_row].as_ref()),
             ) {
-                rejected.insert(old_key.clone());
+                rejected.insert(old_key.to_string());
             }
         }
     }

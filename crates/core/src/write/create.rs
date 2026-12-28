@@ -337,12 +337,12 @@ impl TableCreateBuilder {
                     .to_string(),
             ));
         }
-        // Without populated meta fields the merge strategy resolves to
-        // append-only, so ordering fields would never be compared; they are not
-        // stored either, so accepting them would drop them silently.
-        if !self.populates_meta_fields && !self.ordering_fields.is_empty() {
+        if !self.populates_meta_fields
+            && !self.ordering_fields.is_empty()
+            && self.table_type == TableTypeValue::MergeOnRead
+        {
             return Err(CoreError::Unsupported(
-                "ordering fields require populated meta fields; remove the ordering fields or set populates_meta_fields to true"
+                "hudi-rs does not support ordering fields on merge-on-read tables without populated meta fields"
                     .to_string(),
             ));
         }
@@ -549,7 +549,7 @@ impl TableCreateBuilder {
             );
         }
         // Java v8+ always persists merge mode. Ordering/precombine is optional.
-        if self.populates_meta_fields {
+        if self.populates_meta_fields || !self.ordering_fields.is_empty() {
             if !self.ordering_fields.is_empty() {
                 props.insert(
                     HudiTableConfig::OrderingFields.as_ref().to_string(),

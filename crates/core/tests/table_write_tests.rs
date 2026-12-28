@@ -4261,11 +4261,16 @@ async fn test_stale_partition_move_rejected_by_event_time() {
     // Java merges BEFORE deciding a partition move: a cross-partition update
     // with a lower ordering value loses and must not destroy the newer row
     // (HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded).
-    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+    for (table_type, populate) in [
+        (TableTypeValue::CopyOnWrite, true),
+        (TableTypeValue::CopyOnWrite, false),
+        (TableTypeValue::MergeOnRead, true),
+    ] {
         let dir = tempdir().unwrap();
         let mut table = Table::create(dir.path().to_str().unwrap())
             .with_table_name("t")
             .with_table_type(table_type.clone())
+            .with_populates_meta_fields(populate)
             .with_record_key_fields(["id"])
             .with_partition_fields(["city"])
             .with_ordering_fields(["value"])
@@ -5936,83 +5941,108 @@ async fn test_cow_upsert_and_delete_without_meta_fields() {
     }
 }
 
-/// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
-/// before an instant is requested: the merge would resolve to append-only and
-/// let an older row replace a newer one.
+/// The Spark v8 fixture stores its ordering in longField and has no usable
+/// _hoodie_record_key. An older update loses while a newer one wins.
 #[tokio::test]
-async fn test_cow_upsert_without_meta_fields_refuses_event_time_ordering() {
+async fn test_cow_upsert_without_meta_fields_honors_event_time_ordering() {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Int32Type, Int64Type};
+
     let path = hudi_test::SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow_fresh();
     let mut table = Table::new(&path).await.unwrap();
-    let long_values = |batches: &[RecordBatch]| -> Vec<(i32, i64)> {
-        let mut values: Vec<(i32, i64)> = batches
-            .iter()
-            .flat_map(|batch| {
-                let ids = batch
-                    .column_by_name("id")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int32Array>()
-                    .unwrap()
-                    .clone();
-                let longs = batch
-                    .column_by_name("longField")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap()
-                    .clone();
-                (0..batch.num_rows())
-                    .map(|row| (ids.value(row), longs.value(row)))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        values.sort();
-        values
-    };
-    let before_rows = table.read(&ReadOptions::new()).await.unwrap();
-    let before_values = long_values(&before_rows);
-    let before = timelines_and_markers(std::path::Path::new(&path));
+    let mut expected = Vec::new();
+    let mut updates = Vec::new();
+    for batch in table.read(&ReadOptions::new()).await.unwrap() {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let field = batch.schema().index_of("longField").unwrap();
+        let values = batch.column(field).as_primitive::<Int64Type>();
+        for i in 0..batch.num_rows() {
+            let id = ids.value(i);
+            let value = values.value(i);
+            expected.push((id, if id == 3 { value + 1 } else { value }));
+            let incoming = match id {
+                1 => value - 1,
+                3 => value + 1,
+                _ => continue,
+            };
+            let mut columns = batch.slice(i, 1).columns().to_vec();
+            columns[field] = Arc::new(Int64Array::from(vec![incoming]));
+            updates.push(RecordBatch::try_new(batch.schema(), columns).unwrap());
+        }
+    }
+    assert_eq!(updates.len(), 2);
+    table.upsert(updates).await.unwrap();
 
-    // An existing row with a lower ordering value than the one stored.
-    let row = before_rows
-        .iter()
-        .find(|batch| batch.num_rows() > 0)
-        .unwrap()
-        .slice(0, 1);
-    let schema = row.schema();
-    let long_index = schema.index_of("longField").unwrap();
-    let mut columns = row.columns().to_vec();
-    columns[long_index] = Arc::new(arrow::array::Int64Array::from(vec![-1]));
-    let older = RecordBatch::try_new(schema, columns).unwrap();
-
-    let err = table
-        .upsert([older])
-        .await
-        .expect_err("an event-time upsert without meta fields must be refused");
-    assert!(
-        matches!(err, CoreError::Unsupported(ref msg) if msg.contains("COMMIT_TIME_ORDERING")),
-        "{err:?}"
-    );
-    assert_eq!(timelines_and_markers(std::path::Path::new(&path)), before);
-    assert_eq!(
-        long_values(&table.read(&ReadOptions::new()).await.unwrap()),
-        before_values
-    );
+    let reopened = Table::new(&path).await.unwrap();
+    let mut actual = Vec::new();
+    for batch in reopened.read(&ReadOptions::new()).await.unwrap() {
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let values = batch
+            .column_by_name("longField")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        actual.extend((0..batch.num_rows()).map(|i| (ids.value(i), values.value(i))));
+    }
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
-/// Ordering fields are not stored on a table without meta fields, so creating
-/// one with both is refused rather than dropping the ordering fields silently.
 #[tokio::test]
-async fn test_create_refuses_ordering_fields_without_meta_fields() {
+async fn test_create_preserves_ordering_fields_without_meta_fields() {
+    for version in [8, 9] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("trips")
+            .with_table_version(version)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["event_time"])
+            .with_populates_meta_fields(false)
+            .create()
+            .await
+            .unwrap();
+        let props = std::fs::read_to_string(dir.path().join(".hoodie/hoodie.properties")).unwrap();
+        assert!(props.contains("hoodie.table.ordering.fields=event_time"));
+        assert!(props.contains("hoodie.record.merge.mode=EVENT_TIME_ORDERING"));
+        assert_eq!(
+            props.contains("hoodie.table.precombine.field=event_time"),
+            version == 8
+        );
+        table
+            .append([ordered_batch(vec![("a", 1, 5), ("b", 2, 5)])])
+            .await
+            .unwrap();
+        let mut reopened = Table::new(path).await.unwrap();
+        reopened
+            .upsert([ordered_batch(vec![("a", 3, 1), ("b", 4, 9), ("b", 5, 6)])])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_by_id(&reopened.read(&ReadOptions::new()).await.unwrap()),
+            vec![("a".to_string(), 1), ("b".to_string(), 4)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_mor_create_refuses_ordering_fields_without_meta_fields() {
     let dir = tempdir().unwrap();
     let err = Table::create(dir.path().to_str().unwrap())
+        .with_table_type(TableTypeValue::MergeOnRead)
         .with_table_name("trips")
         .with_record_key_fields(["id"])
         .with_ordering_fields(["value"])
         .with_populates_meta_fields(false)
         .create()
         .await
-        .expect_err("ordering fields without meta fields must be refused");
+        .expect_err("MOR ordering without meta fields is still unsupported");
     assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
     assert!(!dir.path().join(".hoodie").exists());
 }

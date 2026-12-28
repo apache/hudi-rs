@@ -26,9 +26,17 @@ use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 /// Select winners in input order. Java takes the newer row on a tie, or
 /// whenever either version is a delete with natural (commit-time) ordering.
 pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec<u32>> {
+    let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
+    winning_rows_by_key(batch, keys.iter().flatten(), fields)
+}
+
+pub(super) fn winning_rows_by_key<'a>(
+    batch: &RecordBatch,
+    keys: impl Iterator<Item = &'a str>,
+    fields: &[String],
+) -> Result<Vec<u32>> {
     u32::try_from(batch.num_rows())
         .map_err(|_| CoreError::Write("too many rows for one file-group merge".into()))?;
-    let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
     let markers = delete_marker_rows(batch);
     let ctx = RecordContext {
         ordering_field_names: fields.to_vec(),
@@ -42,7 +50,7 @@ pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec
     }
     let mut winners: HashMap<_, _, foldhash::fast::RandomState> =
         HashMap::with_capacity_and_hasher(batch.num_rows(), Default::default());
-    for (row, key) in keys.iter().flatten().enumerate() {
+    for (row, key) in keys.enumerate() {
         let winner = winners.entry(key).or_insert(row);
         if let Some(orderings) = &orderings
             && !should_keep_newer_ordering(

@@ -201,32 +201,19 @@ pub(super) fn ensure_merging_reader_version(table: &Table, operation: &str) -> R
     }
 }
 
-/// Refuses a copy-on-write upsert that would not honor the table's merge mode.
-///
-/// With `hoodie.populate.meta.fields=false` the merge strategy resolves to
-/// append-only, so the upsert never compares ordering values and an older row
-/// could replace a newer one. Called before the instant is requested, so a
-/// refused upsert leaves nothing on the timeline.
+/// Without meta fields an unresolved merge mode must not silently fall back
+/// to last write wins. Check before requesting an instant.
 pub(super) fn ensure_cow_upsert_ordering_supported(table: &Table) -> Result<()> {
     use crate::file_group::reader_v2::reader_context::MergeMode;
-    let populates_meta_fields: bool = table
-        .hudi_configs
-        .get_or_default(crate::config::table::HudiTableConfig::PopulatesMetaFields)
-        .into();
-    if populates_meta_fields {
-        return Ok(());
+    if !populates_meta_fields(&table.hudi_configs)
+        && crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)?
+            == MergeMode::Custom
+    {
+        return Err(CoreError::Unsupported(
+            "upsert without meta fields does not support custom merge modes".to_string(),
+        ));
     }
-    // Only commit-time ordering can be honored: event-time ordering is never
-    // compared, and a merge mode that cannot be resolved (such as a custom
-    // merger named only by its strategy id) would run as last write wins.
-    match crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)? {
-        MergeMode::CommitTimeOrdering => Ok(()),
-        _ => Err(CoreError::Unsupported(
-            "upsert on a table with hoodie.populate.meta.fields=false supports only \
-             COMMIT_TIME_ORDERING"
-                .to_string(),
-        )),
-    }
+    Ok(())
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
@@ -274,20 +261,25 @@ pub(super) fn uses_event_time_merge(hudi_configs: &crate::config::HudiConfigs) -
     // An unresolvable mode (exotic payload class) is left to the heuristic
     // below rather than failing a write that previously succeeded; writes with
     // a genuinely custom merger are refused by ensure_supported_merge_configs.
-    if let Ok(mode) = crate::file_group::reader_v2::resolver::resolve_merge_mode(hudi_configs)
-        && mode == MergeMode::CommitTimeOrdering
-    {
+    let mode = crate::file_group::reader_v2::resolver::resolve_merge_mode(hudi_configs);
+    if matches!(mode, Ok(MergeMode::CommitTimeOrdering)) {
         return Ok(false);
     }
+    // Without meta fields the reader defaults to append-only, but a COW
+    // rewrite can match rows by their configured record key fields.
+    let ordered_without_meta =
+        !populates_meta_fields(hudi_configs) && matches!(mode, Ok(MergeMode::EventTimeOrdering));
     // Event-time merging needs an ordering field to compare; without one there
     // is nothing to order by and the newest write wins.
     let strategy: String = hudi_configs.get_or_default(RecordMergeStrategy).into();
     let strategy = RecordMergeStrategyValue::from_str(&strategy)?;
-    Ok(strategy == RecordMergeStrategyValue::OverwriteWithLatest
-        && hudi_configs
-            .try_get(OrderingFields)?
-            .map(|v| -> Vec<String> { v.into() })
-            .is_some_and(|fields| fields.iter().any(|f| !f.trim().is_empty())))
+    Ok(
+        (ordered_without_meta || strategy == RecordMergeStrategyValue::OverwriteWithLatest)
+            && hudi_configs
+                .try_get(OrderingFields)?
+                .map(|v| -> Vec<String> { v.into() })
+                .is_some_and(|fields| fields.iter().any(|f| !f.trim().is_empty())),
+    )
 }
 
 /// The ordering fields a write compares, empty unless it merges by event time.
