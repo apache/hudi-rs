@@ -22,6 +22,7 @@
 use crate::Result;
 use crate::metadata::decode_first_record;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 /// The fields of `HoodieCleanMetadata` this crate reads.
 ///
@@ -53,7 +54,15 @@ impl CleanMetadata {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CleanerPlan {
     #[serde(default)]
+    files_to_be_deleted_per_partition: Option<HashMap<String, Vec<String>>>,
+    #[serde(default)]
+    file_paths_to_be_deleted_per_partition: Option<HashMap<String, Vec<CleanFileInfo>>>,
+    #[serde(default)]
+    partitions_to_be_deleted: Option<Vec<String>>,
+    #[serde(default)]
     earliest_instant_to_retain: Option<ActionInstant>,
+    #[serde(default)]
+    policy: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,9 +70,41 @@ struct ActionInstant {
     timestamp: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanFileInfo {
+    file_path: Option<String>,
+    #[serde(default)]
+    is_bootstrap_base_file: Option<bool>,
+}
+
 impl CleanerPlan {
     pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
         decode_first_record(bytes, "cleaner plan")
+    }
+
+    pub fn deleted_files(&self) -> Vec<(String, String)> {
+        let version_1 = self
+            .files_to_be_deleted_per_partition
+            .iter()
+            .flatten()
+            .flat_map(|(partition, paths)| {
+                paths
+                    .iter()
+                    .map(|path| (partition.clone(), file_name(path)))
+            });
+        let version_2 = self
+            .file_paths_to_be_deleted_per_partition
+            .iter()
+            .flatten()
+            .flat_map(|(partition, files)| {
+                files
+                    .iter()
+                    .filter(|file| file.is_bootstrap_base_file != Some(true))
+                    .filter_map(|file| file.file_path.as_deref())
+                    .map(|path| (partition.clone(), file_name(path)))
+            });
+        version_1.chain(version_2).collect()
     }
 
     pub fn earliest_retained(&self) -> Option<&str> {
@@ -72,6 +113,23 @@ impl CleanerPlan {
             .map(|instant| instant.timestamp.as_str())
             .filter(|instant| !instant.is_empty())
     }
+
+    pub fn retains_by_commits(&self) -> bool {
+        self.policy == "KEEP_LATEST_COMMITS"
+    }
+
+    pub fn deleted_partitions(&self) -> Vec<String> {
+        self.partitions_to_be_deleted
+            .iter()
+            .flatten()
+            .filter(|partition| !partition.is_empty())
+            .cloned()
+            .collect()
+    }
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 #[cfg(test)]
@@ -135,5 +193,81 @@ pub(crate) mod tests {
             matches!(result, Err(CoreError::CommitMetadata(_))),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn test_cleaner_plan_reads_both_file_fields() {
+        use apache_avro::types::Value;
+        let schema = Schema::parse_str(
+            r#"{"type": "record", "name": "HoodieCleanerPlan", "fields": [
+                {"name": "filesToBeDeletedPerPartition", "type": ["null", {"type": "map",
+                    "values": {"type": "array", "items": "string"}}], "default": null},
+                {"name": "filePathsToBeDeletedPerPartition", "type": ["null", {"type": "map",
+                    "values": {"type": "array", "items": {
+                        "type": "record", "name": "HoodieCleanFileInfo", "fields": [
+                            {"name": "filePath", "type": ["null", "string"], "default": null},
+                            {"name": "isBootstrapBaseFile", "type": ["null", "boolean"],
+                             "default": null}]}}}], "default": null}]}"#,
+        )
+        .unwrap();
+        let some = |value| Value::Union(1, Box::new(value));
+        let none = || Value::Union(0, Box::new(Value::Null));
+        let info = |path: &str, bootstrap| {
+            Value::Record(vec![
+                ("filePath".into(), some(Value::String(path.into()))),
+                ("isBootstrapBaseFile".into(), bootstrap),
+            ])
+        };
+        let map = |files| some(Value::Map([("city=sf".to_string(), files)].into()));
+        let version_1 = map(Value::Array(vec![Value::String("/t/city=sf/a".into())]));
+        let version_2 = map(Value::Array(vec![
+            info("s3://b/t/city=sf/b", none()),
+            info("s3://b/t/city=sf/c", some(Value::Boolean(false))),
+            info("s3://source/d", some(Value::Boolean(true))),
+        ]));
+        for (version_1, version_2, expected) in [
+            (version_1, none(), vec!["a"]),
+            (none(), version_2, vec!["b", "c"]),
+            (none(), none(), vec![]),
+        ] {
+            let mut record = Record::new(&schema).unwrap();
+            record.put("filesToBeDeletedPerPartition", version_1);
+            record.put("filePathsToBeDeletedPerPartition", version_2);
+            let mut writer = Writer::new(&schema, Vec::new());
+            writer.append(record).unwrap();
+            let plan = CleanerPlan::from_avro_bytes(&writer.into_inner().unwrap()).unwrap();
+            let expected: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|name| ("city=sf".to_string(), name.to_string()))
+                .collect();
+            assert_eq!(plan.deleted_files(), expected);
+        }
+    }
+
+    #[test]
+    fn test_cleaner_plan_reads_deleted_partitions() {
+        use apache_avro::types::Value;
+        let schema = Schema::parse_str(
+            r#"{"type": "record", "name": "HoodieCleanerPlan", "fields": [
+                {"name": "partitionsToBeDeleted", "type": ["null", {"type": "array",
+                    "items": "string"}], "default": null}]}"#,
+        )
+        .unwrap();
+        for (partitions, expected) in [(Some(vec!["city=sf", ""]), vec!["city=sf"]), (None, vec![])]
+        {
+            let mut record = Record::new(&schema).unwrap();
+            let value = match partitions {
+                Some(partitions) => {
+                    let partitions = partitions.into_iter().map(Value::from).collect();
+                    Value::Union(1, Box::new(Value::Array(partitions)))
+                }
+                None => Value::Union(0, Box::new(Value::Null)),
+            };
+            record.put("partitionsToBeDeleted", value);
+            let mut writer = Writer::new(&schema, Vec::new());
+            writer.append(record).unwrap();
+            let plan = CleanerPlan::from_avro_bytes(&writer.into_inner().unwrap()).unwrap();
+            assert_eq!(plan.deleted_partitions(), expected);
+        }
     }
 }

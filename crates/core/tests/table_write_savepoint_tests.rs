@@ -68,6 +68,27 @@ async fn create(dir: &Path, table_type: TableTypeValue, options: &[(&str, &str)]
     builder.create().await.unwrap()
 }
 
+/// A table whose files are listed from storage, so that deleting
+/// one is all a clean has to do.
+async fn create_without_metadata_table(dir: &Path, table_type: TableTypeValue) -> Table {
+    Table::create(dir.to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap()
+}
+
+fn at(options: SavepointOptions, instant: &str) -> SavepointOptions {
+    SavepointOptions {
+        instant_time: Some(instant.to_string()),
+        ..options
+    }
+}
+
 /// The savepoint file of `instant` on disk, decoded.
 fn savepoint_on_disk(dir: &Path, instant: &str) -> SavepointMetadata {
     let timeline = dir.join(".hoodie/timeline");
@@ -238,6 +259,7 @@ async fn test_create_savepoint_pins_the_latest_slices() {
             .create_savepoint(SavepointOptions {
                 user: Some("alice".to_string()),
                 comments: Some("latest".to_string()),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -522,6 +544,14 @@ async fn test_create_savepoint_refused_while_a_rollback_of_the_commit_is_pending
             .unwrap();
         assert_eq!(created.requested_time, second, "{action}");
         table.delete_savepoint(&second).await.unwrap();
+
+        // The plan undoes a commit after the savepointed one.
+        std::fs::write(&requested, plan(&second)).unwrap();
+        table
+            .create_savepoint(at(SavepointOptions::default(), &first))
+            .await
+            .unwrap();
+        table.delete_savepoint(&first).await.unwrap();
 
         // An empty plan, as a crash can leave one.
         std::fs::write(&requested, b"").unwrap();
@@ -849,4 +879,694 @@ async fn test_lists_spark_savepoints_on_both_timeline_layouts() {
         assert!(matches!(error, CoreError::Timeline(_)), "{error:?}");
         assert!(error.to_string().contains(&name(last)), "{error}");
     }
+}
+
+async fn refused(table: &mut Table, instant: &str) -> String {
+    invalid_message(
+        table
+            .create_savepoint(at(SavepointOptions::default(), instant))
+            .await,
+    )
+}
+
+/// Write the plan of a clean requested at `instant` that is to delete `files`
+/// (partition, name) and the directories of the `dropped` partitions.
+fn plan_clean(dir: &Path, instant: &str, files: &[(&str, &str)], dropped: &[&str]) {
+    plan_clean_retaining(dir, instant, ("", None), files, dropped);
+}
+
+/// [`plan_clean`] with the policy and the earliest commit it retains.
+fn plan_clean_retaining(
+    dir: &Path,
+    instant: &str,
+    (policy, retained): (&str, Option<&str>),
+    files: &[(&str, &str)],
+    dropped: &[&str],
+) {
+    use apache_avro::types::{Record, Value};
+    let schema = apache_avro::Schema::parse_str(
+        r#"{"type": "record", "name": "HoodieCleanerPlan", "fields": [
+            {"name": "earliestInstantToRetain", "type": ["null", {"type": "record",
+             "name": "HoodieActionInstant", "fields": [
+              {"name": "timestamp", "type": "string"}]}]},
+            {"name": "policy", "type": "string"},
+            {"name": "filePathsToBeDeletedPerPartition", "type": ["null", {"type": "map",
+             "values": {"type": "array", "items": {"type": "record",
+              "name": "HoodieCleanFileInfo", "fields": [
+               {"name": "filePath", "type": ["null", "string"]}]}}}]},
+            {"name": "partitionsToBeDeleted",
+             "type": ["null", {"type": "array", "items": "string"}]}]}"#,
+    )
+    .unwrap();
+    let some = |value| Value::Union(1, Box::new(value));
+    let mut partitions: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (partition, name) in files {
+        let path = dir.join(partition).join(name).to_str().unwrap().to_string();
+        let file = Value::Record(vec![("filePath".into(), some(Value::String(path)))]);
+        partitions
+            .entry(partition.to_string())
+            .or_default()
+            .push(file);
+    }
+    let partitions = partitions
+        .into_iter()
+        .map(|(partition, files)| (partition, Value::Array(files)))
+        .collect();
+    let dropped = dropped.iter().map(|p| Value::from(*p)).collect();
+    let retained = retained.map_or(Value::Union(0, Box::new(Value::Null)), |retained| {
+        some(Value::Record(vec![(
+            "timestamp".into(),
+            Value::from(retained),
+        )]))
+    });
+    let mut plan = Record::new(&schema).unwrap();
+    plan.put("earliestInstantToRetain", retained);
+    plan.put("policy", policy);
+    plan.put(
+        "filePathsToBeDeletedPerPartition",
+        some(Value::Map(partitions)),
+    );
+    plan.put("partitionsToBeDeleted", some(Value::Array(dropped)));
+    let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+    writer.append(plan).unwrap();
+    std::fs::write(
+        dir.join(format!(".hoodie/timeline/{instant}.clean.requested")),
+        writer.into_inner().unwrap(),
+    )
+    .unwrap();
+}
+
+/// [`plan_clean`], and run it. Only the name of the completed file is read.
+fn clean(dir: &Path, instant: &str, files: &[(&str, &str)], dropped: &[&str]) {
+    plan_clean(dir, instant, files, dropped);
+    for (partition, name) in files {
+        std::fs::remove_file(dir.join(partition).join(name)).unwrap();
+    }
+    for partition in dropped {
+        std::fs::remove_dir_all(dir.join(partition)).unwrap();
+    }
+    std::fs::write(
+        dir.join(format!(".hoodie/timeline/{instant}_{instant}.clean")),
+        b"",
+    )
+    .unwrap();
+}
+
+/// The completion time in the name of the commit requested at `instant`.
+fn completion_of(dir: &Path, instant: &str) -> String {
+    std::fs::read_dir(dir.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .find_map(|name| {
+            let (times, _) = name.split_once('.')?;
+            times.strip_prefix(&format!("{instant}_")).map(String::from)
+        })
+        .unwrap()
+}
+
+/// The one base file `instant` wrote in `partition`.
+fn base_file_of(dir: &Path, partition: &str, instant: &str) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join(partition))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(&format!("_{instant}.parquet")))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    names.remove(0)
+}
+
+/// The table's only partition directory.
+fn base_partition(dir: &Path) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    names.remove(0)
+}
+
+/// A savepoint of an older commit pins the latest slices as of it, and a write
+/// pending since does not matter. Savepoints list oldest commit first.
+#[tokio::test]
+async fn test_create_savepoint_of_an_older_commit() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = create(dir.path(), table_type.clone(), &[]).await;
+        let first = table
+            .append([batch(&[("a", "sf", 1), ("b", "nyc", 2)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 10), ("c", "sf", 3)])])
+            .await
+            .unwrap();
+        let latest = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let after = format!("{:017}", first.parse::<u64>().unwrap() + 1);
+        let pending = dir
+            .path()
+            .join(format!(".hoodie/timeline/{after}.clustering.requested"));
+        std::fs::write(&pending, b"").unwrap();
+        let older = table
+            .create_savepoint(at(SavepointOptions::default(), &first))
+            .await
+            .unwrap();
+        assert_eq!(older.requested_time, first);
+        let files = pinned(&savepoint_on_disk(dir.path(), &first));
+        assert_eq!(
+            files,
+            latest_slices_on_disk(dir.path(), &first),
+            "{table_type:?}"
+        );
+        let bases: Vec<&String> = files
+            .values()
+            .flatten()
+            .filter(|name| name.ends_with(".parquet"))
+            .collect();
+        assert_eq!(bases.len(), 2);
+        assert!(
+            bases
+                .iter()
+                .all(|name| file_id_and_instant(name).1 == first)
+        );
+        assert_eq!(table.savepoints().await.unwrap(), vec![older, latest]);
+    }
+}
+
+/// A savepoint of a commit before a compaction pins the slice as it was.
+#[tokio::test]
+async fn test_create_savepoint_of_a_commit_before_a_compaction() {
+    let dir = tempdir().unwrap();
+    let mut table = create(dir.path(), TableTypeValue::MergeOnRead, &[]).await;
+    let insert = table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let insert = insert.requested_time.unwrap();
+    let before = table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
+    let before = before.requested_time.unwrap();
+    table.compact().await.unwrap();
+    table.upsert([batch(&[("a", "sf", 3)])]).await.unwrap();
+    table
+        .create_savepoint(at(SavepointOptions::default(), &before))
+        .await
+        .unwrap();
+    let files = pinned(&savepoint_on_disk(dir.path(), &before));
+    let instants: BTreeSet<String> = files
+        .values()
+        .flatten()
+        .map(|name| file_id_and_instant(name).1)
+        .collect();
+    assert_eq!(instants, BTreeSet::from([insert, before]), "{files:?}");
+}
+
+/// A savepoint of a commit that replaced file groups later pins the groups
+/// as they were, and a savepoint of the overwrite pins only its own.
+#[tokio::test]
+async fn test_create_savepoint_older_commit_before_overwrite() {
+    let dir = tempdir().unwrap();
+    let mut table = create(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let first = table
+        .append([batch(&[("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap()
+        .requested_time
+        .unwrap();
+    let overwrite = table
+        .overwrite([batch(&[("z", "sf", 9)])])
+        .await
+        .unwrap()
+        .requested_time
+        .unwrap();
+    table
+        .create_savepoint(at(SavepointOptions::default(), &first))
+        .await
+        .unwrap();
+    table
+        .create_savepoint(at(SavepointOptions::default(), &overwrite))
+        .await
+        .unwrap();
+    let first_files = pinned(&savepoint_on_disk(dir.path(), &first));
+    assert_eq!(first_files, latest_slices_on_disk(dir.path(), &first));
+    let overwrite_files = pinned(&savepoint_on_disk(dir.path(), &overwrite));
+    let (partition, _) = first_files.iter().find(|(p, _)| p.ends_with("sf")).unwrap();
+    let written = base_file_of(dir.path(), partition, &overwrite);
+    assert_eq!(
+        overwrite_files,
+        BTreeMap::from([(partition.clone(), BTreeSet::from([written]))]),
+        "replaced file groups are not pinned"
+    );
+}
+
+/// Pending, archived and unknown commits are refused.
+#[tokio::test]
+async fn test_create_savepoint_refuses_commits_it_cannot_pin() {
+    let dir = tempdir().unwrap();
+    let mut table = create(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        &[
+            ("hoodie.keep.min.commits", "2"),
+            ("hoodie.keep.max.commits", "3"),
+            ("hoodie.metadata.compact.max.delta.commits", "2"),
+        ],
+    )
+    .await;
+    let mut commits = Vec::new();
+    for i in 0..4 {
+        let result = table
+            .append([batch(&[(&format!("k{i}"), "sf", i)])])
+            .await
+            .unwrap();
+        commits.push(result.requested_time.unwrap());
+    }
+    let timeline = dir.path().join(".hoodie/timeline");
+    let pending = "29991231000000000";
+    std::fs::write(timeline.join(format!("{pending}.commit.requested")), b"").unwrap();
+    std::fs::write(timeline.join(format!("{pending}.inflight")), b"").unwrap();
+    for (instant, reason) in [
+        (pending, "has not completed"),
+        (commits[0].as_str(), "older than the active timeline"),
+        ("29991230000000000", "not a completed commit"),
+    ] {
+        let message = refused(&mut table, instant).await;
+        assert!(message.contains(reason), "{message}");
+    }
+    assert!(savepoint_files(dir.path()).is_empty());
+}
+
+/// Spark wrote these tables with updates, deletes, clustering, partition
+/// overwrites and, on merge-on-read, a compaction, and never cleaned them, so
+/// no commit misses a file.
+#[tokio::test]
+async fn test_create_savepoint_of_every_commit_on_spark_tables() {
+    for fixture in [
+        SampleTable::V9TxnsSimpleMeta,
+        SampleTable::V9TxnsSimpleNometa,
+        SampleTable::V9TxnsComplexNometa,
+        SampleTable::V9TxnsNonpartNometa,
+    ] {
+        for path in [
+            fixture.path_to_cow_fresh(),
+            fixture.path_to_mor_avro_fresh(),
+        ] {
+            let mut commits: Vec<String> =
+                std::fs::read_dir(Path::new(&path).join(".hoodie/timeline"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                    .filter(|name| name.contains('_') && name.ends_with("commit"))
+                    .map(|name| name.split('_').next().unwrap().to_string())
+                    .collect();
+            commits.sort();
+            assert!(commits.len() > 10, "{path}: {commits:?}");
+            let mut table = Table::new(&path).await.unwrap();
+            for commit in &commits {
+                table
+                    .create_savepoint(at(SavepointOptions::default(), commit))
+                    .await
+                    .unwrap_or_else(|e| panic!("{path} {commit}: {e}"));
+            }
+        }
+    }
+}
+
+/// On tables Spark wrote and cleaned, a commit whose files a clean deleted is
+/// refused and any other is savepointed, whether the clean completed or only
+/// its plan is on the timeline.
+#[tokio::test]
+async fn test_create_savepoint_on_spark_cleaned_tables() {
+    for (fixture, cut, kept, reason) in [
+        (
+            SampleTable::V9CleanKeepLatestFileVersions,
+            vec!["20261108073615591", "20261108073618122"],
+            vec!["20261108073619786"],
+            "which the table needs as of that commit",
+        ),
+        (
+            SampleTable::V9CleanKeepLatestCommits,
+            vec!["20261108073606173", "20261108073608932"],
+            vec!["20261108073610425"],
+            "retains commits from 20261108073610425 on",
+        ),
+    ] {
+        for completed in [true, false] {
+            let path = fixture.path_to_cow_fresh();
+            if !completed {
+                let timeline = Path::new(&path).join(".hoodie/timeline");
+                for entry in std::fs::read_dir(timeline).unwrap() {
+                    let file = entry.unwrap().path();
+                    if file.extension().is_some_and(|e| e == "clean") {
+                        std::fs::remove_file(file).unwrap();
+                    }
+                }
+            }
+            let mut table = Table::new(&path).await.unwrap();
+            for instant in &cut {
+                let message = refused(&mut table, instant).await;
+                assert!(
+                    message.contains(reason),
+                    "{path} completed={completed} {instant}: {message}"
+                );
+            }
+            assert!(savepoint_files(Path::new(&path)).is_empty(), "{path}");
+            for instant in &kept {
+                table
+                    .create_savepoint(at(SavepointOptions::default(), instant))
+                    .await
+                    .unwrap_or_else(|e| panic!("{path} completed={completed} {instant}: {e}"));
+            }
+        }
+    }
+}
+
+/// An earlier clean cut a commit that the latest one did not: every clean after
+/// the commit counts, and only the commits it cut are refused.
+#[tokio::test]
+async fn test_create_savepoint_checks_every_later_clean() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let mut commits = Vec::new();
+    for i in 0..4 {
+        let result = table.upsert([batch(&[("a", "sf", i)])]).await.unwrap();
+        commits.push(result.requested_time.unwrap());
+    }
+    let partition = base_partition(dir.path());
+    let cut = base_file_of(dir.path(), &partition, &commits[1]);
+    clean(dir.path(), "29990101000000001", &[(&partition, &cut)], &[]);
+    clean(dir.path(), "29990101000000003", &[], &[]);
+
+    let message = refused(&mut table, &commits[1]).await;
+    assert!(
+        message.contains("29990101000000001") && message.contains(&cut),
+        "{message}"
+    );
+    for kept in [&commits[0], &commits[2], &commits[3]] {
+        table
+            .create_savepoint(at(SavepointOptions::default(), kept))
+            .await
+            .unwrap();
+    }
+}
+
+/// A clean that deletes a replaced file group cuts the commits before the
+/// replacement and none after it.
+#[tokio::test]
+async fn test_create_savepoint_after_clean_of_replaced_file_group() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let first = table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let first = first.requested_time.unwrap();
+    let overwrite = table.overwrite([batch(&[("b", "sf", 2)])]).await.unwrap();
+    let overwrite = overwrite.requested_time.unwrap();
+    table.upsert([batch(&[("b", "sf", 3)])]).await.unwrap();
+    let partition = base_partition(dir.path());
+    let replaced = base_file_of(dir.path(), &partition, &first);
+    clean(
+        dir.path(),
+        "29990101000000001",
+        &[(&partition, &replaced)],
+        &[],
+    );
+
+    let message = refused(&mut table, &first).await;
+    assert!(message.contains(&replaced), "{message}");
+    table
+        .create_savepoint(at(SavepointOptions::default(), &overwrite))
+        .await
+        .unwrap();
+}
+
+/// A clean that deletes the directory of a dropped partition cuts the commits
+/// before the drop, although its plan names no file.
+#[tokio::test]
+async fn test_create_savepoint_after_clean_of_dropped_partition() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let first = table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let first = first.requested_time.unwrap();
+    let dropped = base_partition(dir.path());
+    let overwrite = table.overwrite([batch(&[("b", "nyc", 2)])]).await.unwrap();
+    let overwrite = overwrite.requested_time.unwrap();
+    table.append([batch(&[("c", "nyc", 3)])]).await.unwrap();
+    clean(dir.path(), "29990101000000001", &[], &[&dropped]);
+
+    let message = refused(&mut table, &first).await;
+    assert!(
+        message.contains("29990101000000001") && message.contains(&dropped),
+        "{message}"
+    );
+    table
+        .create_savepoint(at(SavepointOptions::default(), &overwrite))
+        .await
+        .unwrap();
+}
+
+/// A partition dropped before the commit is cleaned, written again and replaced
+/// again. The commit needs none of it.
+#[tokio::test]
+async fn test_create_savepoint_when_a_partition_is_replaced_after_its_clean() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let dropped = base_partition(dir.path());
+    table.overwrite([batch(&[("b", "nyc", 2)])]).await.unwrap();
+    let target = table.append([batch(&[("c", "nyc", 3)])]).await.unwrap();
+    let target = target.requested_time.unwrap();
+    let cleaned = completion_of(dir.path(), &target);
+    clean(dir.path(), &cleaned, &[], &[&dropped]);
+    table.append([batch(&[("d", "sf", 4)])]).await.unwrap();
+    table.overwrite([batch(&[("e", "nyc", 5)])]).await.unwrap();
+
+    table
+        .create_savepoint(at(SavepointOptions::default(), &target))
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned(&savepoint_on_disk(dir.path(), &target)),
+        latest_slices_on_disk(dir.path(), &target)
+    );
+}
+
+/// The commit that replaced a file group is archived by the time a clean deletes
+/// the group. A clean by commits, requested after the commit and retaining it,
+/// deletes nothing it needs. One requested before it, as before a restore, can, and
+/// so can one by hours, as Hudi 0.14.0 and older plan it.
+#[tokio::test]
+async fn test_create_savepoint_of_a_commit_the_clean_retains() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let first = table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let first = first.requested_time.unwrap();
+    let overwrite = table.overwrite([batch(&[("b", "sf", 2)])]).await.unwrap();
+    let overwrite = overwrite.requested_time.unwrap();
+    let planned = completion_of(dir.path(), &overwrite);
+    let target = table.append([batch(&[("c", "sf", 3)])]).await.unwrap();
+    let target = target.requested_time.unwrap();
+    let partition = base_partition(dir.path());
+    let replaced = base_file_of(dir.path(), &partition, &first);
+    std::fs::remove_file(dir.path().join(&partition).join(&replaced)).unwrap();
+    let timeline = dir.path().join(".hoodie/timeline");
+    for entry in std::fs::read_dir(&timeline).unwrap() {
+        let file = entry.unwrap();
+        let name = file.file_name().to_string_lossy().to_string();
+        if name.starts_with(&first) || name.starts_with(&overwrite) {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+
+    let late = "29990101000000001";
+    let files = [(partition.as_str(), replaced.as_str())];
+    let by_commits = "KEEP_LATEST_COMMITS";
+    for (requested, policy, retained, accepted) in [
+        (late, by_commits, &target, true),
+        (planned.as_str(), by_commits, &overwrite, false),
+        (late, "KEEP_LATEST_BY_HOURS", &target, false),
+    ] {
+        let retaining = (policy, Some(retained.as_str()));
+        plan_clean_retaining(dir.path(), requested, retaining, &files, &[]);
+        let completed = timeline.join(format!("{requested}_{late}.clean"));
+        std::fs::write(&completed, b"").unwrap();
+        if accepted {
+            table
+                .create_savepoint(at(SavepointOptions::default(), &target))
+                .await
+                .unwrap();
+            assert_eq!(
+                pinned(&savepoint_on_disk(dir.path(), &target)),
+                latest_slices_on_disk(dir.path(), &target)
+            );
+            table.delete_savepoint(&target).await.unwrap();
+        } else {
+            let message = refused(&mut table, &target).await;
+            assert!(message.contains(&replaced), "{policy}: {message}");
+        }
+        std::fs::remove_file(&completed).unwrap();
+        std::fs::remove_file(timeline.join(format!("{requested}.clean.requested"))).unwrap();
+    }
+}
+
+/// Deleting a partition's directory deletes the partitions nested in it, and not
+/// one whose name only starts with the same characters.
+#[tokio::test]
+async fn test_create_savepoint_refused_after_a_clean_of_a_parent_partition() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let first = table.append([batch(&[("a", "nyc", 1)])]).await.unwrap();
+    let planned = completion_of(dir.path(), &first.requested_time.unwrap());
+    let nyc = base_partition(dir.path());
+    let parent = nyc.replace("nyc", "sf");
+    let nested = format!("{parent}/01");
+    let second = table.append([batch(&[("b", "sf/01", 2)])]).await.unwrap();
+    let second = second.requested_time.unwrap();
+    assert!(dir.path().join(&nested).is_dir());
+    let late = "29990101000000001";
+    let unplan = |instant: &str| {
+        let name = format!(".hoodie/timeline/{instant}.clean.requested");
+        std::fs::remove_file(dir.path().join(name)).unwrap();
+    };
+
+    // Pending, whether planned before or after the commit.
+    plan_clean(dir.path(), late, &[], &[&format!("{parent}/0")]);
+    table
+        .create_savepoint(SavepointOptions::default())
+        .await
+        .unwrap();
+    table.delete_savepoint(&second).await.unwrap();
+    unplan(late);
+    for pending in [late, &planned] {
+        plan_clean(dir.path(), pending, &[], &[&parent]);
+        let message = refused(&mut table, &second).await;
+        assert!(
+            message.contains(&format!("pending clean at {pending}")) && message.contains(&nested),
+            "{message}"
+        );
+        unplan(pending);
+    }
+
+    // Completed after the commit, whose files a later one replaced. One completed
+    // before the commit deleted nothing of it.
+    table.overwrite([batch(&[("c", "nyc", 3)])]).await.unwrap();
+    for (requested, completed) in [(&*planned, &*planned), (&*planned, late), (late, late)] {
+        plan_clean(dir.path(), requested, &[], &[&parent]);
+        let file = format!(".hoodie/timeline/{requested}_{completed}.clean");
+        let file = dir.path().join(file);
+        std::fs::write(&file, b"").unwrap();
+        if completed == late {
+            let message = refused(&mut table, &second).await;
+            let expected = format!("'{nested}', which a commit after that one replaced");
+            assert!(message.contains(&expected), "{message}");
+        } else {
+            let options = at(SavepointOptions::default(), &second);
+            table.create_savepoint(options).await.unwrap();
+            table.delete_savepoint(&second).await.unwrap();
+        }
+        std::fs::remove_file(file).unwrap();
+        unplan(requested);
+    }
+}
+
+/// A clean planned to delete a dropped partition's directory runs after a commit
+/// wrote to that partition again, and deletes the new files with it. The metadata
+/// table still lists them here, as when the plan names no file of the partition.
+/// Without a metadata table nothing does, and the savepoint pins what a read
+/// returns.
+#[tokio::test]
+async fn test_create_savepoint_after_a_clean_deletes_a_partition_written_again() {
+    for metadata_table in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata_table)
+            .create()
+            .await
+            .unwrap();
+        table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+        let dropped = base_partition(dir.path());
+        let drop = table.overwrite([batch(&[("b", "nyc", 2)])]).await.unwrap();
+        let planned = completion_of(dir.path(), &drop.requested_time.unwrap());
+        plan_clean(dir.path(), &planned, &[], &[&dropped]);
+        let again = table.append([batch(&[("c", "sf", 3)])]).await.unwrap();
+        let again = again.requested_time.unwrap();
+        let file = base_file_of(dir.path(), &dropped, &again);
+        std::fs::remove_dir_all(dir.path().join(&dropped)).unwrap();
+        let completed = format!(".hoodie/timeline/{planned}_29990101000000001.clean");
+        std::fs::write(dir.path().join(completed), b"").unwrap();
+
+        if metadata_table {
+            let message = refused(&mut table, &again).await;
+            assert!(message.contains(&format!("needs '{file}'")), "{message}");
+            continue;
+        }
+        table
+            .create_savepoint(at(SavepointOptions::default(), &again))
+            .await
+            .unwrap();
+        let pinned = pinned(&savepoint_on_disk(dir.path(), &again));
+        assert!(!pinned.contains_key(&dropped), "{pinned:?}");
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let rows = ids(&reopened, ReadOptions::new()).await;
+        assert_eq!(rows, [("b".to_string(), 2)]);
+    }
+}
+
+/// A merge-on-read clean names log files too.
+#[tokio::test]
+async fn test_create_savepoint_refused_when_a_clean_deletes_a_log_file() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::MergeOnRead).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let update = table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
+    let update = update.requested_time.unwrap();
+    table.append([batch(&[("b", "nyc", 3)])]).await.unwrap();
+    let pinned_files = latest_slices_on_disk(dir.path(), &update);
+    let (partition, log) = pinned_files
+        .iter()
+        .flat_map(|(partition, files)| files.iter().map(move |file| (partition, file)))
+        .find(|(_, file)| file.contains(".log."))
+        .unwrap();
+    plan_clean(dir.path(), "29990101000000001", &[(partition, log)], &[]);
+    let message = refused(&mut table, &update).await;
+    assert!(message.contains(&format!("deletes '{log}'")), "{message}");
+}
+
+/// A clean requested before a commit can still delete a file the commit needs
+/// while it is pending.
+#[tokio::test]
+async fn test_create_savepoint_counts_an_earlier_clean_while_pending() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let first = table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let first = first.requested_time.unwrap();
+    let planned = completion_of(dir.path(), &first);
+    let partition = base_partition(dir.path());
+    let file = base_file_of(dir.path(), &partition, &first);
+    let latest = table.append([batch(&[("b", "nyc", 2)])]).await.unwrap();
+    let latest = latest.requested_time.unwrap();
+    plan_clean(dir.path(), &planned, &[(&partition, &file)], &[]);
+
+    let message = refused(&mut table, &latest).await;
+    assert!(
+        message.contains(&planned) && message.contains(&file),
+        "{message}"
+    );
+}
+
+/// A clean can cut the latest commit too: one that kept a later version, which
+/// was then rolled back.
+#[tokio::test]
+async fn test_create_savepoint_refused_when_a_clean_cut_the_latest_commit() {
+    let dir = tempdir().unwrap();
+    let mut table = create_without_metadata_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let latest = table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
+    let latest = latest.requested_time.unwrap();
+    let partition = base_partition(dir.path());
+    let cut = base_file_of(dir.path(), &partition, &latest);
+    clean(dir.path(), "29990101000000001", &[(&partition, &cut)], &[]);
+    let message = invalid_message(table.create_savepoint(SavepointOptions::default()).await);
+    assert!(message.contains(&cut), "{message}");
 }
