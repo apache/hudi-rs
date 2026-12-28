@@ -47,9 +47,8 @@ use crate::schema::resolver::{
 };
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
-use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State, instant_time_sort_key};
+use crate::timeline::instant::{Action, State};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader, sort_and_dedup};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -191,26 +190,6 @@ pub const EARLIEST_START_TIMESTAMP: &str = "19700101000000000";
 /// the gate's inputs.
 pub const DEFAULT_LOADING_ACTIONS: &[Action] =
     &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit];
-
-/// Whether a selector whose requested-time lower bound is `start` admits no
-/// instant time that sorts below `bound`.
-///
-/// The selector admits a time whose [`instant_time_sort_key`] is at or above
-/// that of `start`, and no time sorting below `bound` has a key above the
-/// bound's. One has the same key only when the bound is a 17-digit time ending
-/// in 000, whose 14-digit prefix sorts below it. A bound that is not a 14, 17
-/// or 20-digit instant time bounds nothing.
-fn starts_above(start: &str, bound: &str, timezone: &str) -> bool {
-    if !matches!(bound.len(), 14 | 17 | 20)
-        || !bound.bytes().all(|b| b.is_ascii_digit())
-        || Instant::parse_datetime(bound, timezone).is_err()
-    {
-        return false;
-    }
-    let (start_key, bound_key) = (instant_time_sort_key(start), instant_time_sort_key(bound));
-    let shared = bound.len() == 17 && bound.ends_with("000");
-    start_key > bound_key || (start_key == bound_key && !shared)
-}
 
 /// Selects the active timeline in every state: the instants of
 /// [`DEFAULT_LOADING_ACTIONS`] plus the pending compactions.
@@ -526,17 +505,12 @@ impl Timeline {
     ///
     /// # Archived Timeline Loading
     ///
-    /// Archived instants are loaded only when ALL conditions are met:
+    /// Archived instants are loaded only when BOTH conditions are met:
     /// 1. The selector has a time filter (start or end timestamp)
     /// 2. `TimelineArchivedReadEnabled` config is set to `true`
-    /// 3. The archive can hold an instant the selector admits: a window that
-    ///    selects only commit actions and starts at or above the earliest
-    ///    active commit reads only the active timeline (see
-    ///    `Timeline::archive_may_hold`)
     ///
-    /// This gating ensures:
-    /// - Queries without time filters, or over recent instants only, read only
-    ///   the active timeline
+    /// This double-gate design ensures:
+    /// - Queries without time filters only read active timeline (optimization)
     /// - Historical time-range queries can include archived data when explicitly enabled
     ///
     /// # Arguments
@@ -550,14 +524,8 @@ impl Timeline {
     ) -> Result<Vec<Instant>> {
         // If a time filter is present and we have an archived loader, include archived as well.
         if selector.has_time_filter() {
-            // One listing serves both the active instants and the archival
-            // bound: a bound from an older listing would miss instants another
-            // writer archived since, which the active side no longer holds.
-            let files = self.active_loader.list_active_files().await?;
-            let mut instants = TimelineLoader::instants_from_files(&files, selector, desc);
-            if let Some(archived_loader) = &self.archived_loader
-                && self.archive_may_hold(selector, &files)?
-            {
+            let mut instants = self.active_loader.load_instants(selector, desc).await?;
+            if let Some(archived_loader) = &self.archived_loader {
                 let mut archived = archived_loader
                     .load_archived_instants(selector, desc)
                     .await?;
@@ -580,64 +548,6 @@ impl Timeline {
         } else {
             self.active_loader.load_instants(selector, desc).await
         }
-    }
-
-    /// Whether the archived timeline can hold an instant `selector` admits,
-    /// judged from `files`, the listing of the active timeline the caller
-    /// reads.
-    ///
-    /// Java's `TimelineArchiverV1` and `TimelineArchiverV2` move commits, delta
-    /// commits and replace commits (with their compactions) only from below the
-    /// earliest one still active in any state, as they never archive past a
-    /// pending one. So a
-    /// window that selects only those actions and starts at or above that
-    /// instant finds in the archive only copies the active timeline holds.
-    /// Cleans and rollbacks get no bound: they are archived apart from commits,
-    /// and one that completes late can sort below cleans already archived.
-    /// A restore, no start, an empty active timeline, or a savepoint, which
-    /// archival can archive past (`hoodie.archive.beyond.savepoint`), reads
-    /// the archive too.
-    ///
-    /// One case this misses, as Java's `isBeforeTimelineStarts` does: when
-    /// archival went past a savepoint that was then deleted, commits above the
-    /// savepointed one are archived while it stays active, until the next
-    /// archival moves it. The active timeline keeps no trace of that, so a
-    /// window starting between them skips commits only the archive holds.
-    fn archive_may_hold(
-        &self,
-        selector: &TimelineSelector,
-        files: &[FileMetadata],
-    ) -> Result<bool> {
-        let Some(start) = selector.requested_time_lower_bound() else {
-            return Ok(true);
-        };
-        let commit_group_only = !selector.actions().is_empty()
-            && selector.actions().iter().all(|action| {
-                matches!(
-                    action,
-                    Action::Commit
-                        | Action::DeltaCommit
-                        | Action::ReplaceCommit
-                        | Action::Compaction
-                )
-            });
-        if !commit_group_only || TimelineLoader::has_savepoint(files) {
-            return Ok(true);
-        }
-        // The same boundary as `Timeline::earliest_active_non_build`, from this
-        // listing, leaving out compactions too: an instant that builds a
-        // metadata table partition sorts first whenever it is from, so it does
-        // not show how far archival has come.
-        let active = active_instants_selector(self.hudi_configs.clone())?;
-        let bound = TimelineLoader::instants_from_files(files, &active, false)
-            .into_iter()
-            .filter(|instant| {
-                instant.action != Action::Compaction
-                    && !instant.requested_time.starts_with(SOLO_COMMIT_TIMESTAMP)
-            })
-            .map(|instant| instant.requested_time)
-            .min();
-        Ok(!bound.is_some_and(|bound| starts_above(start, &bound, selector.timezone())))
     }
 
     async fn load_instants_inner(
@@ -1264,39 +1174,6 @@ mod tests {
     use crate::config::table::HudiTableConfig;
     use crate::metadata::meta_field::MetaField;
     use crate::timeline::instant::{Action, State};
-
-    #[test]
-    fn test_starts_above_admits_no_time_below_the_bound() {
-        for (start, bound, expected) in [
-            // A 14-digit bound: every time below it has a smaller key.
-            ("20250101000000", "20250101000000", true),
-            ("20250101000000000", "20250101000000", true),
-            ("20241231235959999", "20250101000000", false),
-            // A 17-digit bound: below it is a smaller key, unless it ends in
-            // 000, whose 14-digit prefix has the same key.
-            ("20250101000000123", "20250101000000123", true),
-            ("20250101000000122", "20250101000000123", false),
-            ("20250101000000000", "20250101000000000", false),
-            ("20250101000000", "20250101000000000", false),
-            ("20250101000000001", "20250101000000000", true),
-            // A 20-digit bound: its 17-digit base and a 20-digit time with that
-            // base and a smaller suffix sort below it.
-            ("20250101000000123", "20250101000000123001", false),
-            ("20250101000000123000", "20250101000000123001", false),
-            ("20250101000000050", "20250101000000123001", false),
-            ("20250101000000123001", "20250101000000123001", true),
-            ("20250101000000124", "20250101000000123001", true),
-            // Anything else bounds nothing.
-            ("20990101000000000", "2025010100000012", false),
-            ("20990101000000000", "2025010100000x123", false),
-        ] {
-            assert_eq!(
-                starts_above(start, bound, "UTC"),
-                expected,
-                "{start} above {bound}"
-            );
-        }
-    }
 
     #[tokio::test]
     async fn test_timeline_v8_nonpartitioned() {

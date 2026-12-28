@@ -734,6 +734,40 @@ mod tests {
         }
     }
 
+    /// Hudi 0.10.1 and earlier stamp an Avro data block version 1, with the same
+    /// layout as later versions (version, record count, records), and Java still
+    /// reads such archive files. No Java writer stamped version 0, which stays
+    /// refused.
+    #[tokio::test]
+    async fn test_archive_block_version_1_reads_as_java_does() {
+        let mut bytes = fixture_file(COW_FILE);
+        let at = record_count_offset(&bytes) - 4;
+        let version = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(version, 3, "the COW fixture's first block is version 3");
+        for (rewritten, readable) in [(1u32, true), (0, false)] {
+            bytes[at..at + 4].copy_from_slice(&rewritten.to_be_bytes());
+            let table =
+                table_with(&[(".hoodie/archived/.commits_.archive.1_1-0-1", bytes.clone())]);
+            let configs = configs_for(&table, &[]);
+            let loader = archived_loader(&configs);
+            if readable {
+                assert_matches_java(
+                    &loader,
+                    &every_instant(&configs),
+                    &java_entries(Some("cow")),
+                )
+                .await;
+            } else {
+                let err = loader
+                    .load_archived_instants(&every_instant(&configs), false)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("Avro data block version V0"), "{err}");
+            }
+        }
+    }
+
     /// A merge plan, as Java's archiver writes it before merging small archive
     /// files, naming `merged`.
     fn merge_plan(merged: &str) -> Vec<u8> {
@@ -1100,166 +1134,49 @@ mod tests {
         );
     }
 
-    /// A window that selects only commit actions and starts at or above the
-    /// earliest active commit reads only the active timeline, so an archive
-    /// file it cannot read does not fail it; a window that can reach an
-    /// archived instant still reads the archive, and fails on that file.
+    /// The active timeline does not bound what the archive holds: an old delta
+    /// commit stays active after a merge-on-read table is changed to
+    /// copy-on-write, and an old commit can outlive newer ones while archival
+    /// deletes them in parallel. A window starting above such an instant still
+    /// gets the commits only the archive holds.
     #[tokio::test]
-    async fn test_time_filtered_load_reads_the_archive_only_when_it_can_hold_the_window() {
+    async fn test_time_filtered_load_reads_the_archive_above_an_old_active_instant() {
         use crate::timeline::instant::Action;
 
-        let broken = ".hoodie/history/.commits_.archive.1_1-0-1";
-        let table_of = |active: &[&str]| {
-            let mut files = vec![(broken.to_string(), b"not a log file".to_vec())];
-            files.extend(
-                active
-                    .iter()
-                    .map(|name| (format!(".hoodie/{name}"), ACTIVE_COMMIT.to_vec())),
-            );
-            let files: Vec<(&str, Vec<u8>)> =
-                files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
-            table_with(&files)
-        };
-        // Whether the load read the archive, which it cannot read.
-        async fn reads_archive(
-            timeline: &Timeline,
-            actions: &[Action],
-            start: Option<&str>,
-            end: Option<&str>,
-        ) -> bool {
-            let selector = TimelineSelector::actions_in_range(
-                actions,
-                &[State::Completed],
-                timeline.hudi_configs.clone(),
-                start,
-                end,
-            )
-            .unwrap();
-            match timeline.load_instants(&selector, false).await {
-                Ok(instants) => {
-                    assert!(!instants.is_empty(), "{start:?}..{end:?}");
-                    false
-                }
-                Err(e) => {
-                    assert!(e.to_string().contains(".commits_.archive.1_1-0-1"), "{e}");
-                    true
-                }
-            }
+        let mut files = all_fixture_files(".hoodie/history");
+        for name in ["20261201000000000.deltacommit", "20261231000000000.commit"] {
+            files.push((format!(".hoodie/{name}"), ACTIVE_COMMIT.to_vec()));
         }
-        let commits = &[Action::Commit];
-        let cleans = &[Action::Clean];
-
-        // Commits are bounded by the earliest active one. Cleans have no bound:
-        // one that completes late can sort below cleans already archived.
-        let active = [
-            "20250101000000123.commit",
-            "20250201000000123.clean",
-            "20250301000000000.commit",
-        ];
-        let table = table_of(&active);
+        let files: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+        let table = table_with(&files);
         let timeline = timeline_for(&table, "6", "true").await.unwrap();
-        for (actions, start, end, expected) in [
-            (&commits[..], Some("20250101000000123"), None, false),
-            (
-                commits,
-                Some("20250201000000000"),
-                Some("20991231000000000"),
-                false,
-            ),
-            (commits, Some("20250101000000122"), None, true),
-            (commits, None, Some("20991231000000000"), true),
-            (cleans, Some("20250201000000123"), None, true),
-            (&[Action::Rollback], Some("20250301000000000"), None, true),
-            (
-                &[Action::Commit, Action::Clean],
-                Some("20250301000000000"),
-                None,
-                true,
-            ),
-            // A restore has no bound, and no actions selects restores too.
-            (&[], Some("20250201000000123"), None, true),
-            (
-                &[Action::Restore, Action::Commit],
-                Some("20250201000000123"),
-                None,
-                true,
-            ),
-        ] {
-            assert_eq!(
-                reads_archive(&timeline, actions, start, end).await,
-                expected,
-                "{actions:?} from {start:?} to {end:?}"
-            );
-        }
-
-        // The bound comes from the listing the load reads, not the one the
-        // timeline opened with: once another writer archives the earliest
-        // commit, a window above it can find the archived copy only there.
-        std::fs::remove_file(table.path().join(".hoodie/20250101000000123.commit")).unwrap();
-        assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
-
-        // A savepoint lets archival move commits above the one it holds.
-        let mut with_savepoint = active.to_vec();
-        with_savepoint.push("20250101000000123.savepoint");
-        let table = table_of(&with_savepoint);
-        let timeline = timeline_for(&table, "6", "true").await.unwrap();
-        assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
-
-        // An instant building a metadata table partition sorts first whenever
-        // it is from, so it does not bound what archival has moved.
-        let table = table_of(&[
-            "00000000000000000.deltacommit.requested",
-            "20250301000000123.commit",
-        ]);
-        let timeline = timeline_for(&table, "6", "true").await.unwrap();
-        assert!(reads_archive(&timeline, commits, Some("20250201000000000"), None).await);
-        assert!(!reads_archive(&timeline, commits, Some("20250301000000123"), None).await);
-
-        // A 17-digit bound ending in 000 sorts as the 14-digit time below it
-        // does, and a metadata table's 20-digit bound sorts above its 17-digit
-        // base, which is below it; so only a start above the bound's
-        // millisecond skips the archive.
-        for (bound, below) in [
-            ("20250101000000000", "20241231235959999"),
-            ("20250101000000123001", "20250101000000050"),
-        ] {
-            let table = table_of(&[&format!("{bound}.deltacommit")]);
-            let timeline = timeline_for(&table, "6", "true").await.unwrap();
-            let deltas = &[Action::DeltaCommit];
-            let millisecond = &bound[..17];
-            for start in [below, millisecond] {
-                let selector = TimelineSelector::actions_in_range(
-                    deltas,
-                    &[State::Completed],
-                    timeline.hudi_configs.clone(),
-                    Some(start),
-                    None,
-                )
-                .unwrap();
-                let err = timeline.load_instants(&selector, false).await.unwrap_err();
-                assert!(
-                    err.to_string().contains(".commits_.archive.1_1-0-1"),
-                    "{bound} {start}: {err}"
-                );
-            }
-            let next = (millisecond.parse::<u64>().unwrap() + 1).to_string();
-            let selector = TimelineSelector::actions_in_range(
-                deltas,
-                &[State::Completed],
-                timeline.hudi_configs.clone(),
-                Some(&next),
-                None,
-            )
-            .unwrap();
-            assert!(
-                timeline
-                    .load_instants(&selector, false)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "{bound}"
-            );
-        }
+        let selector = TimelineSelector::actions_in_range(
+            &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit],
+            &[State::Completed],
+            timeline.hudi_configs.clone(),
+            Some("20261222130501000"),
+            None,
+        )
+        .unwrap();
+        let loaded: Vec<(String, String)> = timeline
+            .load_instants(&selector, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.requested_time, i.action.as_ref().to_string()))
+            .collect();
+        let expected: Vec<(String, String)> = [
+            ("20261222130501458", "replacecommit"),
+            ("20261222130503573", "commit"),
+            ("20261222130503983", "deltacommit"),
+            ("20261222130504523", "deltacommit"),
+            ("20261231000000000", "commit"),
+        ]
+        .iter()
+        .map(|(t, a)| (t.to_string(), a.to_string()))
+        .collect();
+        assert_eq!(loaded, expected);
     }
 
     #[test]

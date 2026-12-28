@@ -258,18 +258,6 @@ impl TimelineSelector {
         &self.timezone
     }
 
-    /// The inclusive lower bound on an instant's requested time that
-    /// [`Self::try_create_instant`] applies, compared by
-    /// [`instant_time_sort_key`]; `None` when it admits every time.
-    pub(crate) fn requested_time_lower_bound(&self) -> Option<&str> {
-        lower_bound(self.start_timestamp.as_deref())
-    }
-
-    /// The actions selected; empty selects every action.
-    pub(crate) fn actions(&self) -> &[Action] {
-        &self.actions
-    }
-
     fn get_timezone_from_configs(hudi_configs: &HudiConfigs) -> String {
         hudi_configs
             .get_or_default(HudiTableConfig::TimelineTimezone)
