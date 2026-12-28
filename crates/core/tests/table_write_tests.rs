@@ -4388,6 +4388,83 @@ async fn test_null_ordering_partition_move_compares_as_zero() {
     }
 }
 
+/// An upsert that has to compare a row with the stored one fails when the
+/// ordering column has a type that cannot be compared, and changes nothing.
+#[tokio::test]
+async fn test_partition_move_refuses_an_ordering_type_it_cannot_compare() {
+    let row = |city: &str, value: &[u8], deleted: bool| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("value", DataType::Binary, true),
+            Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["k"])),
+                Arc::new(StringArray::from(vec![city])),
+                Arc::new(arrow::array::BinaryArray::from(vec![value])),
+                Arc::new(BooleanArray::from(vec![deleted])),
+            ],
+        )
+        .unwrap()
+    };
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for (city, value, deleted) in [
+            ("nyc", b"1", false),
+            ("nyc", b"3", false),
+            ("nyc", b"1", true),
+            ("sf", b"1", true),
+        ] {
+            let case = format!("{table_type:?}, {city}, {value:?}, deleted: {deleted}");
+            let dir = tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(table_type.clone())
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["value"])
+                .create()
+                .await
+                .unwrap();
+            table.append([row("sf", b"2", false)]).await.unwrap();
+            let error = table
+                .upsert([row(city, value, deleted)])
+                .await
+                .expect_err(&case)
+                .to_string();
+            assert!(
+                error.contains("invalid event-time ordering columns: [\"value\"]"),
+                "{case}: {error}"
+            );
+
+            let batches = table
+                .read(
+                    &ReadOptions::new()
+                        .with_filters([("city", "=", "sf")])
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let values: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("value")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow::array::BinaryArray>()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                })
+                .collect();
+            assert_eq!(values, [b"2"], "{case}");
+        }
+    }
+}
+
 /// Update-partition-path: upserting a key with a changed partition value must
 /// MOVE the row — visible in the new partition, gone from the old, with
 /// partition column and path in agreement. (Regression: the row used to stay
