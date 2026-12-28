@@ -3701,8 +3701,14 @@ mod key_pushdown_tests {
         let deprecated_keys = reader.blocks_for_predicate(&KeyPredicate::Keys(keys));
         let new_keys = reader.blocks_for_keys(&key_refs);
         assert_eq!(
-            deprecated_keys.iter().map(|entry| entry.offset).collect::<Vec<_>>(),
-            new_keys.iter().map(|entry| entry.offset).collect::<Vec<_>>()
+            deprecated_keys
+                .iter()
+                .map(|entry| entry.offset)
+                .collect::<Vec<_>>(),
+            new_keys
+                .iter()
+                .map(|entry| entry.offset)
+                .collect::<Vec<_>>()
         );
 
         let prefixes = vec![
@@ -3710,8 +3716,8 @@ mod key_pushdown_tests {
             "key-k".to_string(),
             "key-m".to_string(),
         ];
-        let deprecated_prefixes =
-            reader.blocks_for_predicate(&KeyPredicate::Prefixes(prefixes.clone()));
+        let deprecated_prefixes = reader
+            .blocks_for_predicate(&KeyPredicate::Prefixes(prefixes.clone()));
         let all_prefix_offsets: Vec<u64> = prefixes
             .iter()
             .flat_map(|prefix| reader.blocks_for_prefix(prefix))
