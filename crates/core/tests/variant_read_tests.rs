@@ -361,6 +361,32 @@ async fn shredded_scalar_reads_the_latest_value() {
 }
 
 #[tokio::test]
+async fn shredded_projection_keeps_the_filter_path() -> hudi_core::error::Result<()> {
+    use futures::TryStreamExt;
+    use hudi_core::expr::{
+        filter::col,
+        variant::{TypedVariantPath, VariantPredicate},
+    };
+
+    let table = Table::new(&table_path("variant_shredded_cow")).await?;
+    let predicate = VariantPredicate::new(col("v").eq("y"), "b", DataType::Utf8)?;
+    let scan = VariantScan::default()
+        .with_projection("v", TypedVariantPath::new("a", DataType::Int32)?)
+        .with_predicate(predicate);
+    let batches: Vec<_> = table
+        .read_stream_with_variant(&ReadOptions::new().with_projection(["v"]), scan)
+        .await?
+        .try_collect()
+        .await?;
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().iter())
+        .collect();
+    assert_eq!(values, [Some(2)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn v1_scalar_reads_use_the_table_variant_field() {
     let table = Table::new_with_options(
         &table_path("variant_mor_avro"),

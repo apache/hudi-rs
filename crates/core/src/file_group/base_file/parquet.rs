@@ -2263,6 +2263,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_nested_variant_projection_keeps_the_parent_residual() -> crate::Result<()> {
+        use crate::expr::variant::{TypedVariantPath, VariantProjection};
+        use arrow_array::{
+            BooleanArray, Int64Array, StringArray, StructArray, cast::AsArray, types::Int64Type,
+        };
+        use arrow_schema::{DataType, Schema};
+        use parquet::variant::{
+            ShreddedSchemaBuilder, VariantValueArrayBuilder, json_to_variant, shred_variant,
+        };
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"a":{"b":7,"c":1}}"#,
+            r#"{"a":{"b":9}}"#,
+        ]));
+        let plain = json_to_variant(&json)?;
+        let target = ShreddedSchemaBuilder::new()
+            .with_path("a.b", &DataType::Int64)?
+            .with_path("a.c", &DataType::Int64)?
+            .build();
+        let shredded = shred_variant(&plain, &target)?;
+        let schema = Arc::new(Schema::new(vec![shredded.field("v")]));
+
+        // Store the second object entirely in a.value, leaving a.typed_value null.
+        let (fields, mut columns, _) = shredded.into_inner().into_parts();
+        let (typed_index, _) = fields.find("typed_value").unwrap();
+        let object = columns[typed_index].as_struct();
+        let a = object["a"].as_struct();
+        let mut residual = VariantValueArrayBuilder::new(2);
+        residual.append_null();
+        residual.append_value(plain.value(1).get_object_field("a").unwrap());
+        let typed =
+            arrow::compute::nullif(&a["typed_value"], &BooleanArray::from(vec![false, true]))?;
+        let a = StructArray::new(
+            a.fields().clone(),
+            vec![Arc::new(residual.build()?), typed],
+            None,
+        );
+        columns[typed_index] = Arc::new(StructArray::new(
+            object.fields().clone(),
+            vec![Arc::new(a)],
+            None,
+        ));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StructArray::new(fields, columns, None))],
+        )?;
+        let dir = TempDir::new()?;
+        let file = File::create(dir.path().join("nested.parquet"))?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let projection = Arc::new(VariantProjection {
+            column: "v".into(),
+            path: TypedVariantPath::new("a.b", DataType::Int64)?,
+        });
+        let reader = ParquetBaseFileReader::new(temp_storage(&dir))
+            .with_variant_projection(projection.clone());
+        let batch = reader
+            .read_data("nested.parquet", BaseFileReadOptions::default())
+            .await?;
+        let root = batch.column(0).as_struct();
+        let a = root["typed_value"].as_struct()["a"].as_struct();
+        assert_eq!(a["typed_value"].as_struct().column_names(), ["b"]);
+        let result = projection.finish_batch(batch)?;
+        assert_eq!(
+            result.column(0).as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![7, 9])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_project_variant_parquet_column() {
         let temp_dir = tempfile::tempdir().unwrap();
         write_variant_parquet(&temp_dir.path().join("variant.parquet"));
