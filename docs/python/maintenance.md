@@ -86,8 +86,8 @@ Two table configs compact once the delta commits since the last compaction reach
   continue; `await_compaction()` waits for it and returns its result, or `None` when none was
   started since the last call.
 
-Configs passed in `hudi_options` at create time are stored with the table and apply to every
-handle that opens it.
+Compaction configs passed in `hudi_options` at create time are stored with the table and apply to
+every handle that opens it.
 
 ```python
 inline = HudiTable.create(

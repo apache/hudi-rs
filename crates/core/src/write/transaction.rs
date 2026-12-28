@@ -369,9 +369,6 @@ fn staged_inflight_file<'a>(table: &Table, pending: &'a PendingInstant) -> Optio
         .find(|name| name.ends_with(".inflight"))
 }
 
-/// The completed instants at `instant` of the actions [`start_commit`]
-/// creates: more than one when two processes gave writes of different actions
-/// the same instant time.
 fn completed_at<'a>(
     table: &'a Table,
     files: &'a [FileMetadata],
@@ -387,9 +384,6 @@ fn completed_at<'a>(
         })
 }
 
-/// The completion time of the completed instant at `instant` whose commit
-/// holds every file of `paths`. Fails when none does: another process then
-/// completed a write of its own at that instant time.
 async fn completion_holding(
     table: &Table,
     files: &[FileMetadata],
@@ -412,7 +406,8 @@ async fn completion_holding(
     }
     table.heartbeats.stop(instant).await;
     Err(CoreError::instant_lost(format!(
-        "cannot commit {instant}: another write completed at its instant time, without its files"
+        "cannot commit {instant}: it is completed by a commit without these files; another write \
+         completed at its instant time, or it was committed with other statuses"
     )))
 }
 

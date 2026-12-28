@@ -1839,6 +1839,74 @@ async fn test_recommit_refuses_another_writes_completed_instant() {
     }
 }
 
+/// A recommit of a completed instant compares the files the commit kept: the
+/// statuses it was committed with pass, also when several flushes rewrote one
+/// file group, and one more staged file is refused. When the commit file
+/// cannot be read, the recommit fails and can be repeated.
+#[tokio::test]
+async fn test_recommit_of_a_completed_instant_compares_every_file() {
+    use crate::table::builder::TableBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let base = commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let created = stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await;
+    let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
+    let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
+    let uncommitted = stage(&table, &instant, "nyc", "group-2", &[("d", 4)]).await;
+    let statuses = vec![created, first, second];
+    let options = CommitOptions::default();
+    let committed = table
+        .commit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap();
+    drop(table);
+
+    let store = crate::storage::fault::GetFails(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        |path| path.ends_with(".commit"),
+    );
+    let mut unreadable = TableBuilder::from_base_uri(uri)
+        .with_object_store(Arc::new(store))
+        .build()
+        .await
+        .unwrap();
+    let error = unreadable
+        .recommit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("get failed"), "{error}");
+    drop(unreadable);
+
+    let mut table = Table::new(uri).await.unwrap();
+    let again = table
+        .recommit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap();
+    assert_eq!(again.completion_time, committed.completion_time);
+    let more = [statuses, vec![uncommitted]].concat();
+    let error = table
+        .recommit(&instant, more, &schema(), &options)
+        .await
+        .unwrap_err();
+    assert!(
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &[&instant, "other statuses"]
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 10), ("b", 20), ("c", 3)])
+    );
+}
+
 /// A commit that failed once its metadata table deltacommit was fenced and
 /// its `files` log written completes on recommit, or is abandoned, with one
 /// completed metadata table deltacommit and a readable table.
@@ -6852,8 +6920,8 @@ fn tally(counts: &crate::storage::counting::RequestCounts) -> [usize; 6] {
 }
 
 /// Stages `files` new base files in one partition under one instant and
-/// commits them, returning the commit's requests as [`tally`] counts them.
-async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
+/// commits or recommits them, returning its requests as [`tally`] counts them.
+async fn staged_commit_requests(metadata: bool, files: usize, recommit: bool) -> [usize; 6] {
     use crate::storage::counting::CountingObjectStore;
     use crate::table::builder::TableBuilder;
     use object_store::local::LocalFileSystem;
@@ -6876,17 +6944,23 @@ async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
         statuses.push(stage(&table, &instant, "nyc", &format!("group-{n}"), &[(&key, 0)]).await);
     }
     let before = tally(&counts);
-    table
-        .commit(&instant, statuses, &schema(), &CommitOptions::default())
-        .await
-        .unwrap();
+    let options = CommitOptions::default();
+    if recommit {
+        table
+            .recommit(&instant, statuses, &schema(), &options)
+            .await
+    } else {
+        table.commit(&instant, statuses, &schema(), &options).await
+    }
+    .unwrap();
     let after = tally(&counts);
     assert!(markers(&table, &instant).await.is_empty());
     std::array::from_fn(|i| after[i] - before[i])
 }
 
 /// A recommit of an instant that completed reads its commit file once,
-/// however many files it holds, and without statuses not at all.
+/// however many files it holds, and without statuses not at all. A recommit of
+/// an inflight instant reads as much as its commit does.
 #[tokio::test]
 async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
     use crate::storage::counting::CountingObjectStore;
@@ -6895,6 +6969,9 @@ async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
 
     for (metadata, files) in [(false, 1), (false, 20), (true, 1), (true, 20)] {
         let ctx = format!("metadata table enabled: {metadata}, files: {files}");
+        let commit = staged_commit_requests(metadata, files, false).await;
+        let recommit = staged_commit_requests(metadata, files, true).await;
+        assert_eq!(recommit[0], commit[0], "{ctx}: {recommit:?}");
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
         let instant = table
@@ -6947,10 +7024,10 @@ async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
 #[tokio::test]
 async fn test_staged_commit_deletes_markers_in_one_stream() {
     for metadata in [false, true] {
-        let one = staged_commit_requests(metadata, 1).await;
+        let one = staged_commit_requests(metadata, 1, false).await;
         for files in [10, 100] {
             let ctx = format!("metadata table enabled: {metadata}, files: {files}");
-            let many = staged_commit_requests(metadata, files).await;
+            let many = staged_commit_requests(metadata, files, false).await;
             assert_eq!(many[..4], one[..4], "{ctx}: {many:?} against {one:?}");
             assert_eq!(
                 many[4..],

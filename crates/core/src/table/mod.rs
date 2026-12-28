@@ -3654,9 +3654,12 @@ impl Table {
     /// checkpointed for `instant`. An instant that already completed keeps
     /// its commit and has its markers deleted. Fails with
     /// [`CoreError::WriteConflict`] when that commit does not hold the files
-    /// of `statuses`, as when another process completed a write of its own at
-    /// the same instant time; given no statuses, that is not checked. Fails if
-    /// a status's file does not exist.
+    /// of `statuses`: another process completed a write of its own at the same
+    /// instant time, or the instant was committed with other statuses. On a
+    /// table without a metadata table, readers may already return the rows of
+    /// those files, so read the table before writing them again. Given no
+    /// statuses, the commit is not checked. Fails if a status's file does not
+    /// exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the
