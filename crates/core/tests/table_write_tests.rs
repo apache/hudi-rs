@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, BooleanArray, Float64Array, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -3168,6 +3168,44 @@ async fn test_delete_by_filter_keeps_rows_with_null_filter_column() {
             .collect();
         ids.sort();
         assert_eq!(ids, vec!["a", "b"], "{table_type:?}");
+    }
+}
+
+/// Neither -0.0 nor a NaN with its sign bit set, which 0.0 / 0.0 gives on x86, is below zero.
+#[tokio::test]
+async fn test_delete_below_zero_keeps_negative_zero_and_nan() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("change", DataType::Float64, false),
+        ]));
+        let rows = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Float64Array::from(vec![-1.0, -0.0, -f64::NAN.abs()])),
+            ],
+        )
+        .unwrap();
+        table.append([rows]).await.unwrap();
+
+        let deleted = table.delete("change < 0").await.unwrap();
+        assert_eq!(deleted.num_deletes, 1, "{table_type:?}");
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            vec![("b".to_string(), 2), ("c".to_string(), 3)],
+            "{table_type:?}"
+        );
     }
 }
 

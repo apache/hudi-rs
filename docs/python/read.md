@@ -110,6 +110,8 @@ operator are strings, and so is the value, except that `IN` and `NOT IN` also ta
 tuple of strings. The value is converted to the column's type. Filters on partition columns skip whole partitions;
 on a copy-on-write table, or a read-optimized read, filters on other columns also skip files
 whose column statistics rule them out; and every filter is applied to the rows returned.
+Floats compare as in Spark SQL: `-0.0` equals `0`, and `NaN` equals `NaN` and is above every other
+value.
 
 ```python
 batches = table.read(HudiReadOptions(filters=[("city", "!=", "la"), ("fare", ">", "15")]))
