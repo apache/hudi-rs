@@ -253,10 +253,10 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_column_stats_union_keeps_nan_maximum() {
+    fn test_merge_column_stats_union_keeps_infinite_maximum() {
         let mut older = stats(1, 10, 10, false);
         older.min_value = Some(ColumnStatValue::Double(1.0));
-        older.max_value = Some(ColumnStatValue::Double(f64::NAN));
+        older.max_value = Some(ColumnStatValue::Double(f64::INFINITY));
         let mut newer = stats(2, 20, 5, false);
         newer.min_value = Some(ColumnStatValue::Double(2.0));
         newer.max_value = Some(ColumnStatValue::Double(20.0));
@@ -264,9 +264,9 @@ mod tests {
         let merged = MetadataPayloadMerger.merge_column_stats(&older, &newer);
 
         assert_eq!(merged.min_value, Some(ColumnStatValue::Double(1.0)));
-        assert!(matches!(
+        assert_eq!(
             merged.max_value,
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
     }
 }

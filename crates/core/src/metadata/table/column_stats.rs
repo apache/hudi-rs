@@ -81,7 +81,7 @@ impl NanColumns {
 /// Covers every top-level column of a type any index version supports; the
 /// metadata writer narrows that to [`columns_to_index`] for the table. Parquet
 /// omits NaN values from float min/max statistics, so the file's range is
-/// widened with a NaN maximum when the source batches contain one. Only float
+/// widened with positive infinity when the source batches contain one. Only float
 /// columns are decoded; all other ranges come from the footer.
 pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeStats>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
@@ -280,10 +280,10 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             if nan_columns.contains_nan(&column_name) {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
-                        acc.max = Some(ColumnStatValue::Float(f32::NAN));
+                        acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
                     }
                     Some(DataType::Float64) => {
-                        acc.max = Some(ColumnStatValue::Double(f64::NAN));
+                        acc.max = Some(ColumnStatValue::Double(f64::INFINITY));
                     }
                     _ => {}
                 }
@@ -291,13 +291,13 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             if nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
-                        acc.min = Some(ColumnStatValue::Float(f32::NAN));
-                        acc.max = Some(ColumnStatValue::Float(f32::NAN));
+                        acc.min = Some(ColumnStatValue::Float(f32::INFINITY));
+                        acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
                         acc.range_incomplete = false;
                     }
                     Some(DataType::Float64) => {
-                        acc.min = Some(ColumnStatValue::Double(f64::NAN));
-                        acc.max = Some(ColumnStatValue::Double(f64::NAN));
+                        acc.min = Some(ColumnStatValue::Double(f64::INFINITY));
+                        acc.max = Some(ColumnStatValue::Double(f64::INFINITY));
                         acc.range_incomplete = false;
                     }
                     _ => {}
@@ -1440,24 +1440,24 @@ mod tests {
                 );
             }
             assert_eq!(by_name["f32"].min_value, Some(ColumnStatValue::Float(1.0)));
-            assert!(matches!(
-                &by_name["f32"].max_value,
-                Some(ColumnStatValue::Float(value)) if value.is_nan()
-            ));
+            assert_eq!(
+                by_name["f32"].max_value,
+                Some(ColumnStatValue::Float(f32::INFINITY))
+            );
             assert_eq!(by_name["f64"].min_value, Some(ColumnStatValue::Double(1.0)));
-            assert!(matches!(
-                &by_name["f64"].max_value,
-                Some(ColumnStatValue::Double(value)) if value.is_nan()
-            ));
+            assert_eq!(
+                by_name["f64"].max_value,
+                Some(ColumnStatValue::Double(f64::INFINITY))
+            );
             assert!(by_name["all_nan"].range_known);
-            assert!(matches!(
-                &by_name["all_nan"].min_value,
-                Some(ColumnStatValue::Double(value)) if value.is_nan()
-            ));
-            assert!(matches!(
-                &by_name["all_nan"].max_value,
-                Some(ColumnStatValue::Double(value)) if value.is_nan()
-            ));
+            assert_eq!(
+                by_name["all_nan"].min_value,
+                Some(ColumnStatValue::Double(f64::INFINITY))
+            );
+            assert_eq!(
+                by_name["all_nan"].max_value,
+                Some(ColumnStatValue::Double(f64::INFINITY))
+            );
             let finite_range = by_name["finite"];
             assert!(finite_range.range_known);
             assert_eq!(finite_range.min_value, Some(ColumnStatValue::Double(2.0)));
@@ -1475,25 +1475,25 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_stats_keep_nan_as_greatest_float_value() {
-        assert!(matches!(
+    fn test_partition_stats_keep_infinity_as_greatest_float_value() {
+        assert_eq!(
             merge_max(
                 Some(ColumnStatValue::Double(10.0)),
-                Some(ColumnStatValue::Double(f64::NAN))
+                Some(ColumnStatValue::Double(f64::INFINITY))
             ),
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
-        assert!(matches!(
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
+        assert_eq!(
             merge_max(
-                Some(ColumnStatValue::Double(f64::NAN)),
+                Some(ColumnStatValue::Double(f64::INFINITY)),
                 Some(ColumnStatValue::Double(10.0))
             ),
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
         assert_eq!(
             merge_min(
                 Some(ColumnStatValue::Double(1.0)),
-                Some(ColumnStatValue::Double(f64::NAN))
+                Some(ColumnStatValue::Double(f64::INFINITY))
             ),
             Some(ColumnStatValue::Double(1.0))
         );

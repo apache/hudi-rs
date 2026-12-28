@@ -295,7 +295,25 @@ async fn rs_create_with(
         builder = builder.with_partition_fields(["part"]);
     }
     for (key, value) in options {
+        if matches!(
+            *key,
+            "hoodie.metadata.index.partition.stats.enable"
+                | "hoodie.metadata.index.column.stats.enable"
+        ) {
+            continue;
+        }
         builder = builder.with_option(key, *value);
+    }
+    if options.iter().any(|(key, value)| {
+        *key == "hoodie.metadata.index.partition.stats.enable" && *value == "true"
+    }) {
+        builder = builder.with_partition_stats_enabled(true);
+    }
+    if options
+        .iter()
+        .any(|(key, value)| *key == "hoodie.metadata.index.column.stats.enable" && *value == "true")
+    {
+        builder = builder.with_column_stats_enabled(true);
     }
     builder.create().await.unwrap()
 }

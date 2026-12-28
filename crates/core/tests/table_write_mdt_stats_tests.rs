@@ -721,10 +721,7 @@ async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
         assert_eq!(
             f_stats
                 .iter()
-                .filter(|stats| matches!(
-                    &stats.max_value,
-                    Some(ColumnStatValue::Double(value)) if value.is_nan()
-                ))
+                .filter(|stats| stats.max_value == Some(ColumnStatValue::Double(f64::INFINITY)))
                 .count(),
             2,
             "{table_type:?}: {f_stats:?}"
@@ -732,10 +729,7 @@ async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
         assert_eq!(
             f_stats
                 .iter()
-                .filter(|stats| matches!(
-                    &stats.min_value,
-                    Some(ColumnStatValue::Double(value)) if value.is_nan()
-                ))
+                .filter(|stats| stats.min_value == Some(ColumnStatValue::Double(f64::INFINITY)))
                 .count(),
             1,
             "{table_type:?}: {f_stats:?}"
@@ -758,10 +752,10 @@ async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
             Some(ColumnStatValue::Double(1.0)),
             "{table_type:?}"
         );
-        assert!(matches!(
-            &f_partition_stats.max_value,
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
+        assert_eq!(
+            f_partition_stats.max_value,
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
 
         let filtered = table
             .read(
