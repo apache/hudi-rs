@@ -40,6 +40,7 @@ use super::cow::{GroupOp, MergeCtx, MergePlan};
 use super::rows::{delete_marker_rows, take_batch, winning_rows};
 use crate::Result;
 use crate::config::HudiConfigs;
+use crate::config::table::HudiTableConfig::TableVersion;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
@@ -54,7 +55,7 @@ use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_met
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
 use crate::write::metadata::is_column_stats_listed;
-use crate::write::{ParquetFileWriter, align_batch_to_schema};
+use crate::write::{ParquetFileWriter, align_batch_to_schema, normalize_write_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
 
@@ -239,25 +240,40 @@ impl StagedWrite {
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
         let mut targets = Vec::with_capacity(fields.capacity());
         let mut arrays = Vec::with_capacity(fields.capacity());
+        let version = self.configs.get(TableVersion).map_or(0, isize::from);
+        let normalized_input = normalize_write_schema(batch.schema().as_ref(), version)?;
         for (input, target) in self.input.fields().iter().zip(self.schema.fields()) {
             let name = input.name();
             let array = match batch.column_by_name(name) {
                 Some(array) if array.data_type() == target.data_type() => array.clone(),
-                Some(array) => cast_with_options(
-                    array.as_ref(),
-                    target.data_type(),
-                    &CastOptions {
-                        safe: false,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| {
-                    CoreError::Schema(format!(
-                        "cannot convert input column '{name}' from {} to {}: {e}",
-                        array.data_type(),
-                        target.data_type()
-                    ))
-                })?,
+                Some(array) => {
+                    let normalized_type = normalized_input.field_with_name(name).map_err(|_| {
+                        CoreError::Schema(format!("write batch is missing data column '{name}'"))
+                    })?;
+                    let normalized_type = normalized_type.data_type();
+                    if normalized_type != target.data_type() {
+                        return Err(CoreError::Schema(format!(
+                            "input column '{name}' has type {}, expected {}",
+                            array.data_type(),
+                            target.data_type()
+                        )));
+                    }
+                    cast_with_options(
+                        array.as_ref(),
+                        target.data_type(),
+                        &CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| {
+                        CoreError::Schema(format!(
+                            "cannot convert input column '{name}' from {} to {}: {e}",
+                            array.data_type(),
+                            target.data_type()
+                        ))
+                    })?
+                }
                 None if name == DELETE_FIELD && !target.is_nullable() => {
                     Arc::new(BooleanArray::from(vec![false; rows]))
                 }

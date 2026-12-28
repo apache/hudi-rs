@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStoreExt;
@@ -156,6 +156,34 @@ fn test_staged_string_array_supports_arrow_string_representations() -> Result<()
             .to_string()
             .contains("Utf8, LargeUtf8, or Utf8View")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_handle_refuses_unrelated_input_type_cast() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST).build()?;
+    let rows = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+        ),
+        ("value", Arc::new(Float64Array::from(vec![1.7])) as ArrayRef),
+        ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+        ),
+    ])?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("input column 'value' has type Float64, expected Int64"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
     Ok(())
 }
 
