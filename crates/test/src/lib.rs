@@ -136,6 +136,95 @@ pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
     extract_test_table_fresh(&zip_path).join(table)
 }
 
+/// The wall-clock time each file of a fixture zip was last modified at, where
+/// it was written: `[year, month, day, hour, minute, second]`, keyed by the
+/// file's path inside the zip. Extraction does not restore modification times.
+///
+/// The extended-timestamp field gives the instant to the second and the DOS
+/// field the writer's local time to two seconds; their difference, rounded to
+/// a quarter hour, is the writer's UTC offset. A layout 1 timeline takes an
+/// instant's completion time from that wall-clock time, so a test that sets
+/// it as the host's local time reproduces the writer's timeline on any host.
+pub fn zip_modification_wall_clock_times(zip_path: &Path) -> Vec<(PathBuf, [u32; 6])> {
+    let archive =
+        fs::read(zip_path).unwrap_or_else(|e| panic!("read fixture {}: {e}", zip_path.display()));
+    let mut zip = ZipArchive::new(Cursor::new(archive))
+        .unwrap_or_else(|e| panic!("open fixture zip {}: {e}", zip_path.display()));
+    let mut times = Vec::new();
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index(index)
+            .unwrap_or_else(|e| panic!("read entry {index} of {}: {e}", zip_path.display()));
+        if entry.is_dir() {
+            continue;
+        }
+        let (Some(path), Some(dos)) = (entry.enclosed_name(), entry.last_modified()) else {
+            continue;
+        };
+        let Some(utc) = entry.extra_data_fields().find_map(|field| match field {
+            zip::ExtraField::ExtendedTimestamp(ts) => ts.mod_time(),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let utc = i64::from(utc);
+        let dos_seconds = days_from_civil(
+            i64::from(dos.year()),
+            i64::from(dos.month()),
+            i64::from(dos.day()),
+        ) * 86_400
+            + i64::from(dos.hour()) * 3_600
+            + i64::from(dos.minute()) * 60
+            + i64::from(dos.second());
+        let offset = ((dos_seconds - utc) as f64 / 900.0).round() as i64 * 900;
+        let wall = utc + offset;
+        let (year, month, day) = civil_from_days(wall.div_euclid(86_400));
+        let second_of_day = wall.rem_euclid(86_400) as u32;
+        times.push((
+            path,
+            [
+                year as u32,
+                month,
+                day,
+                second_of_day / 3_600,
+                second_of_day / 60 % 60,
+                second_of_day % 60,
+            ],
+        ));
+    }
+    times
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 /// A merge-on-read table Spark wrote at table version 6 with Hudi 0.15.0,
 /// upgraded by Hudi 1.1.1, then written nine more times. The upgrade left a
 /// history file named by its first and last rows, newer first. See

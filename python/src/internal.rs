@@ -60,10 +60,13 @@ use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
+use hudi::write::clustering::plan_clustering;
 use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
-use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
@@ -2188,6 +2191,39 @@ impl HudiTable {
                 .map_err(PythonError::from)
         })?;
         Ok(result.map(HudiCompactionResult::from))
+    }
+
+    /// Preview the clustering plan that Apache Hudi's default size-based strategy
+    /// would schedule on this table now, with the table's clustering options
+    /// (``hoodie.clustering.*``), or ``None`` when it would schedule none. Nothing
+    /// is written to the table.
+    ///
+    /// The plan has the fields of the ``HoodieClusteringPlan`` Avro record in
+    /// camelCase: ``inputGroups`` (each with ``slices``, ``numOutputFileGroups``
+    /// and ``metrics``), ``strategy``, ``extraMetadata``, ``version``,
+    /// ``preserveHoodieMetadata`` and ``missingSchedulePartitions``.
+    ///
+    /// Returns:
+    ///     Optional[Dict[str, Any]]: The plan, or ``None``.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a clustering option is unsupported or invalid, or the
+    ///         timeline cannot be read.
+    fn plan_clustering(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
+        let plan = py.detach(|| {
+            rt().block_on(plan_clustering(&self.inner))
+                .map_err(PythonError::from)
+        })?;
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        let json = serde_json::to_string(&plan).map_err(|e| {
+            PyRuntimeError::new_err(format!("failed to serialize the clustering plan: {e}"))
+        })?;
+        let loads = py
+            .import(intern!(py, "json"))?
+            .getattr(intern!(py, "loads"))?;
+        Ok(Some(loads.call1((json,))?.unbind()))
     }
 
     /// Start a write whose files are staged by write handles, possibly on other

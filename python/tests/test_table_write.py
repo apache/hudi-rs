@@ -1111,3 +1111,35 @@ def test_compaction_in_the_background(tmp_path):
 def test_compact_rejects_copy_on_write(tmp_path):
     with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
         new_table(tmp_path).compact()
+
+
+def test_plan_clustering_groups_small_files(tmp_path):
+    path = str(tmp_path / "trips")
+    table = new_table(tmp_path)
+    table.append(trips(("s1", "sf", 2, 10.0), ("n1", "nyc", 2, 10.0)))
+    # Inline clustering waits for 4 commits since the last clustering.
+    inline = {"hoodie.clustering.inline": "true"}
+    assert HudiTable(path, options=inline).plan_clustering() is None
+
+    plan = HudiTable(path).plan_clustering()
+
+    assert plan is not None
+    assert plan["version"] == 1
+    assert plan["missingSchedulePartitions"] == []
+    assert plan["strategy"]["strategyClassName"] == (
+        "org.apache.hudi.client.clustering.run.strategy.SparkSortAndSizeExecutionStrategy"
+    )
+    files = {fg.file_id: fg.partition_path for fg in HudiTable(path).get_file_slices()}
+    groups = plan["inputGroups"]
+    assert len(groups) == 2
+    planned = {}
+    for group in groups:
+        assert group["numOutputFileGroups"] == 1
+        assert group["metrics"]["TOTAL_IO_MB"] == 0.0
+        partitions = {s["partitionPath"] for s in group["slices"]}
+        assert len(partitions) == 1
+        for s in group["slices"]:
+            assert s["dataFilePath"].startswith(path)
+            assert s["deltaFilePaths"] == []
+            planned[s["fileId"]] = s["partitionPath"]
+    assert planned == files

@@ -21,8 +21,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde_json::Value;
-
 use super::{
     CompactionScheduleConfig, CompactionSnapshot, IncrementalInputs, SnapshotInstant,
     plan_compaction,
@@ -30,6 +28,7 @@ use super::{
 use crate::Result;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
+use crate::metadata::clustering::ClusteringPlan;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::compaction::CompactionPlan;
 use crate::metadata::replace_commit::{
@@ -120,22 +119,12 @@ async fn read_plan(storage: &Storage, dir: &str, requested_time: &str) -> Result
 
 /// `(partition path, file id)` of the file groups a clustering plan's input
 /// groups read.
-fn clustering_file_groups(plan: &Value) -> Vec<(String, String)> {
-    let field = |value: &Value, name: &str| -> Option<String> {
-        value.get(name).and_then(Value::as_str).map(str::to_string)
-    };
-    plan.get("inputGroups")
-        .and_then(Value::as_array)
-        .into_iter()
+fn clustering_file_groups(plan: &ClusteringPlan) -> Vec<(String, String)> {
+    plan.input_groups
+        .iter()
         .flatten()
-        .flat_map(|group| {
-            group
-                .get("slices")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|slice| Some((field(slice, "partitionPath")?, field(slice, "fileId")?)))
+        .flat_map(|group| group.slices.iter().flatten())
+        .filter_map(|slice| Some((slice.partition_path.clone()?, slice.file_id.clone()?)))
         .collect()
 }
 
@@ -552,15 +541,23 @@ mod tests {
 
     #[test]
     fn test_clustering_file_groups_reads_input_slices() {
-        let plan = serde_json::json!({
-            "inputGroups": [
-                {"slices": [
-                    {"partitionPath": "p1", "fileId": "f1"},
-                    {"partitionPath": "p1", "fileId": "f2"}
-                ]},
-                {"slices": [{"partitionPath": "p2", "fileId": "f3"}]}
-            ]
-        });
+        use crate::metadata::clustering::{ClusteringGroup, ClusteringSliceInfo};
+        let slice = |partition: &str, file_id: &str| ClusteringSliceInfo {
+            partition_path: Some(partition.to_string()),
+            file_id: Some(file_id.to_string()),
+            ..Default::default()
+        };
+        let group = |slices| ClusteringGroup {
+            slices: Some(slices),
+            ..Default::default()
+        };
+        let plan = ClusteringPlan {
+            input_groups: Some(vec![
+                group(vec![slice("p1", "f1"), slice("p1", "f2")]),
+                group(vec![slice("p2", "f3")]),
+            ]),
+            ..Default::default()
+        };
         assert_eq!(
             clustering_file_groups(&plan),
             vec![
@@ -569,6 +566,6 @@ mod tests {
                 ("p2".to_string(), "f3".to_string())
             ]
         );
-        assert!(clustering_file_groups(&serde_json::json!({})).is_empty());
+        assert!(clustering_file_groups(&ClusteringPlan::default()).is_empty());
     }
 }

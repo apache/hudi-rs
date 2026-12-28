@@ -17,6 +17,7 @@
  * under the License.
  */
 pub mod clean;
+pub mod clustering;
 pub mod commit;
 pub mod compaction;
 pub mod merger;

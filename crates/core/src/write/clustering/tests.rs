@@ -1,0 +1,803 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use super::*;
+use crate::file_group::base_file::BaseFile;
+use crate::file_group::log_file::LogFile;
+use crate::storage::file_metadata::FileMetadata;
+
+// ---------------------------------------------------------------------------
+// Parity with plans Java wrote for the same tables
+// ---------------------------------------------------------------------------
+
+/// The options `generate.py` passes Java for the `*_limits` and
+/// `*_incremental` fixtures.
+const LIMITS: [(&str, &str); 3] = [
+    (
+        "hoodie.clustering.plan.strategy.max.bytes.per.group",
+        "11500",
+    ),
+    (
+        "hoodie.clustering.plan.strategy.target.file.max.bytes",
+        "5000",
+    ),
+    ("hoodie.clustering.plan.strategy.max.num.groups", "4"),
+];
+
+fn fixture_zip(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/clustering_plan")
+        .join(format!("{name}.zip"))
+}
+
+/// `path` from the table directory down, so plans written under different
+/// base paths compare.
+fn relative(path: &str, table_dir: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let marker = format!("/{table_dir}/");
+    match path.find(&marker) {
+        Some(index) => path[index + marker.len()..].to_string(),
+        None => panic!("{path} is not under a '{table_dir}' directory"),
+    }
+}
+
+fn normalized(mut plan: ClusteringPlan, table_dir: &str) -> ClusteringPlan {
+    for group in plan.input_groups.iter_mut().flatten() {
+        for slice in group.slices.iter_mut().flatten() {
+            if let Some(path) = slice.data_file_path.as_mut() {
+                *path = relative(path, table_dir);
+            }
+            for path in slice.delta_file_paths.iter_mut().flatten() {
+                *path = relative(path, table_dir);
+            }
+        }
+    }
+    // Java collects these in a hash set.
+    if let Some(missing) = plan.missing_schedule_partitions.as_mut() {
+        missing.sort();
+    }
+    plan
+}
+
+/// The fixture's pending Java clustering plans, oldest first, with their
+/// requested file paths.
+fn java_plans(table_path: &Path) -> Vec<(String, PathBuf, ClusteringPlan)> {
+    let layout_two = table_path.join(".hoodie/timeline").is_dir();
+    let dir = if layout_two {
+        table_path.join(".hoodie/timeline")
+    } else {
+        table_path.join(".hoodie")
+    };
+    let suffix = if layout_two {
+        ".clustering.requested"
+    } else {
+        ".replacecommit.requested"
+    };
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let completed = |timestamp: &str| {
+        names.iter().any(|name| {
+            name == &format!("{timestamp}.replacecommit")
+                || (name.starts_with(&format!("{timestamp}_")) && name.ends_with(".replacecommit"))
+        })
+    };
+    let mut plans: Vec<(String, PathBuf, ClusteringPlan)> = names
+        .iter()
+        .filter_map(|name| {
+            let timestamp = name.strip_suffix(suffix)?.to_string();
+            if completed(&timestamp) {
+                return None;
+            }
+            let path = dir.join(name);
+            let plan = ClusteringPlan::from_requested_avro_bytes(&std::fs::read(&path).unwrap())
+                .unwrap()?;
+            Some((timestamp, path, plan))
+        })
+        .collect();
+    plans.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(!plans.is_empty(), "no Java clustering plan in {dir:?}");
+    plans
+}
+
+/// Layout 1 completion times are the completed instant files' modification
+/// times in local time, which extraction loses: give each file the wall-clock
+/// time it had where the fixture was written, as this host's local time.
+/// Zips keep whole seconds where Java saw milliseconds, so a regenerated
+/// fixture whose commit completes in the same second as a window bound may
+/// not compare.
+fn restore_modification_times(name: &str, root: &Path) {
+    for (path, [year, month, day, hour, minute, second]) in
+        hudi_test::zip_modification_wall_clock_times(&fixture_zip(name))
+    {
+        let local = chrono::NaiveDate::from_ymd_opt(year as i32, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, second))
+            .and_then(|time| time.and_local_timezone(chrono::Local).earliest())
+            .unwrap_or_else(|| panic!("{path:?} has no local time"));
+        let file = root.join(&path);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(local.into()))
+            .unwrap_or_else(|e| panic!("set modification time of {file:?}: {e}"));
+    }
+}
+
+/// For each Java plan of the fixture, newest first: remove it (and any
+/// later one) from the timeline, plan with this crate at the same instant,
+/// and compare. Earlier plans stay pending, so their file groups must be
+/// excluded as Java excluded them.
+async fn assert_plans_match_java(name: &str, options: &[(&str, &str)]) {
+    let root = hudi_test::extract_test_table_fresh(&fixture_zip(name));
+    restore_modification_times(name, &root);
+    let table_path = root.join(name);
+    let plans = java_plans(&table_path);
+    let options: HashMap<String, String> = options
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let config = ClusteringPlanConfig::from_options(&options).unwrap();
+    for (timestamp, path, java_plan) in plans.into_iter().rev() {
+        std::fs::remove_file(&path).unwrap();
+        let table = Table::new(table_path.to_str().unwrap()).await.unwrap();
+        let snapshot = ClusteringSnapshot::from_table(&table, &config, Some(&timestamp))
+            .await
+            .unwrap();
+        let ours = build_clustering_plan(&snapshot, &config)
+            .unwrap_or_else(|| panic!("{name}: no plan where Java scheduled {timestamp}"));
+
+        let base_path = snapshot.base_path.trim_end_matches('/');
+        for (_, slice) in ours
+            .input_groups
+            .iter()
+            .flatten()
+            .flat_map(|group| group.slices.iter().flatten().map(move |s| (group, s)))
+        {
+            let data = slice.data_file_path.as_deref().unwrap_or_default();
+            assert!(data.is_empty() || data.starts_with(base_path), "{data}");
+        }
+        // The plan survives the Java schema.
+        let bytes = ours.to_requested_avro_bytes().unwrap();
+        assert_eq!(
+            ClusteringPlan::from_requested_avro_bytes(&bytes)
+                .unwrap()
+                .as_ref(),
+            Some(&ours)
+        );
+        assert_eq!(
+            normalized(ours, name),
+            normalized(java_plan, name),
+            "{name}: plan at {timestamp} differs from Java's"
+        );
+    }
+}
+
+macro_rules! java_parity_tests {
+    ($($test:ident => $fixture:literal, $options:expr;)*) => {
+        $(
+            #[tokio::test]
+            async fn $test() {
+                assert_plans_match_java($fixture, $options).await;
+            }
+        )*
+    };
+}
+
+java_parity_tests! {
+    test_build_clustering_plan_v6_cow_matches_java => "v6_cow", &[];
+    test_build_clustering_plan_v8_cow_matches_java => "v8_cow", &[];
+    test_build_clustering_plan_v9_cow_matches_java => "v9_cow", &[];
+    test_build_clustering_plan_v6_cow_nonpart_matches_java => "v6_cow_nonpart", &[];
+    test_build_clustering_plan_v8_cow_nonpart_matches_java => "v8_cow_nonpart", &[];
+    test_build_clustering_plan_v9_cow_nonpart_matches_java => "v9_cow_nonpart", &[];
+    test_build_clustering_plan_v6_cow_limits_matches_java => "v6_cow_limits", &LIMITS;
+    test_build_clustering_plan_v8_cow_limits_matches_java => "v8_cow_limits", &LIMITS;
+    test_build_clustering_plan_v9_cow_limits_matches_java => "v9_cow_limits", &LIMITS;
+    test_build_clustering_plan_v6_mor_matches_java => "v6_mor", &[];
+    test_build_clustering_plan_v8_mor_matches_java => "v8_mor", &[];
+    test_build_clustering_plan_v9_mor_matches_java => "v9_mor", &[];
+    test_build_clustering_plan_v6_mor_pending_compaction_matches_java => "v6_mor_pending_compaction", &[];
+    test_build_clustering_plan_v8_mor_pending_compaction_matches_java => "v8_mor_pending_compaction", &[];
+    test_build_clustering_plan_v9_mor_pending_compaction_matches_java => "v9_mor_pending_compaction", &[];
+    test_build_clustering_plan_v6_cow_incremental_matches_java => "v6_cow_incremental", &LIMITS;
+    test_build_clustering_plan_v8_cow_incremental_matches_java => "v8_cow_incremental", &LIMITS;
+    test_build_clustering_plan_v9_cow_incremental_matches_java => "v9_cow_incremental", &LIMITS;
+}
+
+// ---------------------------------------------------------------------------
+// The strategy's rules on hand-built snapshots
+// ---------------------------------------------------------------------------
+
+fn slice(
+    partition: &str,
+    file_id: &str,
+    base_size: Option<u64>,
+    logs: &[(&str, u64)],
+) -> FileSlice {
+    let mut slice = match base_size {
+        Some(size) => {
+            let name = format!("{file_id}_0-1-1_20260101000000000.parquet");
+            let mut base = BaseFile::from_str(&name).unwrap();
+            base.file_metadata = Some(FileMetadata::new(name, size));
+            FileSlice::new(base, partition.to_string())
+        }
+        None => FileSlice::new_log_only(
+            file_id.to_string(),
+            "20260101000000000".to_string(),
+            partition.to_string(),
+        ),
+    };
+    for (instant, size) in logs {
+        let name = format!(".{file_id}_{instant}.log.1_0-1-1");
+        let mut log = LogFile::from_str(&name).unwrap();
+        log.file_metadata = Some(FileMetadata::new(name, *size));
+        slice.log_files.insert(log);
+    }
+    slice
+}
+
+fn snapshot(slices: Vec<FileSlice>, partitions: &[&str]) -> ClusteringSnapshot {
+    ClusteringSnapshot {
+        base_path: "file:///t/".to_string(),
+        file_slices: slices,
+        window_partitions: partitions.iter().map(|p| p.to_string()).collect(),
+        excluded_file_groups: HashSet::new(),
+        commits_since_last_clustering: 0,
+    }
+}
+
+fn group_file_ids(plan: &ClusteringPlan) -> Vec<Vec<String>> {
+    plan.input_groups
+        .iter()
+        .flatten()
+        .map(|group| group.file_group_ids().map(|(_, id)| id).collect())
+        .collect()
+}
+
+#[test]
+fn test_build_clustering_plan_packs_by_size_descending_into_groups() {
+    let config = ClusteringPlanConfig {
+        max_bytes_per_group: 100,
+        target_file_max_bytes: 40,
+        ..Default::default()
+    };
+    let plan = build_clustering_plan(
+        &snapshot(
+            vec![
+                slice("p", "a", Some(30), &[]),
+                slice("p", "b", Some(60), &[]),
+                slice("p", "c", Some(50), &[]),
+                slice("p", "d", Some(10), &[]),
+            ],
+            &["p"],
+        ),
+        &config,
+    )
+    .unwrap();
+    // 60 + 50 > 100 starts a second group; 50 + 30 + 10 fits.
+    assert_eq!(group_file_ids(&plan), vec![vec!["b"], vec!["c", "a", "d"]]);
+    let outputs: Vec<_> = plan
+        .input_groups
+        .iter()
+        .flatten()
+        .map(|group| group.num_output_file_groups)
+        .collect();
+    assert_eq!(outputs, vec![Some(2), Some(3)]);
+    assert_eq!(plan.missing_schedule_partitions, Some(vec![]));
+    let slice_info = &plan.input_groups.as_ref().unwrap()[0]
+        .slices
+        .as_ref()
+        .unwrap()[0];
+    assert_eq!(
+        slice_info.data_file_path.as_deref(),
+        Some("file:///t/p/b_0-1-1_20260101000000000.parquet")
+    );
+}
+
+#[test]
+fn test_build_clustering_plan_skips_large_and_excluded_file_groups() {
+    let config = ClusteringPlanConfig {
+        small_file_limit: 100,
+        ..Default::default()
+    };
+    let mut snap = snapshot(
+        vec![
+            slice("p", "big", Some(100), &[]),
+            slice("p", "pending", Some(5), &[]),
+            slice("p", "small", Some(5), &[]),
+            slice("q", "other", Some(5), &[]),
+        ],
+        &["p", "q"],
+    );
+    snap.excluded_file_groups
+        .insert(("p".to_string(), "pending".to_string()));
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["small"], vec!["other"]]);
+
+    snap.window_partitions = vec!["q".to_string()];
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["other"]]);
+
+    snap.window_partitions.clear();
+    assert_eq!(build_clustering_plan(&snap, &config), None);
+}
+
+/// A slice without a base file counts as a full parquet file when packing
+/// and as a full write in the metrics, and lists its logs newest first.
+#[test]
+fn test_build_clustering_plan_counts_a_log_only_slice_as_a_full_file() {
+    let config = ClusteringPlanConfig {
+        parquet_max_file_size: 3 * MIB,
+        max_bytes_per_group: 4 * MIB,
+        ..Default::default()
+    };
+    let plan = build_clustering_plan(
+        &snapshot(
+            vec![
+                slice(
+                    "",
+                    "base",
+                    Some(2 * MIB as u64),
+                    &[("20260101000000001", 100)],
+                ),
+                slice(
+                    "",
+                    "logs",
+                    None,
+                    &[("20260101000000002", MIB as u64), ("20260101000000003", 7)],
+                ),
+            ],
+            &[""],
+        ),
+        &config,
+    )
+    .unwrap();
+    // The log-only slice sorts first at 3 MiB; 3 + 2 > 4 splits them.
+    assert_eq!(group_file_ids(&plan), vec![vec!["logs"], vec!["base"]]);
+    let first = &plan.input_groups.as_ref().unwrap()[0];
+    let info = &first.slices.as_ref().unwrap()[0];
+    assert_eq!(info.data_file_path.as_deref(), Some(""));
+    assert_eq!(
+        info.delta_file_paths.clone().unwrap(),
+        vec![
+            "file:///t/.logs_20260101000000003.log.1_0-1-1".to_string(),
+            "file:///t/.logs_20260101000000002.log.1_0-1-1".to_string(),
+        ]
+    );
+    let metrics = first.metrics.as_ref().unwrap();
+    assert_eq!(metrics["TOTAL_LOG_FILES"], 2.0);
+    assert_eq!(metrics["TOTAL_LOG_FILES_SIZE"], (MIB + 7) as f64);
+    assert_eq!(metrics["TOTAL_IO_READ_MB"], 1.0);
+    assert_eq!(metrics["TOTAL_IO_WRITE_MB"], 3.0);
+    assert_eq!(metrics["TOTAL_IO_MB"], 4.0);
+}
+
+#[test]
+fn test_build_clustering_plan_drops_single_slice_groups_when_disabled() {
+    let config = ClusteringPlanConfig {
+        max_bytes_per_group: 10,
+        target_file_max_bytes: 10,
+        single_group_clustering_enabled: false,
+        ..Default::default()
+    };
+    let snap = snapshot(
+        vec![
+            slice("p", "a", Some(8), &[]),
+            slice("p", "b", Some(4), &[]),
+            slice("p", "c", Some(3), &[]),
+            slice("q", "d", Some(20), &[]),
+        ],
+        &["p", "q"],
+    );
+    // [a] alone is dropped; [b, c] stays; [d] writes two file groups, so stays.
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["b", "c"], vec!["d"]]);
+}
+
+/// The max-groups limit stops a partition's packing, and cuts the plan
+/// across partitions; both leave their partitions for the next schedule
+/// when incremental, and neither records any when not.
+#[test]
+fn test_build_clustering_plan_records_partitions_the_group_limit_leaves_out() {
+    let mut config = ClusteringPlanConfig {
+        max_bytes_per_group: 5,
+        max_num_groups: 2,
+        ..Default::default()
+    };
+    let snap = snapshot(
+        vec![
+            slice("a", "a1", Some(5), &[]),
+            slice("a", "a2", Some(4), &[]),
+            slice("a", "a3", Some(3), &[]),
+            slice("b", "b1", Some(5), &[]),
+            slice("c", "c1", Some(5), &[]),
+        ],
+        &["c", "b", "a"],
+    );
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["a1"], vec!["a2"]]);
+    assert_eq!(
+        plan.missing_schedule_partitions,
+        Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+    );
+
+    config.incremental = false;
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["a1"], vec!["a2"]]);
+    assert_eq!(plan.missing_schedule_partitions, None);
+
+    config.max_num_groups = 0;
+    assert_eq!(build_clustering_plan(&snap, &config), None);
+}
+
+#[test]
+fn test_build_clustering_plan_selected_partitions_leave_the_rest_of_the_window() {
+    let config = ClusteringPlanConfig {
+        partition_selected: Some(vec!["b".to_string()]),
+        sort_columns: Some("rider,ts".to_string()),
+        ..Default::default()
+    };
+    let snap = snapshot(
+        vec![
+            slice("a", "a1", Some(5), &[]),
+            slice("b", "b1", Some(5), &[]),
+        ],
+        &["a", "b"],
+    );
+    let plan = build_clustering_plan(&snap, &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["b1"]]);
+    assert_eq!(
+        plan.missing_schedule_partitions,
+        Some(vec!["a".to_string()])
+    );
+    let strategy = plan.strategy.unwrap();
+    assert_eq!(
+        strategy.strategy_class_name.as_deref(),
+        Some(DEFAULT_EXECUTION_STRATEGY)
+    );
+    assert_eq!(
+        strategy.strategy_params,
+        Some(BTreeMap::from([(
+            SORT_COLUMNS.to_string(),
+            "rider,ts".to_string()
+        )]))
+    );
+}
+
+#[test]
+fn test_build_clustering_plan_sorts_by_instant_time_when_configured() {
+    let mut newer = slice("p", "newer", Some(9), &[]);
+    newer.base_file.as_mut().unwrap().commit_time = "20260102000000000".to_string();
+    let older = slice("p", "older", Some(1), &[]);
+    let config = ClusteringPlanConfig {
+        file_slices_sort_by: vec![FileSliceSortBy::InstantTime, FileSliceSortBy::Size],
+        ..Default::default()
+    };
+    let plan = build_clustering_plan(&snapshot(vec![newer, older], &["p"]), &config).unwrap();
+    assert_eq!(group_file_ids(&plan), vec![vec!["older", "newer"]]);
+}
+
+#[test]
+fn test_clustering_plan_config_from_options_reads_java_keys_and_refuses_the_rest() {
+    let options = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        ClusteringPlanConfig::from_options(&HashMap::new()).unwrap(),
+        ClusteringPlanConfig::default()
+    );
+    let config = ClusteringPlanConfig::from_options(&options(&[
+        ("hoodie.clustering.plan.strategy.small.file.limit", "10"),
+        ("hoodie.clustering.plan.strategy.max.num.groups", "3"),
+        (
+            "hoodie.clustering.plan.strategy.single.group.clustering.enabled",
+            "FALSE",
+        ),
+        (
+            "hoodie.clustering.plan.strategy.file.slices.sort.by",
+            "instant_time, SIZE",
+        ),
+        (
+            "hoodie.clustering.plan.strategy.partition.selected",
+            "a,b,,",
+        ),
+        ("hoodie.table.services.incremental.enabled", "false"),
+        ("hoodie.parquet.max.file.size", "7"),
+        (
+            "hoodie.clustering.plan.strategy.class",
+            "org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy",
+        ),
+        ("hoodie.clustering.plan.partition.filter.mode", "none"),
+        ("hoodie.clustering.schedule.inline", "true"),
+        ("hoodie.clustering.async.max.commits", "2"),
+    ]))
+    .unwrap();
+    assert_eq!(config.small_file_limit, 10);
+    assert_eq!(config.max_num_groups, 3);
+    assert!(!config.single_group_clustering_enabled);
+    assert_eq!(
+        config.file_slices_sort_by,
+        vec![FileSliceSortBy::InstantTime, FileSliceSortBy::Size]
+    );
+    assert_eq!(
+        config.partition_selected,
+        Some(vec!["a".to_string(), "b".to_string()])
+    );
+    assert!(!config.incremental);
+    assert_eq!(config.parquet_max_file_size, 7);
+    assert!(config.async_or_schedule_inline && !config.inline);
+    assert_eq!(config.async_max_commits, 2);
+    assert_eq!(config.inline_max_commits, 4);
+
+    // The older keys count only without the current ones.
+    let aliased = ClusteringPlanConfig::from_options(&options(&[
+        ("hoodie.datasource.clustering.inline.enable", "true"),
+        ("hoodie.datasource.clustering.async.enable", "true"),
+        ("hoodie.clustering.async.enabled", "false"),
+    ]))
+    .unwrap();
+    assert!(aliased.inline && !aliased.async_or_schedule_inline);
+
+    for (key, value) in [
+        ("hoodie.clustering.plan.strategy.class", "org.example.Other"),
+        (
+            "hoodie.clustering.plan.partition.filter.mode",
+            "RECENT_DAYS",
+        ),
+        (
+            "hoodie.clustering.plan.strategy.partition.regex.pattern",
+            "a.*",
+        ),
+    ] {
+        assert!(matches!(
+            ClusteringPlanConfig::from_options(&options(&[(key, value)])),
+            Err(CoreError::Unsupported(_))
+        ));
+    }
+    assert!(matches!(
+        ClusteringPlanConfig::from_options(&options(&[
+            ("hoodie.index.type", "bucket"),
+            ("hoodie.index.bucket.engine", "CONSISTENT_HASHING"),
+        ])),
+        Err(CoreError::Unsupported(_))
+    ));
+    assert!(matches!(
+        ClusteringPlanConfig::from_options(&options(&[
+            ("hoodie.clustering.inline", "true"),
+            ("hoodie.clustering.schedule.inline", "true"),
+        ])),
+        Err(CoreError::InvalidValue(_))
+    ));
+    for (key, value) in [
+        ("hoodie.clustering.plan.strategy.max.bytes.per.group", "2GB"),
+        ("hoodie.clustering.plan.strategy.max.num.groups", "-1"),
+        ("hoodie.clustering.plan.strategy.target.file.max.bytes", "0"),
+        (
+            "hoodie.clustering.plan.strategy.single.group.clustering.enabled",
+            "yes",
+        ),
+        (
+            "hoodie.clustering.plan.strategy.file.slices.sort.by",
+            "NAME",
+        ),
+    ] {
+        assert!(matches!(
+            ClusteringPlanConfig::from_options(&options(&[(key, value)])),
+            Err(CoreError::InvalidValue(_))
+        ));
+    }
+}
+
+/// With inline or async clustering on, Java schedules nothing until enough
+/// commits completed since the last clustering.
+#[test]
+fn test_build_clustering_plan_waits_for_the_commit_threshold() {
+    let mut snap = snapshot(vec![slice("p", "a", Some(5), &[])], &["p"]);
+    snap.commits_since_last_clustering = 3;
+    assert!(build_clustering_plan(&snap, &ClusteringPlanConfig::default()).is_some());
+    for config in [
+        ClusteringPlanConfig {
+            inline: true,
+            ..Default::default()
+        },
+        ClusteringPlanConfig {
+            async_or_schedule_inline: true,
+            ..Default::default()
+        },
+    ] {
+        snap.commits_since_last_clustering = 3;
+        assert_eq!(build_clustering_plan(&snap, &config), None);
+        snap.commits_since_last_clustering = 4;
+        assert!(build_clustering_plan(&snap, &config).is_some());
+    }
+}
+
+/// Java 17's `HashSet` order for these ids, printed by running
+/// `buildFileGroups`' collection steps on them.
+#[test]
+fn test_java_file_group_order_matches_java_hash_set_order() {
+    let base_ids = [
+        "00000000-0000-4000-8000-000000000000-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+        "17156075-0023-4005-8000-00000000009b-0",
+        "b54cda26-002a-4006-8000-0000000000ba-0",
+        "538453d7-0031-4007-8000-0000000000d9-0",
+        "f1bbcd88-0038-4008-8000-0000000000f8-0",
+        "8ff34739-003f-4009-8000-000000000117-0",
+        "2e2ac0ea-0046-400a-8000-000000000136-0",
+        "cc623a9b-004d-400b-8000-000000000155-0",
+        "6a99b44c-0054-400c-8000-000000000174-0",
+        "08d12dfd-005b-400d-8000-000000000193-0",
+        "a708a7ae-0062-400e-8000-0000000001b2-0",
+        "4540215f-0069-400f-8000-0000000001d1-0",
+        "e3779b10-0070-4010-8000-0000000001f0-0",
+        "81af14c1-0077-4011-8000-00000000020f-0",
+        "1fe68e72-007e-4012-8000-00000000022e-0",
+        "be1e0823-0085-4013-8000-00000000024d-0",
+        "5c5581d4-008c-4014-8000-00000000026c-0",
+        "fa8cfb85-0093-4015-8000-00000000028b-0",
+        "98c47536-009a-4016-8000-0000000002aa-0",
+        "36fbeee7-00a1-4017-8000-0000000002c9-0",
+        "d5336898-00a8-4018-8000-0000000002e8-0",
+        "736ae249-00af-4019-8000-000000000307-0",
+        "11a25bfa-00b6-401a-8000-000000000326-0",
+        "afd9d5ab-00bd-401b-8000-000000000345-0",
+        "4e114f5c-00c4-401c-8000-000000000364-0",
+        "ec48c90d-00cb-401d-8000-000000000383-0",
+    ];
+    let log_ids = [
+        "00000000-0000-4000-9000-000000000000-0",
+        "00009e37-000d-4001-9000-000000000011-0",
+        "00013c6e-001a-4002-9000-000000000022-0",
+        "0001daa5-0027-4003-9000-000000000033-0",
+        "000278dc-0034-4004-9000-000000000044-0",
+        "00031713-0041-4005-9000-000000000055-0",
+        "0003b54a-004e-4006-9000-000000000066-0",
+        "00045381-005b-4007-9000-000000000077-0",
+        "0004f1b8-0068-4008-9000-000000000088-0",
+        "00058fef-0075-4009-9000-000000000099-0",
+        "00000000-0000-4000-8000-000000000000-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+    ];
+    let java = [
+        "2e2ac0ea-0046-400a-8000-000000000136-0",
+        "4540215f-0069-400f-8000-0000000001d1-0",
+        "0001daa5-0027-4003-9000-000000000033-0",
+        "ec48c90d-00cb-401d-8000-000000000383-0",
+        "cc623a9b-004d-400b-8000-000000000155-0",
+        "00058fef-0075-4009-9000-000000000099-0",
+        "736ae249-00af-4019-8000-000000000307-0",
+        "e3779b10-0070-4010-8000-0000000001f0-0",
+        "00031713-0041-4005-9000-000000000055-0",
+        "1fe68e72-007e-4012-8000-00000000022e-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+        "17156075-0023-4005-8000-00000000009b-0",
+        "00009e37-000d-4001-9000-000000000011-0",
+        "00000000-0000-4000-8000-000000000000-0",
+        "6a99b44c-0054-400c-8000-000000000174-0",
+        "98c47536-009a-4016-8000-0000000002aa-0",
+        "000278dc-0034-4004-9000-000000000044-0",
+        "11a25bfa-00b6-401a-8000-000000000326-0",
+        "08d12dfd-005b-400d-8000-000000000193-0",
+        "0003b54a-004e-4006-9000-000000000066-0",
+        "b54cda26-002a-4006-8000-0000000000ba-0",
+        "36fbeee7-00a1-4017-8000-0000000002c9-0",
+        "81af14c1-0077-4011-8000-00000000020f-0",
+        "8ff34739-003f-4009-8000-000000000117-0",
+        "00013c6e-001a-4002-9000-000000000022-0",
+        "4e114f5c-00c4-401c-8000-000000000364-0",
+        "0004f1b8-0068-4008-9000-000000000088-0",
+        "f1bbcd88-0038-4008-8000-0000000000f8-0",
+        "afd9d5ab-00bd-401b-8000-000000000345-0",
+        "fa8cfb85-0093-4015-8000-00000000028b-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "d5336898-00a8-4018-8000-0000000002e8-0",
+        "00000000-0000-4000-9000-000000000000-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "538453d7-0031-4007-8000-0000000000d9-0",
+        "00045381-005b-4007-9000-000000000077-0",
+        "a708a7ae-0062-400e-8000-0000000001b2-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+        "5c5581d4-008c-4014-8000-00000000026c-0",
+        "be1e0823-0085-4013-8000-00000000024d-0",
+    ];
+    assert_eq!(java_file_group_order(&base_ids, &log_ids), java);
+}
+
+/// The same at 13 base files: `groupingBy`'s `computeIfAbsent` leaves its
+/// table at 16 where `put` would have grown it.
+#[test]
+fn test_java_file_group_order_matches_java_at_the_resize_threshold() {
+    let base_ids = [
+        "00000000-0000-4000-8000-000000000000-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+        "17156075-0023-4005-8000-00000000009b-0",
+        "b54cda26-002a-4006-8000-0000000000ba-0",
+        "538453d7-0031-4007-8000-0000000000d9-0",
+        "f1bbcd88-0038-4008-8000-0000000000f8-0",
+        "8ff34739-003f-4009-8000-000000000117-0",
+        "2e2ac0ea-0046-400a-8000-000000000136-0",
+        "cc623a9b-004d-400b-8000-000000000155-0",
+        "6a99b44c-0054-400c-8000-000000000174-0",
+    ];
+    let log_ids = [
+        "00000000-0000-4000-9000-000000000000-0",
+        "00009e37-000d-4001-9000-000000000011-0",
+        "00013c6e-001a-4002-9000-000000000022-0",
+        "00000000-0000-4000-8000-000000000000-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+    ];
+    let java = [
+        "2e2ac0ea-0046-400a-8000-000000000136-0",
+        "b54cda26-002a-4006-8000-0000000000ba-0",
+        "8ff34739-003f-4009-8000-000000000117-0",
+        "00013c6e-001a-4002-9000-000000000022-0",
+        "f1bbcd88-0038-4008-8000-0000000000f8-0",
+        "cc623a9b-004d-400b-8000-000000000155-0",
+        "9e3779b1-0007-4001-8000-00000000001f-0",
+        "78dde6c4-001c-4004-8000-00000000007c-0",
+        "17156075-0023-4005-8000-00000000009b-0",
+        "00009e37-000d-4001-9000-000000000011-0",
+        "00000000-0000-4000-9000-000000000000-0",
+        "00000000-0000-4000-8000-000000000000-0",
+        "daa66d13-0015-4003-8000-00000000005d-0",
+        "6a99b44c-0054-400c-8000-000000000174-0",
+        "538453d7-0031-4007-8000-0000000000d9-0",
+        "3c6ef362-000e-4002-8000-00000000003e-0",
+    ];
+    assert_eq!(java_file_group_order(&base_ids, &log_ids), java);
+}
+
+#[test]
+fn test_build_clustering_plan_keeps_java_order_for_equal_keys() {
+    let ids = ["fg-a-0", "fg-b-0", "fg-c-0", "fg-d-0", "fg-e-0"];
+    let slices = ids.iter().map(|id| slice("p", id, Some(5), &[])).collect();
+    let config = ClusteringPlanConfig {
+        file_slices_sort_by: vec![FileSliceSortBy::InstantTime],
+        ..Default::default()
+    };
+    let plan = build_clustering_plan(&snapshot(slices, &["p"]), &config).unwrap();
+    let java: Vec<String> = java_file_group_order(&ids, &[])
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let sorted: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    assert_ne!(java, sorted, "the ids should hash out of file id order");
+    assert_eq!(group_file_ids(&plan), vec![java]);
+}

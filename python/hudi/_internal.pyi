@@ -1253,6 +1253,26 @@ class HudiTable:
             HudiCoreError: If the background compaction failed.
         """
         ...
+    def plan_clustering(self) -> Optional[Dict[str, Any]]:
+        """
+        Preview the clustering plan that Apache Hudi's default size-based strategy
+        would schedule on this table now, with the table's clustering options
+        (``hoodie.clustering.*``), or ``None`` when it would schedule none. Nothing
+        is written to the table.
+
+        The plan has the fields of the ``HoodieClusteringPlan`` Avro record in
+        camelCase: ``inputGroups`` (each with ``slices``, ``numOutputFileGroups``
+        and ``metrics``), ``strategy``, ``extraMetadata``, ``version``,
+        ``preserveHoodieMetadata`` and ``missingSchedulePartitions``.
+
+        Returns:
+            Optional[Dict[str, Any]]: The plan, or ``None``.
+
+        Raises:
+            HudiCoreError: If a clustering option is unsupported or invalid, or the
+                timeline cannot be read.
+        """
+        ...
     def start_commit(
         self, operation: str, *, partition_paths: Optional[List[str]] = None
     ) -> str:

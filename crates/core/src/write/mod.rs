@@ -34,7 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
-pub(crate) mod clustering;
+pub mod clustering;
 mod compaction_plan;
 mod create;
 mod file;

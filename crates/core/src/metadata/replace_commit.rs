@@ -19,6 +19,7 @@
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::metadata::clustering::ClusteringPlan;
 use crate::metadata::commit::HoodieWriteStat;
 use apache_avro::Reader as AvroReader;
 use apache_avro::from_value;
@@ -49,18 +50,29 @@ pub struct HoodieReplaceCommitMetadata {
 }
 
 /// Java `HoodieRequestedReplaceMetadata`: the "plan" persisted into a
-/// `.replacecommit.requested` instant. Our writers only produce
-/// insert-overwrite operations, so `clusteringPlan` is always null.
+/// `.replacecommit.requested` instant, or into a `.clustering.requested`
+/// instant on table version 8 and later. `clusteringPlan` is set only when
+/// the operation is a clustering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HoodieRequestedReplaceMetadata {
     pub operation_type: Option<String>,
-    pub clustering_plan: Option<Value>,
+    pub clustering_plan: Option<ClusteringPlan>,
     pub extra_metadata: Option<HashMap<String, String>>,
     pub version: Option<i32>,
 }
 
 impl HoodieRequestedReplaceMetadata {
+    /// The operation type Java's `ClusteringPlanActionExecutor` records,
+    /// `WriteOperationType.CLUSTER.name()`.
+    pub const CLUSTER_OPERATION: &'static str = "CLUSTER";
+
+    /// Whether this is a clustering's requested metadata, as Java's
+    /// `ClusteringUtils.getClusteringPlan` decides it.
+    pub fn is_clustering(&self) -> bool {
+        self.operation_type.as_deref() == Some(Self::CLUSTER_OPERATION)
+    }
+
     /// Requested-replace plan for an insert-overwrite operation.
     pub fn for_operation(operation: &str) -> Self {
         Self {
@@ -92,38 +104,14 @@ impl HoodieRequestedReplaceMetadata {
     }
 }
 
-/// The input groups of Java `HoodieClusteringPlan`: the file groups a
-/// clustering reads and replaces.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClusteringPlanInput {
-    input_groups: Option<Vec<ClusteringGroupInput>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClusteringGroupInput {
-    slices: Option<Vec<ClusteringSliceInput>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ClusteringSliceInput {
-    file_id: Option<String>,
-    partition_path: Option<String>,
-}
-
 impl HoodieRequestedReplaceMetadata {
     /// The (partition path, file id) of every file slice the clustering plan
     /// reads. Refused when there is no plan or a slice does not name both.
     pub fn clustering_file_groups(&self) -> Result<Vec<(String, String)>> {
         let plan = self
             .clustering_plan
-            .clone()
-            .filter(|plan| !plan.is_null())
+            .as_ref()
             .ok_or_else(|| CoreError::CommitMetadata("no clustering plan".to_string()))?;
-        let plan: ClusteringPlanInput = serde_json::from_value(plan)
-            .map_err(|e| CoreError::CommitMetadata(format!("unreadable clustering plan: {e}")))?;
         // Java reads both lists without a null check
         // (`ClusteringUtils#getFileGroupsFromClusteringPlan`), so a null one
         // is a plan this crate cannot tell the coverage of either.
@@ -131,16 +119,23 @@ impl HoodieRequestedReplaceMetadata {
             |what: &str| CoreError::CommitMetadata(format!("a clustering plan has no {what}"));
         let mut groups = Vec::new();
         let mut slices = Vec::new();
-        for group in plan.input_groups.ok_or_else(|| missing("input groups"))? {
+        for group in plan
+            .input_groups
+            .as_ref()
+            .ok_or_else(|| missing("input groups"))?
+        {
             slices.extend(
                 group
                     .slices
+                    .as_ref()
                     .ok_or_else(|| missing("slices in an input group"))?,
             );
         }
         for slice in slices {
-            match (slice.partition_path, slice.file_id) {
-                (Some(partition), Some(file_id)) => groups.push((partition, file_id)),
+            match (&slice.partition_path, &slice.file_id) {
+                (Some(partition), Some(file_id)) => {
+                    groups.push((partition.clone(), file_id.clone()))
+                }
                 _ => {
                     return Err(CoreError::CommitMetadata(
                         "a clustering plan slice names no partition path or file id".to_string(),
@@ -227,7 +222,7 @@ mod tests {
     fn requested_with_plan(plan: Value) -> HoodieRequestedReplaceMetadata {
         HoodieRequestedReplaceMetadata {
             operation_type: Some("CLUSTER".to_string()),
-            clustering_plan: Some(plan),
+            clustering_plan: serde_json::from_value(plan).unwrap(),
             ..Default::default()
         }
     }
