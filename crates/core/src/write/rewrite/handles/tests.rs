@@ -19,7 +19,10 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -100,6 +103,60 @@ fn create(store: &Arc<InMemory>, instant: &str) -> WriteHandleBuilder<CreateHand
     group(CreateHandle::builder(URI), store)
         .with_instant_time(instant)
         .with_resolved_options(OPTIONS)
+}
+
+#[test]
+fn test_staged_string_array_supports_arrow_string_representations() -> Result<()> {
+    let utf8 = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+    )])?;
+    assert!(staged_string_array(&utf8, "_hoodie_record_key").is_err());
+
+    let large = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(LargeStringArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&large, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let view = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringViewArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&view, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let missing = RecordBatch::try_from_iter([(
+        "other",
+        Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&missing, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("is missing")
+    );
+
+    let unsupported = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&unsupported, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("Utf8, LargeUtf8, or Utf8View")
+    );
+    Ok(())
 }
 
 fn merge(store: &Arc<InMemory>, input: &str) -> WriteHandleBuilder<MergeHandle> {
