@@ -59,16 +59,14 @@ fn slice(instant: &str, base_file: &str, logs: &[&str]) -> Slice {
     )
 }
 
-/// Opens the table at `path`, a fresh copy, listing through its metadata table
-/// or, with `metadata_table` false, from storage. `hoodie.metadata.enable=false`
-/// cannot turn off a metadata table whose `files` partition the table config
-/// lists, so the storage arm removes the metadata table from the copy.
+/// Opens the table at `path`, listing through its metadata table or, with
+/// `metadata_table` false, from storage as `hoodie.metadata.enable=false` asks.
 async fn open(path: &str, metadata_table: bool) -> Result<Table> {
-    let metadata_dir = Path::new(path).join(".hoodie/metadata");
-    if !metadata_table && metadata_dir.exists() {
-        std::fs::remove_dir_all(metadata_dir).unwrap();
-    }
-    Table::new(path).await
+    Table::new_with_options(
+        path,
+        [("hoodie.metadata.enable", metadata_table.to_string())],
+    )
+    .await
 }
 
 /// Each file group's id and slices; [`FileGroup`]'s equality compares the id only.
@@ -452,7 +450,16 @@ async fn test_get_file_groups_lists_through_the_metadata_table() -> Result<()> {
         v9_txns_simple_meta_without("20260307162618152_20260307162619230.commit"),
     ] {
         std::fs::remove_file(Path::new(&path).join(base_file)).unwrap();
-        for (metadata_table, listed) in [(true, true), (false, false)] {
+        // Last, the metadata table itself is gone, so storage is listed with
+        // the default config too.
+        for (case, metadata_table, listed) in [
+            ("enabled", true, true),
+            ("disabled by config", false, false),
+            ("removed", true, false),
+        ] {
+            if case == "removed" {
+                std::fs::remove_dir_all(Path::new(&path).join(".hoodie/metadata")).unwrap();
+            }
             let table = open(&path, metadata_table).await?;
             for file_groups in [
                 table.get_file_groups(None).await?,
@@ -463,7 +470,7 @@ async fn test_get_file_groups_lists_through_the_metadata_table() -> Result<()> {
                         .iter()
                         .any(|fg| fg.file_id == "694491b7-ed54-402d-ad59-c36ed6c1d6a2-0"),
                     listed,
-                    "{path} metadata table {metadata_table}"
+                    "{path} metadata table {case}"
                 );
             }
         }

@@ -1991,12 +1991,16 @@ impl Table {
 
     /// The `files` partition records of the partition at `partition_path`, or
     /// of every partition, or `None` when the listing has to come from
-    /// storage: the metadata table is off, cannot be opened, or holds a change
-    /// the snapshot cannot see.
+    /// storage: the metadata table is off, `hoodie.metadata.enable=false` turns
+    /// it off for reads, it cannot be opened, or it holds a change the snapshot
+    /// cannot see.
     async fn files_partition_records_for(
         &self,
         partition_path: Option<&str>,
     ) -> Result<Option<HashMap<String, FilesPartitionRecord>>> {
+        if !self.reads_metadata_table(&ReadOptions::new())? {
+            return Ok(None);
+        }
         let Some(mdt) = self.open_metadata_table_for_plan().await else {
             return Ok(None);
         };
