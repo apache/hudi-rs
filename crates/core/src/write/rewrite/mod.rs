@@ -866,53 +866,16 @@ pub async fn update_filter(
 /// as an upsert would (`keygen::delete_keys_for_batch`).
 pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
     let mut keys = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
-    let mask = crate::write::sanitize::mask(&table.hudi_configs);
-    let partitioned = crate::table::partition::is_table_partitioned(&table.hudi_configs)?;
-    let mut names_to_check = HashMap::new();
     for batch in batches {
-        // Look up partition fields by their stored names. Missing all of them
-        // means a delete by key across partitions.
-        let renamed = mask
-            .map(|mask| {
-                let schema = crate::write::sanitize::schema(batch.schema_ref(), mask)?;
-                crate::write::cast_batch_to(batch, &schema)
-            })
-            .transpose()?;
-        let stored = renamed.as_ref().unwrap_or(batch);
-        let batch_keys = crate::write::keygen::delete_keys_for_batch(&table.hudi_configs, stored)?;
-        // A different handle can omit sanitization or use a different mask.
-        // A missed partition column must not widen the delete to every partition.
-        if partitioned
-            && batch_keys
-                .first()
-                .is_some_and(|key| key.partition_path.is_empty())
-        {
-            let names = batch.schema_ref().fields();
-            for (input, field) in names.iter().zip(stored.schema_ref().fields()) {
-                if !crate::write::append::is_legal_avro_name(input.name()) {
-                    names_to_check.insert(input.name().as_str(), field.name().clone());
-                }
-            }
-        }
-        keys.extend(batch_keys);
+        keys.extend(crate::write::keygen::delete_keys_for_batch(
+            &table.hudi_configs,
+            batch,
+        )?);
     }
-    // Record keys are known even on a new table with no committed schema.
-    if !names_to_check.is_empty() {
-        let key_fields = configured_record_key_fields(&table.hudi_configs)?;
-        names_to_check.retain(|_, stored| !key_fields.contains(stored));
-    }
-    delete_keys_checked(table, &keys, names_to_check).await
+    delete_keys(table, &keys).await
 }
 
 pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result<WriteResult> {
-    delete_keys_checked(table, delete_keys, HashMap::new()).await
-}
-
-async fn delete_keys_checked(
-    table: &mut Table,
-    delete_keys: &[HoodieKey],
-    names_to_check: HashMap<&str, String>,
-) -> Result<WriteResult> {
     ensure_configured_record_key(table)?;
     if delete_keys.is_empty() {
         // Nothing to write, but a table a delete is refused on still refuses it.
@@ -926,18 +889,6 @@ async fn delete_keys_checked(
         return Ok(WriteResult::default());
     }
     table.reload_timeline_for_write().await?;
-    // The handle may predate the first write. Resolve names against the refreshed schema.
-    if !names_to_check.is_empty() {
-        let schema = table.get_schema().await?;
-        for (input, stored) in names_to_check {
-            if schema.field_with_name(&stored).is_err() {
-                return Err(CoreError::Schema(format!(
-                    "delete batch has no partition fields and column '{input}' does not match a table field. \
-                     Use the stored column names or the same sanitization options as the write"
-                )));
-            }
-        }
-    }
     if table.is_mor() {
         return mor_delete_keys(table, delete_keys).await;
     }

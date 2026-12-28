@@ -27,8 +27,8 @@ use crate::config::HudiConfigs;
 use crate::error::{CoreError, Result};
 use crate::metadata::meta_field::MetaField;
 
-const ENABLED: &str = "hoodie.streamer.source.sanitize.invalid.schema.field.names";
-const MASK: &str = "hoodie.streamer.source.sanitize.invalid.char.mask";
+pub(super) const ENABLED: &str = "hoodie.streamer.source.sanitize.invalid.schema.field.names";
+pub(super) const MASK: &str = "hoodie.streamer.source.sanitize.invalid.char.mask";
 
 pub(super) fn mask(configs: &HudiConfigs) -> Option<&str> {
     configs
@@ -37,18 +37,40 @@ pub(super) fn mask(configs: &HudiConfigs) -> Option<&str> {
         .then(|| configs.get_raw(MASK).unwrap_or("__"))
 }
 
+fn valid_char(i: usize, c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || (i != 0 && c.is_ascii_digit())
+}
+
 /// Match Java's `HoodieSchemaUtils.sanitizeName`: replace an invalid first
 /// character, including a digit, rather than prefixing the original name.
 fn sanitize_name(name: &str, mask: &str) -> String {
     let mut result = String::with_capacity(name.len());
     for (i, c) in name.chars().enumerate() {
-        if c.is_ascii_alphabetic() || c == '_' || (i != 0 && c.is_ascii_digit()) {
+        if valid_char(i, c) {
             result.push(c);
         } else {
             push_mask(&mut result, mask, c);
         }
     }
     result
+}
+
+/// Could a different mask turn this input name into the stored partition field?
+pub(super) fn could_sanitize_to(name: &str, stored: &str) -> bool {
+    let mut invalid = name.chars().enumerate().filter(|&(i, c)| !valid_char(i, c));
+    let Some((first, _)) = invalid.next() else {
+        return false;
+    };
+    // Every retained character is ASCII. The remaining bytes must be copies of
+    // one mask, starting at the first invalid character (possibly an empty mask).
+    let count = 1 + invalid.count();
+    let kept = name.chars().count() - count;
+    let Some(bytes) = stored.len().checked_sub(kept) else {
+        return false;
+    };
+    stored
+        .get(first..first + bytes / count)
+        .is_some_and(|mask| sanitize_name(name, mask) == stored)
 }
 
 // Java uses Matcher.replaceAll with no capture groups. A backslash quotes
@@ -141,6 +163,17 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_name_requires_one_consistent_mask() {
+        assert!(could_sanitize_to("part/name", "part__name"));
+        assert!(could_sanitize_to("p.é/name", "p_x__x__x_name"));
+        assert!(could_sanitize_to("1part", "_1part"));
+        assert!(could_sanitize_to("par.t", "part"));
+        assert!(!could_sanitize_to("a.b/c", "a__bXXc"));
+        assert!(!could_sanitize_to("count(1)", "part"));
+        assert!(!could_sanitize_to("part_name", "part__name"));
+    }
+
+    #[test]
     fn test_sanitize_struct_inside_a_list() {
         let configs = HudiConfigs::new([(ENABLED, "true")]);
         let child = Field::new("sensor.id", DataType::Int64, false);
@@ -186,10 +219,10 @@ mod tests {
         };
         table.append([row("part/name")]).await.unwrap();
         let error = table
-            .delete_records([row("part/name"), row("other/name")])
+            .delete_records([row("part/name"), row("part//name")])
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("other/name"));
+        assert!(error.to_string().contains("part//name"));
         let deleted = table.delete_records([row("part/name")]).await.unwrap();
         assert_eq!(deleted.num_deletes, 1);
     }

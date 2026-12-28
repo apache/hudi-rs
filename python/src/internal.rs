@@ -1753,6 +1753,8 @@ impl HudiTable {
     ///         ``hoodie.properties``. Read options belong on the reader, not here. The write
     ///         option ``hoodie.hfile.compression.algorithm`` is not stored; it applies to the
     ///         metadata table's initial files and to writes through the returned table.
+    ///         The two ``hoodie.streamer.source.sanitize.*`` field name options also
+    ///         apply only to the returned handle.
     ///     storage_options (Optional[Dict[str, str]]): Storage options such as cloud credentials.
     ///
     /// Returns:
@@ -1999,8 +2001,9 @@ impl HudiTable {
     /// deletes without building key strings in Python. When the rows also carry
     /// every partition column, each key is deleted only in its row's partition;
     /// without partition columns, in any partition. Other column values are ignored.
-    /// On a partitioned table, a batch with no partition columns must use legal
-    /// Avro column names or names that sanitize to fields of the table.
+    /// If all partition columns are missing, the delete fails when an extra
+    /// column name could become a partition column under a different Avro
+    /// sanitization mask.
     ///
     /// Parameters:
     ///     data (WriteData): Rows holding the record key columns; see

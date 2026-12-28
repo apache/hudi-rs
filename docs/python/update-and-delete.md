@@ -137,10 +137,11 @@ When the rows also carry every partition column, each key is deleted only in its
 partition. Without partition columns, the key matches in any partition.
 
 If you [sanitize column names](write.md#write-columns-with-names-avro-does-not-allow),
-use the same options for `delete_records` or pass the stored names. For example, if
-`part/name` was stored as `part__name`, pass `part__name` even on a handle without those
-options. When no partition column is recognized on a partitioned table, the delete fails
-if any name is invalid in Avro and does not map to a table column.
+use the same options for `delete_records` or pass the stored names. For example, on a table
+partitioned by `part__name`, a handle without those options would miss `part/name` and
+delete across partitions. If all partition columns are missing, the delete fails when
+another mask could turn an extra column name into a partition column. Unrelated columns
+such as `count(1)` in this example are ignored.
 
 ```python
 result = table.delete_records(pa.table({"uuid": ["b", "d"]}))

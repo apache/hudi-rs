@@ -754,15 +754,14 @@ def pandas():
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_sanitize_avro_field_names(tmp_path, table_type):
     path = str(tmp_path / "episodes")
+    options = {"hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"}
     table = HudiTable.create(
         path,
         table_type=table_type,
         record_key="episode__id",
         partition_by="part__name",
         ordering_fields="meta.ts",
-        hudi_options={
-            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
-        },
+        hudi_options=options,
     )
 
     def row(ts):
@@ -779,7 +778,7 @@ def test_sanitize_avro_field_names(tmp_path, table_type):
     # A renamed key on a new table needs no commit schema.
     assert table.delete_records(pa.table({"episode.id": ["a"]})).num_deletes == 0
     table.append(row(1))
-    table = HudiTable(path)
+    table = HudiTable(path, options=options)
     table.upsert(row(2))
     read = pa.Table.from_batches(HudiTable(path).read())
     assert read.select(
@@ -817,6 +816,32 @@ def test_sanitize_avro_field_names_is_opt_in(tmp_path):
     assert pa.Table.from_batches(table.read())["observation_state"].to_pylist() == [3]
 
 
+def test_sanitize_options_belong_to_the_writer(tmp_path):
+    path = tmp_path / "events"
+    enabled = "hoodie.streamer.source.sanitize.invalid.schema.field.names"
+    mask = "hoodie.streamer.source.sanitize.invalid.char.mask"
+    writer = HudiTable.create(
+        str(path), record_key="id", hudi_options={enabled: "true", mask: "_"}
+    )
+    data = pa.table({"id": ["a"], "sensor.id": [1]})
+    writer.append(data)
+    assert "sensor_id" in writer.get_schema().names
+    props = (path / ".hoodie" / "hoodie.properties").read_text()
+    assert enabled not in props and mask not in props
+    reopened = HudiTable(str(path), options={enabled: "false"})
+    assert "sensor_id" in reopened.get_schema().names
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_records_ignores_unrelated_expression(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"), record_key="id", partition_by="part", table_type=table_type
+    )
+    table.append(pa.table({"id": ["a"], "part": ["p"]}))
+    keys = pa.table({"id": ["a"], "count(1)": [1]})
+    assert table.delete_records(keys).num_deletes == 1
+
+
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_delete_records_rejects_unrecognized_partition_name(tmp_path, table_type):
     path = str(tmp_path / "t")
@@ -826,7 +851,12 @@ def test_delete_records_rejects_unrecognized_partition_name(tmp_path, table_type
     enabled = {"hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"}
     table = HudiTable(path, options=enabled)
     early_handle = HudiTable(path, options=enabled)
-    table.append(pa.table({"id": ["a"], "part/name": ["p"], "sensor.id": [1]}))
+    # The wrong mask "_" would turn the partition name into a real data column.
+    table.append(
+        pa.table(
+            {"id": ["a"], "part/name": ["p"], "part_name": ["x"], "sensor.id": [1]}
+        )
+    )
     other = pa.table({"id": ["a"], "part/name": ["other"]})
     assert table.delete_records(other).num_deletes == 0
 

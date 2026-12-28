@@ -1197,9 +1197,8 @@ impl Table {
     /// without building key strings first. When the rows also carry every partition field, each
     /// key is deleted only in its row's partition; without partition fields, in any partition, as
     /// a bare key does for [`Self::delete_keys`]. Other column values are ignored.
-    /// To avoid mistaking an unrecognized partition column for a key-only delete, a batch
-    /// missing all partition fields on a partitioned table must use legal Avro column names
-    /// or names that sanitize to fields of the table.
+    /// When all partition fields are missing, the delete fails if an extra column name
+    /// could become a partition field under a different Avro sanitization mask.
     ///
     /// # Errors
     ///

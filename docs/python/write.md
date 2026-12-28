@@ -117,7 +117,9 @@ print(pa.Table.from_batches(episodes.read())["observation__state"].to_pylist())
 
 Each invalid character, including a leading digit, is replaced with `__` by default.
 Set `hoodie.streamer.source.sanitize.invalid.char.mask` to change the replacement.
-Two fields at the same level cannot end up with the same name, such as `a.b` and `a__b`.
+Both settings apply only to this handle. To sanitize names after reopening the table,
+pass the settings again in `HudiTable(path, options=...)`. Two fields at the same level
+cannot end up with the same name, such as `a.b` and `a__b`.
 
 Reads return the stored names. Use those names for record keys, partition columns and
 ordering fields. For example, `meta__ts` is the stored name of a top-level column called
