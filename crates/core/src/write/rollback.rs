@@ -26,10 +26,12 @@
 //! marker dir is cleaned up. A rollback interrupted after its plan was
 //! persisted is resumed from that plan.
 //!
-//! A compaction a crash left inflight is rolled back the same way when it is
-//! next run, but keeps its requested file and the heartbeat of the runner that
-//! claimed it, so it runs again from the same plan (Java
-//! `HoodieTable#rollbackInflightCompaction`).
+//! A compaction or clustering a crash left inflight is rolled back the same
+//! way when it is next run, but keeps its requested file and the heartbeat of
+//! the runner that claimed it, so it runs again from the same plan (Java
+//! `HoodieTable#rollbackInflightCompaction` and `rollbackInflightClustering`).
+//! A clustering whose plan can no longer complete is rolled back with its
+//! plan, as Java's `purgePendingClustering` does.
 //!
 //! A pending instant whose heartbeat is live belongs to a write still running
 //! in another handle or process. Nothing is rolled back then, and the write
@@ -88,9 +90,11 @@ struct PendingRollback {
 enum PendingKind {
     /// Commits, delta commits and replace commits: the data writes.
     DataWrite,
-    /// Compactions, which belong to the compaction verb rather than to the
-    /// eager rollback every write runs.
-    Compaction,
+    /// Table services of the named action run from a plan (compaction,
+    /// clustering), which belong to their verb rather than to the eager
+    /// rollback every write runs: one that reached inflight is rolled back and
+    /// reverted to requested, and a requested one is left as is.
+    TableService { action: &'static str },
 }
 
 impl PendingKind {
@@ -99,9 +103,29 @@ impl PendingKind {
             PendingKind::DataWrite => {
                 matches!(action, "commit" | "deltacommit" | "replacecommit")
             }
-            PendingKind::Compaction => action == "compaction",
+            PendingKind::TableService { action: name } => action == name,
         }
     }
+
+    fn table_service(action: &Action) -> Result<Self> {
+        let action = match action {
+            Action::Compaction => "compaction",
+            Action::Clustering => "clustering",
+            other => {
+                return Err(CoreError::InvalidValue(format!(
+                    "{} is not a table service that reverts to its plan",
+                    other.as_ref()
+                )));
+            }
+        };
+        Ok(PendingKind::TableService { action })
+    }
+}
+
+/// Whether a rollback of a target of `action` that a crash left pending is
+/// resumed keeping the target's plan: a compaction's or a clustering's.
+fn reverts_to_requested(action: &str) -> bool {
+    matches!(action, "compaction" | "clustering")
 }
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
@@ -279,24 +303,36 @@ pub(crate) async fn claim_pending_table_service(
         .await
 }
 
-/// Make the pending compaction `instant`, which this handle has claimed,
-/// ready to run from its plan (Java `HoodieTable#rollbackInflightCompaction`):
-/// one a crash left inflight is rolled back from its markers by a rollback
-/// instant and reverted to requested, keeping the plan; a rollback a crash
-/// left pending on it is resumed. A requested compaction is left as is.
-pub(crate) async fn revert_compaction_to_requested(table: &Table, instant: &str) -> Result<()> {
+/// Make the pending table service `instant` of `action` (a compaction or a
+/// clustering), which this handle has claimed, ready to run from its plan
+/// (Java `HoodieTable#rollbackInflightCompaction` and
+/// `rollbackInflightClustering`): one a crash left inflight is rolled back
+/// from its markers by a rollback instant and reverted to requested, keeping
+/// the plan; a rollback a crash left pending on it is resumed. A requested
+/// one is left as is.
+pub(crate) async fn revert_table_service_to_requested(
+    table: &Table,
+    instant: &str,
+    action: &Action,
+) -> Result<()> {
+    let kind = PendingKind::table_service(action)?;
     let storage = table.file_system_view.storage.clone();
     let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    rollback_pending_instants(table, PendingKind::Compaction, listing, Some(instant)).await?;
+    rollback_pending_instants(table, kind, listing, Some(instant)).await?;
     Ok(())
 }
 
-/// Resume the pending rollbacks of compactions whose plans are gone, as an
-/// interrupted rollback that also deleted its target's requested file leaves
-/// them: nothing runs that compaction again, so nothing else would finish
-/// what the rollback started. One whose target completed is left, with a
-/// warning, for the engine that scheduled it.
-pub(crate) async fn resume_orphaned_compaction_rollbacks(table: &Table) -> Result<()> {
+/// Resume the pending rollbacks of table services of `action` (compactions
+/// or clusterings) whose plans are gone, as an interrupted rollback that also
+/// deleted its target's requested file leaves them: nothing runs that service
+/// again, so nothing else would finish what the rollback started. One whose
+/// target completed is left, with a warning, for the engine that scheduled
+/// it.
+pub(crate) async fn resume_orphaned_table_service_rollbacks(
+    table: &Table,
+    action: &Action,
+) -> Result<()> {
+    let kind = PendingKind::table_service(action)?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let listing = list_timeline(storage.as_ref(), &timeline).await?;
@@ -312,15 +348,16 @@ pub(crate) async fn resume_orphaned_compaction_rollbacks(table: &Table) -> Resul
         let Some(target) = rollback.plan.instant_to_rollback else {
             continue;
         };
-        if target.action != "compaction"
+        if !kind.matches(&target.action)
             || pending.iter().any(|p| p.timestamp == target.commit_time)
         {
             continue;
         }
         if completed.contains(&target.commit_time) {
             log::warn!(
-                "pending rollback {rollback_ts} targets completed compaction {}; it is left \
-                 for the engine that scheduled it",
+                "pending rollback {rollback_ts} targets completed {} {}; it is left for the \
+                 engine that scheduled it",
+                target.action,
                 target.commit_time
             );
             continue;
@@ -328,13 +365,7 @@ pub(crate) async fn resume_orphaned_compaction_rollbacks(table: &Table) -> Resul
         orphaned.push(target.commit_time);
     }
     for target in orphaned {
-        rollback_pending_instants(
-            table,
-            PendingKind::Compaction,
-            listing.clone(),
-            Some(&target),
-        )
-        .await?;
+        rollback_pending_instants(table, kind, listing.clone(), Some(&target)).await?;
     }
     Ok(())
 }
@@ -354,8 +385,8 @@ async fn rollback_pending_instants(
     pending.retain(|instant| {
         kind.matches(&instant.action)
             && only.is_none_or(|only| instant.timestamp == only)
-            // A requested compaction wrote nothing, so it runs as it is.
-            && (kind != PendingKind::Compaction
+            // A requested table service wrote nothing, so it runs as it is.
+            && (kind == PendingKind::DataWrite
                 || instant.fencing_files.iter().any(|n| n.ends_with(".inflight")))
     });
     let mut resumable = HashMap::new();
@@ -371,7 +402,7 @@ async fn rollback_pending_instants(
             continue;
         };
         // A rollback follows its target: a data write's to the eager pass
-        // every write runs, a compaction's to the compaction verb.
+        // every write runs, a table service's to its verb.
         if !kind.matches(&target.action) || only.is_some_and(|only| target.commit_time != only) {
             continue;
         }
@@ -604,7 +635,7 @@ pub(crate) fn action_from_fencing_name(name: &str, timestamp: &str) -> String {
     }
 }
 
-/// Pending data and compaction instants, pending rollback instants, and the
+/// Pending data, compaction and clustering instants, pending rollback instants, and the
 /// timestamps of completed instants.
 fn find_pending_instants(
     listing: TimelineListing,
@@ -617,10 +648,12 @@ fn find_pending_instants(
     let mut rollbacks = Vec::new();
     for instant in listing.pending {
         match instant.action.as_str() {
-            "commit" | "deltacommit" | "replacecommit" | "compaction" => pending.push(instant),
+            "commit" | "deltacommit" | "replacecommit" | "compaction" | "clustering" => {
+                pending.push(instant)
+            }
             "rollback" => rollbacks.push(instant),
-            // Other table services (clean, clustering, indexing) belong to
-            // the engine that scheduled them.
+            // Other table services (clean, indexing) belong to the engine
+            // that scheduled them.
             _ => {}
         }
     }
@@ -901,12 +934,13 @@ async fn rollback_instant(
     // Java order: inflight first, then requested, before the rollback
     // completes (`finishRollback`). A failure leaves the rollback pending, so
     // the next write resumes it instead of planning a second one. A
-    // compaction keeps both until the rollback completes, and then only its
-    // plan (`rollbackInflightInstant` then `revertInstantFromInflightToRequested`).
+    // compaction or clustering keeps both until the rollback completes, and
+    // then only its plan (`rollbackInflightInstant` then
+    // `revertInstantFromInflightToRequested`).
     let fencing_files = pending
         .map(|p| p.fencing_files.as_slice())
         .unwrap_or_default();
-    let reverts_to_requested = target.action == "compaction";
+    let reverts_to_requested = reverts_to_requested(&target.action);
     if !reverts_to_requested {
         for fencing in fencing_files
             .iter()
@@ -951,9 +985,9 @@ async fn rollback_instant(
     }
 
     delete_marker_dir(storage, failed_ts).await;
-    // A reverted compaction stays pending and the runner that claimed it holds
-    // its heartbeat; deleting that would let another runner take the instant.
-    // A compaction whose plan is gone has no runner, so its heartbeat goes.
+    // A reverted table service stays pending and the runner that claimed it
+    // holds its heartbeat; deleting that would let another runner take the
+    // instant. One whose plan is gone has no runner, so its heartbeat goes.
     if reverts_to_requested && pending.is_some() {
         return Ok(());
     }

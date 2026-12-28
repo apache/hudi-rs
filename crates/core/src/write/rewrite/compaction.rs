@@ -242,7 +242,8 @@ pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult>
     // instant as crashed and roll it back.
     let _running = CompactionInProgress::acquire(table_base_path(table))?;
     table.reload_timeline_for_compaction().await?;
-    crate::write::rollback::resume_orphaned_compaction_rollbacks(table).await?;
+    crate::write::rollback::resume_orphaned_table_service_rollbacks(table, &Action::Compaction)
+        .await?;
     let mut result = CompactionResult::default();
     // The listing only orders the candidates: each is claimed again before it
     // runs, since another runner may take one meanwhile.
@@ -399,7 +400,8 @@ async fn run_claimed(
         }
         Err(error) => return Err(error),
     };
-    crate::write::rollback::revert_compaction_to_requested(table, instant).await?;
+    crate::write::rollback::revert_table_service_to_requested(table, instant, &Action::Compaction)
+        .await?;
     table.timeline.reload_completed_commits().await?;
     table.clear_read_caches();
     execute_compaction(table, instant, slices).await.map(Some)
@@ -626,7 +628,7 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
 /// milliseconds, raised past the previous one so two runs in this process
 /// never share it. A re-run in another process starts after the crashed
 /// run's heartbeat expired, so later than any time the crashed run took.
-fn next_attempt_id() -> i64 {
+pub(super) fn next_attempt_id() -> i64 {
     static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let now = chrono::Utc::now().timestamp_millis();
     let previous = LAST

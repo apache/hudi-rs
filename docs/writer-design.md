@@ -46,6 +46,9 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- Clustering (experimental), on demand: Java's clustering plan, scheduled as a
+  `.clustering.requested` instant and run, with any clustering another engine
+  left pending, to a Java-shaped `.replacecommit` and metadata table update.
 - DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
   table provider, which run `append` and `overwrite`.
 
@@ -53,10 +56,10 @@ design as implemented in `crates/core/src/write/`.
 
 - Write bindings for C++ (the read path covers it; Python has the full write
   API).
-- Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
-  clustering and cleaning, but does not schedule or execute them natively);
-  log compaction; compaction strategies other than "every file slice with log
-  files"; metadata table timeline archival.
+- Cleaning as a *driver* (hudi-rs interoperates with Spark-run cleaning, but
+  does not schedule or execute it natively); clustering strategies other than
+  Java's default; log compaction; compaction strategies other than "every file
+  slice with log files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
 
@@ -312,14 +315,19 @@ blocks of an instant that is active on neither timeline (§3.3).
   behind. New inserts skip it when packing small files
   (`UpsertPartitioner#filterSmallFilesInClustering`), and compaction leaves it
   out (`BaseHoodieCompactionPlanGenerator`). The plans are those of the
-  timeline the write listed when it started, and, when a clustering was
-  scheduled in this process since, those pending under the completion lock:
-  a write into a group such a clustering planned is refused there as a
-  conflicting write, removes its data files and metadata table logs, and
-  leaves its pending instant for the next write's rollback. A clustering
-  another process schedules while the write runs is seen only when the write
-  starts, as in Java, whose single-writer commit runs no conflict check;
-  catching it takes a multi-writer concurrency mode, not yet implemented.
+  timeline the write listed when it started. When this process scheduled,
+  started or completed a clustering since, whichever process stored its
+  plan, the write checks again under the completion lock: a write into a
+  group a pending plan reads, or that a replacecommit completed since
+  retired, is refused there as a conflicting write, removes its data files
+  and metadata table logs, and leaves its pending instant for the next
+  write's rollback. A clustering another process schedules and runs while
+  the write runs is seen only when the write starts, as in Java, whose
+  single-writer commit runs no conflict check; catching it takes a
+  multi-writer concurrency mode, not yet implemented. Likewise, a write that
+  completes after another process stored a plan but before this process
+  starts running it is not re-checked, and the run then drops its update, as Java's
+  single-writer clustering does.
   Staged commits keep the stricter check of the writer spec.
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new

@@ -1161,10 +1161,11 @@ pub(crate) async fn ensure_written_groups_not_clustering(
             .flat_map(|(partition, ids)| ids.into_iter().map(move |id| (partition.clone(), id))),
     );
     // The plans pending when the write listed the timeline were checked as it
-    // planned; only a clustering this process scheduled since can add one. A
-    // plan another process stores meanwhile is not looked for, as Java's
-    // single-writer commit runs no conflict check: the lock provider is
-    // in-process, and catching it takes a multi-writer concurrency mode.
+    // planned; only a clustering this process scheduled, started or completed
+    // since can add one. A plan another process stores meanwhile is not looked
+    // for, as Java's single-writer commit runs no conflict check: the lock
+    // provider is in-process, and catching it takes a multi-writer concurrency
+    // mode.
     let scheduled_since = table
         .scheduled_clusterings_before_listing
         .is_none_or(|before| {
@@ -1184,7 +1185,22 @@ pub(crate) async fn ensure_written_groups_not_clustering(
             .iter()
             .map(|(partition, id)| (partition.as_str(), id.as_str())),
     ) {
-        Ok(()) => return Ok(()),
+        // A clustering scheduled since the write planned may also have run and
+        // completed meanwhile, replacing a group the write wrote; the write
+        // only wrote groups live when it listed, so any completed
+        // replacecommit that retired one completed since.
+        Ok(()) => {
+            let replaced = replaced_file_groups(table, &files).await?;
+            match touched.iter().find(|(partition, id)| {
+                replaced.contains(&FileGroup::new(id.clone(), partition.clone()))
+            }) {
+                None => return Ok(()),
+                Some((partition, id)) => CoreError::conflicting_write(format!(
+                    "cannot commit {instant}: it conflicts with a later commit: a replacecommit \
+                     retired file group '{id}' in partition '{partition}'"
+                )),
+            }
+        }
         // A clustering scheduled since the write planned: a lost race.
         Err(CoreError::Write(refusal)) if refusal.contains("pending clustering") => {
             CoreError::conflicting_write(refusal)

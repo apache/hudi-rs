@@ -65,11 +65,12 @@ pub use operation::WriteOperationType;
 pub use rewrite::handles::{
     AppendHandle, CreateHandle, MergeHandle, WriteHandleBuilder, WriteStatus,
 };
-pub use rewrite::{CompactionResult, UpsertOptions};
+pub use rewrite::{ClusteringResult, CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
-    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, run_compaction,
-    schedule_clustering, schedule_compaction, update_filter, upsert_batches,
+    await_async_compaction, cluster_table, compact_table, delete_filter, delete_keys,
+    delete_records, dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
+    run_clustering, run_compaction, schedule_clustering, schedule_compaction, update_filter,
+    upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
@@ -1409,9 +1410,8 @@ pub(crate) struct UpdatedMetadataTable {
 /// it writes, since the metadata delta commit, completed only after both,
 /// keeps them from every reader until then.
 ///
-/// `log_put` is how the files and stats partition logs are stored. A table
-/// service writes no record index, so its record index logs keep the data
-/// write's form.
+/// `log_put` is how the logs of every partition are stored, the record
+/// index's included, which a clustering moves keys in.
 pub(crate) async fn update_metadata_table(
     table: &crate::table::Table,
     instant: &str,
@@ -1462,7 +1462,7 @@ pub(crate) async fn update_metadata_table(
             {
                 return Ok(Vec::new());
             }
-            metadata::update_record_index(
+            metadata::update_record_index_with(
                 storage.as_ref(),
                 instant,
                 record_index_entries,
@@ -1470,6 +1470,7 @@ pub(crate) async fn update_metadata_table(
                 metadata::record_index_num_file_groups_for_write(table).await?,
                 write_task_parallelism(table),
                 codec,
+                log_put,
             )
             .await
         };
@@ -1651,6 +1652,12 @@ pub(crate) async fn complete_updated_write(
     let timeline_dir = append::timeline_dir(table);
     let commit_bytes = bytes::Bytes::from(commit_bytes);
     let completed_writes = lock::completed_write_count(table);
+    // A clustering this process completes retires file groups a write that
+    // listed before may be writing; the write's completion re-checks them
+    // when this count moved since it listed. The move as the run started
+    // already covers this; this one is kept as a second guard.
+    let clustering_runs = matches!(table_service_action, Some(Action::Clustering))
+        .then(|| lock::scheduled_clustering_count(table));
     // Keep the heartbeat running in the client if the caller stops waiting once
     // completion starts, so one spawned task holds the table lock across the
     // metadata delta commit, rollback check, and data commit put.
@@ -1711,10 +1718,16 @@ pub(crate) async fn complete_updated_write(
             // way, and may have listed without this commit, finds it moved on.
             let completed_before =
                 completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(runs) = &clustering_runs {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let put = task_storage
                 .put_file_if_absent(&commit_relative_path, commit_bytes_for_put)
                 .await;
             completed_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(runs) = &clustering_runs {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             put?;
             Ok((completed, completed_before))
         }

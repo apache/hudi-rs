@@ -55,8 +55,8 @@ use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
-use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
+use hudi::table::{ClusteringResult, CompactionResult};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
@@ -2247,6 +2247,56 @@ impl HudiTable {
         .map_err(PyErr::from)
     }
 
+    /// Cluster the table (experimental), as Java's table service client clusters
+    /// inline: run every pending clustering, oldest first, then schedule one with
+    /// :meth:`schedule_clustering` and run it. A pending clustering whose heartbeat
+    /// is live runs in another handle or process and is left to it, and one this
+    /// build cannot run stays pending. As with Java's default, a clustering is not
+    /// checked against commits since its plan; writes to its file groups are
+    /// refused instead. Each planned group is rewritten into the plan's number of new file
+    /// groups, sorted by ``hoodie.clustering.plan.strategy.sort.columns`` when set,
+    /// and the instant completes as a ``replacecommit``. Rows keep their
+    /// ``_hoodie_commit_time``.
+    ///
+    /// Returns:
+    ///     HudiClusteringResult: The latest clustering completed; its
+    ///     ``requested_time`` is ``None`` when none was.
+    ///
+    /// Raises:
+    ///     HudiCoreError: As :meth:`schedule_clustering` raises.
+    fn cluster(&mut self, py: Python) -> PyResult<HudiClusteringResult> {
+        let result = py.detach(|| {
+            rt().block_on(self.inner.cluster())
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiClusteringResult::from(result))
+    }
+
+    /// Run the pending clustering at ``instant`` from its plan (experimental),
+    /// whichever engine scheduled it, and complete it as a ``replacecommit``. A
+    /// clustering a crash left inflight is first rolled back and reverted to
+    /// requested, keeping its plan.
+    ///
+    /// Parameters:
+    ///     instant (str): The requested time of the pending clustering.
+    ///
+    /// Returns:
+    ///     HudiClusteringResult: The completed clustering.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If ``instant`` is not a pending clustering, its heartbeat is
+    ///         live because another handle or process runs it, or its plan cannot run
+    ///         here: its execution strategy is not implemented, a sort column cannot be
+    ///         resolved, a file it names is gone, or ``hoodie.clustering.max.parallelism``
+    ///         or ``hoodie.clustering.plan.strategy.max.bytes.per.group`` is not a count.
+    fn run_clustering(&mut self, instant: &str, py: Python) -> PyResult<HudiClusteringResult> {
+        let result = py.detach(|| {
+            rt().block_on(self.inner.run_clustering(instant))
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiClusteringResult::from(result))
+    }
+
     /// Start a write whose files are staged by write handles, possibly on other
     /// processes or machines, and return its instant time.
     ///
@@ -2515,6 +2565,56 @@ impl From<CompactionResult> for HudiCompactionResult {
             completion_time: r.completion_time,
             num_file_groups: r.num_file_groups,
             num_log_files: r.num_log_files,
+            num_writes: r.num_writes,
+        }
+    }
+}
+
+/// Outcome of :meth:`HudiTable.cluster` and :meth:`HudiTable.run_clustering`.
+///
+/// Attributes:
+///     requested_time (Optional[str]): Requested time of the completed clustering,
+///         or ``None`` when no clustering was completed.
+///     completion_time (Optional[str]): When its ``replacecommit`` completed.
+///     num_replaced_file_groups (int): File groups the clustering replaced.
+///     num_new_file_groups (int): File groups it wrote.
+///     num_writes (int): Rows written to the new file groups.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, get_all)]
+pub struct HudiClusteringResult {
+    requested_time: Option<String>,
+    completion_time: Option<String>,
+    num_replaced_file_groups: usize,
+    num_new_file_groups: usize,
+    num_writes: usize,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiClusteringResult {
+    fn __repr__(&self) -> String {
+        let quoted = |t: &Option<String>| {
+            t.as_ref()
+                .map_or_else(|| "None".to_string(), |t| format!("'{t}'"))
+        };
+        format!(
+            "HudiClusteringResult(requested_time={}, completion_time={}, num_replaced_file_groups={}, num_new_file_groups={}, num_writes={})",
+            quoted(&self.requested_time),
+            quoted(&self.completion_time),
+            self.num_replaced_file_groups,
+            self.num_new_file_groups,
+            self.num_writes,
+        )
+    }
+}
+
+impl From<ClusteringResult> for HudiClusteringResult {
+    fn from(r: ClusteringResult) -> Self {
+        Self {
+            requested_time: r.requested_time,
+            completion_time: r.completion_time,
+            num_replaced_file_groups: r.num_replaced_file_groups,
+            num_new_file_groups: r.num_new_file_groups,
             num_writes: r.num_writes,
         }
     }

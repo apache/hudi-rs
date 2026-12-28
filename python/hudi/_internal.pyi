@@ -1290,6 +1290,48 @@ class HudiTable:
                 meta fields.
         """
         ...
+    def cluster(self) -> "HudiClusteringResult":
+        """
+        Cluster the table (experimental), as Java's table service client clusters
+        inline: run every pending clustering, oldest first, then schedule one with
+        :meth:`schedule_clustering` and run it. A pending clustering whose heartbeat
+        is live runs in another handle or process and is left to it, and one this
+        build cannot run stays pending. As with Java's default, a clustering is not
+        checked against commits since its plan; writes to its file groups are
+        refused instead. Each planned group is rewritten into the plan's number of new file
+        groups, sorted by ``hoodie.clustering.plan.strategy.sort.columns`` when set,
+        and the instant completes as a ``replacecommit``. Rows keep their
+        ``_hoodie_commit_time``.
+
+        Returns:
+            HudiClusteringResult: The latest clustering completed; its
+            ``requested_time`` is ``None`` when none was.
+
+        Raises:
+            HudiCoreError: As :meth:`schedule_clustering` raises.
+        """
+        ...
+    def run_clustering(self, instant: str) -> "HudiClusteringResult":
+        """
+        Run the pending clustering at ``instant`` from its plan (experimental),
+        whichever engine scheduled it, and complete it as a ``replacecommit``. A
+        clustering a crash left inflight is first rolled back and reverted to
+        requested, keeping its plan.
+
+        Parameters:
+            instant (str): The requested time of the pending clustering.
+
+        Returns:
+            HudiClusteringResult: The completed clustering.
+
+        Raises:
+            HudiCoreError: If ``instant`` is not a pending clustering, its heartbeat is
+                live because another handle or process runs it, or its plan cannot run
+                here: its execution strategy is not implemented, a sort column cannot be
+                resolved, a file it names is gone, or ``hoodie.clustering.max.parallelism``
+                or ``hoodie.clustering.plan.strategy.max.bytes.per.group`` is not a count.
+        """
+        ...
     def start_commit(
         self, operation: str, *, partition_paths: Optional[List[str]] = None
     ) -> str:
@@ -1478,6 +1520,26 @@ class HudiWriteResult:
     num_updates: int
     num_inserts: int
     num_deletes: int
+
+@dataclass(init=False)
+class HudiClusteringResult:
+    """
+    Outcome of :meth:`HudiTable.cluster` and :meth:`HudiTable.run_clustering`.
+
+    Attributes:
+        requested_time (Optional[str]): Requested time of the completed clustering,
+            or ``None`` when no clustering was completed.
+        completion_time (Optional[str]): When its ``replacecommit`` completed.
+        num_replaced_file_groups (int): File groups the clustering replaced.
+        num_new_file_groups (int): File groups it wrote.
+        num_writes (int): Rows written to the new file groups.
+    """
+
+    requested_time: Optional[str]
+    completion_time: Optional[str]
+    num_replaced_file_groups: int
+    num_new_file_groups: int
+    num_writes: int
 
 @dataclass(init=False)
 class HudiCompactionResult:

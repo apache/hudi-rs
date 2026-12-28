@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from hudi import (
+    HudiClusteringResult,
     HudiCompactionResult,
     HudiCoreError,
     HudiQueryType,
@@ -1158,3 +1159,27 @@ def test_schedule_clustering_stores_the_plan_and_refuses_writes_to_it(tmp_path):
     assert table.schedule_clustering() is None
     with pytest.raises(HudiCoreError, match=f"pending clustering {instant}"):
         table.upsert(trips(("t1", "sf", 3, 11.0)))
+
+
+def test_run_clustering_replaces_the_planned_file_groups(tmp_path):
+    table = new_table(tmp_path, "mor")
+    table.upsert(trips(("t1", "sf", 2, 31.0)))
+    before = snapshot(table)
+    instant = table.schedule_clustering()
+
+    result = table.run_clustering(instant)
+
+    assert isinstance(result, HudiClusteringResult)
+    assert result.requested_time == instant and result.completion_time is not None
+    assert result.num_replaced_file_groups == result.num_new_file_groups == 2
+    assert result.num_writes == 3
+    assert "HudiClusteringResult(" in repr(result)
+    timeline = tmp_path / "trips" / ".hoodie" / "timeline"
+    assert any(
+        p.name.startswith(f"{instant}_") and p.name.endswith(".replacecommit")
+        for p in timeline.iterdir()
+    )
+    assert snapshot(table) == before
+    with pytest.raises(HudiCoreError, match=instant):
+        table.run_clustering(instant)
+    table.upsert(trips(("t1", "sf", 3, 32.0)))

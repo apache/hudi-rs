@@ -26,9 +26,13 @@
 //! anything written to the group after the plan would be dropped.
 //!
 //! A write checks the plans of the timeline it listed when it started, and
-//! again under the completion lock when a clustering was scheduled in this
-//! process since. A plan another process stores while the write runs is not
-//! seen, as in Java, whose single-writer commit runs no conflict check and
+//! again under the completion lock when this process scheduled, started or
+//! completed a clustering since, whichever process stored its plan: then it is
+//! also refused for a group a replacecommit completed since retired. A write
+//! that completes after another process stored a plan but before this process
+//! starts running it is not re-checked, and the run then drops its update. A plan
+//! another process stores and runs while the write runs is not seen. Both are
+//! as in Java, whose single-writer commit runs no conflict check and
 //! whose `SparkRejectUpdateStrategy` checks only when the write starts;
 //! catching it takes a multi-writer concurrency mode, not yet implemented.
 

@@ -220,10 +220,15 @@ impl ClusteringPlanConfig {
             &format!("{PARAM_PREFIX}small.file.limit"),
             config.small_file_limit,
         )?;
-        config.max_bytes_per_group = long(
-            &format!("{PARAM_PREFIX}max.bytes.per.group"),
-            config.max_bytes_per_group,
-        )?;
+        let max_bytes_key = format!("{PARAM_PREFIX}max.bytes.per.group");
+        config.max_bytes_per_group = long(&max_bytes_key, config.max_bytes_per_group)?;
+        // The runner reads it as a byte budget, which cannot be negative.
+        if config.max_bytes_per_group < 0 {
+            return Err(CoreError::InvalidValue(format!(
+                "{max_bytes_key} '{}' is not a count",
+                config.max_bytes_per_group
+            )));
+        }
         config.target_file_max_bytes = long(
             &format!("{PARAM_PREFIX}target.file.max.bytes"),
             config.target_file_max_bytes,

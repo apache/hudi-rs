@@ -671,6 +671,7 @@ pub(crate) struct RecordIndexInserts {
 /// `num_groups` shards, the partition's shard modulus. At most
 /// `max_parallelism` tasks route keys, and at most `max_parallelism` shards
 /// are built at once.
+#[cfg(test)]
 pub async fn update_record_index(
     data_storage: &Storage,
     instant: &str,
@@ -713,6 +714,59 @@ pub(crate) async fn update_record_index_behind(
     max_parallelism: usize,
     codec: CompressionCodec,
     gate: Option<RecordIndexGate>,
+) -> Result<Vec<HoodieWriteStat>> {
+    put_record_index(
+        data_storage,
+        instant,
+        entries,
+        inserts,
+        num_groups,
+        max_parallelism,
+        codec,
+        gate,
+        LogPut::Overwrite,
+    )
+    .await
+}
+
+/// [`update_record_index`] with its logs stored as `log_put` says, for a
+/// table service whose logs another runner of the instant may have stored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_record_index_with(
+    data_storage: &Storage,
+    instant: &str,
+    entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    max_parallelism: usize,
+    codec: CompressionCodec,
+    log_put: LogPut<'_>,
+) -> Result<Vec<HoodieWriteStat>> {
+    put_record_index(
+        data_storage,
+        instant,
+        entries,
+        inserts,
+        num_groups,
+        max_parallelism,
+        codec,
+        None,
+        log_put,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_record_index(
+    data_storage: &Storage,
+    instant: &str,
+    entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    max_parallelism: usize,
+    codec: CompressionCodec,
+    gate: Option<RecordIndexGate>,
+    log_put: LogPut<'_>,
 ) -> Result<Vec<HoodieWriteStat>> {
     if entries.is_empty() && inserts.is_empty() {
         return Ok(Vec::new());
@@ -836,9 +890,13 @@ pub(crate) async fn update_record_index_behind(
                 let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
                 let log_rel = format!("record_index/{log_name}");
                 let log_size = log_bytes.len() as i64;
-                data_storage
-                    .put_file(&format!("{METADATA_BASE}/{log_rel}"), log_bytes)
-                    .await?;
+                put_log(
+                    data_storage,
+                    &format!("{METADATA_BASE}/{log_rel}"),
+                    log_bytes,
+                    log_put,
+                )
+                .await?;
                 Ok(Some(HoodieWriteStat {
                     file_id: Some(file_id),
                     path: Some(log_rel),

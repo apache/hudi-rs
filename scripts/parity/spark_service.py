@@ -20,6 +20,11 @@ import sys
 
 from pyspark.sql import SparkSession
 
+# A Spark write that compacts the metadata table inline fails with the 1.2.1
+# Hudi bundle specifically (in `HoodieMetadataPayload`), on a Spark-only table
+# too, so the clustering procedures keep the metadata table from compacting.
+NO_INLINE_METADATA_COMPACTION = "hoodie.metadata.compact.max.delta.commits=1000"
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -37,7 +42,9 @@ def main() -> int:
             "clean",
         ],
     )
-    parser.add_argument("--instant", help="the pending instant compact-execute runs")
+    parser.add_argument(
+        "--instant", help="the pending instant compact-execute or cluster-execute runs"
+    )
     parser.add_argument(
         "--partitions", help="partition paths a scheduled clustering selects, comma-separated"
     )
@@ -70,16 +77,20 @@ def main() -> int:
         ).show(truncate=False)
     elif args.service == "cluster":
         spark.sql(
-            f"CALL run_clustering(path => '{args.path}', op => 'scheduleandexecute')"
+            f"CALL run_clustering(path => '{args.path}', op => 'scheduleandexecute', "
+            f"options => '{NO_INLINE_METADATA_COMPACTION}')"
         ).show(truncate=False)
     elif args.service == "cluster-schedule":
         selected = f", selected_partitions => '{args.partitions}'" if args.partitions else ""
         spark.sql(
-            f"CALL run_clustering(path => '{args.path}', op => 'schedule'{selected})"
+            f"CALL run_clustering(path => '{args.path}', op => 'schedule'{selected}, "
+            f"options => '{NO_INLINE_METADATA_COMPACTION}')"
         ).show(truncate=False)
     elif args.service == "cluster-execute":
+        instants = f", instants => '{args.instant}'" if args.instant else ""
         spark.sql(
-            f"CALL run_clustering(path => '{args.path}', op => 'execute')"
+            f"CALL run_clustering(path => '{args.path}', op => 'execute'{instants}, "
+            f"options => '{NO_INLINE_METADATA_COMPACTION}')"
         ).show(truncate=False)
     elif args.service == "clean":
         # run_clean requires a catalog table name; register the path first.

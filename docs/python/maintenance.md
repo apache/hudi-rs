@@ -17,7 +17,7 @@
   ~ under the License.
 -->
 
-# Maintenance: compaction, archival, cleaning
+# Maintenance: compaction, clustering, archival, cleaning
 
 | Task | In hudi-rs | Since |
 |---|---|---|
@@ -28,10 +28,10 @@
 | Clean old file versions | not yet | |
 | Savepoints | not yet | |
 | Schedule a clustering | [`schedule_clustering()`](#clustering) | unreleased |
-| Run a clustering | not yet | |
+| Run a clustering | [`cluster()`, `run_clustering()`](#clustering) | unreleased |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
-does not have yet (cleaning, clustering) on them.
+does not have yet (cleaning) on them.
 
 While a clustering is pending, whichever engine scheduled it, an upsert, update, delete or
 overwrite that would change a file group in its plan is refused, as Spark refuses it: running the
@@ -145,12 +145,31 @@ None
 `schedule_clustering()` plans a clustering with Apache Hudi's default size-based strategy and
 the table's `hoodie.clustering.*` options, as `plan_clustering()` previews it, and stores the plan
 as a requested clustering instant. It returns the instant time, or `None` when there is nothing
-to cluster. Running the plan in hudi-rs is not yet implemented; Spark can run it. The clustering
-API is marked experimental.
+to cluster. The clustering API is marked experimental.
+
+`run_clustering(instant)` runs a pending plan, whichever engine scheduled it: it reads each
+planned file slice merged, sorts the rows of each group by
+`hoodie.clustering.plan.strategy.sort.columns` when set, writes them into the plan's number of
+new file groups and completes the instant as a replace commit that retires the planned file
+groups. Rows keep their commit time, so clustering adds nothing to
+[incremental reads](incremental-reads.md). `cluster()` works as Hudi's Java client clusters
+inline: it runs any clustering left pending, then schedules one and runs it.
 
 ```python
 instant = table.schedule_clustering()
+result = table.run_clustering(instant)
+print(result.num_replaced_file_groups, result.num_new_file_groups)
+
+table.cluster()
 ```
+
+A clustering that crashed is rolled back and run again from its plan once its heartbeat
+expires. A commit that wrote one of the planned file groups after the plan was made, such as a
+write that started before it, stops the clustering from completing: it is rolled back with its
+plan, and a later `cluster()` plans again. Only the default sort-and-size execution strategy is
+implemented, with linear sort order; a plan of another strategy is refused and stays pending
+for Spark. Each output group is written as one Parquet file, where Spark rolls over to a new
+file at `hoodie.clustering.plan.strategy.target.file.max.bytes`.
 
 ## Timeline archival
 
@@ -161,7 +180,7 @@ archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write e
 completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in four cases:
 
 - At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
-  Spark clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
+  clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
   so once a table has one, its active timeline keeps growing until Spark cleans and archives
   the table.
 - Before a write that is still pending, keeping the last completed commit before it.

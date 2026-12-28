@@ -186,10 +186,12 @@ pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     map.entry(base_path).or_default().clone()
 }
 
-/// A count of the clusterings this process has scheduled on the table, moved
-/// under the table lock before and after each requested file is put. A write
-/// reads it before it lists the timeline, and finds it moved on at its
-/// completion when another handle scheduled a plan its listing may lack.
+/// A count of the clusterings this process has scheduled, started or
+/// completed on the table, moved under the table lock before and after each
+/// requested and completed file is put, and as a run starts. A write reads it
+/// before it lists the timeline, and finds it moved on at its completion when
+/// another handle scheduled a plan its listing may lack, or completed one that
+/// retired a file group it wrote, whichever process stored the plan.
 pub(crate) fn scheduled_clustering_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
     let base_path = table_base_path(table);

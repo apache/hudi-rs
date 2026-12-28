@@ -156,6 +156,16 @@ pub(crate) async fn start(table: &Table, instant: &str, action: Action) -> Resul
             action.as_ref()
         )));
     }
+    if action == Action::Clustering {
+        // A run of a plan this process did not schedule, such as one Spark
+        // stored, counts as a schedule here: writes that listed before it
+        // re-check their file groups at completion, whether the run is still
+        // inflight then or has completed. A write that completed after the
+        // plan was stored but before the run started is not re-checked, as in
+        // Java's single writer.
+        crate::write::lock::scheduled_clustering_count(table)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     let inflight = inflight_instant(instant, &action)?.relative_path_with_base(&timeline)?;
     storage
         .put_file_if_absent(&inflight, Vec::new())
