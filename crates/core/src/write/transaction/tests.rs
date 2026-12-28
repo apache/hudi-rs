@@ -1770,6 +1770,75 @@ async fn test_recommit_completed_instant_only_clears_markers() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
+/// Two processes can complete writes of different actions at one instant time.
+/// A recommit is then refused, keeping its markers, unless one of the completed
+/// commits holds its files.
+#[tokio::test]
+async fn test_recommit_refuses_another_writes_completed_instant() {
+    for (metadata, own_completed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ctx = format!("metadata table enabled: {metadata}, own completed: {own_completed}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let other = table
+            .overwrite([batch("nyc", &[("x", 1)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let own = if own_completed {
+            let options = CommitOptions::default();
+            let result = table
+                .commit(&instant, vec![status.clone()], &schema(), &options)
+                .await
+                .unwrap();
+            create_handle(&table, &instant, "sf", "group-0")
+                .create_marker()
+                .await
+                .unwrap();
+            result.completion_time
+        } else {
+            None
+        };
+        drop(table);
+        let timeline = dir.path().join(".hoodie/timeline");
+        for name in instant_files(&timeline, &other) {
+            let renamed = name.replacen(&other, &instant, 1);
+            std::fs::rename(timeline.join(name), timeline.join(renamed)).unwrap();
+        }
+        let completed = completed_files(dir.path(), &instant).len();
+        assert_eq!(completed, 1 + usize::from(own_completed), "{ctx}");
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await;
+        if own_completed {
+            assert_eq!(result.unwrap().completion_time, own, "{ctx}");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                is_conflict(
+                    &error,
+                    WriteConflictReason::InstantLost,
+                    &[&instant, "another write completed"]
+                ),
+                "{ctx}: {error}"
+            );
+        }
+        assert!(!table.heartbeats.runs_unscoped(&instant), "{ctx}");
+        assert_eq!(
+            markers(&table, &instant).await.len(),
+            usize::from(!own_completed),
+            "{ctx}"
+        );
+    }
+}
+
 /// A commit that failed once its metadata table deltacommit was fenced and
 /// its `files` log written completes on recommit, or is abandoned, with one
 /// completed metadata table deltacommit and a readable table.
@@ -6814,6 +6883,62 @@ async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
     let after = tally(&counts);
     assert!(markers(&table, &instant).await.is_empty());
     std::array::from_fn(|i| after[i] - before[i])
+}
+
+/// A recommit of an instant that completed reads its commit file once,
+/// however many files it holds, and without statuses not at all.
+#[tokio::test]
+async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::table::builder::TableBuilder;
+    use object_store::local::LocalFileSystem;
+
+    for (metadata, files) in [(false, 1), (false, 20), (true, 1), (true, 20)] {
+        let ctx = format!("metadata table enabled: {metadata}, files: {files}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        for n in 0..files {
+            let key = format!("k{n}");
+            let group = format!("group-{n}");
+            statuses.push(stage(&table, &instant, "nyc", &group, &[(&key, 0)]).await);
+        }
+        table
+            .commit(
+                &instant,
+                statuses.clone(),
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        drop(table);
+        let requests = async |statuses: Vec<WriteStatus>| {
+            let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+            let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+                .with_object_store(store)
+                .build()
+                .await
+                .unwrap();
+            let before = tally(&counts);
+            table
+                .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+                .await
+                .unwrap();
+            let after = tally(&counts);
+            let made: [usize; 6] = std::array::from_fn(|i| after[i] - before[i]);
+            made
+        };
+        let without = requests(Vec::new()).await;
+        let with = requests(statuses).await;
+        println!("RECOMMIT {ctx}: without statuses {without:?}, with {with:?}");
+        assert_eq!(with[0], without[0] + 1, "{ctx}: {with:?}");
+        assert_eq!(with[1..], without[1..], "{ctx}: {with:?}");
+    }
 }
 
 /// A staged commit deletes its markers, one per file, in one delete stream,

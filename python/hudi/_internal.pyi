@@ -1309,7 +1309,7 @@ class HudiTable:
         :meth:`commit` after a restart, from the statuses the caller kept for
         ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
         recorded. An instant that already completed keeps its commit and only has
-        its markers deleted.
+        its markers deleted, if that commit holds the files of ``statuses``.
 
         The table lock is in-process, so recommit an instant only once the writer
         that started it has stopped.
@@ -1324,6 +1324,8 @@ class HudiTable:
             HudiWriteResult: The completed commit and its counts.
 
         Raises:
+            HudiWriteConflictError: If another process completed a write of its own
+                at the same instant time, or as :meth:`commit`.
             HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
         """
         ...

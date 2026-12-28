@@ -340,8 +340,7 @@ async fn fence_commit(
 enum CommitState {
     /// Inflight, with its action and the name of its inflight file.
     Inflight(Action, String),
-    /// Completed, with its completion time on timeline layout 2.
-    Completed(Option<String>),
+    Completed,
     Other,
 }
 
@@ -370,15 +369,56 @@ fn staged_inflight_file<'a>(table: &Table, pending: &'a PendingInstant) -> Optio
         .find(|name| name.ends_with(".inflight"))
 }
 
-fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
-    for file in files {
-        if let Ok(parsed) = file.name.parse::<Instant>()
-            && parsed.requested_time == instant
-            && is_staged_action(table, parsed.action.as_ref())
-            && parsed.state == State::Completed
-        {
-            return CommitState::Completed(parsed.completion_time);
+/// The completed instants at `instant` of the actions [`start_commit`]
+/// creates: more than one when two processes gave writes of different actions
+/// the same instant time.
+fn completed_at<'a>(
+    table: &'a Table,
+    files: &'a [FileMetadata],
+    instant: &'a str,
+) -> impl Iterator<Item = Instant> + 'a {
+    files
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(move |parsed| {
+            parsed.requested_time == instant
+                && parsed.state == State::Completed
+                && is_staged_action(table, parsed.action.as_ref())
+        })
+}
+
+/// The completion time of the completed instant at `instant` whose commit
+/// holds every file of `paths`. Fails when none does: another process then
+/// completed a write of its own at that instant time.
+async fn completion_holding(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+    paths: &[&str],
+) -> Result<Option<String>> {
+    for completed in completed_at(table, files, instant) {
+        if paths.is_empty() {
+            return Ok(completed.completion_time);
         }
+        let metadata = table.timeline.get_instant_metadata(&completed).await?;
+        let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+        let committed: HashSet<&str> = metadata
+            .iter_write_stats()
+            .filter_map(|(_, stat)| stat.path.as_deref())
+            .collect();
+        if paths.iter().all(|path| committed.contains(path)) {
+            return Ok(completed.completion_time);
+        }
+    }
+    table.heartbeats.stop(instant).await;
+    Err(CoreError::instant_lost(format!(
+        "cannot commit {instant}: another write completed at its instant time, without its files"
+    )))
+}
+
+fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
+    if completed_at(table, files, instant).next().is_some() {
+        return CommitState::Completed;
     }
     timeline_listing(files)
         .pending
@@ -432,7 +472,7 @@ async fn ensure_not_rolling_back(
 fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Action, &'a str)> {
     match state {
         CommitState::Inflight(action, inflight) => Ok((action, inflight)),
-        CommitState::Completed(_) => Err(CoreError::instant_lost(format!(
+        CommitState::Completed => Err(CoreError::instant_lost(format!(
             "cannot commit {instant}: it is already completed"
         ))),
         CommitState::Other => Err(CoreError::instant_lost(format!(
@@ -758,15 +798,14 @@ pub(crate) async fn commit(
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
         let state = commit_state(table, &files, instant);
-        if let CommitState::Completed(completion) = &state
-            && recommit
-        {
+        if matches!(state, CommitState::Completed) && recommit {
             drop(locked);
+            let completion = completion_holding(table, &files, instant, &paths).await?;
             futures::join!(
                 markers::delete_marker_dir(storage.as_ref(), instant),
                 table.heartbeats.stop(instant)
             );
-            return Ok(write_result(instant, completion.clone(), &stats));
+            return Ok(write_result(instant, completion, &stats));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
         action = started_action.clone();
@@ -1228,7 +1267,7 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
-    if let CommitState::Completed(_) = commit_state(table, &files, instant) {
+    if matches!(commit_state(table, &files, instant), CommitState::Completed) {
         return Err(CoreError::Write(format!(
             "cannot roll back {instant}: it is already completed"
         )));
@@ -1329,7 +1368,7 @@ pub(crate) async fn ensure_committable(
         Err(error) => Err(error),
     };
     if checked.is_err()
-        && !matches!(state, CommitState::Completed(_))
+        && !matches!(state, CommitState::Completed)
         && table.is_metadata_table_enabled()
     {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
@@ -1360,7 +1399,7 @@ pub(crate) async fn ensure_not_rolled_back(
     }
     let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
-        CommitState::Completed(_) => {
+        CommitState::Completed => {
             table.heartbeats.stop(instant).await;
             return Err(CoreError::instant_lost(format!(
                 "instant {instant} was not committed because another commit completed it"

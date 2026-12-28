@@ -503,7 +503,8 @@ pub unsafe extern "C" fn hudi_ffi_table_commit(
 
 /// [`hudi_ffi_table_commit`] after a restart, from the statuses the caller
 /// checkpointed for `instant` (Rust `Table::recommit`). An instant that
-/// already completed keeps its commit. Recommit only once the writer that
+/// already completed keeps its commit, and the call fails when that commit
+/// does not hold the files of the statuses. Recommit only once the writer that
 /// started the instant has stopped.
 ///
 /// # Safety

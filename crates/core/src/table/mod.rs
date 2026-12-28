@@ -3652,8 +3652,11 @@ impl Table {
 
     /// [`Self::commit`] after a restart, from the statuses the caller
     /// checkpointed for `instant`. An instant that already completed keeps
-    /// its commit and has its markers deleted, without a check that this
-    /// writer completed it. Fails if a status's file does not exist.
+    /// its commit and has its markers deleted. Fails with
+    /// [`CoreError::WriteConflict`] when that commit does not hold the files
+    /// of `statuses`, as when another process completed a write of its own at
+    /// the same instant time; given no statuses, that is not checked. Fails if
+    /// a status's file does not exist.
     ///
     /// The instant is opened on this handle before the timeline is read, so
     /// from then on no write verb in this process rolls it back. Under the

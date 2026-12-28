@@ -373,19 +373,21 @@ following Java's write client:
    Without one, the instant is live to the handles of the process that has it
    open, and to every other process it reads as not live, which does not mean
    that its writer has stopped.
-6. `recommit(instant, statuses, schema, options)` completes an inflight instant from
-   the statuses the caller checkpointed (`WriteStatus` serializes), as
+6. `recommit(instant, statuses, schema, options)` completes an inflight instant
+   from the statuses the caller checkpointed (`WriteStatus` serializes), as
    Flink's coordinator recommits an instant on restore. It first opens the
    instant on the handle and, under the LAZY policy, restarts its heartbeat, as
    the coordinator does (`restartHeartbeat`), so no write of this process, nor
-   a writer that reads the heartbeat after that, rolls the instant back. It fails
-   if a status's file is missing, before it touches the metadata table. On a
-   completed instant, it only deletes the markers and the heartbeat, and returns
-   success. It does not check that the completed instant is its own: one of
-   another action that another process completed at the same instant time is
-   taken for it. The table
-   lock is in-process, so `recommit` requires the writer that started the
-   instant to have stopped.
+   a writer that reads the heartbeat after that, rolls the instant back. It
+   fails if a status's file is missing, before it touches the metadata table.
+   On a completed instant, it reads the completed commit file, and when that
+   holds every file of the statuses, deletes the markers and the heartbeat, and
+   returns success. When no completed commit at the instant time holds them,
+   another process completed a write of its own there: it fails with
+   `WriteConflict` and keeps the markers. Given no statuses, it takes the
+   completed instant for its own without reading it. The table lock is
+   in-process, so `recommit` requires the writer that started the instant to
+   have stopped.
 7. `rollback(instant)` rolls back one pending write instant
    (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
    and its metadata table writes, removes the instant, and completes a

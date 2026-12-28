@@ -216,10 +216,10 @@ write that completes second is then refused only at its commit, and on a table
 without a metadata table readers count the rows of its data files, before that
 and after, since its instant time is that of a completed commit. A rollback of
 an instant of `start_commit` is then refused as well, for the same reason, so
-those rows stay. `recommit` is not refused: it takes any completed instant at
-its instant time for its own, without comparing the action, and returns success
-although its write was never committed. On a table with a metadata table its
-rows are then missing without an error.
+those rows stay. `recommit` of an instant that completed reads the commit file
+and fails with `WriteConflict` when it does not hold the caller's files. That
+is one request, or two when both writes completed, made only in this case: a
+commit, and a `recommit` of an instant that is still inflight, make none for it.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a
