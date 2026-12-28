@@ -1038,6 +1038,68 @@ mod tests {
         );
     }
 
+    /// While archival removes a requested instant, it is on both timelines and
+    /// its active file can be empty. Its metadata reads as an empty string from
+    /// that file, and still does once the file is gone and the archived entry,
+    /// which holds no metadata, serves it.
+    #[tokio::test]
+    async fn test_empty_requested_instant_on_both_timelines_reads_as_empty() {
+        let requested = java_entries(Some("mor"))
+            .into_iter()
+            .find(|e| {
+                e.key.1 == "deltacommit" && e.key.2 == State::Requested && e.metadata.is_none()
+            })
+            .unwrap();
+        let mut files = all_fixture_files(".hoodie/history");
+        let active_file = format!(".hoodie/{}.deltacommit.requested", requested.key.0);
+        files.push((active_file.clone(), Vec::new()));
+        let files: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+        let table = table_with(&files);
+
+        let timeline = timeline_for(&table, "6", "true").await.unwrap();
+        let listed = timeline.get_archived_instants(false).await.unwrap();
+        let instant = listed.iter().find(|i| key_of(i) == requested.key).unwrap();
+        assert_eq!(
+            instant.file_name(),
+            active_file.trim_start_matches(".hoodie/")
+        );
+
+        // On both timelines: read from the empty active file.
+        assert_eq!(
+            timeline
+                .active_loader
+                .load_instant_metadata_as_json(instant)
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            timeline
+                .get_instant_metadata_in_json(instant)
+                .await
+                .unwrap(),
+            ""
+        );
+
+        // Archival has removed the active file: read from the archived entry.
+        std::fs::remove_file(table.path().join(&active_file)).unwrap();
+        assert!(
+            timeline
+                .active_loader
+                .load_instant_metadata_as_json(instant)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            timeline
+                .get_instant_metadata_in_json(instant)
+                .await
+                .unwrap(),
+            ""
+        );
+    }
+
     /// A window that selects only commit actions and starts at or above the
     /// earliest active commit reads only the active timeline, so an archive
     /// file it cannot read does not fail it; a window that can reach an
