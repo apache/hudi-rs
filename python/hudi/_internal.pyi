@@ -1748,8 +1748,8 @@ class HudiTimeline:
         """
         Returns the instants of the active timeline with the given actions and states.
 
-        A table service that completes under another action is listed by its pending
-        action only: a compaction completes as ``commit``, a log compaction as
+        A table service is listed under its own action only while pending; once
+        complete, a compaction appears as ``commit``, a log compaction as
         ``deltacommit`` and a clustering as ``replacecommit``. On table version 6 a
         pending clustering is a pending ``replacecommit``. Timeline files of other
         actions, such as indexing, are not listed.
@@ -1784,9 +1784,10 @@ class HudiTimeline:
             instant (HudiInstant): An instant from this timeline.
 
         Returns:
-            str: The contents as a JSON string, or an empty string when the file is
-            empty: the requested file of a ``commit`` or ``deltacommit``, and the
-            inflight file of a table service such as a compaction, clustering or clean.
+            str: The contents as a JSON string, or an empty string when a requested or
+            inflight file is empty: the requested file of a ``commit`` or ``deltacommit``,
+            and the inflight file of a table service such as a compaction, clustering or
+            clean.
         """
         ...
     def get_latest_commit_time(self) -> str:
