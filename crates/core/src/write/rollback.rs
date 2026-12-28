@@ -886,8 +886,7 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    // Only the listings are independent. Keep just the matching paths and
-    // finish deleting their logs before removing the MDT instant files.
+    // Collect matching paths across all partitions before deleting any logs.
     let log_pattern = &format!("_{failed_ts}.log.");
     partitions.retain(|partition| partition != ".hoodie");
     let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
@@ -907,9 +906,10 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
             .collect::<Vec<_>>())
     })
     .await?;
-    for path in logs.into_iter().flatten() {
-        storage.delete_file(&path).await?;
-    }
+    // Keep the MDT instant files in place for retry if any log deletion fails.
+    storage
+        .delete_files(logs.into_iter().flatten().collect())
+        .await?;
     for name in mdt_instant_files {
         storage
             .delete_file(&format!("{mdt_timeline}/{name}"))
