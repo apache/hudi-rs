@@ -77,7 +77,9 @@ use crate::Result;
 use crate::error::CoreError;
 use crate::file_group::log_file::content::PARTIAL_UPDATE_SCHEMA_KEY;
 use crate::file_group::log_file::log_block::{LogBlock, LogBlockContent};
-use crate::file_group::reader_v2::buffer::key_based::{BaseMatch, KeyBasedFileGroupRecordBuffer};
+use crate::file_group::reader_v2::buffer::key_based::{
+    BaseMatch, BaseOrderings, KeyBasedFileGroupRecordBuffer,
+};
 use crate::file_group::reader_v2::buffer::record_positions::{
     base_row_position_array, decode_record_positions,
 };
@@ -662,7 +664,12 @@ impl PositionBasedFileGroupRecordBuffer {
                 continue;
             };
             if event_time && base_orderings.is_none() {
-                base_orderings = Some(self.inner.record_context.ordering_accessor(base)?);
+                base_orderings = Some(BaseOrderings::new(
+                    &self.inner.reader_context,
+                    &self.inner.record_context,
+                    self.inner.emit_delete,
+                    base,
+                )?);
             }
             if let Some(base_orderings) = &base_orderings
                 && !log_beats_base(slot, &index.orderings[i], &base_orderings.value_at(row))
@@ -1433,6 +1440,7 @@ mod tests {
     use crate::file_group::reader_v2::buffer::spillable_map::CONFIG_MERGE_MAX_SIZE;
     use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
     use crate::file_group::record_batches::RecordBatches;
+    use crate::timeline::selector::InstantRange;
     use arrow_array::{ArrayRef, Int32Array, Int64Array, StringArray, StructArray};
     use arrow_schema::{DataType, Field, Schema};
     use base64::Engine;
@@ -2388,6 +2396,79 @@ mod tests {
             assert!(
                 !vectorized.iter().any(|(k, _, _)| k == gone),
                 "{gone} is deleted"
+            );
+        }
+    }
+
+    /// In an incremental read, an update or a delete with a lower ordering value
+    /// wins over a base row outside the window and loses to one inside it, however
+    /// the base row is matched.
+    #[test]
+    fn test_merge_event_time_lets_the_log_win_over_base_rows_outside_the_window() {
+        let mut fields = schema().fields().to_vec();
+        let commit_time = Field::new("_hoodie_commit_time", DataType::Utf8, false);
+        fields.push(Arc::new(commit_time));
+        let table: SchemaRef = Arc::new(Schema::new(fields.clone()));
+        fields.push(Arc::new(Field::new(
+            ROW_INDEX_TEMPORARY_COLUMN_NAME,
+            DataType::Int64,
+            false,
+        )));
+        let commit_times = |times: &[&str]| Arc::new(StringArray::from(times.to_vec())) as ArrayRef;
+        let ordering = [("hoodie.table.ordering.fields", "ts")];
+        let keys = ["old", "new", "old_deleted", "new_deleted"];
+        let mut columns = base_batch(&keys.map(|key| (key, 1, 5))).columns().to_vec();
+        columns.insert(3, commit_times(&["001", "002", "001", "002"]));
+        let base = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+        for way in [
+            MergeWay::Vectorized,
+            MergeWay::PositionMap,
+            MergeWay::RecordKey,
+        ] {
+            let mut buffer = build_buffer_for(table.clone(), "EVENT_TIME_ORDERING", &ordering, &[]);
+            Arc::make_mut(&mut buffer.inner.reader_context).log_instant_range =
+                Some(InstantRange::exact_match(["002", "003"], "UTC"));
+            if matches!(way, MergeWay::RecordKey) {
+                buffer.vectorized = None;
+                buffer.fallback_to_key_based().unwrap();
+            }
+            let update = RecordBatch::try_new(
+                table.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["old", "new"])),
+                    Arc::new(Int32Array::from(vec![100, 100])),
+                    Arc::new(Int64Array::from(vec![3, 3])),
+                    commit_times(&["003", "003"]),
+                ],
+            )
+            .unwrap();
+            let mut update = data_block_from_batch(update, &[0, 1], BASE_INSTANT, "003");
+            buffer.process_data_block(&mut update).unwrap();
+            let mut delete = delete_block_with_positions_ordered(
+                &["old_deleted", "new_deleted"],
+                &[Some(3), Some(3)],
+                &[2, 3],
+                BASE_INSTANT,
+            );
+            buffer.process_delete_block(&mut delete).unwrap();
+            match way {
+                MergeWay::Vectorized => assert!(buffer.vectorized.is_some()),
+                MergeWay::PositionMap => buffer.leave_position_merge().unwrap(),
+                MergeWay::RecordKey => {
+                    assert_eq!(buffer.get_buffer_type(), BufferType::KeyBasedMerge)
+                }
+            }
+            let merged = buffer.merge_base_batch(&base, &table).unwrap().unwrap();
+            assert!(buffer.drain_log_only_inserts(&table).unwrap().is_none());
+            assert_eq!(
+                extract(&merged),
+                [
+                    ("new".to_string(), 1, 5),
+                    ("new_deleted".to_string(), 1, 5),
+                    ("old".to_string(), 100, 3)
+                ],
+                "{way:?}"
             );
         }
     }

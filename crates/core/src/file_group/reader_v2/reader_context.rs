@@ -301,6 +301,15 @@ impl ReaderContext {
                 .is_ok_and(|marker| marker.is_none_or(|(name, _)| !uses_column(&name)))
     }
 
+    /// The commits an incremental read selects, or `None` for any other read.
+    pub(crate) fn incremental_window(&self) -> Option<&InstantRange> {
+        self.log_instant_range.as_ref().or_else(|| {
+            self.instant_range
+                .as_ref()
+                .filter(|range| range.is_bounded_below())
+        })
+    }
+
     /// Get the record context for record-level operations.
     ///
     /// Mirrors Java's `HoodieReaderContext.getRecordContext()`.

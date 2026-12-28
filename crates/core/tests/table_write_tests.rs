@@ -1805,6 +1805,146 @@ async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
     );
 }
 
+/// A compaction inside the window writes a base file that also holds rows from
+/// before it. Such a row must not hide a later update that has a lower ordering
+/// value. Spark with Hudi 1.1.1 returns the update for both windows.
+#[tokio::test]
+async fn test_incremental_read_across_a_compaction_keeps_an_update_with_a_lower_ordering_value() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .create()
+        .await
+        .unwrap();
+    let insert = table
+        .append([ordered_batch(vec![("a", 1, 10)])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_batch(vec![("a", 2, 5)])])
+        .await
+        .unwrap();
+    let compaction = table.compact().await.unwrap();
+    table
+        .upsert([ordered_batch(vec![("a", 3, 6)])])
+        .await
+        .unwrap();
+
+    for (window, start) in [
+        ("after the compaction", compaction.completion_time.unwrap()),
+        ("across the compaction", insert.completion_time.unwrap()),
+    ] {
+        for reader_version in ["1", "2"] {
+            let batches = table
+                .read(
+                    &ReadOptions::new()
+                        .with_query_type(QueryType::Incremental)
+                        .with_start_timestamp(&start)
+                        .with_hudi_option(
+                            HudiReadConfig::FileGroupReaderVersion.as_ref(),
+                            reader_version,
+                        ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                rows_with_event_time(&batches),
+                [("a".to_string(), 3, 6)],
+                "{window}, reader version {reader_version}"
+            );
+        }
+    }
+}
+
+/// An update returned across a compaction takes the columns it leaves out from the
+/// old row, although that row is outside the window, and whatever its ordering
+/// value. Reads with and without a projection.
+#[tokio::test]
+async fn test_incremental_read_across_a_compaction_fills_an_update_from_the_old_row() {
+    let notes = |rows: Vec<(&str, i64, Option<&str>)>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(rows.iter().map(|r| Some(r.0)).collect::<StringArray>()),
+                Arc::new(rows.iter().map(|r| r.1).collect::<Int64Array>()),
+                Arc::new(rows.iter().map(|r| r.2).collect::<StringArray>()),
+            ],
+        )
+        .unwrap()
+    };
+    let unavailable = "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value";
+    for (option, written, expected) in [
+        (("hoodie.table.partial.update.mode", ""), Some("new"), "new"),
+        (
+            ("hoodie.table.partial.update.mode", "IGNORE_DEFAULTS"),
+            None,
+            "old",
+        ),
+        ((unavailable, "__unavailable"), Some("__unavailable"), "old"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["event_time"])
+            .with_option(option.0, option.1)
+            .create()
+            .await
+            .unwrap();
+        let old = |id, event_time| (id, event_time, Some("old"));
+        let insert = table
+            .append([notes(vec![old("lower", 10), old("higher", 10)])])
+            .await
+            .unwrap();
+        // Gives the compaction a log file. It loses to the inserted row.
+        table.upsert([notes(vec![old("lower", 5)])]).await.unwrap();
+        table.compact().await.unwrap();
+        table
+            .upsert([notes(vec![("lower", 6, written), ("higher", 11, written)])])
+            .await
+            .unwrap();
+
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(insert.completion_time.unwrap());
+        for options in [
+            window.clone(),
+            window.clone().with_projection(["id", "note"]),
+        ] {
+            let mut rows = Vec::new();
+            for batch in table.read(&options).await.unwrap() {
+                let column = |name| {
+                    let column = batch.column_by_name(name).unwrap().as_any();
+                    column.downcast_ref::<StringArray>().unwrap().clone()
+                };
+                for (id, note) in column("id").iter().zip(column("note").iter()) {
+                    rows.push((id.unwrap().to_string(), note.map(str::to_string)));
+                }
+            }
+            rows.sort();
+            let expected = Some(expected.to_string());
+            assert_eq!(
+                rows,
+                [
+                    ("higher".to_string(), expected.clone()),
+                    ("lower".to_string(), expected)
+                ],
+                "{option:?}, projection {:?}",
+                options.projection
+            );
+        }
+    }
+}
+
 /// A delete by key carries no ordering value, so it applies whatever the type of
 /// the ordering field, under both file group reader versions.
 #[tokio::test]

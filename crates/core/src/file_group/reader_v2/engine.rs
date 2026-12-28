@@ -646,12 +646,7 @@ impl HoodieFileGroupReader {
         let base = self.base_file_source().await?;
         let converter = self.output_converter.take();
         let required = self.schema_handler.required_schema.clone();
-        let range = self.reader_context.log_instant_range.clone().or_else(|| {
-            self.reader_context
-                .instant_range
-                .clone()
-                .filter(crate::timeline::selector::InstantRange::is_bounded_below)
-        });
+        let range = self.reader_context.incremental_window().cloned();
         let base = base.batches.map(move |item| {
             let batch = item?;
             if let Some(range) = &range
