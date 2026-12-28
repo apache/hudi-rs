@@ -692,16 +692,17 @@ impl TimelineLoader {
     /// as Avro (cleans, rollbacks, restores, savepoints, and the plans of
     /// requested replace commits and pending table services, on both layouts)
     /// carries its writer's schema, so it is decoded through that schema rather
-    /// than a per-action struct, with every field it holds. A file with no
-    /// contents gives an empty string: on both layouts those are the requested
-    /// files of commits and delta commits, and the inflight files of table
-    /// services (compactions, log compactions, clusterings, cleans, rollbacks
-    /// and restores) and of savepoints. An inflight commit or delta commit is
-    /// not empty: it holds the commit metadata the write recorded when it
-    /// started.
+    /// than a per-action struct, with every field it holds. A requested or
+    /// inflight file with no contents gives an empty string: on both layouts
+    /// those are the requested files of commits and delta commits, and the
+    /// inflight files of table services (compactions, log compactions,
+    /// clusterings, cleans, rollbacks and restores) and of savepoints. An
+    /// inflight commit or delta commit is not empty: it holds the commit
+    /// metadata the write recorded when it started. A completed file with no
+    /// contents is decoded like any other, so on layout 2 it is an error.
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;
-        if bytes.is_empty() {
+        if bytes.is_empty() && instant.state != State::Completed {
             return Ok(String::new());
         }
         // Requested commits hold no commit metadata: an empty file, or the
@@ -909,6 +910,41 @@ mod tests {
             }
             assert_no_archived_instants(Arc::new(HudiConfigs::new(options)), folder).await;
         }
+    }
+
+    /// A requested or inflight instant file with no contents reads as an
+    /// empty string. A completed commit file with no contents, as a damaged
+    /// write can leave, is not commit metadata and fails to decode on layout 2.
+    #[tokio::test]
+    async fn test_empty_instant_file_reads_as_empty_string_only_while_pending() {
+        use std::str::FromStr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let timeline_dir = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let files = [
+            "20240101000000000.deltacommit.requested",
+            "20240102000000000.compaction.inflight",
+            "20240103000000000_20240103000001000.commit",
+        ];
+        for file in files {
+            std::fs::write(timeline_dir.join(file), "").unwrap();
+        }
+        let configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            format!("file://{}", dir.path().display()),
+        )]));
+        let storage = create_test_storage(configs.clone());
+        let loader = TimelineLoader::new_layout_two_active(configs, storage);
+
+        for pending in &files[..2] {
+            let instant = Instant::from_str(pending).unwrap();
+            let json = loader.load_instant_metadata_as_json(&instant).await;
+            assert_eq!(json.unwrap(), "", "{pending}");
+        }
+        let completed = Instant::from_str(files[2]).unwrap();
+        let result = loader.load_instant_metadata_as_json(&completed).await;
+        assert!(result.is_err(), "{result:?}");
     }
 
     async fn assert_no_archived_instants(configs: Arc<HudiConfigs>, folder: Option<&str>) {
