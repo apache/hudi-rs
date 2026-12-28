@@ -30,6 +30,7 @@ pub use simple::SimpleIndex;
 use std::collections::{HashMap, HashSet};
 
 use crate::Result;
+use crate::config::HudiConfigs;
 use crate::table::Table;
 
 /// A record key and its partition path.
@@ -321,9 +322,108 @@ pub async fn for_table_checked(table: &Table) -> TableIndex {
     }
 }
 
+/// Warn when `hoodie.index.type` names a non-global Java Hudi index.
+///
+/// Tagging in `hudi-rs` is always global and moves an existing record to its
+/// new partition on upsert; `hoodie.index.type` only selects whether Parquet
+/// base files carry a bloom filter.
+pub(crate) fn warn_non_global_index_type(configs: &HudiConfigs) {
+    let Some(raw) = configs
+        .get_raw("hoodie.index.type")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    match raw.to_ascii_uppercase().as_str() {
+        "SIMPLE" | "BLOOM" | "BUCKET" | "SIMPLE_BUCKET" | "CONSISTENT_HASHING_BUCKET" => {
+            log::warn!(
+                "hoodie.index.type={raw} is non-global in Java Hudi, but hudi-rs always tags \
+                 globally and moves updated keys to their new partition"
+            );
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    struct CaptureWarnLogger(Mutex<Vec<String>>);
+
+    impl log::Log for CaptureWarnLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Warn {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn captured_warnings(run: impl FnOnce()) -> Vec<String> {
+        static LOGGER: OnceLock<&'static CaptureWarnLogger> = OnceLock::new();
+        let logger = *LOGGER.get_or_init(|| {
+            let leaked: &'static CaptureWarnLogger =
+                Box::leak(Box::new(CaptureWarnLogger(Mutex::new(Vec::new()))));
+            let _ = log::set_logger(leaked);
+            log::set_max_level(log::LevelFilter::Warn);
+            leaked
+        });
+        logger.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        run();
+        logger.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[test]
+    fn test_warn_non_global_index_type() {
+        for non_global in ["SIMPLE", "simple", "BLOOM", "BUCKET"] {
+            let configs = HudiConfigs::new(HashMap::from([(
+                "hoodie.index.type".to_string(),
+                non_global.to_string(),
+            )]));
+            let warnings = captured_warnings(|| warn_non_global_index_type(&configs));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("hoodie.index.type") && w.contains(non_global)),
+                "expected non-global index warning for {non_global}, got {warnings:?}"
+            );
+        }
+
+        for global_or_empty in [
+            "",
+            "   ",
+            "GLOBAL_SIMPLE",
+            "GLOBAL_BLOOM",
+            "RECORD_INDEX",
+            "GLOBAL_RECORD_LEVEL_INDEX",
+        ] {
+            let configs = HudiConfigs::new(HashMap::from([(
+                "hoodie.index.type".to_string(),
+                global_or_empty.to_string(),
+            )]));
+            let warnings = captured_warnings(|| warn_non_global_index_type(&configs));
+            assert!(
+                !warnings.iter().any(|w| w.contains("hoodie.index.type")),
+                "unexpected warning for {global_or_empty:?}: {warnings:?}"
+            );
+        }
+
+        let unset = HudiConfigs::empty();
+        let warnings = captured_warnings(|| warn_non_global_index_type(&unset));
+        assert!(!warnings.iter().any(|w| w.contains("hoodie.index.type")));
+    }
 
     #[test]
     fn test_copy_grouper_keeps_a_record_key_once_per_group() {
