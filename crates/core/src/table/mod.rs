@@ -887,6 +887,7 @@ impl Table {
         crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
             self.hudi_configs.raw_options(),
         )?;
+        crate::index::warn_record_index_update_partition_path(self);
         Ok(())
     }
 

@@ -639,6 +639,38 @@ pub fn is_record_index_enabled(table: &Table) -> bool {
     from_partitions.iter().any(|p| p == "record_index")
 }
 
+const RECORD_INDEX_UPDATE_PARTITION_PATH_KEY: &str = "hoodie.record.index.update.partition.path";
+
+/// Warn when `hoodie.record.index.update.partition.path` is explicitly set to
+/// `false` on a table with an active record index.
+///
+/// In Java Hudi, `hoodie.record.index.update.partition.path` defaults to
+/// `false`, keeping updated records in their old partition. In `hudi-rs`,
+/// upserts always move updated records to their new partition.
+pub(crate) fn warn_record_index_update_partition_path(table: &Table) {
+    let active = table.is_metadata_table_enabled() && is_record_index_enabled(table);
+    warn_record_index_update_partition_path_for_configs(&table.hudi_configs, active);
+}
+
+fn warn_record_index_update_partition_path_for_configs(
+    configs: &crate::config::HudiConfigs,
+    record_index_active: bool,
+) {
+    if !record_index_active {
+        return;
+    }
+    let Some(raw) = configs.get_raw(RECORD_INDEX_UPDATE_PARTITION_PATH_KEY) else {
+        return;
+    };
+    if raw.trim().eq_ignore_ascii_case("false") {
+        log::warn!(
+            "{RECORD_INDEX_UPDATE_PARTITION_PATH_KEY}={raw} is not supported: \
+             hudi-rs always moves updated records to their new partition, whereas \
+             Java Hudi with this setting disabled retains the old partition location"
+        );
+    }
+}
+
 /// Whether the record index is both advertised and actually populated.
 ///
 /// Java requires BOTH (`isMetadataPartitionAvailable` AND a non-zero file
@@ -1939,5 +1971,71 @@ mod tests {
             .collect();
         assert_eq!(ids.iter().filter(|id| *id == "e").count(), 1, "{ids:?}");
         assert_eq!(ids.len(), 12, "{ids:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_warn_record_index_update_partition_path() {
+        let absent = crate::config::HudiConfigs::empty();
+        let warnings = crate::test_util::captured_warnings(|| {
+            warn_record_index_update_partition_path_for_configs(&absent, true);
+        });
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains(RECORD_INDEX_UPDATE_PARTITION_PATH_KEY)),
+            "unexpected warning when absent: {warnings:?}"
+        );
+
+        for explicit_false in ["false", "FALSE", " false "] {
+            let configs = crate::config::HudiConfigs::new([(
+                RECORD_INDEX_UPDATE_PARTITION_PATH_KEY,
+                explicit_false,
+            )]);
+            let warnings = crate::test_util::captured_warnings(|| {
+                warn_record_index_update_partition_path_for_configs(&configs, true);
+            });
+            let matching: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.contains(RECORD_INDEX_UPDATE_PARTITION_PATH_KEY))
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "expected single warning for {explicit_false:?}, got {warnings:?}"
+            );
+            assert!(
+                matching[0].contains("moves updated records to their new partition")
+                    && matching[0].contains("retains the old partition"),
+                "unexpected warning message: {:?}",
+                matching[0]
+            );
+
+            let inactive_warnings = crate::test_util::captured_warnings(|| {
+                warn_record_index_update_partition_path_for_configs(&configs, false);
+            });
+            assert!(
+                !inactive_warnings
+                    .iter()
+                    .any(|w| w.contains(RECORD_INDEX_UPDATE_PARTITION_PATH_KEY)),
+                "unexpected warning when record index is inactive: {inactive_warnings:?}"
+            );
+        }
+
+        for non_false in ["true", "TRUE", " true ", "", "   ", "yes", "no", "0", "1"] {
+            let configs = crate::config::HudiConfigs::new([(
+                RECORD_INDEX_UPDATE_PARTITION_PATH_KEY,
+                non_false,
+            )]);
+            let warnings = crate::test_util::captured_warnings(|| {
+                warn_record_index_update_partition_path_for_configs(&configs, true);
+            });
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|w| w.contains(RECORD_INDEX_UPDATE_PARTITION_PATH_KEY)),
+                "unexpected warning for {non_false:?}: {warnings:?}"
+            );
+        }
     }
 }

@@ -114,3 +114,59 @@ pub use object_store;
 pub use write::{UpsertOptions, WriteResult};
 
 use error::Result;
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    struct CaptureWarnLogger {
+        guard: Mutex<()>,
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl log::Log for CaptureWarnLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Warn {
+                self.messages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Run `run` while capturing `log::warn!` messages through the process-wide
+    /// unit-test logger. Serialized internally and intended for `#[serial_test::serial]`
+    /// tests so concurrent unrelated warnings do not pollute assertions.
+    pub(crate) fn captured_warnings(run: impl FnOnce()) -> Vec<String> {
+        static LOGGER: OnceLock<&'static CaptureWarnLogger> = OnceLock::new();
+        let logger = LOGGER.get_or_init(|| {
+            let leaked: &'static CaptureWarnLogger = Box::leak(Box::new(CaptureWarnLogger {
+                guard: Mutex::new(()),
+                messages: Mutex::new(Vec::new()),
+            }));
+            log::set_logger(leaked)
+                .expect("no other global logger should be installed in hudi-core unit tests");
+            log::set_max_level(log::LevelFilter::Warn);
+            leaked
+        });
+        let _guard = logger.guard.lock().unwrap_or_else(PoisonError::into_inner);
+        logger
+            .messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        run();
+        logger
+            .messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
