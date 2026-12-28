@@ -3198,7 +3198,11 @@ async fn test_failed_overwrite_put_keeps_the_table() {
         .await
         .unwrap();
     table
-        .append([batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)])])
+        .append([batch(&[
+            ("a", "sf", 1, 10),
+            ("b", "ny", 1, 20),
+            ("c", "la", 1, 30),
+        ])])
         .await
         .unwrap();
     let before = parquet_files(dir.path());
@@ -3207,7 +3211,7 @@ async fn test_failed_overwrite_put_keeps_the_table() {
     let (counting, counts) = CountingObjectStore::new(storage.object_store.clone());
     let faulty = FaultyPutStore::new_for_any_put(counting, PutFault::NotLanded, |path| {
         let path = path.as_ref();
-        !path.contains(".hoodie/") && path.ends_with(".parquet")
+        !path.contains(".hoodie/") && path.contains("city=ny/") && path.ends_with(".parquet")
     });
     table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
         storage.base_url.as_ref().clone(),
@@ -3215,7 +3219,13 @@ async fn test_failed_overwrite_put_keeps_the_table() {
         storage.hudi_configs.clone(),
     );
 
-    let result = table.overwrite([batch(&[("z", "sf", 3, 99)])]).await;
+    let result = table
+        .overwrite([batch(&[
+            ("z", "sf", 3, 99),
+            ("z", "ny", 3, 99),
+            ("z", "la", 3, 99),
+        ])])
+        .await;
     assert!(result.is_err(), "the faulted overwrite put must surface");
 
     let leftover: Vec<_> = parquet_files(dir.path())
@@ -3226,11 +3236,12 @@ async fn test_failed_overwrite_put_keeps_the_table() {
         leftover.is_empty(),
         "the failed overwrite's files survived: {leftover:?}"
     );
-    assert!(
-        counts.delete_streams() >= 1,
-        "the failed overwrite's cleanup must delete the files it stored"
+    assert_eq!(
+        (counts.deletes(), counts.delete_streams()),
+        (3, 2),
+        "the two files the overwrite stored before the fault must go in one bulk delete, plus the heartbeat"
     );
 
     let reader = Table::new(uri).await.unwrap();
-    assert_eq!(rows(&reader).await, 2);
+    assert_eq!(rows(&reader).await, 3);
 }
