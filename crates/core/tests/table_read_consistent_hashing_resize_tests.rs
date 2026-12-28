@@ -83,3 +83,59 @@ async fn test_rolled_back_consistent_hashing_resize_active_rollback() {
 async fn test_rolled_back_consistent_hashing_resize_archived_rollback() {
     assert_snapshot_rows("rollback_archived", 23).await;
 }
+
+async fn assert_overwrite_replaces_all_file_groups(zip_name: &str) {
+    use arrow_array::RecordBatch;
+    use hudi_core::metadata::replace_commit::HoodieReplaceCommitMetadata;
+    use std::collections::BTreeSet;
+
+    let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../test/data/consistent_hashing_resize/{zip_name}.zip"
+    ));
+    let table_dir = hudi_test::extract_test_table(&zip);
+    let uri = Url::from_directory_path(&table_dir).unwrap();
+    let mut table = Table::new(uri.as_str()).await.unwrap();
+
+    // Reuse one existing row so the batch matches the fixture's exact schema.
+    let existing = table.read(&ReadOptions::new()).await.unwrap();
+    let one_row: RecordBatch = existing[0].slice(0, 1);
+
+    let result = table.overwrite(vec![one_row]).await.unwrap();
+    let requested = result
+        .requested_time
+        .as_deref()
+        .expect("expected requested_time on overwrite result");
+    let timeline_dir = table_dir.join(".hoodie/timeline");
+    let replace_file = std::fs::read_dir(&timeline_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with(requested) && name.ends_with(".replacecommit")
+        })
+        .expect("expected completed .replacecommit file");
+    let bytes = std::fs::read(&replace_file).unwrap();
+    let meta = HoodieReplaceCommitMetadata::from_avro_bytes(&bytes).unwrap();
+    let replaced_ids: BTreeSet<String> = meta
+        .partition_to_replace_file_ids
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(
+        replaced_ids.len(),
+        6,
+        "{zip_name}: expected replacecommit to list all 6 file groups, got {replaced_ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_overwrite_replaces_leftover_resize_file_groups_active_rollback() {
+    assert_overwrite_replaces_all_file_groups("rollback_active").await;
+}
+
+#[tokio::test]
+async fn test_overwrite_replaces_leftover_resize_file_groups_archived_rollback() {
+    assert_overwrite_replaces_all_file_groups("rollback_archived").await;
+}

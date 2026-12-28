@@ -89,6 +89,11 @@ pub struct TimelineView {
     /// What placing log files of archived delta commits reads, on timeline
     /// layout 2.
     log_placement: Option<LogPlacementReader>,
+
+    /// Whether [`Self::place_archived_log_files`] drops abandoned rolled-back
+    /// clustering/replacecommit log files. True for reads; false for
+    /// replace-commit listings so overwrites still name those file groups.
+    drop_abandoned_resize_logs: bool,
 }
 
 impl TimelineView {
@@ -163,7 +168,15 @@ impl TimelineView {
             earliest_active_instant,
             pending_compactions: HashSet::new(),
             log_placement: None,
+            drop_abandoned_resize_logs: true,
         }
+    }
+
+    /// Keep abandoned rolled-back clustering/replacecommit log files so
+    /// replace-commit listings still name their file groups.
+    pub(crate) fn with_abandoned_resize_logs(mut self) -> Self {
+        self.drop_abandoned_resize_logs = false;
+        self
     }
 
     /// Set the compactions that are scheduled and have not completed.
@@ -210,7 +223,7 @@ impl TimelineView {
         // log files in slices without a base file (see docs/writer-design.md §3.5).
         // `hoodie.fail.on.timeline.archiving=false` must be passed as a table
         // option (it has no effect in `ReadOptions`).
-        if reader.trust_archived_history() {
+        if self.drop_abandoned_resize_logs && reader.trust_archived_history() {
             let candidates: Vec<(usize, LogFile)> = file_groups
                 .iter()
                 .enumerate()
@@ -725,7 +738,7 @@ mod tests {
         ))
         .unwrap();
 
-        let run = |trust_archived_history: bool| {
+        let run = |trust_archived_history: bool, keep_abandoned: bool| {
             let mut fgs: Vec<FileGroup> = [
                 ACTIVE_RB_CLUSTERING,
                 ARCHIVED_RB_REPLACE,
@@ -742,7 +755,7 @@ mod tests {
                 fg
             })
             .collect();
-            let view = TimelineView::new_with_archival_boundary(
+            let mut view = TimelineView::new_with_archival_boundary(
                 BOUNDARY.to_string(),
                 None,
                 &[],
@@ -759,6 +772,9 @@ mod tests {
                 trust_archived_history,
                 Arc::new(LogPlacementCache::default()),
             ));
+            if keep_abandoned {
+                view = view.with_abandoned_resize_logs();
+            }
             async move {
                 view.place_archived_log_files(fgs.iter_mut()).await.unwrap();
                 fgs.into_iter()
@@ -769,9 +785,20 @@ mod tests {
 
         // Default (trust_archived_history = true):
         // drop only ACTIVE_RB_CLUSTERING and ARCHIVED_RB_REPLACE.
-        assert_eq!(run(true).await, vec![true, true, false, false, false]);
+        assert_eq!(
+            run(true, false).await,
+            vec![true, true, false, false, false]
+        );
+        // Replace-commit listings keep all file groups even when trusting history.
+        assert_eq!(
+            run(true, true).await,
+            vec![false, false, false, false, false]
+        );
         // With hoodie.fail.on.timeline.archiving=false: keep everything.
-        assert_eq!(run(false).await, vec![false, false, false, false, false]);
+        assert_eq!(
+            run(false, false).await,
+            vec![false, false, false, false, false]
+        );
 
         // A base-less file group carrying both a rolled-back resize log file
         // and a committed delta commit's log file drops only the resize file,
