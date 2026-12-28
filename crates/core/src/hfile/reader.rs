@@ -3698,7 +3698,7 @@ mod key_pushdown_tests {
 
         let keys = vec!["key-a".to_string(), "key-k".to_string()];
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let deprecated_keys = reader.blocks_for_predicate(&KeyPredicate::Keys(keys));
+        let deprecated_keys = reader.blocks_for_predicate(&KeyPredicate::Keys(keys.clone()));
         let new_keys = reader.blocks_for_keys(&key_refs);
         assert_eq!(
             deprecated_keys
