@@ -1895,11 +1895,6 @@ mod tests {
             assert_eq!(data_rows(path).await, expected, "committed: {committed}");
             let planned = planned_log_files(path, &instant);
             assert_eq!(planned.iter().any(|log| log.contains(&upserted)), committed);
-            // While a build instant is active, a reader leaves out the base files
-            // of an archived compaction, so the contents are compared without it.
-            for (file, _) in &builds {
-                std::fs::remove_file(file).unwrap();
-            }
             if committed {
                 assert_eq!(metadata_views(path).await, merged);
             }
