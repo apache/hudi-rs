@@ -90,6 +90,49 @@ print(before, newest_data_write(table.base_url) != before)
 None True
 ```
 
+## Logs
+
+Since 0.8.0, hudi-rs sends its log messages to Python's
+[`logging`](https://docs.python.org/3/library/logging.html) module. A logger is named after the
+Rust module that logs, such as `hudi_core.table.builder`, so a level can be set for one module or
+for everything under `hudi_core`:
+
+<!-- docs-test: script -->
+```python
+import logging
+import sys
+import tempfile
+
+from hudi import HudiTable
+
+logging.basicConfig(stream=sys.stdout, format="%(levelname)s %(name)s: %(message)s")
+
+uri = f"{tempfile.mkdtemp()}/trips"
+HudiTable.create(uri, record_key="uuid")
+options = {"hoodie.read.as.of.timestamp": "20260101000000000"}  # belongs on HudiReadOptions
+HudiTable(uri, options)
+
+logging.getLogger("hudi_core").setLevel(logging.ERROR)  # hide warnings, keep errors
+HudiTable(uri, options)
+```
+
+```text
+WARNING hudi_core.table.builder: ignoring 'hoodie.read.as.of.timestamp' set at table level: ...
+```
+
+| Logger | Messages from |
+|---|---|
+| `hudi_core` | reading and writing tables |
+| `hudi_datafusion` | `HudiDataFusionDataSource` |
+| the name of another Rust crate, such as `datafusion` | the libraries hudi-rs uses |
+
+No logger is named `hudi`, so a level set on `logging.getLogger("hudi")` changes nothing. In a
+program that does not set up `logging`, Python prints warnings and errors to stderr.
+
+Set levels before the first call into `hudi`. A level raised later still applies, but one lowered
+later, for example to `DEBUG`, may not: each logger keeps skipping the levels that were off when
+it was first used.
+
 ## Configuration
 
 Hudi settings are `hoodie.*` string keys. hudi-rs uses the same keys as Hudi's Java writers
@@ -142,8 +185,8 @@ uuid
 
 Listed by `list(HudiReadConfig)`; the [README](../../README.md#read-configs) gives each one's
 default and scope. Those that pick which read to run (`hoodie.read.query.type` and the as-of,
-start and end timestamps) belong on `HudiReadOptions` only, and are ignored when given to the
-table. The rest can be set on the table and overridden per read.
+start and end timestamps) belong on `HudiReadOptions` only, and are ignored with a warning (see
+[Logs](#logs)) when given to the table. The rest can be set on the table and overridden per read.
 
 ### Write configs
 

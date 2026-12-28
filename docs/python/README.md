@@ -98,6 +98,7 @@ print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 | Use S3, GCS, Azure or local paths; pass credentials | [Storage and credentials](storage-and-credentials.md) | `storage_options`, `HudiTableBuilder` |
 | Query with DuckDB, Polars, pandas, DataFusion SQL, Ray, Daft | [Integrations](integrations.md) | |
 | Catch errors, find config keys | [Errors and configuration](errors-and-configuration.md) | `HudiCoreError`, `HudiReadConfig` |
+| See, filter or hide log messages | [Logs](errors-and-configuration.md#logs) | `logging.getLogger("hudi_core")` |
 
 ## More resources
 

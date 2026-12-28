@@ -32,7 +32,9 @@ fn read_table(path: &str) -> PyObject {
 
 ### GIL Management
 
-Release the GIL with `py.detach(...)` (PyO3's former `allow_threads`) for blocking I/O.
+Release the GIL with `py.detach(...)` (PyO3's former `allow_threads`) for blocking I/O and
+any other wait for the tokio runtime: Rust log messages go to Python's `logging`, so a worker
+thread that logs needs the GIL.
 
 ```rust
 fn read_files(&self, py: Python<'_>, paths: Vec<String>) -> PyResult<Vec<PyObject>> {
