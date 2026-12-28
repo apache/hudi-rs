@@ -636,7 +636,16 @@ async fn mor_upsert_rows(
             replaced_paths: Vec::new(),
             metadata_commit_fenced,
         };
-        Some(crate::write::update_metadata_table(table, &instant, schema.as_ref(), updates).await)
+        Some(
+            crate::write::update_metadata_table(
+                table,
+                &instant,
+                schema.as_ref(),
+                updates,
+                crate::write::metadata::LogPut::Overwrite,
+            )
+            .await,
+        )
     };
     let (stored, mut insert_results, updated) = futures::join!(
         markers.finish(),
@@ -1038,7 +1047,16 @@ async fn mor_delete_copies(
                 table,
             ),
         };
-        Some(crate::write::update_metadata_table(table, &instant, &schema, updates).await)
+        Some(
+            crate::write::update_metadata_table(
+                table,
+                &instant,
+                &schema,
+                updates,
+                crate::write::metadata::LogPut::Overwrite,
+            )
+            .await,
+        )
     };
     let (stored, put_results, updated) = futures::join!(
         markers.finish(),

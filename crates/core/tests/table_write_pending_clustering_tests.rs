@@ -279,7 +279,14 @@ async fn test_new_inserts_skip_the_planned_small_file_group() {
 async fn test_compaction_leaves_the_planned_group_out() {
     let path = pending_clustering_table_fresh(true);
     let (planned, control) = (group_of(&path, "p1"), group_of(&path, "p2"));
-    let result = open(&path).await.compact().await.unwrap();
+    // Java's compaction trigger, met by any delta commit.
+    let mut table = Table::new_with_options(
+        path.to_str().unwrap(),
+        [("hoodie.compact.inline.max.delta.commits", "1")],
+    )
+    .await
+    .unwrap();
+    let result = table.compact().await.unwrap();
     assert_eq!(result.num_file_groups, 1);
     assert_eq!(result.num_log_files, 1);
     let slices = open(&path)

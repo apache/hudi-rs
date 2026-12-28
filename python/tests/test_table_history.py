@@ -132,7 +132,9 @@ def test_versions_read_what_their_timestamps_read(tmp_path, table_type):
 
 
 def test_compaction_is_a_version(tmp_path):
-    table, _ = written_table(tmp_path / "trips", "mor")
+    table, _ = written_table(
+        tmp_path / "trips", "mor", {"hoodie.compact.inline.max.delta.commits": "1"}
+    )
     compaction = table.compact()
     history = table.get_history()
 

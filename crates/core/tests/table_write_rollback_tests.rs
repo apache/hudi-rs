@@ -19,7 +19,6 @@
 //! Marker files + eager marker-based rollback (Java EAGER policy, tv8
 //! deletion-only): crashed writes are rolled back at the next write's start.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -984,9 +983,9 @@ async fn test_write_refuses_layout_1_table_before_rollback() {
 }
 
 /// Regression: compaction runs through `reload_timeline_for_compaction`, so a
-/// tv8 MOR table opened with `SkipConfigValidation` and layout 1 with a pending
-/// hudi-rs compaction must be refused before `rollback_pending_compactions`
-/// touches the timeline.
+/// tv8 MOR table opened with `SkipConfigValidation` and layout 1 with an
+/// inflight compaction must be refused before its recovery touches the
+/// timeline.
 #[tokio::test]
 async fn test_compaction_refuses_layout_1_table_before_rollback() {
     let dir = tempdir().unwrap();
@@ -1005,10 +1004,6 @@ async fn test_compaction_refuses_layout_1_table_before_rollback() {
     let hoodie = dir.path().join(".hoodie");
     let crashed_ts = "30000101000000023";
     let plan = CompactionPlan {
-        extra_metadata: Some(HashMap::from([(
-            CompactionPlan::COMPACTOR_KEY.to_string(),
-            CompactionPlan::HUDI_RS_COMPACTOR.to_string(),
-        )])),
         version: Some(CompactionPlan::LATEST_VERSION),
         ..Default::default()
     };

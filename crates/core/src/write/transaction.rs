@@ -217,6 +217,7 @@ pub(crate) async fn start_commit(
     let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
+    table.heartbeats.settle_all().await;
     let locked = lock.lock().await?;
     let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
@@ -634,6 +635,7 @@ pub(crate) async fn pending_commits(table: &Table) -> Result<Vec<String>> {
 /// stored heartbeat, where a missing one is expired.
 pub(crate) async fn has_live_heartbeat(table: &Table, instant: &str) -> Result<bool> {
     ensure_instant_time(instant)?;
+    table.heartbeats.settle(instant).await;
     if let Some(live) = table.heartbeats.is_live_here(instant) {
         return Ok(live);
     }
@@ -859,7 +861,14 @@ pub(crate) async fn commit(
         replaced_paths,
         ..Default::default()
     };
-    let updated = update_metadata_table(table, instant, schema, updates).await?;
+    let updated = update_metadata_table(
+        table,
+        instant,
+        schema,
+        updates,
+        crate::write::metadata::LogPut::Overwrite,
+    )
+    .await?;
     // No paths to delete on failure: the caller may have acked the files, and
     // completes the instant again with `recommit`.
     let staged = StagedCommit {

@@ -70,12 +70,26 @@ impl CompactionPlan {
     /// The plan version Java's `CompactionUtils.LATEST_COMPACTION_METADATA_VERSION` writes.
     pub const LATEST_VERSION: i32 = 2;
     /// `extraMetadata` key naming the writer that scheduled the plan.
+    #[deprecated(
+        since = "0.8.0",
+        note = "plans are no longer stamped: compaction runs and recovers any engine's plan"
+    )]
     pub const COMPACTOR_KEY: &'static str = "compactor";
-    /// [`Self::COMPACTOR_KEY`] value of the plans this crate schedules, the only
-    /// ones it rolls back.
+    /// [`Self::COMPACTOR_KEY`] value of the plans this crate scheduled before
+    /// it ran plans of any engine.
+    #[deprecated(
+        since = "0.8.0",
+        note = "plans are no longer stamped: compaction runs and recovers any engine's plan"
+    )]
     pub const HUDI_RS_COMPACTOR: &'static str = "hudi-rs";
 
-    /// Whether this crate scheduled the plan.
+    /// Whether the plan carries the stamp this crate put on the plans it
+    /// scheduled before it ran plans of any engine.
+    #[deprecated(
+        since = "0.8.0",
+        note = "plans are no longer stamped: compaction runs and recovers any engine's plan"
+    )]
+    #[allow(deprecated)]
     pub fn is_scheduled_by_hudi_rs(&self) -> bool {
         self.extra_metadata
             .as_ref()

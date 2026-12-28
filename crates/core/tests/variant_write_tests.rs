@@ -730,6 +730,11 @@ async fn mor_ignore_defaults_retains_base_variant_for_shredded_null_update() {
         variant_rows(&Table::new(uri).await.unwrap().read(&read).await.unwrap()),
         expected
     );
+    // Java's compaction trigger, met by any delta commit.
+    let mut table =
+        Table::new_with_options(uri, [("hoodie.compact.inline.max.delta.commits", "1")])
+            .await
+            .unwrap();
     assert!(table.compact().await.unwrap().num_file_groups > 0);
     assert_eq!(
         variant_rows(&Table::new(uri).await.unwrap().read(&read).await.unwrap()),

@@ -73,6 +73,8 @@ async fn create_table_with(
         .with_metadata_table_enabled(metadata)
         .with_record_index_enabled(false)
         .with_column_stats_enabled(false)
+        // Java's compaction trigger, met by any delta commit.
+        .with_option("hoodie.compact.inline.max.delta.commits", "1")
         .create()
         .await
         .unwrap()
@@ -3355,7 +3357,12 @@ mod index {
         table.upsert([verb_rows(&[("a", "sf", 2)])]).await.unwrap();
         let compaction_uri = uri.clone();
         let compaction = Box::pin(async move {
-            let mut compactor = Table::new(&compaction_uri).await.unwrap();
+            let mut compactor = Table::new_with_options(
+                &compaction_uri,
+                [("hoodie.compact.inline.max.delta.commits", "1")],
+            )
+            .await
+            .unwrap();
             assert!(compactor.compact().await.unwrap().requested_time.is_some());
         });
         let mut writer = Table::new(&uri).await.unwrap();

@@ -856,6 +856,13 @@ async fn test_upsert_and_update_map_column() {
             .count();
         assert_eq!(logs > 0, mor, "MOR updates go to log blocks");
         if mor {
+            // Java's compaction trigger, met by any delta commit.
+            let mut table = Table::new_with_options(
+                dir.path().to_str().unwrap(),
+                [("hoodie.compact.inline.max.delta.commits", "1")],
+            )
+            .await
+            .unwrap();
             let result = table.compact().await.unwrap();
             assert!(result.num_log_files > 0);
             assert_eq!(read_maps(&table).await, expected_maps(&all));

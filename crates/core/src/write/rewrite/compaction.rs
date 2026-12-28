@@ -17,23 +17,26 @@
  * under the License.
  */
 
-//! Merge-on-read compaction: every latest file slice that carries log files
-//! is folded into a new base file under one compaction instant.
+//! Merge-on-read compaction in the steps of Java's table service client.
 //!
-//! The plan is written into the `.compaction.requested` instant as Java's
-//! `HoodieCompactionPlan`, so a crashed compaction is recognizable to either
-//! engine, and the instant completes as a `commit` whose metadata is marked
-//! compacted, as Java's does. Scheduling and execution happen in one call:
-//! with one writer there is nothing to interleave between them.
+//! [`schedule_compaction`] plans with Java's planner under the table lock and
+//! stores the plan in a `.compaction.requested` instant. [`run_compaction`]
+//! runs a requested plan, whichever engine scheduled it: it moves the instant
+//! to inflight, merges each planned file slice into a new base file and
+//! completes the instant as a `commit` whose metadata is marked compacted, as
+//! Java's does. A compaction a crash left inflight is rolled back and reverted
+//! to requested first, then runs again from the same plan.
 
 use super::*;
 use crate::config::table::BaseFileFormatValue;
-use crate::file_group::base_file::BaseFile;
 use crate::file_group::base_file::reader::create_base_file_reader;
 use crate::file_group::file_slice::FileSlice;
-use crate::file_group::log_file::LogFile;
-use crate::metadata::compaction::{CompactionOperation, CompactionPlan, CompactionStrategy};
+use crate::metadata::compaction::{CompactionOperation, CompactionPlan};
+use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
+use crate::write::compaction_plan::{
+    CompactionScheduleConfig, CompactionSnapshot, plan_compaction,
+};
 use crate::write::lock::table_base_path;
 use crate::write::markers::Marker;
 
@@ -41,7 +44,7 @@ use crate::write::markers::Marker;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactionResult {
     /// Requested time of the compaction commit's instant, or `None` when no
-    /// file group carried log files and nothing was written.
+    /// compaction was completed.
     pub requested_time: Option<String>,
     /// Completion time of the instant on timeline layout v2; `None` on
     /// layout v1 and when nothing was written.
@@ -54,16 +57,11 @@ pub struct CompactionResult {
     pub num_writes: usize,
 }
 
-/// Java `hoodie.compact.inline`: compact in the write call once the delta
-/// commit threshold is reached.
+/// Java `hoodie.compact.inline`: compact in the write call.
 const INLINE_COMPACT: &str = "hoodie.compact.inline";
-/// Spark's `hoodie.datasource.compaction.async.enable`: compact on a
-/// background task once the threshold is reached, while writes continue.
+/// Spark's `hoodie.datasource.compaction.async.enable`: schedule in the write
+/// call and run on a background task, while writes continue.
 const ASYNC_COMPACT: &str = "hoodie.datasource.compaction.async.enable";
-/// Java `hoodie.compact.inline.max.delta.commits`: the threshold both modes
-/// share, as in Java's `ScheduleCompactionActionExecutor`.
-const COMPACT_NUM_DELTA_COMMITS: &str = "hoodie.compact.inline.max.delta.commits";
-const DEFAULT_COMPACT_NUM_DELTA_COMMITS: usize = 5;
 
 type CompactionHandle = tokio::task::JoinHandle<Result<CompactionResult>>;
 
@@ -221,7 +219,7 @@ pub(crate) async fn await_async_compaction(table: &Table) -> Result<Option<Compa
     }
 }
 
-pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult> {
+fn ensure_compactable(table: &Table) -> Result<()> {
     if !table.is_mor() {
         return Err(CoreError::Unsupported(format!(
             "compaction applies to MERGE_ON_READ tables; '{}' is {}",
@@ -230,23 +228,260 @@ pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult>
         )));
     }
     ensure_mor_merge_supported(table)?;
-    ensure_merging_reader_version(table, "compaction")?;
-    // Two compactions of one table would each read the other's pending
+    ensure_merging_reader_version(table, "compaction")
+}
+
+/// Java's inline compaction (`runAnyPendingCompactions`, then
+/// `inlineCompaction`): finish any rollback of a compaction whose plan is
+/// gone, run the pending compactions oldest first, leaving one that another
+/// handle or process runs and one this build cannot run, then schedule
+/// one and run it. Returns the result of the latest compaction run.
+pub(crate) async fn compact_table(table: &mut Table) -> Result<CompactionResult> {
+    ensure_compactable(table)?;
+    // Two compactions of one table would each read the other's inflight
     // instant as crashed and roll it back.
     let _running = CompactionInProgress::acquire(table_base_path(table))?;
     table.reload_timeline_for_compaction().await?;
-    match request_compaction(table).await? {
-        Some((instant, slices)) => {
-            let result = execute_compaction(table, &instant, slices).await;
-            // Java stops the heartbeat of a compaction that failed: it is
-            // not running, so the next compaction may roll it back at once.
-            if result.is_err() {
-                table.heartbeats.stop(&instant).await;
-            }
-            result
+    crate::write::rollback::resume_orphaned_compaction_rollbacks(table).await?;
+    let mut result = CompactionResult::default();
+    // The listing only orders the candidates: each is claimed again before it
+    // runs, since another runner may take one meanwhile.
+    for (instant, _) in
+        crate::write::rollback::pending_table_services(table, &Action::Compaction).await?
+    {
+        if let Some(ran) = run_pending(table, &instant, Claim::Pending, true).await? {
+            result = ran;
         }
-        None => Ok(CompactionResult::default()),
     }
+    if let Some(instant) = schedule(table).await?
+        && let Some(ran) = run_pending(table, &instant, Claim::Scheduled, true).await?
+    {
+        result = ran;
+    }
+    Ok(result)
+}
+
+/// [`Table::schedule_compaction`].
+pub(crate) async fn schedule_compaction(table: &mut Table) -> Result<Option<String>> {
+    ensure_compactable(table)?;
+    table.reload_timeline_for_compaction().await?;
+    let scheduled = schedule(table).await?;
+    // Nothing runs the plan yet, and a live heartbeat would hold off the run
+    // that takes it up; Java keeps none for a requested compaction.
+    if let Some(instant) = &scheduled {
+        table.heartbeats.stop(instant).await;
+    }
+    Ok(scheduled)
+}
+
+/// [`Table::run_compaction`].
+pub(crate) async fn run_compaction(table: &mut Table, instant: &str) -> Result<CompactionResult> {
+    ensure_compactable(table)?;
+    let _running = CompactionInProgress::acquire(table_base_path(table))?;
+    table.reload_timeline_for_compaction().await?;
+    run_pending(table, instant, Claim::Pending, false)
+        .await?
+        .ok_or_else(|| CoreError::Write(format!("compaction {instant} was not run")))
+}
+
+/// Java `ScheduleCompactionActionExecutor`: under the table lock, mint the
+/// instant, plan for it from the timeline listed now and store the plan.
+/// `None`, with no instant stored, when the planner schedules nothing.
+///
+/// A delta commit completing between the listing and the minting would
+/// complete below the compaction instant yet stay out of its plan, so both
+/// happen under the lock.
+async fn schedule(table: &mut Table) -> Result<Option<String>> {
+    let config = CompactionScheduleConfig::from_options(&table.hudi_configs.as_options())?;
+    let schedule = crate::write::table_service::lock_for_schedule(table).await?;
+    let instant = schedule.new_instant_time(table).await;
+    let snapshot = CompactionSnapshot::from_table(table, &instant).await?;
+    let Some(plan) = plan_compaction(&snapshot, &instant, &config, None)? else {
+        return Ok(None);
+    };
+    // Refused before the instant is stored, or the plan would stay pending.
+    for operation in plan.operations.iter().flatten() {
+        if let Some(name) = &operation.data_file_path {
+            let path = relative_data_path(&partition_of(operation), name);
+            ensure_base_file_readable(table, &path)?;
+        }
+    }
+    schedule
+        .request(table, &instant, Action::Compaction, plan.to_avro_bytes()?)
+        .await?;
+    Ok(Some(instant))
+}
+
+fn ensure_base_file_readable(table: &Table, path: &str) -> Result<()> {
+    let format = BaseFileFormatValue::resolve_from_configs(&table.hudi_configs, Some(path))?;
+    create_base_file_reader(&table.file_system_view.storage, &format)?;
+    Ok(())
+}
+
+fn partition_of(operation: &CompactionOperation) -> String {
+    operation.partition_path.clone().unwrap_or_default()
+}
+
+/// How a run comes to hold its compaction instant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// This handle just scheduled it and holds its heartbeat since.
+    Scheduled,
+    /// It was pending when listed, so it is claimed under the table lock.
+    Pending,
+}
+
+/// Java `compact(instant)`: claim the compaction, revert it to requested when
+/// a crash left it inflight, then run its plan. With `skip_unrunnable`, a
+/// compaction another runner holds, one that is no longer pending, and a plan
+/// this build cannot run are logged and give `None`; without, they fail the
+/// call.
+async fn run_pending(
+    table: &mut Table,
+    instant: &str,
+    claim: Claim,
+    skip_unrunnable: bool,
+) -> Result<Option<CompactionResult>> {
+    let started_here = match claim {
+        Claim::Scheduled => true,
+        Claim::Pending => {
+            match crate::write::rollback::claim_pending_table_service(
+                table,
+                instant,
+                &Action::Compaction,
+            )
+            .await
+            {
+                Ok(started) => started,
+                Err(refusal @ (CoreError::WriteConflict { .. } | CoreError::InvalidValue(_)))
+                    if skip_unrunnable =>
+                {
+                    log::info!("pending compaction {instant} is not run here: {refusal}");
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let result = run_claimed(table, instant, skip_unrunnable).await;
+    // Java stops the heartbeat of a compaction that failed: it is not
+    // running, so the next compaction may roll it back at once. A heartbeat
+    // this handle did not start belongs to whoever did, and so does the file
+    // of one that expired, once another runner has claimed the instant.
+    if started_here && !matches!(result, Ok(Some(_))) {
+        table.heartbeats.stop_if_unexpired(instant).await;
+    }
+    result
+}
+
+async fn run_claimed(
+    table: &mut Table,
+    instant: &str,
+    skip_unrunnable: bool,
+) -> Result<Option<CompactionResult>> {
+    let storage = table.file_system_view.storage.clone();
+    let requested = crate::write::requested_instant(instant, &Action::Compaction)?
+        .relative_path_with_base(&timeline_dir(table))?;
+    let plan = CompactionPlan::from_avro_bytes(&storage.get_file_data(&requested).await?).map_err(
+        |e| {
+            CoreError::Timeline(format!(
+                "cannot read the plan of compaction {instant} in '{requested}': {e}"
+            ))
+        },
+    )?;
+    // Checked before the revert, so a plan this build cannot run keeps what
+    // was written for it, for a runner that can.
+    let slices = match planned_slices(table, instant, &plan).await {
+        Ok(slices) => slices,
+        Err(CoreError::Unsupported(reason)) if skip_unrunnable => {
+            log::warn!("pending compaction {instant} is skipped and stays pending: {reason}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    crate::write::rollback::revert_compaction_to_requested(table, instant).await?;
+    table.timeline.reload_completed_commits().await?;
+    table.clear_read_caches();
+    execute_compaction(table, instant, slices).await.map(Some)
+}
+
+/// The file slice each operation of `plan` names, with its files sized from
+/// storage (Java `CompactionOperation#convertFromAvroRecordInstance`).
+async fn planned_slices(
+    table: &Table,
+    instant: &str,
+    plan: &CompactionPlan,
+) -> Result<Vec<FileSlice>> {
+    let storage = table.file_system_view.storage.clone();
+    let operations = plan.operations.as_deref().unwrap_or_default();
+    let mut sizes: HashMap<String, HashMap<String, u64>> = HashMap::new();
+    for operation in operations {
+        let partition = partition_of(operation);
+        if let std::collections::hash_map::Entry::Vacant(entry) = sizes.entry(partition) {
+            let partition = entry.key().as_str();
+            let listed = storage
+                .list_files((!partition.is_empty()).then_some(partition))
+                .await?;
+            entry.insert(
+                listed
+                    .into_iter()
+                    .map(|file| (file.name, file.size))
+                    .collect(),
+            );
+        }
+    }
+    let mut slices = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let partition = partition_of(operation);
+        let refusal = |reason: String| {
+            CoreError::Unsupported(format!(
+                "compaction {instant} cannot run its operation on file group {:?} in \
+                 partition '{partition}': {reason}",
+                operation.file_id
+            ))
+        };
+        if let Some(bootstrap) = &operation.bootstrap_file_path {
+            return Err(refusal(format!("it reads bootstrap file '{bootstrap}'")));
+        }
+        let Some(file_id) = operation.file_id.as_deref() else {
+            return Err(refusal("it names no file id".to_string()));
+        };
+        let mut slice = FileSlice::from_file_names(
+            &partition,
+            operation.data_file_path.as_deref().unwrap_or_default(),
+            operation.delta_file_paths.iter().flatten(),
+        )?;
+        if slice.file_id() != file_id {
+            return Err(refusal(format!(
+                "its files belong to file group '{}'",
+                slice.file_id()
+            )));
+        }
+        let listed = &sizes[&partition];
+        let sized = |name: String| {
+            let size = listed.get(&name).copied().ok_or_else(|| {
+                CoreError::FileGroup(format!(
+                    "compaction {instant} plans '{}', which is not on storage",
+                    relative_data_path(&partition, &name)
+                ))
+            })?;
+            Ok::<_, CoreError>(FileMetadata::new(name, size))
+        };
+        if let Some(base) = slice.base_file.as_mut() {
+            let path = relative_data_path(&partition, &base.file_name());
+            ensure_base_file_readable(table, &path)?;
+            base.file_metadata = Some(sized(base.file_name())?);
+        }
+        slice.log_files = std::mem::take(&mut slice.log_files)
+            .into_iter()
+            .map(|mut log| {
+                log.file_metadata = Some(sized(log.file_name())?);
+                Ok(log)
+            })
+            .collect::<Result<_>>()?;
+        slices.push(slice);
+    }
+    Ok(slices)
 }
 
 /// Tables with a compaction in progress in this process; the guard releases
@@ -283,14 +518,16 @@ impl Drop for CompactionInProgress {
     }
 }
 
-/// After a merge-on-read delta commit, compact when a trigger is configured
-/// and the completed delta commits since the latest compaction reach the
-/// threshold: in the write call under `hoodie.compact.inline`, or on a
-/// background task under `hoodie.datasource.compaction.async.enable`, which
-/// the next write skips while the previous one still runs. Both are off by
-/// default. The delta commit is already durable, so an inline failure is
-/// logged rather than returned and the next delta commit tries again; a
-/// background failure surfaces from [`await_async_compaction`].
+/// After a merge-on-read delta commit, compact as Java's table service client
+/// does when a mode is configured: in the write call under
+/// `hoodie.compact.inline` ([`compact_table`]), or under
+/// `hoodie.datasource.compaction.async.enable` by scheduling in the write call
+/// and running what is pending on a background task, which the next write
+/// skips while the previous one still runs. Both are off by default, and
+/// whether a compaction is due is the planner's trigger. The delta commit is
+/// already durable, so an inline failure is logged rather than returned and
+/// the next delta commit tries again; a background failure surfaces from
+/// [`await_async_compaction`].
 pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     let options = table.hudi_configs.as_options();
     let is_on = |key: &str| {
@@ -300,14 +537,6 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     };
     let (inline, background) = (is_on(INLINE_COMPACT), is_on(ASYNC_COMPACT));
     if !inline && !background {
-        return;
-    }
-    let max_delta_commits = options
-        .get(COMPACT_NUM_DELTA_COMMITS)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(DEFAULT_COMPACT_NUM_DELTA_COMMITS);
-    if delta_commits_since_last_compaction(table) < max_delta_commits {
         return;
     }
     if inline {
@@ -327,6 +556,18 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     }
     if async_compaction_running(&table_base_path(table)) {
         return;
+    }
+    if let Err(error) = schedule_compaction(table).await {
+        log::warn!("scheduling a background compaction failed: {error}");
+        return;
+    }
+    match crate::write::rollback::pending_table_services(table, &Action::Compaction).await {
+        Ok(pending) if pending.iter().any(|(_, live)| !live) => {}
+        Ok(_) => return,
+        Err(error) => {
+            log::warn!("listing pending compactions failed: {error}");
+            return;
+        }
     }
     let key = async_compaction_key(table);
     // The task gets its own handle: this one goes back to the caller, whose
@@ -381,105 +622,21 @@ pub(crate) async fn maybe_compact_inline(table: &mut Table) {
     }
 }
 
-/// Completed delta commits after the latest completed compaction, which on
-/// a merge-on-read table is the latest `commit` (Java
-/// `getDeltaCommitsSinceLatestCompaction`).
-fn delta_commits_since_last_compaction(table: &Table) -> usize {
-    table
-        .timeline
-        .completed_commits
-        .iter()
-        .rev()
-        .take_while(|instant| instant.action != Action::Commit)
-        .filter(|instant| instant.action == Action::DeltaCommit)
-        .count()
-}
-
-fn compaction_plan(slices: &[FileSlice]) -> CompactionPlan {
-    let operations = slices
-        .iter()
-        .map(|slice| {
-            let mut metrics =
-                HashMap::from([("TOTAL_LOG_FILES".to_string(), slice.log_files.len() as f64)]);
-            if let Some(size) = slice.log_size_bytes() {
-                metrics.insert("TOTAL_LOG_FILES_SIZE".to_string(), size as f64);
-            }
-            CompactionOperation {
-                base_instant_time: Some(slice.base_instant_time().to_string()),
-                delta_file_paths: Some(slice.log_files.iter().map(LogFile::file_name).collect()),
-                data_file_path: slice.base_file.as_ref().map(BaseFile::file_name),
-                file_id: Some(slice.file_id().to_string()),
-                partition_path: Some(slice.partition_path.clone()),
-                metrics: Some(metrics),
-                bootstrap_file_path: None,
-            }
-        })
-        .collect();
-    CompactionPlan {
-        operations: Some(operations),
-        extra_metadata: Some(HashMap::from([(
-            CompactionPlan::COMPACTOR_KEY.to_string(),
-            CompactionPlan::HUDI_RS_COMPACTOR.to_string(),
-        )])),
-        version: Some(CompactionPlan::LATEST_VERSION),
-        strategy: Some(CompactionStrategy {
-            compactor_class_name: None,
-            strategy_params: Some(HashMap::new()),
-            version: Some(1),
-        }),
-        // Rows keep the commit time and sequence number of the delta commit
-        // that wrote them, as Java's compactor preserves them.
-        preserve_hoodie_metadata: Some(true),
-        missing_schedule_partitions: None,
-    }
-}
-
-/// Critical section 1 for a compaction: list the file slices to compact,
-/// mint the instant and write the plan into its requested file, as Java
-/// writes it. `None` when no slice has log files.
-///
-/// The listing happens under the lock: a delta commit completing between it
-/// and the minting would complete below the compaction instant, attach its
-/// log file to the superseded slice, and drop out of every later read.
-async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<FileSlice>)>> {
-    let storage = table.file_system_view.storage.clone();
-    let schedule = crate::write::table_service::lock_for_schedule(table).await?;
-    // A file group in pending clustering is left out, as Java's
-    // `BaseHoodieCompactionPlanGenerator` leaves it out.
-    let clustering = crate::write::clustering::PendingClustering::of_listed(table).await?;
-    let mut slices: Vec<FileSlice> = table
-        .plan_file_slices(&ReadOptions::new())
-        .await?
-        .into_iter()
-        .filter(FileSlice::has_log_file)
-        .filter(|slice| {
-            clustering
-                .instant_of(&slice.partition_path, slice.file_id())
-                .is_none()
-        })
-        .collect();
-    if slices.is_empty() {
-        return Ok(None);
-    }
-    slices.sort_by(|a, b| {
-        (a.partition_path.as_str(), a.file_id()).cmp(&(b.partition_path.as_str(), b.file_id()))
-    });
-    // Refused before the instant is written, or a failed compaction leaves it pending.
-    for slice in &slices {
-        if let Some(path) = slice.base_file_relative_path()? {
-            let format =
-                BaseFileFormatValue::resolve_from_configs(&table.hudi_configs, Some(&path))?;
-            create_base_file_reader(&storage, &format)?;
-        }
-    }
-    let instant = schedule
-        .request(
-            table,
-            Action::Compaction,
-            compaction_plan(&slices).to_avro_bytes()?,
+/// An attempt id for a compaction run's write tokens: the run's start in
+/// milliseconds, raised past the previous one so two runs in this process
+/// never share it. A re-run in another process starts after the crashed
+/// run's heartbeat expired, so later than any time the crashed run took.
+fn next_attempt_id() -> i64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let previous = LAST
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |last| Some(now.max(last + 1)),
         )
-        .await?;
-    Ok(Some((instant, slices)))
+        .unwrap_or_else(|last| last);
+    now.max(previous + 1)
 }
 
 /// What the driver keeps about a file group while its merge worker runs.
@@ -497,7 +654,12 @@ struct CompactedGroup {
 
 /// Run the requested compaction `instant` over `slices`: move it to
 /// inflight, as Java's compactor does before it merges, merge each slice into
-/// a new base file, and complete it as a `commit`.
+/// a new base file, and complete it as a `commit`. Rows keep their commit time and sequence number whatever the
+/// plan's `preserveHoodieMetadata` says, as Java's compaction merge handle
+/// always preserves them.
+///
+/// A failure leaves the instant inflight with its markers, for the next run
+/// to roll back what it wrote and revert it to requested, as Java does.
 async fn execute_compaction(
     table: &mut Table,
     instant: &str,
@@ -524,9 +686,13 @@ async fn execute_compaction(
     let mut groups = Vec::with_capacity(slices.len());
     let mut plans = Vec::with_capacity(slices.len());
     let mut planned_markers = Vec::with_capacity(slices.len());
-    for slice in slices {
+    let attempt = next_attempt_id();
+    for (task, slice) in slices.into_iter().enumerate() {
         let file_id = slice.file_id().to_string();
-        let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
+        // Java's write token, `{task partition}-{stage}-{task attempt}`: a
+        // re-run after a crash names its files apart from the crashed run's,
+        // which a paused runner could otherwise overwrite or delete.
+        let out_name = format!("{file_id}_{task}-0-{attempt}_{instant}.parquet");
         let base_path = slice.base_file_relative_path()?;
         // Java merges into an existing base file and creates one for a
         // log-only group, and names the previous commit accordingly.
@@ -585,15 +751,8 @@ async fn execute_compaction(
     let mut replaced_paths = Vec::new();
     let mut num_writes = 0usize;
     let mut num_log_files = 0usize;
-    let mut first_error = None;
     for (group, result) in groups.iter().zip(results) {
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => {
-                first_error.get_or_insert(error);
-                continue;
-            }
-        };
+        let output = result?;
         let path = relative_data_path(&group.partition, &group.out_name);
         written_paths.push(path.clone());
         if let Some(ranges) = output.ranges {
@@ -629,21 +788,6 @@ async fn execute_compaction(
                 ..Default::default()
             });
     }
-    if let Some(error) = first_error {
-        let mut all_deleted = true;
-        for path in &written_paths {
-            if storage.delete_file(path).await.is_err() {
-                all_deleted = false;
-            }
-        }
-        // As in the copy-on-write driver: the fencing files and markers are
-        // the trail a rollback follows, so they stay while a data file does.
-        if all_deleted {
-            let _ = abort_requested_instant(table, instant, Action::Compaction).await;
-        }
-        return Err(error);
-    }
-
     let schema = table.data_schema_for_read().await?;
     let commit_bytes =
         crate::write::compaction_commit_metadata_bytes(table, partition_to_write_stats, &schema)?;
@@ -682,6 +826,8 @@ mod tests {
     use super::*;
     use crate::config::read::QueryType;
     use crate::config::table::TableTypeValue;
+    use crate::file_group::base_file::BaseFile;
+    use crate::file_group::log_file::LogFile;
     use crate::metadata::commit::HoodieCommitMetadata;
     use arrow::array::{Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
@@ -715,6 +861,14 @@ mod tests {
         .unwrap()
     }
 
+    const COLUMN_STATS: &str = "hoodie.metadata.index.column.stats.enable";
+
+    /// Java's trigger at one delta commit, so a compaction is due after any
+    /// write.
+    const DUE_AFTER_ONE: (&str, &str) = ("hoodie.compact.inline.max.delta.commits", "1");
+
+    /// A partitioned merge-on-read table whose compaction is due after any
+    /// write, unless `options` say otherwise.
     async fn mor_table(path: &Path, options: &[(&str, &str)]) -> Table {
         let mut builder = Table::create(path.to_str().unwrap())
             .with_table_name("t")
@@ -722,8 +876,14 @@ mod tests {
             .with_record_key_fields(["id"])
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"]);
-        for (key, value) in options {
-            builder = builder.with_option(*key, *value);
+        let trigger_set = options.iter().any(|(key, _)| *key == DUE_AFTER_ONE.0);
+        let default = (!trigger_set).then_some(&DUE_AFTER_ONE);
+        for (key, value) in default.into_iter().chain(options) {
+            builder = match *key {
+                "hoodie.metadata.enable" => builder.with_metadata_table_enabled(*value == "true"),
+                COLUMN_STATS => builder.with_column_stats_enabled(*value == "true"),
+                _ => builder.with_option(*key, *value),
+            };
         }
         builder.create().await.unwrap()
     }
@@ -802,6 +962,41 @@ mod tests {
             .collect()
     }
 
+    type PlannedSlices = Vec<FileSlice>;
+
+    /// Schedule a compaction and read back the slices its plan names, leaving
+    /// it requested with its heartbeat running, as a compaction is between its
+    /// schedule and its run.
+    async fn request_compaction(table: &mut Table) -> Result<Option<(String, PlannedSlices)>> {
+        table.reload_timeline_for_compaction().await?;
+        let Some(instant) = schedule(table).await? else {
+            return Ok(None);
+        };
+        let plan = read_plan(table, &instant);
+        let slices = planned_slices(table, &instant, &plan).await?;
+        Ok(Some((instant, slices)))
+    }
+
+    fn read_plan(table: &Table, instant: &str) -> CompactionPlan {
+        let path = Path::new(table.base_url().path())
+            .join(".hoodie/timeline")
+            .join(format!("{instant}.compaction.requested"));
+        CompactionPlan::from_avro_bytes(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The operation of a plan that compacts `slice` as it is.
+    fn operation_of(slice: &FileSlice) -> CompactionOperation {
+        CompactionOperation {
+            base_instant_time: Some(slice.base_instant_time().to_string()),
+            delta_file_paths: Some(slice.log_files.iter().map(|log| log.file_name()).collect()),
+            data_file_path: slice.base_file.as_ref().map(BaseFile::file_name),
+            file_id: Some(slice.file_id().to_string()),
+            partition_path: Some(slice.partition_path.clone()),
+            metrics: None,
+            bootstrap_file_path: None,
+        }
+    }
+
     async fn latest_slices(table: &Table) -> Vec<FileSlice> {
         let mut slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         slices.sort_by(|a, b| a.file_id().cmp(b.file_id()));
@@ -832,7 +1027,7 @@ mod tests {
         assert_eq!(before.len(), 3);
         assert!(
             completed_commits(dir.path()).is_empty(),
-            "no compaction runs unless configured or requested"
+            "no compaction runs unless configured or called"
         );
         let mut with_logs: Vec<_> = latest_slices(&table)
             .await
@@ -865,18 +1060,16 @@ mod tests {
             upsert.requested_time,
             "compaction preserves commit time"
         );
-        assert_eq!(
-            row_a.5,
-            format!(
-                "{}_0-0-0_{}.parquet",
-                with_logs
-                    .iter()
-                    .find(|s| s.partition_path == "city=sf")
-                    .unwrap()
-                    .file_id(),
-                instant
-            ),
-            "compaction stamps the new base file name"
+        let sf_group = with_logs
+            .iter()
+            .find(|s| s.partition_path == "city=sf")
+            .unwrap()
+            .file_id();
+        assert!(
+            row_a.5.starts_with(&format!("{sf_group}_"))
+                && row_a.5.ends_with(&format!("_{instant}.parquet")),
+            "compaction stamps the new base file name: {}",
+            row_a.5
         );
         let slices = latest_slices(&table).await;
         assert!(slices.iter().all(|s| !s.has_log_file()));
@@ -894,7 +1087,9 @@ mod tests {
             &std::fs::read(timeline.join(format!("{}.compaction.requested", instant))).unwrap(),
         )
         .unwrap();
-        let operations = plan.operations.clone().unwrap();
+        let mut operations = plan.operations.clone().unwrap();
+        operations
+            .sort_by(|a, b| (&a.partition_path, &a.file_id).cmp(&(&b.partition_path, &b.file_id)));
         assert_eq!(operations.len(), 2);
         for (operation, slice) in operations.iter().zip(&with_logs) {
             assert_eq!(operation.file_id.as_deref(), Some(slice.file_id()));
@@ -915,8 +1110,9 @@ mod tests {
                 slice.base_file.as_ref().map(BaseFile::file_name)
             );
         }
-        assert_eq!(plan.preserve_hoodie_metadata, Some(true));
-        assert!(plan.is_scheduled_by_hudi_rs());
+        // Java's planner writes `false`, and Java's compactor preserves the
+        // rows' commit times regardless, as the rows above show.
+        assert_eq!(plan.preserve_hoodie_metadata, Some(false));
         assert!(
             std::fs::read(timeline.join(format!("{}.compaction.inflight", instant)))
                 .unwrap()
@@ -1012,10 +1208,11 @@ mod tests {
         );
     }
 
-    /// A compaction a crash left pending is rolled back from its markers
-    /// before the next one plans, and that one still compacts everything.
+    /// A compaction a crash left inflight is rolled back from its markers by
+    /// a rollback instant, reverted to requested with its plan kept, and run
+    /// again at the same instant.
     #[tokio::test]
-    async fn test_compact_rolls_back_a_crashed_compaction() {
+    async fn test_compact_reverts_a_crashed_compaction_and_runs_its_plan() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path(), &[]).await;
         table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
@@ -1023,14 +1220,17 @@ mod tests {
         let slice = latest_slices(&table).await.remove(0);
         let storage = table.file_system_view.storage.clone();
         let crashed = generate_instant_time("local").await;
+        let plan = CompactionPlan {
+            operations: Some(vec![operation_of(&slice)]),
+            version: Some(CompactionPlan::LATEST_VERSION),
+            ..Default::default()
+        };
         crate::write::fence_timeline_instant(
             storage.as_ref(),
             &timeline_dir(&table),
             &crashed,
             Action::Compaction,
-            compaction_plan(std::slice::from_ref(&slice))
-                .to_avro_bytes()
-                .unwrap(),
+            plan.to_avro_bytes().unwrap(),
             Vec::new(),
         )
         .await
@@ -1047,15 +1247,37 @@ mod tests {
         std::fs::write(&dangling_path, b"half a base file").unwrap();
 
         let result = table.compact().await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
         assert_eq!(result.num_file_groups, 1);
+        let files = timeline_files(dir.path());
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| f.starts_with(&crashed))
+                .map(|f| f.rsplit('.').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["inflight", "requested", "commit"],
+            "{files:?}"
+        );
+        let rollbacks: Vec<_> = files.iter().filter(|f| f.ends_with(".rollback")).collect();
+        assert_eq!(rollbacks.len(), 1, "{files:?}");
+        let metadata = crate::metadata::rollback::HoodieRollbackMetadata::from_avro_bytes(
+            &std::fs::read(dir.path().join(".hoodie/timeline").join(rollbacks[0])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata.commits_rollback, vec![crashed.clone()]);
+        assert_eq!(metadata.instants_rollback[0].action, "compaction");
+        assert_eq!(completed_commits(dir.path()).len(), 1);
         assert!(
             !dangling_path.exists(),
-            "the crashed compaction's file is gone"
+            "the rollback removed the crashed file"
         );
-        let files = timeline_files(dir.path());
-        assert!(files.iter().all(|f| !f.starts_with(&crashed)));
-        assert!(files.iter().any(|f| f.ends_with(".rollback")));
-        assert_eq!(completed_commits(dir.path()).len(), 1);
+        let base = latest_slices(&table).await[0]
+            .base_file
+            .as_ref()
+            .unwrap()
+            .file_name();
+        assert_ne!(base, dangling, "the re-run names its file apart");
         assert_eq!(
             data_only(&snapshot(&table).await),
             vec![("a".into(), "sf".into(), 2, 11)]
@@ -1063,10 +1285,10 @@ mod tests {
     }
 
     /// A compaction that crashed after storing its plan, before it started,
-    /// leaves only the requested file and no live heartbeat: the next
-    /// compaction rolls it back and compacts.
+    /// wrote nothing: the next compaction runs it at its instant without a
+    /// rollback.
     #[tokio::test]
-    async fn test_compact_rolls_back_a_compaction_crashed_before_it_started() {
+    async fn test_compact_runs_a_requested_compaction_without_a_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path(), &[]).await;
         table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
@@ -1083,11 +1305,11 @@ mod tests {
         );
 
         let result = table.compact().await.unwrap();
-        assert_eq!(result.num_file_groups, 1);
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
         assert!(
             timeline_files(dir.path())
                 .iter()
-                .all(|f| !f.starts_with(&crashed))
+                .all(|f| !f.contains(".rollback"))
         );
         assert_eq!(completed_commits(dir.path()).len(), 1);
         assert_eq!(
@@ -1096,11 +1318,11 @@ mod tests {
         );
     }
 
-    /// A compaction running in another handle keeps its heartbeat live, so a
-    /// second compaction refuses rather than rolling it back, and the first
-    /// still completes.
+    /// A compaction running in another handle keeps its heartbeat live: a
+    /// compaction elsewhere leaves it alone, running it by instant is
+    /// refused, and the first still completes.
     #[tokio::test]
-    async fn test_compact_does_not_roll_back_a_compaction_with_a_live_heartbeat() {
+    async fn test_compact_skips_a_compaction_with_a_live_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
         let mut running = mor_table(dir.path(), &[]).await;
         running
@@ -1115,7 +1337,9 @@ mod tests {
         let files = timeline_files(dir.path());
 
         let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let error = other.compact().await.unwrap_err();
+        assert_eq!(other.compact().await.unwrap(), CompactionResult::default());
+        assert_eq!(timeline_files(dir.path()), files);
+        let error = other.run_compaction(&instant).await.unwrap_err();
         assert!(
             matches!(error, CoreError::WriteConflict { ref message, .. } if message.contains(&instant)),
             "{error}"
@@ -1127,6 +1351,1901 @@ mod tests {
             .unwrap();
         assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
         assert_eq!(completed_commits(dir.path()).len(), 1);
+    }
+
+    /// Listing the pending compactions leaves what the handle records about
+    /// a compaction it dropped, for the claim that decides on it.
+    #[tokio::test]
+    async fn test_pending_compactions_leaves_the_abandoned_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let settings =
+            crate::write::heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs).unwrap();
+        table
+            .heartbeats
+            .start(storage, &instant, settings, None)
+            .await
+            .unwrap();
+        table.heartbeats.abandon(&instant);
+        let pending = crate::write::rollback::pending_table_services(&table, &Action::Compaction)
+            .await
+            .unwrap();
+        assert_eq!(pending, vec![(instant.clone(), false)]);
+        assert!(table.heartbeats.take_abandoned(&instant));
+    }
+
+    /// Scheduling stores the plan Java's planner makes, requested only and
+    /// with no heartbeat left running, for any engine to run.
+    #[tokio::test]
+    async fn test_schedule_compaction_stores_the_java_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let expected = table.plan_compaction(None).await.unwrap().unwrap();
+
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        assert_eq!(read_plan(&table, &instant), expected);
+        assert_eq!(
+            timeline_files(dir.path())
+                .into_iter()
+                .filter(|f| f.starts_with(&instant))
+                .collect::<Vec<_>>(),
+            [format!("{instant}.compaction.requested")]
+        );
+        assert!(
+            !dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&instant))
+                .exists()
+        );
+
+        let result = table.run_compaction(&instant).await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
+        assert_eq!(
+            data_only(&snapshot(&table).await),
+            vec![
+                ("a".into(), "sf".into(), 2, 11),
+                ("c".into(), "ny".into(), 1, 30)
+            ]
+        );
+    }
+
+    /// Below Java's trigger nothing is scheduled and no instant is written.
+    #[tokio::test]
+    async fn test_schedule_compaction_with_nothing_due_writes_no_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[(DUE_AFTER_ONE.0, "3")]).await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let files = timeline_files(dir.path());
+        assert_eq!(table.schedule_compaction().await.unwrap(), None);
+        assert_eq!(table.compact().await.unwrap(), CompactionResult::default());
+        assert_eq!(timeline_files(dir.path()), files);
+    }
+
+    /// Running an instant that is no pending compaction is refused.
+    #[tokio::test]
+    async fn test_run_compaction_without_a_pending_plan_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        let delta_commit = table
+            .append([batch(&[("a", "sf", 1, 10)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        for instant in [delta_commit.as_str(), "20990101000000000"] {
+            let error = table.run_compaction(instant).await.unwrap_err();
+            assert!(
+                matches!(error, CoreError::InvalidValue(ref message) if message.contains(instant)),
+                "{error}"
+            );
+        }
+    }
+
+    /// Table version 6 is not written by this crate: each compaction entry
+    /// point refuses it, and a pending Spark plan stays as it was.
+    #[tokio::test]
+    async fn test_compaction_refuses_table_version_6() {
+        use hudi_test::{QuickstartTripsTable, TableFormat};
+
+        let path = QuickstartTripsTable::MorPendingCompactionV6.path_fresh(TableFormat::MorAvro);
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(Path::new(&path).join(".hoodie"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        let mut table = Table::new(&path).await.unwrap();
+        let refusals = [
+            table.compact().await.map(|_| ()),
+            table.schedule_compaction().await.map(|_| ()),
+            table.run_compaction("20261107230653491").await.map(|_| ()),
+        ];
+        for refusal in refusals {
+            let error = refusal.unwrap_err();
+            assert!(
+                matches!(error, CoreError::Unsupported(ref message) if message.contains("table version 6")),
+                "{error}"
+            );
+        }
+        assert_eq!(listing(), before);
+    }
+
+    /// Where a crash stops a compaction, as the put that fails there.
+    #[derive(Clone, Copy, Debug)]
+    enum CrashPoint {
+        /// After the requested file: the inflight put fails.
+        Requested,
+        /// After the inflight file: the markers put fails.
+        Inflight,
+        /// After one of two base files: the second base file put fails.
+        DataFile,
+        /// After the metadata table logs: the metadata delta commit fails.
+        MetadataLogs,
+        /// After the metadata delta commit: the completed commit put fails.
+        MetadataCommit,
+    }
+
+    impl CrashPoint {
+        fn store(self, dir: &Path) -> Arc<crate::storage::fault::FaultyPutStore> {
+            use crate::storage::fault::{FaultyPutStore, PutFault};
+            let data_dir = dir.to_string_lossy().trim_start_matches('/').to_string();
+            let base_files = std::sync::atomic::AtomicUsize::new(0);
+            let matches = move |location: &object_store::path::Path| {
+                let location = location.as_ref();
+                let Some(relative) = location.strip_prefix(data_dir.as_str()) else {
+                    return false;
+                };
+                match self {
+                    Self::Requested => relative.ends_with(".compaction.inflight"),
+                    Self::Inflight => relative.contains("/.hoodie/.temp/"),
+                    Self::DataFile => {
+                        !relative.contains("/.hoodie/")
+                            && relative.ends_with(".parquet")
+                            && base_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                    }
+                    Self::MetadataLogs => {
+                        relative.contains("/.hoodie/metadata/.hoodie/timeline/")
+                            && relative.ends_with(".deltacommit")
+                    }
+                    Self::MetadataCommit => {
+                        relative.contains("/.hoodie/timeline/") && relative.ends_with(".commit")
+                    }
+                }
+            };
+            FaultyPutStore::new_for_any_put(
+                Arc::new(object_store::local::LocalFileSystem::new()),
+                PutFault::NotLanded,
+                matches,
+            )
+        }
+    }
+
+    /// Timestamps of the instants of the timeline at `dir` that have a
+    /// requested or inflight file and no completed one.
+    fn pending_timestamps(dir: &Path) -> Vec<String> {
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+            .collect();
+        let timestamp = |name: &str| name.split(['_', '.']).next().unwrap().to_string();
+        let completed: HashSet<String> = names
+            .iter()
+            .filter(|name| !name.ends_with(".requested") && !name.ends_with(".inflight"))
+            .map(|name| timestamp(name))
+            .collect();
+        let mut pending: Vec<String> = names
+            .iter()
+            .map(|name| timestamp(name))
+            .filter(|ts| !completed.contains(ts))
+            .collect();
+        pending.dedup();
+        pending
+    }
+
+    /// A compaction that crashes at `point` and is recovered by the next
+    /// `compact`: it runs again at its instant and gives the rows it would
+    /// have, leaving no pending instant on either timeline and no file of its
+    /// own but its base files. A rollback instant reverts it when it reached
+    /// inflight, as Java writes one; a requested one runs as it is.
+    async fn crash_then_recover(point: CrashPoint) {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, crashed) = crashed_compaction(dir.path(), point, &[]).await;
+        let inflight = dir
+            .path()
+            .join(format!(".hoodie/timeline/{crashed}.compaction.inflight"));
+        assert_eq!(
+            inflight.exists(),
+            !matches!(point, CrashPoint::Requested),
+            "{point:?}"
+        );
+        let crashed_files = data_files_of(dir.path(), &crashed);
+        assert_eq!(
+            crashed_files.len(),
+            // A failed metadata table commit deletes the base files it was
+            // for; a failed completed-commit put leaves them.
+            match point {
+                CrashPoint::Requested | CrashPoint::Inflight | CrashPoint::MetadataLogs => 0,
+                CrashPoint::DataFile => 1,
+                CrashPoint::MetadataCommit => 2,
+            },
+            "{point:?}"
+        );
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table.compact().await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
+        assert_eq!(result.num_file_groups, 2, "{point:?}");
+        let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
+        let expected_rollbacks = usize::from(!matches!(point, CrashPoint::Requested));
+        assert_eq!(rollbacks.len(), expected_rollbacks, "{point:?}");
+        assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
+    }
+
+    /// The data files of `instant` in the partitions of [`crashed_compaction`]'s
+    /// table, sorted.
+    fn data_files_of(dir: &Path, instant: &str) -> Vec<String> {
+        let mut files: Vec<String> = ["city=sf", "city=ny"]
+            .iter()
+            .flat_map(|partition| {
+                std::fs::read_dir(dir.join(partition))
+                    .unwrap()
+                    .map(move |entry| {
+                        format!(
+                            "{partition}/{}",
+                            entry.unwrap().file_name().to_string_lossy()
+                        )
+                    })
+            })
+            .filter(|name| name.contains(&format!("_{instant}.")))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The completed rollbacks of the timeline at `dir` that roll back
+    /// `instant`, by file name.
+    fn completed_rollbacks_of(dir: &Path, instant: &str) -> Vec<String> {
+        timeline_files(dir)
+            .into_iter()
+            .filter(|f| f.contains('_') && f.ends_with(".rollback"))
+            .filter(|f| {
+                let metadata = crate::metadata::rollback::HoodieRollbackMetadata::from_avro_bytes(
+                    &std::fs::read(dir.join(".hoodie/timeline").join(f)).unwrap(),
+                )
+                .unwrap();
+                metadata.commits_rollback == [instant.to_string()]
+            })
+            .collect()
+    }
+
+    /// A two-partition table whose compaction crashed at `point` in a handle
+    /// that then stopped, and the rows the compaction keeps. `options` are
+    /// stored with the table.
+    async fn crashed_compaction(
+        dir: &Path,
+        point: CrashPoint,
+        options: &[(&str, &str)],
+    ) -> (Vec<(String, String, i64, i64)>, String) {
+        let mut table = mor_table(dir, options).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let before = data_only(&snapshot(&table).await);
+        let store = point.store(dir);
+        let mut crashing = TableBuilder::from_base_uri(dir.to_str().unwrap())
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        crashing.compact().await.unwrap_err();
+        assert!(!store.is_armed(), "{point:?}: the fault fired");
+        let crashed = timeline_files(dir)
+            .into_iter()
+            .find_map(|f| f.strip_suffix(".compaction.requested").map(str::to_string))
+            .unwrap();
+        (before, crashed)
+    }
+
+    /// After recovery: `crashed` completed with the rows the table had, no
+    /// instant is pending on either timeline, and the only files of `crashed`
+    /// are its committed base files, none of them the crashed run's.
+    async fn assert_recovered(
+        table: &Table,
+        dir: &Path,
+        crashed: &str,
+        before: &[(String, String, i64, i64)],
+        crashed_files: &[String],
+    ) {
+        assert_eq!(data_only(&snapshot(table).await), before);
+        assert!(pending_timestamps(&dir.join(".hoodie/timeline")).is_empty());
+        let mdt_timeline = dir.join(".hoodie/metadata/.hoodie/timeline");
+        assert!(pending_timestamps(&mdt_timeline).is_empty());
+        let mut committed: Vec<String> = latest_slices(table)
+            .await
+            .iter()
+            .map(|slice| {
+                format!(
+                    "{}/{}",
+                    slice.partition_path,
+                    slice.base_file.as_ref().unwrap().file_name()
+                )
+            })
+            .collect();
+        committed.sort();
+        assert_eq!(data_files_of(dir, crashed), committed);
+        for file in crashed_files {
+            assert!(!committed.contains(file), "the re-run reused {file}");
+        }
+    }
+
+    const SHORT_HEARTBEAT: [(&str, &str); 2] = [
+        ("hoodie.client.heartbeat.interval_in_ms", "2000"),
+        ("hoodie.client.heartbeat.tolerable.misses", "1"),
+    ];
+
+    /// A compaction whose process died keeps its heartbeat file until it
+    /// expires: recovery leaves it alone while the heartbeat is live, without
+    /// touching that file, and recovers it once the heartbeat expired.
+    #[tokio::test]
+    async fn test_compact_recovers_a_dead_compaction_once_its_heartbeat_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, crashed) =
+            crashed_compaction(dir.path(), CrashPoint::DataFile, &SHORT_HEARTBEAT).await;
+        let crashed_files = data_files_of(dir.path(), &crashed);
+        // A dead process never deletes its heartbeat; a failed put here did.
+        // Its last beat is stored again right before each refused call, so
+        // a slow host does not see it expire early.
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&crashed));
+        let beat = || std::fs::write(&heartbeat, b"").unwrap();
+        let timeline = timeline_files(dir.path());
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        beat();
+        assert_eq!(table.compact().await.unwrap(), CompactionResult::default());
+        beat();
+        let error = table.run_compaction(&crashed).await.unwrap_err();
+        assert!(
+            matches!(error, CoreError::WriteConflict { .. })
+                && error.to_string().contains(&crashed),
+            "{error}"
+        );
+        assert_eq!(timeline_files(dir.path()), timeline);
+        assert_eq!(data_files_of(dir.path(), &crashed), crashed_files);
+        assert!(
+            heartbeat.exists(),
+            "a refused runner keeps another's heartbeat"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let result = table.compact().await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
+        assert_eq!(completed_rollbacks_of(dir.path(), &crashed).len(), 1);
+        assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
+    }
+
+    /// A runner that stalled past its heartbeat's expiry, while another
+    /// reverted and completed its compaction, is refused before it writes to
+    /// the metadata table and removes the base files it wrote after: the
+    /// partition keeps one base file per file group at that instant and reads
+    /// back, with the metadata table off and on.
+    async fn overtaken_runner_leaves_nothing(metadata: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", metadata)]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let before = data_only(&snapshot(&table).await);
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| location.as_ref().ends_with(&format!("_{instant}.parquet"))
+            },
+            Box::pin({
+                let (instant, heartbeats, uri) = (instant.clone(), heartbeats.clone(), uri.clone());
+                async move {
+                    // The stalled runner stops beating and its heartbeat
+                    // expires, so another runner takes the compaction over.
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    let path = std::path::Path::new(&uri)
+                        .join(crate::write::heartbeat::heartbeat_path(&instant));
+                    std::fs::remove_file(path).unwrap();
+                    let mut other = Table::new(&uri).await.unwrap();
+                    run_pending(&mut other, &instant, Claim::Pending, false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(
+            error.to_string().contains("completed it already"),
+            "{error}"
+        );
+
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+        assert_eq!(completed_rollbacks_of(dir.path(), &instant).len(), 1);
+        assert!(pending_timestamps(&dir.path().join(".hoodie/timeline")).is_empty());
+    }
+
+    /// A metadata table with only its files partition, so a compaction
+    /// writes one metadata log.
+    const FILES_ONLY: [(&str, &str); 2] =
+        [("hoodie.metadata.enable", "true"), (COLUMN_STATS, "false")];
+
+    /// A table whose compaction is scheduled, its rows, the instant, and the
+    /// path of that compaction's files partition log.
+    async fn scheduled_with_files_only(
+        dir: &Path,
+    ) -> (Vec<(String, String, i64, i64)>, String, std::path::PathBuf) {
+        let mut table = mor_table(dir, &FILES_ONLY).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let before = data_only(&snapshot(&table).await);
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let log = dir.join(format!(
+            ".hoodie/metadata/files/.files-0000-0_{instant}.log.1_0-0-0"
+        ));
+        (before, instant, log)
+    }
+
+    /// A runner overtaken after its check before the metadata table writes,
+    /// as when it stalls there past its heartbeat's expiry, cannot replace the
+    /// log the runner that completed the instant stored under it.
+    #[tokio::test]
+    async fn test_run_compaction_overtaken_after_its_check_keeps_the_winners_metadata_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (before, instant, log) = scheduled_with_files_only(dir.path()).await;
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let winner_log = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, uri, log, winner_log) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    uri.clone(),
+                    log.clone(),
+                    winner_log.clone(),
+                );
+                async move {
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    let path = std::path::Path::new(&uri)
+                        .join(crate::write::heartbeat::heartbeat_path(&instant));
+                    std::fs::remove_file(path).unwrap();
+                    let mut other = Table::new(&uri).await.unwrap();
+                    run_pending(&mut other, &instant, Claim::Pending, false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    *winner_log.lock().unwrap() = Some(std::fs::read(&log).unwrap());
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let winner_log = winner_log.lock().unwrap().clone().unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), winner_log);
+
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+        assert!(pending_timestamps(&dir.path().join(".hoodie/timeline")).is_empty());
+    }
+
+    /// A runner whose heartbeat expired while another claimed the instant
+    /// again, refused when that runner's metadata log is already stored,
+    /// leaves that runner's heartbeat file, so a third cannot claim the
+    /// instant while it runs.
+    #[tokio::test]
+    async fn test_run_compaction_expired_leaves_the_heartbeat_of_the_runner_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (_, instant, log) = scheduled_with_files_only(dir.path()).await;
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&instant));
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let holder = Arc::new(tokio::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, heartbeat, uri, log, holder) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    heartbeat.clone(),
+                    uri.clone(),
+                    log.clone(),
+                    holder.clone(),
+                );
+                async move {
+                    // This runner stalls past its expiry, and another claims
+                    // the instant and stores its log under it.
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.expire_for_test(&instant);
+                    std::fs::remove_file(&heartbeat).unwrap();
+                    let other = Table::new(&uri).await.unwrap();
+                    assert!(
+                        crate::write::rollback::claim_pending_table_service(
+                            &other,
+                            &instant,
+                            &Action::Compaction
+                        )
+                        .await
+                        .unwrap()
+                    );
+                    std::fs::write(&log, b"theirs").unwrap();
+                    *holder.lock().await = Some(other);
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(heartbeat.exists(), "the other runner's heartbeat stays");
+        assert_eq!(std::fs::read(&log).unwrap(), b"theirs");
+
+        let mut third = Table::new(&uri).await.unwrap();
+        let refused = third.run_compaction(&instant).await.unwrap_err();
+        assert!(
+            matches!(refused, CoreError::WriteConflict { .. }),
+            "{refused}"
+        );
+        assert!(holder.lock().await.is_some());
+    }
+
+    /// A run dropped after its heartbeat expired and another runner claimed
+    /// the instant leaves that runner's heartbeat file, and its handle then
+    /// judges the instant by that file, so its next run is refused rather
+    /// than rolling back the other runner's work.
+    #[tokio::test]
+    async fn test_run_compaction_dropped_after_expiry_reads_the_new_claim_as_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (_, instant, _) = scheduled_with_files_only(dir.path()).await;
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&instant));
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let holder = Arc::new(tokio::sync::Mutex::new(None));
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| location.as_ref().ends_with(&format!("_{instant}.parquet"))
+            },
+            Box::pin({
+                let (instant, heartbeats, heartbeat, uri, holder) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    heartbeat.clone(),
+                    uri.clone(),
+                    holder.clone(),
+                );
+                async move {
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.expire_for_test(&instant);
+                    std::fs::remove_file(&heartbeat).unwrap();
+                    let other = Table::new(&uri).await.unwrap();
+                    assert!(
+                        crate::write::rollback::claim_pending_table_service(
+                            &other,
+                            &instant,
+                            &Action::Compaction
+                        )
+                        .await
+                        .unwrap()
+                    );
+                    *holder.lock().await = Some(other);
+                    claimed_tx.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        tokio::select! {
+            result = stalled.run_compaction(&instant) => panic!("the run ended: {result:?}"),
+            claimed = claimed_rx => claimed.unwrap(),
+        }
+        assert!(!store.is_armed());
+        assert!(heartbeat.exists(), "the other runner's heartbeat stays");
+
+        let refused = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(
+            matches!(refused, CoreError::WriteConflict { .. }),
+            "{refused}"
+        );
+        assert!(heartbeat.exists());
+        assert!(holder.lock().await.is_some());
+    }
+
+    /// A claim waits for this handle's stop of a dropped run of the instant
+    /// before it takes the table lock, so a slow stop holds up no other
+    /// writer. Tokio's clock is paused, so time moves only as the test waits.
+    #[tokio::test(start_paused = true)]
+    async fn test_claim_waits_for_a_pending_stop_outside_the_table_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let instant = instant.as_str();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let store = crate::storage::fault::BeforeRequestStore::before_delete(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            |location| location.as_ref().contains("/.hoodie/.heartbeat/"),
+            Box::pin(async move {
+                let _ = release_rx.await;
+            }),
+        );
+        let storage = table.file_system_view.storage.clone();
+        let gated = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let settings =
+            crate::write::heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs).unwrap();
+        table
+            .heartbeats
+            .start(gated, instant, settings, None)
+            .await
+            .unwrap();
+        // Dropped: its stop waits on the gated delete.
+        table.heartbeats.abandon(instant);
+
+        let claim = crate::write::rollback::claim_pending_table_service(
+            &table,
+            instant,
+            &Action::Compaction,
+        );
+        let other_writer = async {
+            let lease = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                crate::write::lock::lock_provider_for(&table).lock(),
+            )
+            .await
+            .expect("the table lock is free while the claim waits")
+            .unwrap();
+            drop(lease);
+            release_tx.send(()).unwrap();
+        };
+        let (claimed, ()) = tokio::join!(claim, other_writer);
+        assert!(!store.is_armed());
+        // The stop deleted the dropped run's heartbeat, so the claim takes it.
+        assert!(claimed.unwrap());
+    }
+
+    /// A runner refused for one metadata log, after it stored others the
+    /// runner holding the instant does not write, removes those, so that
+    /// runner's delta commit does not take them in.
+    #[tokio::test]
+    async fn test_run_compaction_refused_for_a_metadata_log_removes_the_others_it_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", "true")]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let metadata = dir.path().join(".hoodie/metadata");
+        let log = metadata.join(format!("files/.files-0000-0_{instant}.log.1_0-0-0"));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let log = log.clone();
+                async move {
+                    std::fs::write(&log, b"theirs").unwrap();
+                }
+            }),
+        );
+        let mut runner = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        let error = runner.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&log).unwrap(), b"theirs");
+        let suffix = format!("_{instant}.log.1_0-0-0");
+        let logs: Vec<_> = walkdir_logs(&metadata)
+            .into_iter()
+            .filter(|path| path.to_string_lossy().ends_with(&suffix))
+            .collect();
+        assert_eq!(logs, vec![log]);
+    }
+
+    /// Every log the completed metadata delta commit of `instant` names in its
+    /// write stats is on storage: a refused runner removed none of them.
+    fn assert_metadata_commit_logs_exist(dir: &Path, instant: &str) {
+        let metadata = dir.join(".hoodie/metadata");
+        let timeline = metadata.join(".hoodie/timeline");
+        let completed = std::fs::read_dir(&timeline)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .find(|name| name.starts_with(&format!("{instant}_")) && name.ends_with(".deltacommit"))
+            .unwrap_or_else(|| panic!("no completed metadata delta commit of {instant}"));
+        let commit = HoodieCommitMetadata::from_avro_bytes(
+            &std::fs::read(timeline.join(completed)).unwrap(),
+        )
+        .unwrap();
+        let paths: Vec<String> = commit
+            .partition_to_write_stats
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+            .filter_map(|stat| stat.path)
+            .collect();
+        assert!(!paths.is_empty());
+        for path in paths {
+            assert!(
+                metadata.join(&path).exists(),
+                "the metadata commit names missing {path}"
+            );
+        }
+    }
+
+    /// A runner refused for one metadata log after it stored the others, where
+    /// the runner that overtook it meanwhile rolled those back and stored its
+    /// own at the same paths, leaves that runner's logs. With `same_bytes`,
+    /// the winner's partition stats log holds exactly the bytes the refused
+    /// runner stored there, as it does whenever the file name bounds of the
+    /// two attempts agree, since partition stats records carry no file name.
+    async fn refused_runner_keeps_the_winners_logs(same_bytes: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", "true")]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let before = data_only(&snapshot(&table).await);
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let metadata = dir.path().join(".hoodie/metadata");
+        let suffix = format!("_{instant}.log.1_0-0-0");
+        // The stalled runner's logs other than the files partition's, which it
+        // is held up at: two column stats shards and one partition stats log.
+        let other_logs = {
+            let (metadata, suffix) = (metadata.clone(), suffix.clone());
+            move || -> Vec<std::path::PathBuf> {
+                let mut logs: Vec<_> = walkdir_logs(&metadata)
+                    .into_iter()
+                    .filter(|path| {
+                        let path = path.to_string_lossy();
+                        !path.contains("/files/") && path.ends_with(&suffix)
+                    })
+                    .collect();
+                logs.sort();
+                logs
+            }
+        };
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let winner_logs = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, uri, winner_logs, other_logs) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    uri.clone(),
+                    winner_logs.clone(),
+                    other_logs.clone(),
+                );
+                async move {
+                    // Every other log of the stalled runner is stored first,
+                    // so the winner rolls each back and stores its own there.
+                    let mut waited = 0;
+                    let stored = || {
+                        let logs = other_logs();
+                        let stats = |name: &str| {
+                            logs.iter()
+                                .filter(|log| log.to_string_lossy().contains(name))
+                                .count()
+                        };
+                        stats("/column_stats/") == 2 && stats("/partition_stats/") == 1
+                    };
+                    while !stored() {
+                        assert!(waited < 1000, "stored only {:?}", other_logs());
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        waited += 1;
+                    }
+                    let partition_stats = other_logs()
+                        .into_iter()
+                        .find(|log| log.to_string_lossy().contains("/partition_stats/"))
+                        .unwrap();
+                    let refused_bytes = std::fs::read(&partition_stats).unwrap();
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    let path = std::path::Path::new(&uri)
+                        .join(crate::write::heartbeat::heartbeat_path(&instant));
+                    std::fs::remove_file(path).unwrap();
+                    let mut other = Table::new(&uri).await.unwrap();
+                    run_pending(&mut other, &instant, Claim::Pending, false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if same_bytes {
+                        std::fs::write(&partition_stats, &refused_bytes).unwrap();
+                    }
+                    let logs: Vec<_> = other_logs()
+                        .into_iter()
+                        .map(|log| {
+                            let bytes = std::fs::read(&log).unwrap();
+                            (log, bytes)
+                        })
+                        .collect();
+                    *winner_logs.lock().unwrap() = Some(logs);
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let winner_logs = winner_logs.lock().unwrap().clone().unwrap();
+        assert!(
+            winner_logs
+                .iter()
+                .any(|(log, _)| log.to_string_lossy().contains("/partition_stats/")),
+            "{winner_logs:?}"
+        );
+        assert_metadata_commit_logs_exist(dir.path(), &instant);
+        for (log, bytes) in &winner_logs {
+            assert_eq!(&std::fs::read(log).unwrap(), bytes, "{log:?}");
+        }
+
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+        assert!(pending_timestamps(&dir.path().join(".hoodie/timeline")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_compaction_refused_for_a_metadata_log_keeps_the_winners_logs_at_their_paths()
+    {
+        refused_runner_keeps_the_winners_logs(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_run_compaction_refused_for_a_metadata_log_keeps_a_winners_log_with_its_own_bytes()
+    {
+        refused_runner_keeps_the_winners_logs(true).await;
+    }
+
+    /// A runner refused for a metadata log while another runner holds the
+    /// instant, before that runner completes it, removes none of the logs at
+    /// its paths: that runner rolled this one's back when it claimed the
+    /// instant, so even a log with the very bytes this runner stored is that
+    /// runner's.
+    #[tokio::test]
+    async fn test_run_compaction_refused_while_another_runner_holds_it_keeps_the_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = mor_table(dir.path(), &[("hoodie.metadata.enable", "true")]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        let metadata = dir.path().join(".hoodie/metadata");
+        let files_log = metadata.join(format!("files/.files-0000-0_{instant}.log.1_0-0-0"));
+        let partition_stats_log = metadata.join(format!(
+            "partition_stats/.partition-stats-0000-0_{instant}.log.1_0-0-0"
+        ));
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&instant));
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let held_bytes = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, held_bytes) =
+                    (instant.clone(), heartbeats.clone(), held_bytes.clone());
+                let (files_log, partition_stats_log, heartbeat) = (
+                    files_log.clone(),
+                    partition_stats_log.clone(),
+                    heartbeat.clone(),
+                );
+                async move {
+                    let mut waited = 0;
+                    while !partition_stats_log.exists() {
+                        assert!(waited < 1000, "the partition stats log was not stored");
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        waited += 1;
+                    }
+                    // Another runner claims the instant after the stalled
+                    // runner's heartbeat expired, rolls its partition stats
+                    // log back and stores the same bytes there, and its files
+                    // log, and is still running.
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    std::fs::write(&heartbeat, b"").unwrap();
+                    let bytes = std::fs::read(&partition_stats_log).unwrap();
+                    std::fs::remove_file(&partition_stats_log).unwrap();
+                    std::fs::write(&partition_stats_log, &bytes).unwrap();
+                    std::fs::write(&files_log, b"theirs").unwrap();
+                    *held_bytes.lock().unwrap() = Some(bytes);
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let bytes = held_bytes.lock().unwrap().clone().unwrap();
+        assert_eq!(std::fs::read(&partition_stats_log).unwrap(), bytes);
+        assert_eq!(std::fs::read(&files_log).unwrap(), b"theirs");
+        assert!(heartbeat.exists(), "the holder's heartbeat is left");
+    }
+
+    /// A compactable merge-on-read table with the metadata table on, and the
+    /// instant of a compaction scheduled on it.
+    async fn scheduled_compaction(dir: &Path) -> (Table, String) {
+        let mut table = mor_table(dir, &[("hoodie.metadata.enable", "true")]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let instant = table.schedule_compaction().await.unwrap().unwrap();
+        (table, instant)
+    }
+
+    /// A log of `instant` that a runner the completing one overtook stored
+    /// while that runner ran, under a name the completing runner never writes
+    /// (a shard beyond the table's would break routing for every reader, so
+    /// another log version of a shard stands in): its completion removes it
+    /// rather than committing it.
+    #[tokio::test]
+    async fn test_run_compaction_removes_a_stale_runners_log_its_commit_does_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (table, instant) = scheduled_compaction(dir.path()).await;
+        let before = data_only(&snapshot(&table).await);
+        let stray = dir.path().join(format!(
+            ".hoodie/metadata/column_stats/.col-stats-0000-0_{instant}.log.2_1-0-1"
+        ));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let stray = stray.clone();
+                async move {
+                    std::fs::write(&stray, b"stale runner's column stats").unwrap();
+                }
+            }),
+        );
+        let mut running = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        running.run_compaction(&instant).await.unwrap();
+        assert!(!store.is_armed());
+        assert!(!stray.exists(), "the stale log was committed");
+        assert_metadata_commit_logs_exist(dir.path(), &instant);
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+    }
+
+    /// A runner whose heartbeat expired stores a column stats log after the
+    /// runner that took the instant over completed it, in a file group that
+    /// runner never wrote, and is then refused for its files log: it removes
+    /// that log, which the completed instant would otherwise hand to readers,
+    /// and leaves every log the completed delta commit names.
+    #[tokio::test]
+    async fn test_run_compaction_refused_after_a_takeover_removes_its_uncommitted_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (table, instant) = scheduled_compaction(dir.path()).await;
+        let before = data_only(&snapshot(&table).await);
+        let metadata = dir.path().join(".hoodie/metadata");
+        let column_stats_logs = {
+            let (metadata, suffix) = (metadata.clone(), format!("_{instant}.log.1_0-0-0"));
+            move || -> Vec<std::path::PathBuf> {
+                let mut logs: Vec<_> = walkdir_logs(&metadata.join("column_stats"))
+                    .into_iter()
+                    .filter(|path| path.to_string_lossy().ends_with(&suffix))
+                    .collect();
+                logs.sort();
+                logs
+            }
+        };
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let uncommitted = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, uri, uncommitted, metadata) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    uri.clone(),
+                    uncommitted.clone(),
+                    metadata.clone(),
+                );
+                async move {
+                    let mut waited = 0;
+                    while column_stats_logs().len() < 2
+                        || walkdir_logs(&metadata.join("partition_stats")).is_empty()
+                    {
+                        assert!(waited < 1000, "stored only {:?}", column_stats_logs());
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        waited += 1;
+                    }
+                    let log = column_stats_logs().remove(0);
+                    let stalled_bytes = std::fs::read(&log).unwrap();
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    std::fs::remove_file(
+                        Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant)),
+                    )
+                    .unwrap();
+                    let mut other = Table::new(&uri).await.unwrap();
+                    run_pending(&mut other, &instant, Claim::Pending, false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // The other runner never wrote this file group: its log
+                    // and its write stat go, and the stalled runner's log
+                    // lands there after the instant completed.
+                    let relative = log
+                        .strip_prefix(&metadata)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    let timeline = metadata.join(".hoodie/timeline");
+                    let completed = std::fs::read_dir(&timeline)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            let name = path.file_name().unwrap().to_string_lossy();
+                            name.starts_with(&format!("{instant}_"))
+                                && name.ends_with(".deltacommit")
+                        })
+                        .unwrap();
+                    let mut commit =
+                        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&completed).unwrap())
+                            .unwrap();
+                    for stats in commit
+                        .partition_to_write_stats
+                        .as_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        stats.retain(|stat| stat.path.as_deref() != Some(relative.as_str()));
+                    }
+                    std::fs::write(&completed, commit.to_avro_bytes().unwrap()).unwrap();
+                    std::fs::write(&log, &stalled_bytes).unwrap();
+                    *uncommitted.lock().unwrap() = Some(log);
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let log = uncommitted.lock().unwrap().clone().unwrap();
+        assert!(!log.exists(), "the uncommitted log {log:?} is left");
+        assert_metadata_commit_logs_exist(dir.path(), &instant);
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+    }
+
+    /// A completing runner that cannot remove a stray log of its instant fails
+    /// as a refusal does: the data files it wrote go and its heartbeat stops,
+    /// so the next run rolls the instant back at once.
+    #[tokio::test]
+    async fn test_run_compaction_failing_to_remove_a_stray_log_removes_what_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (_table, instant) = scheduled_compaction(dir.path()).await;
+        let stray = dir.path().join(format!(
+            ".hoodie/metadata/column_stats/.col-stats-0000-0_{instant}.log.2_1-0-1"
+        ));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(crate::storage::fault::DeleteFails(
+                Arc::new(object_store::local::LocalFileSystem::new()),
+                |path| path.ends_with(".log.2_1-0-1"),
+            )),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("/files/.files-0000-0_{instant}.log.1_0-0-0"))
+                }
+            },
+            Box::pin({
+                let stray = stray.clone();
+                async move {
+                    std::fs::write(&stray, b"stale runner's column stats").unwrap();
+                }
+            }),
+        );
+        let mut running = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        running.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(data_files_of(dir.path(), &instant).is_empty());
+        assert!(
+            !dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&instant))
+                .exists()
+        );
+        assert!(
+            pending_timestamps(&dir.path().join(".hoodie/timeline")).contains(&instant),
+            "the instant stays pending for the next run"
+        );
+    }
+
+    /// A runner whose heartbeat expired, whose files log landed before the
+    /// runner that took the instant over claimed it, stores a column stats log
+    /// after that runner completed, in a file group it never wrote, and is
+    /// refused under the completion lock: it removes that log and leaves
+    /// every log the completed delta commit names.
+    #[tokio::test]
+    async fn test_run_compaction_refused_at_completion_after_a_takeover_removes_its_uncommitted_log()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (table, instant) = scheduled_compaction(dir.path()).await;
+        let before = data_only(&snapshot(&table).await);
+        let metadata = dir.path().join(".hoodie/metadata");
+        let suffix = format!("_{instant}.log.1_0-0-0");
+        let held = Arc::new(std::sync::Mutex::new(None::<String>));
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let (held, suffix) = (held.clone(), suffix.clone());
+                move |location| {
+                    let path = location.as_ref();
+                    let hit = path.contains("/column_stats/") && path.ends_with(&suffix);
+                    if hit {
+                        held.lock().unwrap().get_or_insert_with(|| path.to_string());
+                    }
+                    hit
+                }
+            },
+            Box::pin({
+                let (instant, heartbeats, uri, held, metadata, suffix) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    uri.clone(),
+                    held.clone(),
+                    metadata.clone(),
+                    suffix.clone(),
+                );
+                async move {
+                    let held_name = held
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    // Every other log of the stalled runner lands first, its
+                    // files log included, so it is refused only at completion.
+                    let others = || {
+                        walkdir_logs(&metadata)
+                            .into_iter()
+                            .filter(|log| {
+                                let log = log.to_string_lossy();
+                                log.ends_with(&suffix) && !log.ends_with(&held_name)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let landed = || {
+                        let logs = others();
+                        let count = |partition: &str| {
+                            logs.iter()
+                                .filter(|log| log.to_string_lossy().contains(partition))
+                                .count()
+                        };
+                        count("/files/") == 1
+                            && count("/partition_stats/") == 1
+                            && count("/column_stats/") == 1
+                    };
+                    let mut waited = 0;
+                    while !landed() {
+                        assert!(waited < 1000, "stored only {:?}", others());
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        waited += 1;
+                    }
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.release(&instant);
+                    std::fs::remove_file(
+                        Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant)),
+                    )
+                    .unwrap();
+                    let mut other = Table::new(&uri).await.unwrap();
+                    run_pending(&mut other, &instant, Claim::Pending, false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // The other runner never wrote the held file group: its log
+                    // and write stat go, so the stalled put lands there.
+                    let log = metadata.join("column_stats").join(&held_name);
+                    let _ = std::fs::remove_file(&log);
+                    let relative = format!("column_stats/{held_name}");
+                    let timeline = metadata.join(".hoodie/timeline");
+                    let completed = std::fs::read_dir(&timeline)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            let name = path.file_name().unwrap().to_string_lossy();
+                            name.starts_with(&format!("{instant}_"))
+                                && name.ends_with(".deltacommit")
+                        })
+                        .unwrap();
+                    let mut commit =
+                        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&completed).unwrap())
+                            .unwrap();
+                    for stats in commit
+                        .partition_to_write_stats
+                        .as_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        stats.retain(|stat| stat.path.as_deref() != Some(relative.as_str()));
+                    }
+                    std::fs::write(&completed, commit.to_avro_bytes().unwrap()).unwrap();
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(
+            error.to_string().contains("completed it already"),
+            "{error}"
+        );
+        let held_name = held.lock().unwrap().clone().unwrap();
+        let log = metadata
+            .join("column_stats")
+            .join(held_name.rsplit('/').next().unwrap());
+        assert!(!log.exists(), "the uncommitted log {log:?} is left");
+        assert_metadata_commit_logs_exist(dir.path(), &instant);
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+    }
+
+    fn walkdir_logs(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// A runner whose heartbeat expired, refused while another runner that
+    /// claimed the instant again has written its metadata table logs and not
+    /// yet committed, leaves those logs and that runner's heartbeat, and the
+    /// other runner completes.
+    #[tokio::test]
+    async fn test_run_compaction_expired_keeps_the_metadata_logs_of_the_runner_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let (before, instant, log) = scheduled_with_files_only(dir.path()).await;
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&instant));
+
+        // The other runner pauses before its metadata delta commit completes.
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let other_store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| {
+                    let location = location.as_ref();
+                    let name = location.rsplit('/').next().unwrap_or_default();
+                    location.contains("/.hoodie/metadata/.hoodie/timeline/")
+                        && name.starts_with(&format!("{instant}_"))
+                        && name.ends_with(".deltacommit")
+                }
+            },
+            Box::pin(async move {
+                paused_tx.send(()).unwrap();
+                go_rx.await.unwrap();
+            }),
+        );
+        let mut other = TableBuilder::from_base_uri(&uri)
+            .with_object_store(other_store)
+            .build()
+            .await
+            .unwrap();
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let other_run = Arc::new(std::sync::Mutex::new(None));
+        let other_log = Arc::new(std::sync::Mutex::new(None));
+        // This runner stalls past its heartbeat's expiry before its base file.
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let instant = instant.clone();
+                move |location| location.as_ref().ends_with(&format!("_{instant}.parquet"))
+            },
+            Box::pin({
+                let (instant, heartbeats, heartbeat, other_run, log, other_log) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    heartbeat.clone(),
+                    other_run.clone(),
+                    log.clone(),
+                    other_log.clone(),
+                );
+                async move {
+                    let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.expire_for_test(&instant);
+                    std::fs::remove_file(&heartbeat).unwrap();
+                    let run = tokio::spawn(async move {
+                        run_pending(&mut other, &instant, Claim::Pending, false).await
+                    });
+                    *other_run.lock().unwrap() = Some(run);
+                    paused_rx.await.unwrap();
+                    *other_log.lock().unwrap() = Some(std::fs::read(&log).unwrap());
+                }
+            }),
+        );
+        let mut stalled = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+
+        let error = stalled.run_compaction(&instant).await.unwrap_err();
+        assert!(!store.is_armed());
+        assert!(error.to_string().contains("heartbeat expired"), "{error}");
+        let other_log = other_log.lock().unwrap().clone().unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), other_log);
+        assert!(heartbeat.exists(), "the other runner's heartbeat stays");
+
+        go_tx.send(()).unwrap();
+        let run = other_run.lock().unwrap().take().unwrap();
+        let result = run.await.unwrap().unwrap().unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), before);
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+        assert!(pending_timestamps(&dir.path().join(".hoodie/timeline")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_run_compaction_overtaken_leaves_no_base_file_without_metadata_table() {
+        overtaken_runner_leaves_nothing("false").await;
+    }
+
+    #[tokio::test]
+    async fn test_run_compaction_overtaken_leaves_no_base_file_with_metadata_table() {
+        overtaken_runner_leaves_nothing("true").await;
+    }
+
+    /// A revert whose rollback crashed before it completed is resumed on the
+    /// same rollback instant, and the compaction then runs.
+    #[tokio::test]
+    async fn test_compact_resumes_a_crashed_revert_of_a_compaction() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        let dir = tempfile::tempdir().unwrap();
+        let (before, crashed) = crashed_compaction(dir.path(), CrashPoint::DataFile, &[]).await;
+        let crashed_files = data_files_of(dir.path(), &crashed);
+        let store = FaultyPutStore::new(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            PutFault::NotLanded,
+            |location| {
+                let name = location.as_ref().rsplit('/').next().unwrap_or_default();
+                name.contains('_') && name.ends_with(".rollback")
+            },
+        );
+        let mut reverting = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        reverting.compact().await.unwrap_err();
+        assert!(!store.is_armed());
+        let pending_rollback = timeline_files(dir.path())
+            .into_iter()
+            .find_map(|f| f.strip_suffix(".rollback.inflight").map(str::to_string))
+            .unwrap();
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table.compact().await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
+        let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
+        assert_eq!(rollbacks.len(), 1);
+        assert!(rollbacks[0].starts_with(&format!("{pending_rollback}_")));
+        assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
+    }
+
+    /// A revert that crashed after its rollback completed and before it
+    /// deleted the inflight file leaves the compaction inflight: the next run
+    /// rolls it back again, as Java does, then runs it.
+    #[tokio::test]
+    async fn test_compact_rolls_back_again_a_compaction_whose_revert_left_it_inflight() {
+        use crate::storage::fault::{FaultyPutStore, PutFault};
+        let dir = tempfile::tempdir().unwrap();
+        let (before, crashed) = crashed_compaction(dir.path(), CrashPoint::DataFile, &[]).await;
+        let crashed_files = data_files_of(dir.path(), &crashed);
+        let markers = dir.path().join(format!(".hoodie/.temp/{crashed}"));
+        let saved_markers: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        // The run after the revert fails at once, leaving the state a crash
+        // right after the rollback completed leaves, once the inflight file
+        // and the markers are back.
+        let store = FaultyPutStore::new(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            PutFault::NotLanded,
+            |location| location.as_ref().ends_with(".compaction.inflight"),
+        );
+        let mut reverting = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        reverting.compact().await.unwrap_err();
+        assert!(!store.is_armed());
+        assert_eq!(completed_rollbacks_of(dir.path(), &crashed).len(), 1);
+        let inflight = dir
+            .path()
+            .join(format!(".hoodie/timeline/{crashed}.compaction.inflight"));
+        std::fs::write(&inflight, b"").unwrap();
+        std::fs::create_dir_all(&markers).unwrap();
+        for (path, bytes) in saved_markers {
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table.compact().await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
+        assert_eq!(completed_rollbacks_of(dir.path(), &crashed).len(), 2);
+        assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
+    }
+
+    /// A rollback of a compaction that also deleted the compaction's plan,
+    /// and crashed before it completed, is finished by the next compaction:
+    /// nothing runs that compaction again to resume it otherwise.
+    #[tokio::test]
+    async fn test_compact_finishes_the_rollback_of_a_compaction_whose_plan_is_gone() {
+        use crate::metadata::rollback::{
+            HoodieInstantInfo, HoodieRollbackPlan, HoodieRollbackRequest,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (before, crashed) = crashed_compaction(dir.path(), CrashPoint::DataFile, &[]).await;
+        let crashed_files = data_files_of(dir.path(), &crashed);
+        let base = url::Url::from_directory_path(dir.path()).unwrap();
+        let requests = crashed_files
+            .iter()
+            .map(|file| {
+                let (partition, name) = file.split_once('/').unwrap();
+                HoodieRollbackRequest {
+                    partition_path: partition.to_string(),
+                    file_id: Some(name.split('_').next().unwrap().to_string()),
+                    latest_base_instant: Some(crashed.clone()),
+                    files_to_be_deleted: vec![format!("{base}{file}")],
+                    log_blocks_to_be_deleted: Some(HashMap::new()),
+                }
+            })
+            .collect();
+        let plan = HoodieRollbackPlan {
+            instant_to_rollback: Some(HoodieInstantInfo {
+                commit_time: crashed.clone(),
+                action: "compaction".to_string(),
+            }),
+            rollback_requests: Some(requests),
+            version: Some(1),
+        };
+        let timeline = dir.path().join(".hoodie/timeline");
+        let rollback = generate_instant_time("local").await;
+        std::fs::write(
+            timeline.join(format!("{rollback}.rollback.requested")),
+            plan.to_avro_bytes().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(timeline.join(format!("{rollback}.rollback.inflight")), b"").unwrap();
+        for state in ["inflight", "requested"] {
+            std::fs::remove_file(timeline.join(format!("{crashed}.compaction.{state}"))).unwrap();
+        }
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table.compact().await.unwrap();
+        let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
+        assert_eq!(rollbacks.len(), 1);
+        assert!(rollbacks[0].starts_with(&format!("{rollback}_")));
+        assert!(data_files_of(dir.path(), &crashed).is_empty());
+        // The plan is gone, so a compaction planned anew folds the logs.
+        let compaction = result.requested_time.unwrap();
+        assert_ne!(compaction, crashed);
+        assert_eq!(result.num_file_groups, 2);
+        assert_eq!(data_only(&snapshot(&table).await), before);
+        assert!(pending_timestamps(&timeline).is_empty());
+    }
+
+    /// A pending plan this build cannot run, here one over a bootstrap file,
+    /// is skipped and stays pending with what was written for it:
+    /// compaction goes on with the other file groups, and running it by
+    /// instant is refused.
+    #[tokio::test]
+    async fn test_compact_skips_a_plan_it_cannot_run_and_keeps_it_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path(), &[]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[("a", "sf", 2, 11), ("c", "ny", 2, 31)])])
+            .await
+            .unwrap();
+        let mut plan = table.plan_compaction(None).await.unwrap().unwrap();
+        let mut operations = plan.operations.take().unwrap();
+        operations.retain(|op| op.partition_path.as_deref() == Some("city=sf"));
+        operations[0].bootstrap_file_path = Some("source/city=sf/a.parquet".to_string());
+        plan.operations = Some(operations);
+        let foreign = generate_instant_time("local").await;
+        let storage = table.file_system_view.storage.clone();
+        crate::write::fence_timeline_instant(
+            storage.as_ref(),
+            &timeline_dir(&table),
+            &foreign,
+            Action::Compaction,
+            plan.to_avro_bytes().unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let foreign_files = |dir: &Path| {
+            timeline_files(dir)
+                .into_iter()
+                .filter(|f| f.starts_with(&foreign) || f.contains(".rollback"))
+                .collect::<Vec<_>>()
+        };
+        let before = foreign_files(dir.path());
+
+        let result = table.compact().await.unwrap();
+        assert_ne!(result.requested_time.as_deref(), Some(foreign.as_str()));
+        assert_eq!(result.num_file_groups, 1, "only ny's file group is free");
+        assert_eq!(foreign_files(dir.path()), before);
+        let error = table.run_compaction(&foreign).await.unwrap_err();
+        assert!(
+            matches!(error, CoreError::Unsupported(ref message) if message.contains("bootstrap")),
+            "{error}"
+        );
+        assert_eq!(foreign_files(dir.path()), before);
+        assert!(
+            !dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&foreign))
+                .exists()
+        );
+    }
+
+    /// A compaction another runner takes between this handle's listing and
+    /// its turn is claimed again before it runs: `compact` leaves it, running
+    /// it by instant is refused, the other runner's heartbeat stays, and the
+    /// other runner completes it with its files intact. The other runner
+    /// stands for another process, so it bypasses this process's guard
+    /// against two compactions of one table.
+    #[tokio::test]
+    async fn test_compact_claims_each_pending_compaction_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = mor_table(dir.path(), &[]).await;
+        table
+            .append([batch(&[("a", "sf", 1, 10), ("c", "ny", 1, 30)])])
+            .await
+            .unwrap();
+        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let first = table.schedule_compaction().await.unwrap().unwrap();
+        table.append([batch(&[("l", "la", 1, 40)])]).await.unwrap();
+        table.upsert([batch(&[("l", "la", 2, 41)])]).await.unwrap();
+        let second = table.schedule_compaction().await.unwrap().unwrap();
+        assert_eq!(read_plan(&table, &second).operations.unwrap().len(), 1);
+
+        // The other runner pauses before its base file, once its instant is
+        // inflight with a live heartbeat.
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let other_store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let second = second.clone();
+                move |location| location.as_ref().ends_with(&format!("_{second}.parquet"))
+            },
+            Box::pin(async move {
+                paused_tx.send(()).unwrap();
+                go_rx.await.unwrap();
+            }),
+        );
+        let mut other = TableBuilder::from_base_uri(&uri)
+            .with_object_store(other_store)
+            .build()
+            .await
+            .unwrap();
+        let other_run = Arc::new(std::sync::Mutex::new(None));
+        // This handle has listed both compactions when it starts the first.
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let first = first.clone();
+                move |location| {
+                    location
+                        .as_ref()
+                        .ends_with(&format!("{first}.compaction.inflight"))
+                }
+            },
+            Box::pin({
+                let (second, other_run) = (second.clone(), other_run.clone());
+                async move {
+                    let run = tokio::spawn(async move {
+                        run_pending(&mut other, &second, Claim::Pending, false).await
+                    });
+                    *other_run.lock().unwrap() = Some(run);
+                    paused_rx.await.unwrap();
+                }
+            }),
+        );
+        let mut table = TableBuilder::from_base_uri(&uri)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+
+        let result = table.compact().await.unwrap();
+        assert!(!store.is_armed());
+        assert_eq!(result.requested_time.as_deref(), Some(first.as_str()));
+        let heartbeat = dir
+            .path()
+            .join(crate::write::heartbeat::heartbeat_path(&second));
+        assert!(heartbeat.exists());
+        let error = table.run_compaction(&second).await.unwrap_err();
+        assert!(
+            matches!(error, CoreError::WriteConflict { .. }) && error.to_string().contains(&second),
+            "{error}"
+        );
+        assert!(
+            heartbeat.exists(),
+            "a refused runner keeps another's heartbeat"
+        );
+        assert!(completed_rollbacks_of(dir.path(), &second).is_empty());
+
+        go_tx.send(()).unwrap();
+        let run = other_run.lock().unwrap().take().unwrap();
+        let other_result = run.await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            other_result.requested_time.as_deref(),
+            Some(second.as_str())
+        );
+        let reader = Table::new(&uri).await.unwrap();
+        let la: Vec<FileSlice> = latest_slices(&reader)
+            .await
+            .into_iter()
+            .filter(|slice| slice.partition_path == "city=la")
+            .collect();
+        let base = la[0].base_file.as_ref().unwrap().file_name();
+        assert!(base.ends_with(&format!("_{second}.parquet")), "{base}");
+        assert!(dir.path().join("city=la").join(&base).exists());
+        assert_eq!(
+            data_only(&snapshot(&reader).await),
+            vec![
+                ("a".into(), "sf".into(), 2, 11),
+                ("c".into(), "ny".into(), 1, 30),
+                ("l".into(), "la".into(), 2, 41)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compact_recovers_a_compaction_crashed_after_its_requested_file() {
+        crash_then_recover(CrashPoint::Requested).await;
+    }
+
+    #[tokio::test]
+    async fn test_compact_recovers_a_compaction_crashed_after_its_inflight_file() {
+        crash_then_recover(CrashPoint::Inflight).await;
+    }
+
+    #[tokio::test]
+    async fn test_compact_recovers_a_compaction_crashed_after_a_data_file() {
+        crash_then_recover(CrashPoint::DataFile).await;
+    }
+
+    #[tokio::test]
+    async fn test_compact_recovers_a_compaction_crashed_after_its_metadata_logs() {
+        crash_then_recover(CrashPoint::MetadataLogs).await;
+    }
+
+    #[tokio::test]
+    async fn test_compact_recovers_a_compaction_crashed_before_it_completed() {
+        crash_then_recover(CrashPoint::MetadataCommit).await;
     }
 
     /// A background compaction runs on its own handle, outside any write
@@ -1150,7 +3269,7 @@ mod tests {
         let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
             .with_hudi_options([
                 ("hoodie.datasource.compaction.async.enable", "true"),
-                ("hoodie.compact.inline.max.delta.commits", "2"),
+                ("hoodie.compact.inline.max.delta.commits", "1"),
             ])
             .with_object_store(store.clone())
             .build()
@@ -1301,7 +3420,7 @@ mod tests {
         let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
             .with_hudi_options([
                 ("hoodie.datasource.compaction.async.enable", "true"),
-                ("hoodie.compact.inline.max.delta.commits", "2"),
+                ("hoodie.compact.inline.max.delta.commits", "1"),
             ])
             .with_object_store(store.clone())
             .build()
@@ -1331,37 +3450,6 @@ mod tests {
         go_tx.send(()).unwrap();
         let result = await_async_compaction(&table).await.unwrap().unwrap();
         assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
-    }
-
-    /// A pending plan another engine scheduled is neither rolled back nor
-    /// compacted over.
-    #[tokio::test]
-    async fn test_compact_refuses_a_foreign_pending_plan() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut table = mor_table(dir.path(), &[]).await;
-        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
-        table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
-        let storage = table.file_system_view.storage.clone();
-        let foreign = generate_instant_time("local").await;
-        let mut plan = compaction_plan(&latest_slices(&table).await);
-        plan.extra_metadata = Some(HashMap::new());
-        crate::write::fence_timeline_instant(
-            storage.as_ref(),
-            &timeline_dir(&table),
-            &foreign,
-            Action::Compaction,
-            plan.to_avro_bytes().unwrap(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        let files = timeline_files(dir.path());
-        let error = table.compact().await.unwrap_err();
-        assert!(
-            matches!(error, CoreError::Unsupported(ref message) if message.contains(&foreign)),
-            "{error}"
-        );
-        assert_eq!(timeline_files(dir.path()), files);
     }
 
     /// Append `rows` to `slice` as a completed delta commit, without the
@@ -1477,6 +3565,7 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
+            .with_option(DUE_AFTER_ONE.0, DUE_AFTER_ONE.1)
             .create()
             .await
             .unwrap();
@@ -1517,6 +3606,7 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
+            .with_option(DUE_AFTER_ONE.0, DUE_AFTER_ONE.1)
             .create()
             .await
             .unwrap();
@@ -1568,7 +3658,7 @@ mod tests {
     /// Appends `a` and `b`, updates `a`, requests a compaction and updates `b`
     /// while it is pending. Returns the compaction's requested time and plan,
     /// and the second update's requested time.
-    async fn update_during_a_compaction(table: &mut Table) -> (String, Vec<FileSlice>, String) {
+    async fn update_during_a_compaction(table: &mut Table) -> (String, PlannedSlices, String) {
         table
             .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
             .await
@@ -1631,6 +3721,7 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
+            .with_option(DUE_AFTER_ONE.0, DUE_AFTER_ONE.1)
             .create()
             .await
             .unwrap();
@@ -1718,6 +3809,7 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
+            .with_option(DUE_AFTER_ONE.0, DUE_AFTER_ONE.1)
             .create()
             .await
             .unwrap();
@@ -2025,7 +4117,7 @@ mod tests {
         let mut table = TableBuilder::from_base_uri("custom:///")
             .with_hudi_options([
                 ("hoodie.datasource.compaction.async.enable", "true"),
-                ("hoodie.compact.inline.max.delta.commits", "2"),
+                ("hoodie.compact.inline.max.delta.commits", "1"),
             ])
             .with_object_store(Arc::new(store))
             .build()
@@ -2055,7 +4147,7 @@ mod tests {
             let table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
                 .with_hudi_options([
                     ("hoodie.datasource.compaction.async.enable", "true"),
-                    ("hoodie.compact.inline.max.delta.commits", "2"),
+                    ("hoodie.compact.inline.max.delta.commits", "1"),
                 ])
                 .with_object_store(Arc::new(LocalFileSystem::new()))
                 .build()
@@ -2094,7 +4186,7 @@ mod tests {
         let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
             .with_hudi_options([
                 ("hoodie.datasource.compaction.async.enable", "true"),
-                ("hoodie.compact.inline.max.delta.commits", "2"),
+                ("hoodie.compact.inline.max.delta.commits", "1"),
             ])
             .with_object_store(store)
             .build()
@@ -2164,7 +4256,7 @@ mod tests {
         let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
             .with_hudi_options([
                 ("hoodie.datasource.compaction.async.enable", "true"),
-                ("hoodie.compact.inline.max.delta.commits", "2"),
+                ("hoodie.compact.inline.max.delta.commits", "1"),
             ])
             .with_object_store(store)
             .build()
@@ -2208,7 +4300,7 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false);
-        for (key, value) in options {
+        for (key, value) in std::iter::once(DUE_AFTER_ONE).chain(options) {
             builder = builder.with_option(key, value);
         }
         builder.create().await.unwrap()
@@ -2576,7 +4668,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (delta_commit, _, _) =
             table_with_archived_delta_commit_completed_after_compaction(dir.path()).await;
-        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), ARCHIVING)
+        // D's delta commit is archived, so Java's commit count and incremental
+        // partitions, which read the active timeline, do not see it.
+        let options = ARCHIVING.into_iter().chain([
+            ("hoodie.compact.inline.trigger.strategy", "TIME_ELAPSED"),
+            ("hoodie.compact.inline.max.delta.seconds", "0"),
+            ("hoodie.table.services.incremental.enabled", "false"),
+        ]);
+        let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options)
             .await
             .unwrap();
         let result = table.compact().await.unwrap();
@@ -2730,6 +4829,7 @@ mod tests {
             .with_option("hoodie.keep.min.commits", "4")
             .with_option("hoodie.keep.max.commits", "5")
             .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+            .with_option(DUE_AFTER_ONE.0, DUE_AFTER_ONE.1)
             .create()
             .await
             .unwrap();
