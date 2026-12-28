@@ -870,7 +870,7 @@ def test_delete_records_rejects_unrecognized_partition_name(tmp_path, table_type
     assert early_handle.delete_records(known).num_deletes == 1
 
 
-def test_sanitize_rejects_missing_ordering_field(tmp_path):
+def test_sanitize_rejects_renamed_ordering_field(tmp_path):
     table = HudiTable.create(
         str(tmp_path / "t"),
         record_key="id",
@@ -881,6 +881,23 @@ def test_sanitize_rejects_missing_ordering_field(tmp_path):
     )
     with pytest.raises(HudiCoreError, match="ordering field 'meta.ts'"):
         table.upsert(pa.table({"id": ["a"], "meta.ts": [5]}))
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_allows_absent_ordering_field_with_commit_time(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields="ts",
+        hudi_options={
+            "hoodie.record.merge.mode": "COMMIT_TIME_ORDERING",
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+        },
+    )
+    table.append(pa.table({"id": ["a"], "value": [1]}))
+    table.upsert(pa.table({"id": ["a"], "value": [2]}))
+    assert pa.Table.from_batches(table.read())["value"].to_pylist() == [2]
 
 
 @pytest.mark.parametrize("table_type", ["cow", "mor"])

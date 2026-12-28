@@ -89,6 +89,7 @@ use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::table::partition::PARTITION_METAFIELD_PREFIX;
 use crate::timeline::instant::{Action, Instant};
+use crate::util::arrow::nested_field;
 use crate::util::concurrency::AbortOnDrop;
 
 /// Write `.hoodie_partition_metadata` if missing (required for Spark FS partition listing).
@@ -250,15 +251,18 @@ pub(crate) fn normalize_for_write(
         .iter()
         .map(|batch| normalize_write_batch(batch, version, mask))
         .collect::<Result<Vec<_>>>()?;
-    // Full write batches share a schema. A partial update may omit the ordering field.
+    // Full write batches share a schema. Commit-time ordering can omit the field
+    // entirely, so only reject a field that was present before renaming.
     if mask.is_some()
-        && let Some(batch) = normalized.first()
+        && let Some((input, output)) = batches.first().zip(normalized.first())
         && let Some(fields) = table
             .hudi_configs
             .try_get(crate::config::table::HudiTableConfig::OrderingFields)?
     {
         for field in Vec::<String>::from(fields) {
-            if crate::util::arrow::nested_field(batch.schema_ref().fields(), &field).is_none() {
+            if nested_field(output.schema_ref().fields(), &field).is_none()
+                && nested_field(input.schema_ref().fields(), &field).is_some()
+            {
                 return Err(CoreError::Schema(format!(
                     "ordering field '{field}' is missing after Avro name sanitization"
                 )));
