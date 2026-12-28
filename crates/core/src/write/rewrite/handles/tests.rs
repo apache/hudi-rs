@@ -34,6 +34,7 @@ use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
 use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::rewrite::rows::string_column;
 
 const URI: &str = "memory://bucket/table";
 const FIRST: &str = "20261201000000001";
