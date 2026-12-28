@@ -140,6 +140,11 @@ vendored_schema!(
     "HoodieCompactionPlan.avsc",
     "HoodieCompactionPlan"
 );
+vendored_schema!(
+    hoodie_cleaner_plan_schema,
+    "HoodieCleanerPlan.avsc",
+    "HoodieCleanerPlan"
+);
 
 /// Java `HoodieReplaceCommitMetadata.avsc` references nested `HoodieWriteStat`
 /// from `HoodieCommitMetadata.avsc`. apache-avro `parse_list` does not lift nested
@@ -204,6 +209,10 @@ mod tests {
         ));
         assert!(matches!(
             hoodie_commit_metadata_schema().unwrap(),
+            Schema::Record(_)
+        ));
+        assert!(matches!(
+            hoodie_cleaner_plan_schema().unwrap(),
             Schema::Record(_)
         ));
         assert!(matches!(

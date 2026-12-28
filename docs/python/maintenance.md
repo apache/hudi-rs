@@ -25,13 +25,13 @@
 | Archive old timeline instants | automatic on every write | 0.6.0 |
 | Roll back a failed write | automatic on a [later write](#failed-writes) | 0.6.0 |
 | Compact the metadata table | automatic | 0.6.0 |
-| Clean old file versions | not yet | |
+| Clean old file versions | plan only: `plan_clean()` | |
 | Savepoints | not yet | |
 | Schedule a clustering | [`schedule_clustering()`](#clustering) | unreleased |
 | Run a clustering | [`cluster()`, `run_clustering()`](#clustering) | unreleased |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
-does not have yet (cleaning) on them.
+does not have yet (running a clean) on them.
 
 While a clustering is pending, whichever engine scheduled it, an upsert, update, delete or
 overwrite that would change a file group in its plan is refused, as Spark refuses it: running the
@@ -220,11 +220,37 @@ storing its data file, the file stays on storage without a commit, and it reads 
 once the active timeline starts after it, as when the crashed append was the table's first
 write.
 
-## Cleaning old file versions (not yet)
+## Cleaning old file versions (planning only)
 
-hudi-rs does not clean yet: updates, deletes, overwrites and compactions leave the replaced
-Parquet and log files on storage, so storage grows with every rewrite and every past commit
-stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
+hudi-rs does not run a clean yet: updates, deletes, overwrites and compactions leave the
+replaced Parquet and log files on storage, so storage grows with every rewrite and every past
+commit stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
 cleaner from Spark on the table.
 
-Savepoints, which pin a commit against cleaning, are not yet available in hudi-rs either.
+`plan_clean()` shows what that clean would delete, without writing or deleting anything. It
+plans as Hudi's Java cleaner does, from the table's `hoodie.clean.*` configs:
+`hoodie.clean.policy` is `KEEP_LATEST_COMMITS` (the default, keeping the files the last
+`hoodie.clean.commits.retained` commits read), `KEEP_LATEST_FILE_VERSIONS` or
+`KEEP_LATEST_BY_HOURS`. It returns `None` when there is nothing to clean.
+
+```python
+table = HudiTable.create(
+    f"{base}/cleaned",
+    record_key="uuid",
+    hudi_options={"hoodie.clean.commits.retained": "1"},
+)
+table.append(pa.table({"uuid": ["a", "b"], "fare": [10.0, 20.0]}))
+print(table.plan_clean())
+table.upsert(pa.table({"uuid": ["a"], "fare": [11.0]}))
+table.upsert(pa.table({"uuid": ["b"], "fare": [21.0]}))
+plan = table.plan_clean()
+print(plan.policy, {partition: len(files) for partition, files in plan.files_to_delete.items()})
+```
+
+```text
+None
+KEEP_LATEST_COMMITS {'': 1}
+```
+
+Savepoints, which pin a commit against cleaning, are not yet available in hudi-rs, and
+`plan_clean()` refuses a table that has one.

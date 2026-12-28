@@ -32,7 +32,7 @@ pub mod builder;
 pub mod file_pruner;
 pub(crate) mod fs_view;
 pub mod history;
-mod listing;
+pub(crate) mod listing;
 pub mod partition;
 pub(crate) mod validation;
 
@@ -3918,6 +3918,33 @@ impl Table {
             self, instant,
         ))
         .await
+    }
+
+    /// Plan a clean of this table as Java's `CleanPlanner` would, without
+    /// writing anything: a dry run of which superseded file slices and
+    /// emptied partitions the configured `hoodie.clean.policy` removes.
+    ///
+    /// Returns `None` when there is nothing to clean, which is when Java
+    /// schedules no clean. The plan is the record Java writes to
+    /// `.clean.requested`; [`CleanerPlan::to_avro_bytes`] encodes it so.
+    ///
+    /// [`CleanerPlan::to_avro_bytes`]: crate::metadata::clean::CleanerPlan::to_avro_bytes
+    ///
+    /// # Errors
+    ///
+    /// Fails on an invalid clean setting, on a commit completed or removed
+    /// since this table was loaded (reload it), on timeline metadata that
+    /// does not decode, or on a storage error, and refuses a table with a
+    /// completed savepoint (reading savepoints is not yet implemented), a
+    /// pending log compaction, or a pending clean.
+    pub async fn plan_clean(&self) -> Result<Option<crate::metadata::clean::CleanerPlan>> {
+        if self.timeline.completed_commits.is_empty() {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let input = crate::write::clean::clean_plan_input(self, now).await?;
+        let plan = crate::write::clean::plan_clean(&input)?;
+        Ok(plan.has_work().then_some(plan))
     }
 
     /// Compute estimated table-level statistics for scan planning.

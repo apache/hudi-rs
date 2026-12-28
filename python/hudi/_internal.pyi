@@ -1494,6 +1494,26 @@ class HudiTable:
             List[str]: The pending instant times.
         """
         ...
+    def plan_clean(self) -> Optional["HudiCleanPlan"]:
+        """
+        Plan a clean of this table as Java's clean planner would, without writing
+        or deleting anything.
+
+        The plan follows the table's ``hoodie.clean.*`` options: the policy, and the
+        commits, file versions or hours it retains.
+
+        Returns:
+            Optional[HudiCleanPlan]: ``None`` when there is nothing to clean.
+
+        Raises:
+            HudiUnsupportedError: If the table has a completed savepoint, a pending log
+                compaction, a pending clean, or a clean option that is not yet supported.
+            HudiCoreError: If a clean option is invalid, a commit completed or was
+                removed after the table was loaded, or timeline metadata the plan reads
+                does not decode.
+            HudiStorageError: If reading the table's storage fails.
+        """
+        ...
 
 @dataclass(init=False)
 class HudiWriteResult:
@@ -1520,6 +1540,29 @@ class HudiWriteResult:
     num_updates: int
     num_inserts: int
     num_deletes: int
+
+@dataclass(init=False)
+class HudiCleanPlan:
+    """
+    A clean plan from :meth:`HudiTable.plan_clean`: the files and partitions
+    a clean would delete.
+
+    Attributes:
+        policy (str): The cleaning policy, such as ``KEEP_LATEST_COMMITS``.
+        earliest_instant_to_retain (Optional[str]): The earliest commit whose files
+            the clean keeps, or ``None`` under ``KEEP_LATEST_FILE_VERSIONS``.
+        last_completed_commit_timestamp (str): The latest completed commit when
+            the plan was made.
+        files_to_delete (Dict[str, List[str]]): Absolute paths of the files to
+            delete, by partition path, sorted.
+        partitions_to_delete (List[str]): Partition paths to delete whole.
+    """
+
+    policy: str
+    earliest_instant_to_retain: Optional[str]
+    last_completed_commit_timestamp: str
+    files_to_delete: Dict[str, List[str]]
+    partitions_to_delete: List[str]
 
 @dataclass(init=False)
 class HudiClusteringResult:

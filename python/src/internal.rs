@@ -29,7 +29,7 @@ use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions, RecordBatchReader};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::From;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::log_file::BlockMetadataKey;
 use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
+use hudi::metadata::clean::CleanerPlan;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::builder::TableBuilder;
@@ -2482,6 +2483,30 @@ impl HudiTable {
         })?;
         Ok(instants)
     }
+
+    /// Plan a clean of this table as Java's clean planner would, without writing
+    /// or deleting anything.
+    ///
+    /// The plan follows the table's ``hoodie.clean.*`` options: the policy, and the
+    /// commits, file versions or hours it retains.
+    ///
+    /// Returns:
+    ///     Optional[HudiCleanPlan]: ``None`` when there is nothing to clean.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: If the table has a completed savepoint, a pending log
+    ///         compaction, a pending clean, or a clean option that is not yet supported.
+    ///     HudiCoreError: If a clean option is invalid, a commit completed or was
+    ///         removed after the table was loaded, or timeline metadata the plan reads
+    ///         does not decode.
+    ///     HudiStorageError: If reading the table's storage fails.
+    fn plan_clean(&self, py: Python) -> PyResult<Option<HudiCleanPlan>> {
+        let plan = py.detach(|| {
+            rt().block_on(self.inner.plan_clean())
+                .map_err(PythonError::from)
+        })?;
+        Ok(plan.map(HudiCleanPlan::from))
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -2516,6 +2541,71 @@ impl HudiTable {
             completion.map_err(PythonError::from)
         })?;
         Ok(HudiWriteResult::from(result))
+    }
+}
+
+/// A clean plan from :meth:`HudiTable.plan_clean`: the files and partitions
+/// a clean would delete.
+///
+/// Attributes:
+///     policy (str): The cleaning policy, such as ``KEEP_LATEST_COMMITS``.
+///     earliest_instant_to_retain (Optional[str]): The earliest commit whose files
+///         the clean keeps, or ``None`` under ``KEEP_LATEST_FILE_VERSIONS``.
+///     last_completed_commit_timestamp (str): The latest completed commit when
+///         the plan was made.
+///     files_to_delete (Dict[str, List[str]]): Absolute paths of the files to
+///         delete, by partition path, sorted.
+///     partitions_to_delete (List[str]): Partition paths to delete whole.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, get_all)]
+pub struct HudiCleanPlan {
+    policy: String,
+    earliest_instant_to_retain: Option<String>,
+    last_completed_commit_timestamp: String,
+    files_to_delete: BTreeMap<String, Vec<String>>,
+    partitions_to_delete: Vec<String>,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiCleanPlan {
+    fn __repr__(&self) -> String {
+        let quoted = |t: &Option<String>| {
+            t.as_ref()
+                .map_or_else(|| "None".to_string(), |t| format!("'{t}'"))
+        };
+        format!(
+            "HudiCleanPlan(policy='{}', earliest_instant_to_retain={}, num_files_to_delete={}, num_partitions_to_delete={})",
+            self.policy,
+            quoted(&self.earliest_instant_to_retain),
+            self.files_to_delete.values().map(Vec::len).sum::<usize>(),
+            self.partitions_to_delete.len(),
+        )
+    }
+}
+
+impl From<CleanerPlan> for HudiCleanPlan {
+    fn from(plan: CleanerPlan) -> Self {
+        let files_to_delete = plan
+            .file_paths_to_be_deleted_per_partition
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(partition, files)| {
+                let mut paths: Vec<String> = files
+                    .into_iter()
+                    .filter_map(|file| file.file_path)
+                    .collect();
+                paths.sort();
+                (partition, paths)
+            })
+            .collect();
+        Self {
+            policy: plan.policy,
+            earliest_instant_to_retain: plan.earliest_instant_to_retain.map(|i| i.timestamp),
+            last_completed_commit_timestamp: plan.last_completed_commit_timestamp,
+            files_to_delete,
+            partitions_to_delete: plan.partitions_to_be_deleted.unwrap_or_default(),
+        }
     }
 }
 
