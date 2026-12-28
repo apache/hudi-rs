@@ -42,8 +42,9 @@ fn b(rows: &[(&str, i64)]) -> RecordBatch {
     .unwrap()
 }
 
-/// Overwrite exclusions must survive archival: with no cleaner, replaced file
-/// groups stay on disk, so archiving their replacecommit would resurrect them.
+/// Overwrite exclusions must survive archival: until a clean deletes them,
+/// replaced file groups stay on disk, so archiving their replacecommit would
+/// resurrect them.
 #[tokio::test]
 async fn test_archival_never_passes_replacecommit() {
     let dir = tempdir().unwrap();

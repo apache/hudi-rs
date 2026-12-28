@@ -2092,6 +2092,137 @@ async fn parity_q_clusterings_across_engines() {
 }
 
 /// Completed compactions on the metadata table's timeline.
+/// Whether `{instant}_*.clean` is on the active timeline.
+fn is_completed_clean(path: &Path, instant: &str) -> bool {
+    timeline_names(path)
+        .iter()
+        .any(|name| name.starts_with(&format!("{instant}_")) && name.ends_with(".clean"))
+}
+
+/// Cleans across engines: Spark reads and writes after an rs clean, Spark
+/// runs a clean rs scheduled, and rs cleans after Spark's clean.
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_p_cleans_across_engines() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    rs_create(path, TableTypeValue::CopyOnWrite, true).await;
+    let retain = [("hoodie.clean.commits.retained", "1")];
+    let open = || async {
+        Table::new_with_options(path.to_str().unwrap(), retain)
+            .await
+            .unwrap()
+    };
+    for ts in 1..=3 {
+        open()
+            .await
+            .upsert([batch(&[row("a", Some("sf"), ts, 10 + ts)])])
+            .await
+            .unwrap();
+    }
+    let result = open().await.clean().await.unwrap();
+    assert!(result.num_files_deleted > 0, "{result:?}");
+    let instant = result.requested_time.clone().unwrap();
+    assert!(is_completed_clean(path, &instant));
+    let expected = vec![row("a", Some("sf"), 3, 13)];
+    assert_eq!(
+        spark_read(&env, path),
+        expected,
+        "spark read after rs clean"
+    );
+    assert_eq!(rs_read(path).await, expected, "rs read after rs clean");
+
+    // Spark must not compact the metadata table inline: with the 1.2.1 bundle
+    // the write that does fails (`ArrayIndexOutOfBoundsException` in
+    // `HoodieMetadataPayload`), on a Spark-only table too.
+    let retain_option = [
+        "--write-option",
+        "hoodie.clean.commits.retained=1",
+        "--write-option",
+        "hoodie.metadata.compact.max.delta.commits=1000",
+    ];
+    for ts in 4..=5 {
+        spark_write_with(
+            &env,
+            path,
+            "upsert",
+            "cow",
+            true,
+            &[row("a", Some("sf"), ts, 10 + ts)],
+            &[
+                retain_option.as_slice(),
+                &["--write-option", "hoodie.clean.automatic=false"],
+            ]
+            .concat(),
+        );
+    }
+    let expected = vec![row("a", Some("sf"), 5, 15)];
+    assert_eq!(rs_read(path).await, expected, "rs read after spark upserts");
+
+    let scheduled = open()
+        .await
+        .schedule_clean()
+        .await
+        .unwrap()
+        .expect("rs plans a clean of spark's old file versions");
+    run_spark(
+        &env,
+        "spark_service.py",
+        &[
+            "--path",
+            &path.to_string_lossy(),
+            "--service",
+            "clean-pending",
+        ],
+    );
+    assert!(
+        is_completed_clean(path, &scheduled),
+        "spark ran rs's clean plan"
+    );
+    assert_eq!(
+        spark_read(&env, path),
+        expected,
+        "spark read after it ran rs's plan"
+    );
+    assert_eq!(
+        rs_read(path).await,
+        expected,
+        "rs read after spark ran its plan"
+    );
+
+    spark_write_with(
+        &env,
+        path,
+        "upsert",
+        "cow",
+        true,
+        &[row("b", Some("nyc"), 1, 20)],
+        &retain_option,
+    );
+    spark_service(&env, path, "clean");
+    open()
+        .await
+        .upsert([batch(&[row("a", Some("sf"), 6, 16)])])
+        .await
+        .unwrap();
+    open().await.clean().await.unwrap();
+    let expected = vec![row("a", Some("sf"), 6, 16), row("b", Some("nyc"), 1, 20)];
+    assert_eq!(
+        spark_read(&env, path),
+        expected,
+        "spark read after both engines cleaned"
+    );
+    assert_eq!(
+        rs_read(path).await,
+        expected,
+        "rs read after both engines cleaned"
+    );
+}
+
 fn metadata_compactions(path: &Path) -> usize {
     std::fs::read_dir(path.join(".hoodie/metadata/.hoodie/timeline"))
         .unwrap()

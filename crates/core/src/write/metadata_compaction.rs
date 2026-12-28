@@ -1520,6 +1520,53 @@ mod tests {
         assert_eq!(metadata_views(path).await, before);
     }
 
+    /// A pending clean holds compaction back as a pending write does: its
+    /// metadata table delta commit, written at its instant, is not yet one a
+    /// reader accepts, so a compaction must not fold it.
+    #[tokio::test]
+    async fn test_metadata_compaction_waits_for_a_pending_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut table = indexed_table(path, TableTypeValue::MergeOnRead, "1000").await;
+        write_history(&mut table).await;
+        let mut handle =
+            Table::new_with_options(path.to_str().unwrap(), [(MAX_DELTA_COMMITS, "1")])
+                .await
+                .unwrap();
+        let storage = handle.file_system_view.storage.clone();
+        let clean = crate::write::append::generate_instant_time("local").await;
+        crate::write::fence_timeline_instant(
+            storage.as_ref(),
+            &crate::write::append::timeline_dir(&handle),
+            &clean,
+            Action::Clean,
+            crate::metadata::clean::CleanerPlan::default()
+                .to_avro_bytes()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap(),
+            None
+        );
+        for state in ["clean.inflight", "clean.requested"] {
+            storage
+                .delete_file(&format!(".hoodie/timeline/{clean}.{state}"))
+                .await
+                .unwrap();
+        }
+        assert!(
+            compact_metadata_table_if_needed(&mut handle, DEFAULT_METADATA_HFILE_CODEC)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
     /// Send every request of `table` through `store`, over the timeline as it is
     /// in storage now.
     async fn with_store(table: &mut Table, store: Arc<BeforeRequestStore>) {

@@ -49,6 +49,9 @@ design as implemented in `crates/core/src/write/`.
 - Clustering (experimental), on demand: Java's clustering plan, scheduled as a
   `.clustering.requested` instant and run, with any clustering another engine
   left pending, to a Java-shaped `.replacecommit` and metadata table update.
+- Cleaning (experimental), on demand: Java's clean plan, scheduled as a
+  `.clean.requested` instant and run, with any clean another engine left
+  pending, to a Java-shaped `.clean` and metadata table update.
 - DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
   table provider, which run `append` and `overwrite`.
 
@@ -56,10 +59,10 @@ design as implemented in `crates/core/src/write/`.
 
 - Write bindings for C++ (the read path covers it; Python has the full write
   API).
-- Cleaning as a *driver* (hudi-rs interoperates with Spark-run cleaning, but
-  does not schedule or execute it natively); clustering strategies other than
-  Java's default; log compaction; compaction strategies other than "every file
-  slice with log files"; metadata table timeline archival.
+- Clustering strategies other than Java's default; cleaning after each write
+  (`hoodie.clean.automatic`) and cleaning a table with a savepoint; log
+  compaction; compaction strategies other than "every file slice with log
+  files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
 

@@ -1507,11 +1507,67 @@ class HudiTable:
 
         Raises:
             HudiUnsupportedError: If the table has a completed savepoint, a pending log
-                compaction, a pending clean, or a clean option that is not yet supported.
+                compaction, or a clean option that is not yet supported.
             HudiCoreError: If a clean option is invalid, a commit completed or was
                 removed after the table was loaded, or timeline metadata the plan reads
                 does not decode.
             HudiStorageError: If reading the table's storage fails.
+        """
+        ...
+    def schedule_clean(self) -> Optional[str]:
+        """
+        Schedule a clean (experimental): when Java's trigger is met
+        (``hoodie.clean.trigger.max.commits`` commits since the latest clean,
+        default 1), plan it as :meth:`plan_clean` does and store the plan in a
+        ``.clean.requested`` instant for :meth:`run_clean` or any engine to run.
+
+        Returns:
+            Optional[str]: The clean instant time, or ``None`` when nothing is due and
+            no instant is written.
+
+        Raises:
+            HudiUnsupportedError: If the table version is not written by this library,
+                or :meth:`plan_clean` refuses the table.
+            HudiCoreError: If a clean option is invalid.
+        """
+        ...
+    def run_clean(self, instant: str) -> "HudiCleanResult":
+        """
+        Run the pending clean at ``instant`` from its plan (experimental), whichever
+        engine scheduled it: delete its files and partitions, a file already gone
+        counting as deleted, update the metadata table and complete it as a
+        ``.clean`` instant. A clean a crash left pending runs again the same way; a
+        clean is never rolled back.
+
+        Parameters:
+            instant (str): The requested time of the pending clean.
+
+        Returns:
+            HudiCleanResult: The completed clean.
+
+        Raises:
+            HudiCoreError: If ``instant`` is not a pending clean, or its heartbeat is
+                live because another handle or process runs it.
+            HudiUnsupportedError: If the table version is not written by this library,
+                or the plan deletes a bootstrap source file or a path outside the table.
+        """
+        ...
+    def clean(self) -> "HudiCleanResult":
+        """
+        Clean the table (experimental), as Java's table service client does:
+        schedule a clean with :meth:`schedule_clean` when no clean is pending (or
+        always, with ``hoodie.clean.multiple.enabled`` set to ``true``), then run every
+        pending clean oldest first, as :meth:`run_clean` does. A pending clean another
+        handle or process runs is left pending.
+
+        Returns:
+            HudiCleanResult: The latest clean completed; its ``requested_time`` is
+            ``None`` when none was.
+
+        Raises:
+            HudiUnsupportedError: If the table version is not written by this library,
+                or :meth:`plan_clean` refuses the table.
+            HudiCoreError: If a clean option is invalid.
         """
         ...
 
@@ -1563,6 +1619,28 @@ class HudiCleanPlan:
     last_completed_commit_timestamp: str
     files_to_delete: Dict[str, List[str]]
     partitions_to_delete: List[str]
+
+@dataclass(init=False)
+class HudiCleanResult:
+    """
+    Outcome of :meth:`HudiTable.clean` and :meth:`HudiTable.run_clean`.
+
+    Attributes:
+        requested_time (Optional[str]): Requested time of the completed clean, or
+            ``None`` when no clean was completed.
+        completion_time (Optional[str]): When the clean completed, or ``None`` when no
+            clean was completed.
+        num_files_deleted (int): Files the clean deleted, counting those already gone.
+        num_partitions_deleted (int): Partitions the clean deleted.
+        earliest_commit_to_retain (Optional[str]): The earliest commit whose files the
+            clean kept, if its plan had one.
+    """
+
+    requested_time: Optional[str]
+    completion_time: Optional[str]
+    num_files_deleted: int
+    num_partitions_deleted: int
+    earliest_commit_to_retain: Optional[str]
 
 @dataclass(init=False)
 class HudiClusteringResult:

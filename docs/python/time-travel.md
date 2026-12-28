@@ -160,8 +160,8 @@ Reading by a named tag or savepoint is not yet available in Python.
   `hoodie.keep.max.commits` (30 by default), the oldest commits are archived and no longer
   appear in `get_timeline()`, although their timestamps still work for time travel as long as
   their files are on storage. See [timeline archival](maintenance.md#timeline-archival).
-- hudi-rs does not clean old file versions, so on a table only hudi-rs writes, every past
-  commit's files stay on storage. A table that Spark cleans loses the file versions the cleaner
+- hudi-rs does not clean after a write on its own, so until `clean()` runs, every past
+  commit's files stay on storage. A cleaned table loses the file versions the cleaner
   removed; since 0.7.0 a time-travel read to a timestamp older than the latest clean retains
   fails instead of returning a partial table. A cleaner that keeps a number of file versions
   (`KEEP_LATEST_FILE_VERSIONS`) records no such timestamp, so only a timestamp before the

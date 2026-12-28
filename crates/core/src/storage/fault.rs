@@ -249,6 +249,88 @@ impl ObjectStore for DeleteFails {
     }
 }
 
+/// Fails each delete of a path the predicate matches, which may keep state,
+/// such as failing only the n-th delete.
+pub(crate) struct DeleteFailsWhen(
+    pub(crate) Arc<dyn ObjectStore>,
+    pub(crate) Arc<dyn Fn(&str) -> bool + Send + Sync>,
+);
+
+impl std::fmt::Debug for DeleteFailsWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeleteFailsWhen({})", self.0)
+    }
+}
+
+impl std::fmt::Display for DeleteFailsWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeleteFailsWhen({})", self.0)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for DeleteFailsWhen {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        let inner = self.0.clone();
+        let fails = self.1.clone();
+        locations
+            .then(move |location| {
+                let (inner, fails) = (inner.clone(), fails.clone());
+                async move {
+                    let location = location?;
+                    if fails(location.as_ref()) {
+                        return Err(object_store::Error::Generic {
+                            store: "DeleteFailsWhen",
+                            source: "delete failed".into(),
+                        });
+                    }
+                    inner
+                        .delete_stream(futures::stream::once(async { Ok(location) }).boxed())
+                        .next()
+                        .await
+                        .unwrap()
+                }
+            })
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
 /// Answers a bulk delete as S3 does when its `DeleteObjects` request is
 /// answered with 404 as a whole: one not-found error naming the whole batch,
 /// and nothing deleted.

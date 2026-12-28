@@ -88,6 +88,99 @@ pub(crate) fn archive_automatic_enabled(hudi_configs: &crate::config::HudiConfig
     }
 }
 
+/// The earliest replacecommit or clustering instant archival keeps (Java
+/// `ClusteringUtils.getEarliestInstantToRetainForClustering`). A replace
+/// instant's metadata is what hides the file groups it replaced, so it may be
+/// archived only once a clean deleted them: that is, below the latest clean's
+/// earliest commit to retain (or, with no such commit under
+/// `KEEP_LATEST_FILE_VERSIONS`, the clean's own instant), or below the
+/// earliest savepoint that clean kept replaced files for. With no completed
+/// clean, the earliest replace instant is kept. Pending replace and clustering
+/// instants count too.
+async fn earliest_replace_to_retain(
+    storage: &Storage,
+    timeline_dir: &str,
+    completed: &[CompletedInstant],
+    fencing_by_instant: &HashMap<String, Vec<String>>,
+    keeps_latest_file_versions: bool,
+) -> Result<Option<String>> {
+    let mut replace_times: Vec<&str> = completed
+        .iter()
+        .filter(|c| c.action == "replacecommit")
+        .map(|c| c.requested.as_str())
+        .chain(
+            fencing_by_instant
+                .iter()
+                .filter(|(ts, names)| {
+                    names.iter().any(|name| {
+                        matches!(
+                            action_from_fencing_name(name, ts).as_str(),
+                            "replacecommit" | "clustering"
+                        )
+                    })
+                })
+                .map(|(ts, _)| ts.as_str()),
+        )
+        .collect();
+    replace_times.sort_unstable();
+    let Some(&first_replace) = replace_times.first() else {
+        return Ok(None);
+    };
+    let Some(clean) = completed
+        .iter()
+        .filter(|c| c.action == "clean")
+        .max_by(|a, b| a.requested.cmp(&b.requested))
+    else {
+        return Ok(Some(first_replace.to_string()));
+    };
+    // Java reads the plan of the clean, not its completed metadata.
+    let plan_path = format!("{timeline_dir}/{}.clean.requested", clean.requested);
+    let plan = crate::metadata::clean::CleanerPlan::from_avro_bytes(
+        &storage.get_file_data(&plan_path).await?,
+    )
+    .map_err(|e| {
+        CoreError::Timeline(format!(
+            "cannot read the plan of clean {} in '{plan_path}': {e}",
+            clean.requested
+        ))
+    })?;
+    let earliest_to_retain = plan
+        .earliest_instant_to_retain
+        .as_ref()
+        .map(|instant| instant.timestamp.as_str())
+        .filter(|ts| !ts.is_empty());
+    // Only the earliest commit to retain and the extra metadata are read, so
+    // a plan whose files this build would refuse to delete still bounds
+    // archival. Java's upgrade of a version 1 plan drops its extra metadata.
+    let earliest_savepoint = plan
+        .extra_metadata
+        .as_ref()
+        .filter(|_| plan.version != Some(1))
+        .and_then(|metadata| metadata.get(crate::metadata::clean::SAVEPOINTED_TIMESTAMPS))
+        .and_then(|timestamps| timestamps.split(',').min())
+        .filter(|ts| !ts.is_empty());
+    let replaced_savepoint = match (earliest_to_retain, earliest_savepoint) {
+        (Some(retain), Some(savepoint)) if !keeps_latest_file_versions && retain > savepoint => {
+            completed
+                .iter()
+                .any(|c| {
+                    c.action == "replacecommit"
+                        && c.requested.as_str() >= savepoint
+                        && c.requested.as_str() <= retain
+                })
+                .then_some(savepoint)
+        }
+        _ => None,
+    };
+    let lower_bound = replaced_savepoint
+        .or(earliest_to_retain)
+        .unwrap_or(clean.requested.as_str());
+    Ok(replace_times
+        .into_iter()
+        .find(|ts| *ts >= lower_bound)
+        .map(str::to_string))
+}
+
 /// Java `hoodie.timeline.manifest.retained.versions` default.
 const RETAINED_MANIFEST_VERSIONS: i64 = 3;
 
@@ -103,6 +196,7 @@ struct CompletedInstant {
 /// `max_keep` completed commits, retaining the newest `min_keep`.
 /// `metadata_timeline_dir` is the metadata table's active timeline, when the
 /// table has one.
+#[cfg(test)]
 pub(crate) async fn archive_timeline_if_needed(
     storage: &Storage,
     timeline_dir: &str,
@@ -110,6 +204,39 @@ pub(crate) async fn archive_timeline_if_needed(
     metadata_timeline_dir: Option<&str>,
     min_keep: usize,
     max_keep: usize,
+) -> Result<()> {
+    archive_timeline_for_policy(
+        storage,
+        timeline_dir,
+        history_dir,
+        metadata_timeline_dir,
+        min_keep,
+        max_keep,
+        false,
+    )
+    .await
+}
+
+/// Whether the table's `hoodie.clean.policy` is `KEEP_LATEST_FILE_VERSIONS`,
+/// which decides whether archival honors a savepoint a clean kept replaced
+/// files for (Java `ClusteringUtils.getEarliestReplacedSavepointInClean`).
+pub(crate) fn keeps_latest_file_versions(hudi_configs: &crate::config::HudiConfigs) -> bool {
+    // A policy that does not parse fails the clean that reads it; archival
+    // then has no clean of that policy to honor.
+    crate::write::clean::resolved_policy(hudi_configs)
+        .is_ok_and(|policy| policy == crate::write::clean::CleaningPolicy::KeepLatestFileVersions)
+}
+
+/// [`archive_timeline_if_needed`] for a table whose clean policy is
+/// `KEEP_LATEST_FILE_VERSIONS` when `keeps_latest_file_versions`.
+pub(crate) async fn archive_timeline_for_policy(
+    storage: &Storage,
+    timeline_dir: &str,
+    history_dir: &str,
+    metadata_timeline_dir: Option<&str>,
+    min_keep: usize,
+    max_keep: usize,
+    keeps_latest_file_versions: bool,
 ) -> Result<()> {
     let listed = match storage.list_files(Some(timeline_dir)).await {
         Ok(files) => files,
@@ -195,16 +322,6 @@ pub(crate) async fn archive_timeline_if_needed(
             .next_back()
             .unwrap_or(pending)
     });
-    // A replacecommit's partitionToReplaceFileIds is what hides the file
-    // groups it replaced; until a cleaner physically deletes those groups,
-    // archiving it resurrects their rows. Java blocks archival at the first
-    // uncleaned replace instant; with no cleaner implemented, that means
-    // never archiving at or past the earliest active replacecommit.
-    let earliest_replace = completed
-        .iter()
-        .filter(|c| c.action == "replacecommit")
-        .map(|c| c.requested.clone())
-        .min();
     // A savepoint pins its commit and everything after it: archiving past one
     // would discard the very files the savepoint exists to retain (Java's
     // TimelineArchiverV2 stops at the first savepoint unless
@@ -221,6 +338,14 @@ pub(crate) async fn archive_timeline_if_needed(
     if commit_count <= max_keep {
         return Ok(());
     }
+    let retain_for_replace = earliest_replace_to_retain(
+        storage,
+        timeline_dir,
+        &completed,
+        &fencing_by_instant,
+        keeps_latest_file_versions,
+    )
+    .await?;
     // Java's metadata archiver keeps only the instants of active data commits,
     // and both readers skip a log block whose instant is on neither active
     // timeline. A commit that completed after the latest metadata compaction
@@ -243,7 +368,7 @@ pub(crate) async fn archive_timeline_if_needed(
     };
     let retain_from = [
         retain_from_pending,
-        earliest_replace,
+        retain_for_replace,
         earliest_savepoint,
         retain_from_metadata,
     ]
@@ -569,6 +694,111 @@ mod lifecycle_tests {
             ],
         )
         .unwrap()
+    }
+
+    /// Java `ClusteringUtils.getEarliestInstantToRetainForClustering`: the
+    /// earliest replace instant is kept without a clean; with one, the first
+    /// at or after the clean's earliest commit to retain, or after the
+    /// earliest savepoint it kept replaced files for unless the policy is
+    /// `KEEP_LATEST_FILE_VERSIONS`.
+    #[tokio::test]
+    async fn test_earliest_replace_to_retain_follows_the_latest_clean() {
+        use super::{CompletedInstant, earliest_replace_to_retain};
+        use crate::config::HudiConfigs;
+        use crate::metadata::clean::{ActionInstant, CleanerPlan, SAVEPOINTED_TIMESTAMPS};
+        use crate::storage::Storage;
+        use object_store::local::LocalFileSystem;
+        use std::collections::HashMap;
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        let storage = Storage::new_with_object_store(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            Arc::new(LocalFileSystem::new()),
+            Arc::new(HudiConfigs::empty()),
+        );
+        let ts = |i: u32| format!("2026010100000000{i}");
+        let instant = |i: u32, action: &str| CompletedInstant {
+            requested: ts(i),
+            completion: ts(i),
+            action: action.to_string(),
+            file_name: format!("{0}_{0}.{action}", ts(i)),
+        };
+        let mut completed = vec![
+            instant(1, "commit"),
+            instant(3, "replacecommit"),
+            instant(5, "commit"),
+            instant(7, "replacecommit"),
+        ];
+        let none = HashMap::new();
+        let retain = |completed: &[CompletedInstant], file_versions: bool| {
+            let storage = storage.clone();
+            let completed = completed.to_vec();
+            let none = none.clone();
+            async move {
+                earliest_replace_to_retain(
+                    &storage,
+                    ".hoodie/timeline",
+                    &completed,
+                    &none,
+                    file_versions,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(retain(&completed, false).await, Some(ts(3)));
+
+        let plan = |savepoints: Option<&str>| CleanerPlan {
+            earliest_instant_to_retain: Some(ActionInstant {
+                timestamp: ts(6),
+                action: "commit".to_string(),
+                state: "COMPLETED".to_string(),
+            }),
+            last_completed_commit_timestamp: ts(7),
+            policy: "KEEP_LATEST_COMMITS".to_string(),
+            files_to_be_deleted_per_partition: None,
+            version: Some(2),
+            file_paths_to_be_deleted_per_partition: None,
+            partitions_to_be_deleted: None,
+            extra_metadata: savepoints.map(|savepoints| {
+                HashMap::from([(SAVEPOINTED_TIMESTAMPS.to_string(), savepoints.to_string())])
+            }),
+        };
+        completed.push(instant(8, "clean"));
+        let requested = timeline.join(format!("{}.clean.requested", ts(8)));
+        std::fs::write(&requested, plan(None).to_avro_bytes().unwrap()).unwrap();
+        assert_eq!(retain(&completed, false).await, Some(ts(7)));
+
+        let savepoints = format!("{},{}", ts(4), ts(2));
+        std::fs::write(&requested, plan(Some(&savepoints)).to_avro_bytes().unwrap()).unwrap();
+        assert_eq!(retain(&completed, false).await, Some(ts(3)));
+        assert_eq!(retain(&completed, true).await, Some(ts(7)));
+
+        // A plan whose files a clean would refuse still bounds archival, and a
+        // version 1 plan's extra metadata is dropped, as Java's upgrade does.
+        let legacy = |version| CleanerPlan {
+            files_to_be_deleted_per_partition: Some(HashMap::from([(
+                "p".to_string(),
+                vec!["f.parquet".to_string()],
+            )])),
+            version: Some(version),
+            ..plan(Some(&savepoints))
+        };
+        std::fs::write(&requested, legacy(2).to_avro_bytes().unwrap()).unwrap();
+        assert_eq!(retain(&completed, false).await, Some(ts(3)));
+        std::fs::write(&requested, legacy(1).to_avro_bytes().unwrap()).unwrap();
+        assert_eq!(retain(&completed, false).await, Some(ts(7)));
+
+        std::fs::write(&requested, b"not a plan").unwrap();
+        let error =
+            earliest_replace_to_retain(&storage, ".hoodie/timeline", &completed, &none, false)
+                .await
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot read the plan of clean"),
+            "{error}"
+        );
     }
 
     /// A savepoint pins its commit: archival must not cross it, and must not

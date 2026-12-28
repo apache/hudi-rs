@@ -146,6 +146,57 @@ vendored_schema!(
     "HoodieCleanerPlan"
 );
 
+/// Java `HoodieCleanMetadata.avsc` names `HoodieCleanPartitionMetadata`, which
+/// Java compiles from its own avsc file; it is inlined at its first use here,
+/// and the second use refers to it by name.
+pub fn hoodie_clean_metadata_schema() -> Result<&'static Schema> {
+    static SCHEMA: OnceLock<Result<Schema, String>> = OnceLock::new();
+    let result = SCHEMA.get_or_init(|| {
+        let json_of = |avsc: &str, name: &str| -> std::result::Result<serde_json::Value, String> {
+            let cleaned = strip_avro_line_comments(avsc);
+            let json = cleaned
+                .find('{')
+                .map(|i| cleaned[i..].to_string())
+                .ok_or_else(|| format!("{name}.avsc has no JSON object"))?;
+            serde_json::from_str(&json).map_err(|e| format!("invalid {name}.avsc JSON: {e}"))
+        };
+        let partition = json_of(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/schemas/HoodieCleanPartitionMetadata.avsc"
+            )),
+            "HoodieCleanPartitionMetadata",
+        )?;
+        let mut clean = json_of(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/schemas/HoodieCleanMetadata.avsc"
+            )),
+            "HoodieCleanMetadata",
+        )?;
+        let fields = clean
+            .get_mut("fields")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| "HoodieCleanMetadata.avsc has no fields".to_string())?;
+        let values = fields
+            .iter_mut()
+            .find(|field| field["name"] == "partitionMetadata")
+            .and_then(|field| field.pointer_mut("/type/values"))
+            .ok_or_else(|| {
+                "partitionMetadata.values missing from HoodieCleanMetadata.avsc".to_string()
+            })?;
+        *values = partition;
+        let inlined = serde_json::to_string(&clean)
+            .map_err(|e| format!("failed to serialize inlined clean schema: {e}"))?;
+        Schema::parse_str(&inlined)
+            .map_err(|e| format!("failed to parse inlined HoodieCleanMetadata: {e}"))
+    });
+    match result {
+        Ok(schema) => Ok(schema),
+        Err(e) => Err(CoreError::Schema(e.clone())),
+    }
+}
+
 /// Java `HoodieReplaceCommitMetadata.avsc` references nested `HoodieWriteStat`
 /// from `HoodieCommitMetadata.avsc`. apache-avro `parse_list` does not lift nested
 /// named types, so we inline WriteStat into the replace schema at load time.
@@ -217,6 +268,10 @@ mod tests {
         ));
         assert!(matches!(
             hoodie_replace_commit_metadata_schema().unwrap(),
+            Schema::Record(_)
+        ));
+        assert!(matches!(
+            hoodie_clean_metadata_schema().unwrap(),
             Schema::Record(_)
         ));
     }

@@ -22,7 +22,9 @@
 
 use crate::Result;
 use crate::metadata::decode_first_record;
-use crate::schema::avsc::{encode_with_schema, hoodie_cleaner_plan_schema};
+use crate::schema::avsc::{
+    encode_with_schema, hoodie_clean_metadata_schema, hoodie_cleaner_plan_schema,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -41,6 +43,10 @@ pub struct CleanMetadata {
     /// Empty under `KEEP_LATEST_FILE_VERSIONS`, which retains by version count
     /// instead; read it through [`Self::earliest_commit_to_retain`].
     earliest_commit_to_retain: String,
+    /// The latest completed commit when the clean was planned; empty when the
+    /// plan recorded none, and absent from early clean metadata.
+    #[serde(default)]
+    last_completed_commit_timestamp: String,
     /// Absent from version-1 clean metadata.
     #[serde(default)]
     extra_metadata: Option<HashMap<String, String>>,
@@ -56,6 +62,12 @@ impl CleanMetadata {
     /// The earliest commit whose file slices the clean kept, if it recorded one.
     pub fn earliest_commit_to_retain(&self) -> Option<&str> {
         Some(self.earliest_commit_to_retain.trim()).filter(|s| !s.is_empty())
+    }
+
+    /// The latest completed commit when the clean was planned, which Java's
+    /// clean trigger counts commits after; `None` when it recorded none.
+    pub fn last_completed_commit_timestamp(&self) -> Option<&str> {
+        Some(self.last_completed_commit_timestamp.trim()).filter(|s| !s.is_empty())
     }
 
     /// The savepoints the clean honored, from its extra metadata.
@@ -151,6 +163,127 @@ impl CleanerPlan {
     /// Parse a plan from the bytes of a `.clean.requested` instant.
     pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
         decode_first_record(bytes, "clean plan")
+    }
+
+    /// The plan as Java runs it (`CleanPlanMigrator.upgradeToLatest`): a
+    /// version 1 plan names files by name only, in the deprecated
+    /// `filesToBeDeletedPerPartition`, so Java's `CleanPlanV2MigrationHandler`
+    /// turns each into its path under `base` and drops the fields version 1
+    /// did not have. A plan of another version that names files only there is
+    /// refused: run as it is, it would delete nothing and complete, and
+    /// archival would then trust its earliest commit to retain.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::CoreError::InvalidValue`] for such a plan.
+    pub fn upgraded(self, base: &url::Url) -> Result<Self> {
+        let legacy = self
+            .files_to_be_deleted_per_partition
+            .as_ref()
+            .is_some_and(|files| files.values().any(|files| !files.is_empty()));
+        if self.version != Some(1) {
+            let current = self
+                .file_paths_to_be_deleted_per_partition
+                .as_ref()
+                .is_some_and(|files| !files.is_empty());
+            if legacy && !current {
+                return Err(crate::error::CoreError::InvalidValue(format!(
+                    "the clean plan of version {:?} names its files only in the deprecated \
+                     filesToBeDeletedPerPartition, which only a version 1 plan may",
+                    self.version
+                )));
+            }
+            return Ok(self);
+        }
+        let base = base.as_str().trim_end_matches('/');
+        let file_paths = self
+            .files_to_be_deleted_per_partition
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(partition, names)| {
+                let dir = if partition.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}/{partition}")
+                };
+                let files = names
+                    .into_iter()
+                    .map(|name| CleanFileInfo {
+                        file_path: Some(format!("{dir}/{name}")),
+                        is_bootstrap_base_file: Some(false),
+                    })
+                    .collect();
+                (partition, files)
+            })
+            .collect();
+        Ok(Self {
+            earliest_instant_to_retain: self.earliest_instant_to_retain,
+            last_completed_commit_timestamp: self.last_completed_commit_timestamp,
+            policy: self.policy,
+            files_to_be_deleted_per_partition: Some(HashMap::new()),
+            version: Some(Self::LATEST_VERSION),
+            file_paths_to_be_deleted_per_partition: Some(file_paths),
+            partitions_to_be_deleted: Some(Vec::new()),
+            extra_metadata: Some(HashMap::new()),
+        })
+    }
+}
+
+/// Java `HoodieCleanPartitionMetadata`: what a clean did in one partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoodieCleanPartitionMetadata {
+    /// The partition's path.
+    pub partition_path: String,
+    /// The cleaning policy of the run that completed the clean.
+    pub policy: String,
+    /// The names of the files the clean deleted, in plan order.
+    pub delete_path_patterns: Vec<String>,
+    /// Those of them deleted or already gone.
+    pub success_delete_files: Vec<String>,
+    /// Those of them whose delete failed although the file is gone.
+    pub failed_delete_files: Vec<String>,
+    /// Whether the clean also deleted the partition.
+    pub is_partition_deleted: Option<bool>,
+}
+
+/// Java `HoodieCleanMetadata`, version 2, the content of a completed `.clean`
+/// instant on both timeline layouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoodieCleanMetadata {
+    /// The clean's instant time.
+    pub start_clean_time: String,
+    /// How long the clean ran before it completed.
+    pub time_taken_in_millis: i64,
+    /// How many files it deleted, counting those already gone.
+    pub total_files_deleted: i32,
+    /// The plan's earliest commit to retain; empty when it had none.
+    pub earliest_commit_to_retain: String,
+    /// The plan's latest completed commit.
+    pub last_completed_commit_timestamp: String,
+    /// What the clean did, by partition path.
+    pub partition_metadata: BTreeMap<String, HoodieCleanPartitionMetadata>,
+    /// The metadata's format version.
+    pub version: Option<i32>,
+    /// What the clean did to bootstrap source files, by partition path.
+    pub bootstrap_partition_metadata: Option<BTreeMap<String, HoodieCleanPartitionMetadata>>,
+    /// The plan's extra metadata.
+    pub extra_metadata: Option<HashMap<String, String>>,
+}
+
+impl HoodieCleanMetadata {
+    /// Java `CleanerUtils.CLEAN_METADATA_VERSION_2`.
+    pub const VERSION_2: i32 = 2;
+
+    /// Serialize to an Avro object container under the vendored Java schema.
+    pub fn to_avro_bytes(&self) -> Result<Vec<u8>> {
+        encode_with_schema(self, hoodie_clean_metadata_schema()?)
+    }
+
+    /// Parse version-2 clean metadata from the bytes of a `.clean` instant.
+    pub fn from_avro_bytes(bytes: &[u8]) -> Result<Self> {
+        decode_first_record(bytes, "clean metadata")
     }
 }
 

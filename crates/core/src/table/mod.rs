@@ -40,7 +40,8 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{
-    AppendOptions, ClusteringResult, CompactionResult, Savepoint, UpsertOptions, WriteResult,
+    AppendOptions, CleanResult, ClusteringResult, CompactionResult, Savepoint, UpsertOptions,
+    WriteResult,
 };
 pub use history::HistoryEntry;
 
@@ -839,6 +840,18 @@ impl Table {
     pub(crate) async fn reload_timeline_for_staged_commit(&mut self) -> Result<()> {
         self.clear_read_caches_for_write();
         self.timeline.reload_completed_commits().await
+    }
+
+    /// [`Self::reload_timeline_for_write`] for a clean, which rolls back no
+    /// failed write and adds no base file, so a table of any base file format
+    /// takes it. A clean a crash left pending runs again from its plan.
+    pub(crate) async fn reload_timeline_for_clean(&mut self) -> Result<()> {
+        self.clear_read_caches();
+        self.validate_for_write_any_format(async { Ok(()) }).await?;
+        self.completed_writes_before_listing = None;
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches_for_write();
+        Ok(())
     }
 
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
@@ -3935,8 +3948,8 @@ impl Table {
     /// Fails on an invalid clean setting, on a commit completed or removed
     /// since this table was loaded (reload it), on timeline metadata that
     /// does not decode, or on a storage error, and refuses a table with a
-    /// completed savepoint (reading savepoints is not yet implemented), a
-    /// pending log compaction, or a pending clean.
+    /// completed savepoint (the planner does not yet read the files it pins)
+    /// or a pending log compaction.
     pub async fn plan_clean(&self) -> Result<Option<crate::metadata::clean::CleanerPlan>> {
         if self.timeline.completed_commits.is_empty() {
             return Ok(None);
@@ -3945,6 +3958,63 @@ impl Table {
         let input = crate::write::clean::clean_plan_input(self, now).await?;
         let plan = crate::write::clean::plan_clean(&input)?;
         Ok(plan.has_work().then_some(plan))
+    }
+
+    /// Schedule a clean (experimental): when Java's trigger is met
+    /// (`hoodie.clean.trigger.max.commits` commits since the latest clean,
+    /// default 1), plan it as [`Self::plan_clean`] does and store the plan in
+    /// a `.clean.requested` instant, minted under the table lock, for
+    /// [`Self::run_clean`] or any engine to run. Returns the instant time, or
+    /// `None` when nothing is due and no instant is written (Java
+    /// `scheduleCleaning`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::plan_clean`], [`CoreError::Unsupported`] on a
+    /// table version this crate does not write and for a plan that deletes a
+    /// bootstrap source file, and [`CoreError::WriteConflict`] when another
+    /// writer took the instant time.
+    pub async fn schedule_clean(&mut self) -> Result<Option<String>> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::clean::schedule_clean(self)).await;
+        self.end_write(result).await
+    }
+
+    /// Run the pending clean `instant` from its plan (experimental),
+    /// whichever engine scheduled it: delete its files and partitions, a file
+    /// already gone counting as deleted, update the metadata table and
+    /// complete it as a `.clean` instant (Java `runPendingClean`). A clean a
+    /// crash left requested or inflight runs again the same way; a clean is
+    /// never rolled back.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
+    /// clean, with [`CoreError::WriteConflict`] when its heartbeat is live, as
+    /// it is while another handle or process runs it, and with
+    /// [`CoreError::Unsupported`] on a table version this crate does not
+    /// write or for a plan that deletes a bootstrap source file or a path
+    /// outside the table.
+    pub async fn run_clean(&mut self, instant: &str) -> Result<CleanResult> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::clean::run_clean(self, instant)).await;
+        self.end_write(result).await
+    }
+
+    /// Clean the table (experimental), as Java's table service client does:
+    /// schedule a clean with [`Self::schedule_clean`] when no clean is
+    /// pending (or always, with `hoodie.clean.multiple.enabled=true`), then
+    /// run every pending clean oldest first, as [`Self::run_clean`] does. A
+    /// pending clean another handle or process runs, or whose plan this build
+    /// cannot run, is left pending. Returns the latest clean completed.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::schedule_clean`] and [`Self::run_clean`].
+    pub async fn clean(&mut self) -> Result<CleanResult> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::clean::clean_table(self)).await;
+        self.end_write(result).await
     }
 
     /// Compute estimated table-level statistics for scan planning.

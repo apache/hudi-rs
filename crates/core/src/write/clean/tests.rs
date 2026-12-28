@@ -425,6 +425,60 @@ fn test_clean_config_reads_java_keys_and_alternatives() {
     assert!(config.is_ok(), "{config:?}");
 }
 
+/// Without `hoodie.clean.policy`, the policy is the one Java's
+/// `CLEANER_POLICY` infers from the one retention setting that is set, and
+/// archival reads the same resolved policy.
+#[test]
+fn test_clean_policy_is_inferred_from_the_one_retention_setting_set() {
+    use CleaningPolicy::*;
+    for (options, expected) in [
+        (vec![], KeepLatestCommits),
+        (
+            vec![("hoodie.clean.commits.retained", "3")],
+            KeepLatestCommits,
+        ),
+        (
+            vec![("hoodie.clean.hours.retained", "3")],
+            KeepLatestByHours,
+        ),
+        (
+            vec![("hoodie.cleaner.hours.retained", "3")],
+            KeepLatestByHours,
+        ),
+        (
+            vec![("hoodie.clean.fileversions.retained", "2")],
+            KeepLatestFileVersions,
+        ),
+        (
+            vec![("hoodie.cleaner.fileversions.retained", "2")],
+            KeepLatestFileVersions,
+        ),
+        (
+            vec![
+                ("hoodie.clean.hours.retained", "3"),
+                ("hoodie.clean.fileversions.retained", "2"),
+            ],
+            KeepLatestCommits,
+        ),
+        (
+            vec![
+                ("hoodie.clean.fileversions.retained", "2"),
+                ("hoodie.clean.policy", "KEEP_LATEST_BY_HOURS"),
+            ],
+            KeepLatestByHours,
+        ),
+    ] {
+        let configs = HudiConfigs::new(options.clone());
+        let config = CleanConfig::from_configs(&configs).unwrap();
+        assert_eq!(config.policy, expected, "{options:?}");
+        assert_eq!(
+            crate::write::archival::keeps_latest_file_versions(&configs),
+            expected == KeepLatestFileVersions,
+            "{options:?}"
+        );
+    }
+}
+
 #[test]
 fn test_data_file_id_counts_an_unparsed_log_name_as_a_data_file() {
     use super::snapshot::{DataFileId, data_file_id};
@@ -465,7 +519,7 @@ fn test_cleaner_plan_avro_round_trip() {
 /// A fixture written by Java: a table before the clean, and for each policy
 /// the plan Java scheduled on a copy of it and the instant it scheduled at.
 /// See `tests/data/clean_plan/README.md`.
-fn fixture(case: &str) -> PathBuf {
+pub(super) fn fixture(case: &str) -> PathBuf {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/clean_plan")
         .join(format!("{case}.zip"));
@@ -834,20 +888,21 @@ async fn test_table_plan_clean_refuses_when_every_loaded_commit_is_gone() {
     );
 }
 
+/// Java plans a clean with another pending, which runs first.
 #[tokio::test]
-async fn test_table_plan_clean_refuses_a_pending_clean() {
+async fn test_table_plan_clean_plans_with_a_pending_clean() {
     let (dir, _) = copy_of_v9_cow();
+    let retained = ("hoodie.clean.commits.retained", "2");
+    let alone = plan_with(dir.path(), &[retained]).await.unwrap();
     std::fs::write(
         dir.path()
             .join(".hoodie/timeline/29991231000000000.clean.requested"),
         b"",
     )
     .unwrap();
-    let result = plan_with(dir.path(), &[]).await;
-    assert!(
-        matches!(result, Err(CoreError::Unsupported(ref m)) if m.contains("29991231000000000")),
-        "{result:?}"
-    );
+    let with_pending = plan_with(dir.path(), &[retained]).await.unwrap();
+    assert!(alone.as_ref().is_some_and(CleanerPlan::has_work));
+    assert_eq!(with_pending, alone);
 }
 
 #[tokio::test]
@@ -858,7 +913,7 @@ async fn test_table_plan_clean_on_table_without_commits_returns_none() {
     assert!(table.plan_clean().await.unwrap().is_none());
 }
 
-fn copy_dir(from: &Path, to: &Path) {
+pub(super) fn copy_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let target = to.join(entry.file_name());

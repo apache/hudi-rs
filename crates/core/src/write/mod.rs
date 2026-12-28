@@ -28,7 +28,7 @@
 //! `start_commit_with_options`, which also takes [`StartCommitOptions`] and starts a partition
 //! delete, `commit` and `recommit`, which take [`CommitOptions`], `rollback`, `pending_commits`
 //! and `has_live_heartbeat`. This module holds
-//! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], the [`TableCreateBuilder`] behind
+//! [`WriteResult`], [`UpsertOptions`], [`CompactionResult`], [`CleanResult`], the [`TableCreateBuilder`] behind
 //! [`Table::create`](crate::table::Table::create), and the lock provider types. Every write
 //! returns a [`WriteResult`].
 
@@ -58,6 +58,7 @@ pub(crate) mod table_service;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
+pub use clean::CleanResult;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;
@@ -966,13 +967,14 @@ pub(crate) async fn post_complete_bookkeeping(
         let metadata_timeline = (table.is_metadata_table_enabled()
             && table.get_metadata_table_partitions().contains(&files))
         .then_some(metadata_compaction::MDT_TIMELINE);
-        archival::archive_timeline_if_needed(
+        archival::archive_timeline_for_policy(
             storage,
             &crate::write::append::timeline_dir(table),
             &crate::timeline::lsm_tree::history_dir(&table.hudi_configs),
             metadata_timeline,
             min_keep,
             max_keep,
+            archival::keeps_latest_file_versions(&table.hudi_configs),
         )
         .await?;
     }

@@ -25,13 +25,13 @@
 | Archive old timeline instants | automatic on every write | 0.6.0 |
 | Roll back a failed write | automatic on a [later write](#failed-writes) | 0.6.0 |
 | Compact the metadata table | automatic | 0.6.0 |
-| Clean old file versions | plan only: `plan_clean()` | |
+| Clean old file versions | `clean()`, or `schedule_clean()` then `run_clean()` | unreleased |
 | Savepoints | not yet | |
 | Schedule a clustering | [`schedule_clustering()`](#clustering) | unreleased |
 | Run a clustering | [`cluster()`, `run_clustering()`](#clustering) | unreleased |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
-does not have yet (running a clean) on them.
+does not have yet (savepoints, log compaction, cleaning after each write) on them.
 
 While a clustering is pending, whichever engine scheduled it, an upsert, update, delete or
 overwrite that would change a file group in its plan is refused, as Spark refuses it: running the
@@ -180,9 +180,10 @@ archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write e
 completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in four cases:
 
 - At the earliest replace commit, which `overwrite()`, `dynamic_partition_overwrite()` and
-  clustering write. hudi-rs has no cleaner to delete the files a replace commit retires,
-  so once a table has one, its active timeline keeps growing until Spark cleans and archives
-  the table.
+  clustering write, until a clean retains from past it, as Java's archiver does: the
+  replace commit is what hides the file groups it replaced, so it stays until a clean deleted
+  them. With a completed clean, archival stops at the first replace commit at or after that
+  clean's earliest commit to retain.
 - Before a write that is still pending, keeping the last completed commit before it.
 - At a savepoint.
 - With a metadata table, at the first commit that completed after that table's latest completed
@@ -220,18 +221,19 @@ storing its data file, the file stays on storage without a commit, and it reads 
 once the active timeline starts after it, as when the crashed append was the table's first
 write.
 
-## Cleaning old file versions (planning only)
+## Cleaning old file versions
 
-hudi-rs does not run a clean yet: updates, deletes, overwrites and compactions leave the
-replaced Parquet and log files on storage, so storage grows with every rewrite and every past
-commit stays readable with [time travel](time-travel.md). To reclaim the space, run Hudi's
-cleaner from Spark on the table.
+Updates, deletes, overwrites and compactions leave the replaced Parquet and log files on
+storage, so storage grows with every rewrite and every past commit stays readable with
+[time travel](time-travel.md) until a clean deletes the old versions.
 
-`plan_clean()` shows what that clean would delete, without writing or deleting anything. It
+`plan_clean()` shows what a clean would delete, without writing or deleting anything. It
 plans as Hudi's Java cleaner does, from the table's `hoodie.clean.*` configs:
-`hoodie.clean.policy` is `KEEP_LATEST_COMMITS` (the default, keeping the files the last
+`hoodie.clean.policy` is `KEEP_LATEST_COMMITS` (keeping the files the last
 `hoodie.clean.commits.retained` commits read), `KEEP_LATEST_FILE_VERSIONS` or
-`KEEP_LATEST_BY_HOURS`. It returns `None` when there is nothing to clean.
+`KEEP_LATEST_BY_HOURS`. When it is unset, the policy is inferred as Java infers it: the policy
+of `hoodie.clean.hours.retained` or `hoodie.clean.fileversions.retained` when only that one
+retention setting is set, and `KEEP_LATEST_COMMITS` otherwise. It returns `None` when there is nothing to clean.
 
 ```python
 table = HudiTable.create(
@@ -252,5 +254,32 @@ None
 KEEP_LATEST_COMMITS {'': 1}
 ```
 
+`clean()` (experimental) runs a clean as Java's table service client does. It schedules
+one when `hoodie.clean.trigger.max.commits` commits (default 1) completed since the latest
+clean, stores the plan as a `.clean.requested` instant, deletes the planned files and
+partitions, updates the metadata table and completes the clean. A file already gone counts
+as deleted. It first runs every clean still pending, oldest first, whichever engine scheduled
+it, and schedules no other while one is pending unless `hoodie.clean.multiple.enabled` is
+`true`. A clean that a crash left pending runs again from its plan the next time; a clean is
+never rolled back.
+
+```python
+result = table.clean()
+print(result.num_files_deleted, table.plan_clean())
+```
+
+```text
+1 None
+```
+
+`schedule_clean()` stores the plan without running it, returning the instant time (or
+`None` when nothing is due), and `run_clean(instant)` runs a pending clean, such as one Spark
+scheduled. Both refuse a table version 6 table.
+
+After a clean, a time travel read before its earliest commit to retain is refused, as in
+Java, since the file versions it needs may be gone. hudi-rs does not clean on its own after
+a write (`hoodie.clean.automatic`); call `clean()` when you want the space back.
+
 Savepoints, which pin a commit against cleaning, are not yet available in hudi-rs, and
-`plan_clean()` refuses a table that has one.
+`plan_clean()` and `schedule_clean()` refuse a table that has one. So does `clean()` when it
+plans a clean; when a clean is already pending, it runs that one without planning.

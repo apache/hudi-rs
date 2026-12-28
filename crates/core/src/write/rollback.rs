@@ -767,12 +767,12 @@ async fn rollback_requests_from_markers(
     Ok(requests)
 }
 
-/// The table-relative form of a path in a rollback plan, matched on the path
+/// The table-relative form of a path in a rollback or clean plan, matched on the path
 /// so the scheme spelling a plan's writer used does not matter (Java
 /// `FSUtils.getRelativePartitionPath`). Java writes these paths unescaped
 /// (`StoragePath.toString`), so they are split as text rather than parsed as
 /// URLs, which would escape them a second time.
-fn relative_to_base(base: &url::Url, path: &str) -> Result<String> {
+pub(crate) fn relative_to_base(base: &url::Url, path: &str) -> Result<String> {
     if let Some(relative) = path
         .strip_prefix(base.as_str().trim_end_matches('/'))
         .and_then(|rest| rest.strip_prefix('/'))
@@ -781,7 +781,7 @@ fn relative_to_base(base: &url::Url, path: &str) -> Result<String> {
     }
     let not_under_base = || {
         CoreError::Unsupported(format!(
-            "rollback plan path {path} is not under the table base path {base}"
+            "plan path {path} is not under the table base path {base}"
         ))
     };
     let raw_path = match path.split_once(':') {

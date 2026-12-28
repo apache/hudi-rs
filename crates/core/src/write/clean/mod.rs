@@ -24,10 +24,13 @@
 //! to `.clean.requested`. [`Table::plan_clean`](crate::table::Table::plan_clean)
 //! builds the input from a table and plans without writing anything.
 //!
-//! Running a clean (writing its instants and deleting the files) is not yet
-//! implemented.
+//! [`schedule_clean`], [`run_clean`] and [`clean_table`] write a clean's
+//! instants and delete its files, as Java's table service client does.
 
 mod planner;
+mod run;
+#[cfg(test)]
+mod run_tests;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -37,6 +40,8 @@ pub use planner::{
     TimelineInstant, earliest_commit_to_retain, partitions_to_clean, partitions_written_by,
     plan_clean,
 };
+pub use run::CleanResult;
+pub(crate) use run::{clean_table, run_clean, schedule_clean};
 pub(crate) use snapshot::clean_plan_input;
 
 use crate::Result;
@@ -105,6 +110,17 @@ pub struct CleanConfig {
     pub max_commits_to_clean: Option<u64>,
     /// `hoodie.clean.partition.filter.selected`, comma-separated.
     pub partition_filter_selected: Option<Vec<String>>,
+    /// `hoodie.clean.trigger.max.commits`, default 1: a clean is scheduled
+    /// once this many commits completed after the latest clean's last
+    /// completed commit (Java's `NUM_COMMITS` trigger, its only strategy).
+    pub trigger_max_commits: u64,
+    /// `hoodie.clean.multiple.enabled`, default false: schedule a clean while
+    /// another is pending.
+    pub allow_multiple: bool,
+    /// `hoodie.write.empty.clean.interval.hours`, default -1 (off): with an
+    /// incremental scan, schedule a clean that deletes nothing once this many
+    /// hours passed since the latest clean, so the next scan starts later.
+    pub empty_clean_interval_hours: i64,
 }
 
 impl Default for CleanConfig {
@@ -117,8 +133,49 @@ impl Default for CleanConfig {
             incremental: true,
             max_commits_to_clean: None,
             partition_filter_selected: None,
+            trigger_max_commits: 1,
+            allow_multiple: false,
+            empty_clean_interval_hours: -1,
         }
     }
+}
+
+/// `hoodie.clean.policy`, or, when it is unset, the policy Java's
+/// `HoodieCleanConfig.CLEANER_POLICY` infers: the policy of the one retention
+/// setting among commits, hours and file versions that is set, and
+/// `KEEP_LATEST_COMMITS` when none or several are.
+///
+/// # Errors
+///
+/// A policy value that does not parse.
+pub(crate) fn resolved_policy(hudi_configs: &HudiConfigs) -> Result<CleaningPolicy> {
+    let options = hudi_configs.as_options();
+    let set = |key: &str, alternative: &str| {
+        options.contains_key(key) || options.contains_key(alternative)
+    };
+    if let Some(value) = options
+        .get("hoodie.clean.policy")
+        .or_else(|| options.get("hoodie.cleaner.policy"))
+    {
+        return value.trim().parse();
+    }
+    let commits = set(
+        "hoodie.clean.commits.retained",
+        "hoodie.cleaner.commits.retained",
+    );
+    let hours = set(
+        "hoodie.clean.hours.retained",
+        "hoodie.cleaner.hours.retained",
+    );
+    let versions = set(
+        "hoodie.clean.fileversions.retained",
+        "hoodie.cleaner.fileversions.retained",
+    );
+    Ok(match (commits, hours, versions) {
+        (false, true, false) => CleaningPolicy::KeepLatestByHours,
+        (false, false, true) => CleaningPolicy::KeepLatestFileVersions,
+        _ => CleaningPolicy::KeepLatestCommits,
+    })
 }
 
 impl CleanConfig {
@@ -182,11 +239,39 @@ impl CleanConfig {
                 "hoodie.clean.delete.bootstrap.base.file=true is not yet supported".to_string(),
             ));
         }
+        if let Some((key, value)) = get(
+            "hoodie.clean.trigger.strategy",
+            "hoodie.clean.trigger.strategy",
+        ) && value != "NUM_COMMITS"
+        {
+            return Err(CoreError::InvalidValue(format!(
+                "{key} '{value}' is not NUM_COMMITS, the only clean trigger strategy"
+            )));
+        }
+        let empty_clean_interval_hours = get(
+            "hoodie.write.empty.clean.interval.hours",
+            "hoodie.write.empty.clean.interval.hours",
+        )
+        .map_or(Ok(defaults.empty_clean_interval_hours), parse)?;
+        if empty_clean_interval_hours != -1 && empty_clean_interval_hours < 1 {
+            return Err(CoreError::InvalidValue(format!(
+                "hoodie.write.empty.clean.interval.hours must be -1 (disabled) or at least 1, \
+                 but was {empty_clean_interval_hours}"
+            )));
+        }
         Ok(Self {
-            policy: match get("hoodie.clean.policy", "hoodie.cleaner.policy") {
-                Some((_, value)) => value.parse()?,
-                None => defaults.policy,
-            },
+            trigger_max_commits: get(
+                "hoodie.clean.trigger.max.commits",
+                "hoodie.clean.max.commits",
+            )
+            .map_or(Ok(defaults.trigger_max_commits), parse)?,
+            allow_multiple: get(
+                "hoodie.clean.multiple.enabled",
+                "hoodie.clean.allow.multiple",
+            )
+            .map_or(Ok(defaults.allow_multiple), parse)?,
+            empty_clean_interval_hours,
+            policy: resolved_policy(hudi_configs)?,
             commits_retained: get(
                 "hoodie.clean.commits.retained",
                 "hoodie.cleaner.commits.retained",

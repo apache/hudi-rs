@@ -203,7 +203,8 @@ async fn test_replace_emits_rli_deletes_for_mor_slices() {
 }
 
 /// A replace commit must remove index entries for keys it drops, or the
-/// RLI points at replaced file groups forever (no cleaner removes them)
+/// RLI points at replaced file groups forever (a clean removes their files,
+/// not the index entries)
 /// and a Java writer routes updates into dead groups.
 #[tokio::test]
 async fn test_replace_verbs_emit_rli_deletes_for_dropped_keys() {

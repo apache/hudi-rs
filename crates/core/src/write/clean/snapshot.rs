@@ -63,9 +63,10 @@ const COMPLETED_WRITE_ACTIONS: &[&str] = &["commit", "deltacommit", "replacecomm
 /// # Errors
 ///
 /// Refused, rather than planned unsafely, when the table has a completed
-/// savepoint (savepoint metadata is not yet read, so its files could not be
-/// kept), a pending log compaction (whose plans are not yet read), or a
-/// pending clean (which runs before another is planned). Fails when a commit
+/// savepoint (the planner does not yet read the files savepoints pin), or a
+/// pending log compaction (whose plans are not yet read). A pending clean
+/// does not stop a plan, as in Java: the files it has deleted are no longer
+/// listed, and the rest it deletes again harmlessly. Fails when a commit
 /// completed or was removed after the table was loaded, or when the previous clean an
 /// incremental scan reads does not decode.
 pub(crate) async fn clean_plan_input(table: &Table, now_millis: i64) -> Result<CleanPlanInput> {
@@ -80,27 +81,20 @@ pub(crate) async fn clean_plan_input(table: &Table, now_millis: i64) -> Result<C
         .find(|(_, action)| action == "savepoint")
     {
         return Err(CoreError::Unsupported(format!(
-            "cannot plan a clean while savepoint {ts} exists: reading savepoints is not yet \
-             implemented, so the files it pins could not be kept"
+            "cannot plan a clean while savepoint {ts} exists: the planner does not yet read \
+             the files savepoints pin, so it could not keep them"
         )));
     }
-    for pending in &listing.pending {
-        match pending.action.as_str() {
-            "logcompaction" => {
-                return Err(CoreError::Unsupported(format!(
-                    "cannot plan a clean while log compaction {} is pending: log compaction \
-                     plans are not yet read",
-                    pending.timestamp
-                )));
-            }
-            "clean" => {
-                return Err(CoreError::Unsupported(format!(
-                    "clean {} is pending; it must complete before another is planned",
-                    pending.timestamp
-                )));
-            }
-            _ => {}
-        }
+    if let Some(pending) = listing
+        .pending
+        .iter()
+        .find(|pending| pending.action == "logcompaction")
+    {
+        return Err(CoreError::Unsupported(format!(
+            "cannot plan a clean while log compaction {} is pending: log compaction plans \
+             are not yet read",
+            pending.timestamp
+        )));
     }
 
     let completed_commits = &table.timeline.completed_commits;

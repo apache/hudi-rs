@@ -118,9 +118,9 @@ with or without ordering fields.
 | Read | reads Parquet files as they are | merges each file's log files on read |
 | Maintenance | cleaning old file versions | [compaction](maintenance.md#compact-a-merge-on-read-table) folds log files back into Parquet; cleaning old file versions |
 
-hudi-rs does not clean yet: on either table type, each rewrite leaves the previous file versions
-on storage until Hudi's cleaner runs on the table from Spark (see
-[Maintenance](maintenance.md#cleaning-old-file-versions-not-yet)).
+On either table type, each rewrite leaves the previous file versions on storage until a clean
+deletes them: hudi-rs does not clean after a write on its own, so call `clean()` (see
+[Maintenance](maintenance.md#cleaning-old-file-versions)).
 
 Choose merge-on-read when updates and deletes are frequent and each touches a small part of
 large files, so rewriting those files on every write costs more than merging logs on read.

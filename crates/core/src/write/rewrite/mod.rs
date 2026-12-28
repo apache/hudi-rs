@@ -1057,8 +1057,8 @@ pub(crate) async fn latest_file_groups(table: &Table) -> Result<Vec<(String, Str
 ///
 /// Java emits these at replacecommit time (BaseRecordIndexer's left-anti-join
 /// of the replaced groups' keys against the commit's upserts): without them the
-/// index keeps pointing at replaced file groups forever — there is no cleaner
-/// to remove them — and a Java writer, whose tagging does no live-slice
+/// index keeps pointing at replaced file groups forever — a clean deletes their
+/// files, not the index entries — and a Java writer, whose tagging does no live-slice
 /// validation, routes updates into dead groups.
 ///
 /// Reads one replaced slice at a time, projected to the record-key column, so

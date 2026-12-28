@@ -917,6 +917,49 @@ impl Storage {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Delete every object under the directory at a path relative to the
+    /// table base path, as Java's recursive `deleteDirectory` does. A missing
+    /// directory counts as deleted. On a local file system the emptied
+    /// directories go too, since an object store's directories exist only
+    /// through the objects under them.
+    pub(crate) async fn delete_dir(&self, relative_path: &str) -> Result<()> {
+        let prefix = self.relative_obj_path(relative_path)?;
+        let locations: Vec<ObjPath> = self
+            .object_store
+            .list(Some(&prefix))
+            .map(|meta| meta.map(|meta| meta.location))
+            .filter_map(|location| async move {
+                match location {
+                    Err(object_store::Error::NotFound { .. }) => None,
+                    other => Some(other),
+                }
+            })
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()?;
+        let dir = relative_path.trim_end_matches('/');
+        let relative: Vec<String> = locations
+            .iter()
+            .filter_map(|location| location.prefix_match(&prefix))
+            .map(|parts| {
+                let rest: Vec<String> = parts.map(|part| part.as_ref().to_string()).collect();
+                format!("{dir}/{}", rest.join("/"))
+            })
+            .collect();
+        self.delete_files(relative).await?;
+        if self.base_url.scheme() == "file"
+            && let Ok(dir) = join_url_segments(&self.base_url, &[relative_path])?.to_file_path()
+        {
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Return true if an object exists at the relative path.
     pub async fn exists(&self, relative_path: &str) -> Result<bool> {
         let obj_path = self.relative_obj_path(relative_path)?;

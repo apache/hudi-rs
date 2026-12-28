@@ -651,6 +651,111 @@ pub(crate) async fn update_files_partition_entries(
     }])
 }
 
+/// The `files` partition records of a clean (Java
+/// `convertMetadataToFilesPartitionRecords(HoodieCleanMetadata)`): for each
+/// partition in `partitions`, given as (partition path, deleted file names,
+/// whether the partition was deleted), a record marking its files deleted, or
+/// a delete of its record when the partition went; and when any went, a
+/// partition list record marking them deleted. Unlike a write's, it lists no
+/// partition as live.
+///
+/// Returns the `files` partition write stats for the clean's metadata delta
+/// commit, none when there is nothing to record. `mode` is how its log is
+/// stored.
+pub(crate) async fn update_files_partition_for_clean(
+    data_storage: &Storage,
+    instant: &str,
+    partitions: &[(String, Vec<String>, bool)],
+    codec: CompressionCodec,
+    mode: LogPut<'_>,
+) -> Result<Vec<HoodieWriteStat>> {
+    let key_of = |partition: &str| {
+        if partition.is_empty() {
+            FilesPartitionRecord::NON_PARTITIONED_NAME.to_string()
+        } else {
+            partition.to_string()
+        }
+    };
+    let mut entries = Vec::new();
+    let mut deleted_keys = Vec::new();
+    for (partition, files, partition_deleted) in partitions {
+        let key = key_of(partition);
+        if *partition_deleted {
+            deleted_keys.push(key);
+            continue;
+        }
+        let deleted = files.iter().map(|name| FilesMetadataEntry {
+            name: name.clone(),
+            size: 0,
+            is_deleted: true,
+        });
+        entries.push((
+            key.clone(),
+            encode_files_record(&key, MetadataRecordType::Files, deleted)?,
+        ));
+    }
+    if !deleted_keys.is_empty() {
+        let listed = deleted_keys.iter().map(|key| FilesMetadataEntry {
+            name: key.clone(),
+            size: 0,
+            is_deleted: true,
+        });
+        entries.push((
+            FilesPartitionRecord::ALL_PARTITIONS_KEY.to_string(),
+            encode_files_record(
+                FilesPartitionRecord::ALL_PARTITIONS_KEY,
+                MetadataRecordType::AllPartitions,
+                listed,
+            )?,
+        ));
+    }
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num_writes = (entries.len() + deleted_keys.len()) as i64;
+    let schema_json = files_metadata_avro_schema_json()?.to_string();
+    let hfile = write_metadata_hfile(entries, &schema_json, codec).await?;
+    // Java appends the records with a payload as a data block, then the
+    // deleted ones as a delete block keyed in the `files` partition.
+    let mut block = LogFileWriter::write_log_block(
+        BlockType::HfileData,
+        HashMap::from([
+            (BlockMetadataKey::InstantTime, instant.to_string()),
+            (BlockMetadataKey::Schema, schema_json),
+        ]),
+        &hfile,
+    );
+    if !deleted_keys.is_empty() {
+        let files = MetadataPartitionType::Files.partition_name();
+        let keys: Vec<(&str, &str)> = deleted_keys
+            .iter()
+            .map(|key| (key.as_str(), files))
+            .collect();
+        block.extend(crate::write::build_delete_log_block(instant, &keys, 0)?);
+    }
+    let log_name = format!(".{FILES_FILE_ID}_{instant}.log.1_0-0-0");
+    let log_rel = format!("files/{log_name}");
+    let log_size = block.len() as i64;
+    put_log(
+        data_storage,
+        &format!("{METADATA_BASE}/{log_rel}"),
+        block,
+        mode,
+    )
+    .await?;
+    Ok(vec![HoodieWriteStat {
+        file_id: Some(FILES_FILE_ID.to_string()),
+        path: Some(log_rel),
+        log_files: Some(vec![log_name]),
+        prev_commit: Some("null".to_string()),
+        num_writes: Some(num_writes),
+        total_write_bytes: Some(log_size),
+        file_size_in_bytes: Some(log_size),
+        partition_path: Some("files".to_string()),
+        ..Default::default()
+    }])
+}
+
 /// Record keys one write placed in a single data file, so they share one
 /// record index location.
 pub(crate) struct RecordIndexInserts {
@@ -1964,6 +2069,80 @@ pub(crate) async fn update_column_stats_partitions(
         );
     }
     Ok((out, index_definitions_update))
+}
+
+/// The `column_stats` records of a clean (Java
+/// `convertMetadataToColumnStatsRecords(HoodieCleanMetadata)`): for each
+/// deleted file, given as (partition path, file name), a deleted stub record
+/// per indexed column, with no range and counts of -1 as Java's
+/// `HoodieColumnRangeMetadata.stub` has. A clean leaves `partition_stats` as
+/// it is, as Java's does.
+///
+/// Returns the write stats for the clean's metadata delta commit, keyed by
+/// metadata partition. `mode` is how its logs are stored.
+pub(crate) async fn delete_column_stats(
+    table: &Table,
+    instant: &str,
+    deleted: &[(String, String)],
+    schema: &Schema,
+    codec: CompressionCodec,
+    mode: LogPut<'_>,
+) -> Result<HashMap<String, Vec<HoodieWriteStat>>> {
+    let mut out = HashMap::new();
+    if deleted.is_empty() {
+        return Ok(out);
+    }
+    let full_schema = crate::write::append::schema_with_meta_fields(schema);
+    let index_definitions = table.index_definitions_for_write().await?;
+    let (stats_version, indexed_columns) =
+        indexed_columns_for_write(table, index_definitions.as_ref(), &full_schema)?;
+    let records: Vec<(String, ColumnStatsMetadata)> = deleted
+        .iter()
+        .flat_map(|(partition, file_name)| {
+            indexed_columns.iter().map(move |column| {
+                (
+                    column_stats_index_key(partition, file_name, column),
+                    ColumnStatsMetadata {
+                        file_name: file_name.clone(),
+                        column_name: column.clone(),
+                        min_value: None,
+                        max_value: None,
+                        value_count: -1,
+                        null_count: -1,
+                        total_size: -1,
+                        total_uncompressed_size: -1,
+                        is_deleted: true,
+                        is_tight_bound: false,
+                        decoded_value_type_ordinal: None,
+                    },
+                )
+            })
+        })
+        .collect();
+    if records.is_empty() {
+        return Ok(out);
+    }
+    let stats = write_stats_log_blocks(
+        table,
+        instant,
+        MetadataPartitionType::ColumnStats,
+        "col-stats-",
+        DEFAULT_COLUMN_STATS_NUM_FILE_GROUPS,
+        &column_stats_file_id,
+        &records,
+        true,
+        stats_version,
+        codec,
+        mode,
+    )
+    .await?;
+    out.insert(
+        MetadataPartitionType::ColumnStats
+            .partition_name()
+            .to_string(),
+        stats,
+    );
+    Ok(out)
 }
 
 fn split_partition_and_name(relative_path: &str) -> (String, String) {

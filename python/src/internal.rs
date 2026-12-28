@@ -57,7 +57,7 @@ use hudi::metadata::clean::CleanerPlan;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
 use hudi::table::builder::TableBuilder;
-use hudi::table::{ClusteringResult, CompactionResult};
+use hudi::table::{CleanResult, ClusteringResult, CompactionResult};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
@@ -2495,7 +2495,7 @@ impl HudiTable {
     ///
     /// Raises:
     ///     HudiUnsupportedError: If the table has a completed savepoint, a pending log
-    ///         compaction, a pending clean, or a clean option that is not yet supported.
+    ///         compaction, or a clean option that is not yet supported.
     ///     HudiCoreError: If a clean option is invalid, a commit completed or was
     ///         removed after the table was loaded, or timeline metadata the plan reads
     ///         does not decode.
@@ -2506,6 +2506,71 @@ impl HudiTable {
                 .map_err(PythonError::from)
         })?;
         Ok(plan.map(HudiCleanPlan::from))
+    }
+
+    /// Schedule a clean (experimental): when Java's trigger is met
+    /// (``hoodie.clean.trigger.max.commits`` commits since the latest clean,
+    /// default 1), plan it as :meth:`plan_clean` does and store the plan in a
+    /// ``.clean.requested`` instant for :meth:`run_clean` or any engine to run.
+    ///
+    /// Returns:
+    ///     Optional[str]: The clean instant time, or ``None`` when nothing is due and
+    ///     no instant is written.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: If the table version is not written by this library,
+    ///         or :meth:`plan_clean` refuses the table.
+    ///     HudiCoreError: If a clean option is invalid.
+    fn schedule_clean(&mut self, py: Python) -> PyResult<Option<String>> {
+        py.detach(|| {
+            rt().block_on(self.inner.schedule_clean())
+                .map_err(PythonError::from)
+        })
+        .map_err(PyErr::from)
+    }
+
+    /// Run the pending clean at ``instant`` from its plan (experimental), whichever
+    /// engine scheduled it: delete its files and partitions, a file already gone
+    /// counting as deleted, update the metadata table and complete it as a
+    /// ``.clean`` instant. A clean a crash left pending runs again the same way; a
+    /// clean is never rolled back.
+    ///
+    /// Parameters:
+    ///     instant (str): The requested time of the pending clean.
+    ///
+    /// Returns:
+    ///     HudiCleanResult: The completed clean.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If ``instant`` is not a pending clean, or its heartbeat is
+    ///         live because another handle or process runs it.
+    ///     HudiUnsupportedError: If the table version is not written by this library,
+    ///         or the plan deletes a bootstrap source file or a path outside the table.
+    fn run_clean(&mut self, instant: &str, py: Python) -> PyResult<HudiCleanResult> {
+        let result = py.detach(|| {
+            rt().block_on(self.inner.run_clean(instant))
+                .map_err(PythonError::from)
+        })?;
+        Ok(HudiCleanResult::from(result))
+    }
+
+    /// Clean the table (experimental), as Java's table service client does:
+    /// schedule a clean with :meth:`schedule_clean` when no clean is pending (or
+    /// always, with ``hoodie.clean.multiple.enabled`` set to ``true``), then run every
+    /// pending clean oldest first, as :meth:`run_clean` does. A pending clean another
+    /// handle or process runs is left pending.
+    ///
+    /// Returns:
+    ///     HudiCleanResult: The latest clean completed; its ``requested_time`` is
+    ///     ``None`` when none was.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: If the table version is not written by this library,
+    ///         or :meth:`plan_clean` refuses the table.
+    ///     HudiCoreError: If a clean option is invalid.
+    fn clean(&mut self, py: Python) -> PyResult<HudiCleanResult> {
+        let result = py.detach(|| rt().block_on(self.inner.clean()).map_err(PythonError::from))?;
+        Ok(HudiCleanResult::from(result))
     }
 }
 
@@ -2605,6 +2670,58 @@ impl From<CleanerPlan> for HudiCleanPlan {
             last_completed_commit_timestamp: plan.last_completed_commit_timestamp,
             files_to_delete,
             partitions_to_delete: plan.partitions_to_be_deleted.unwrap_or_default(),
+        }
+    }
+}
+
+/// Outcome of :meth:`HudiTable.clean` and :meth:`HudiTable.run_clean`.
+///
+/// Attributes:
+///     requested_time (Optional[str]): Requested time of the completed clean, or
+///         ``None`` when no clean was completed.
+///     completion_time (Optional[str]): When the clean completed, or ``None`` when no
+///         clean was completed.
+///     num_files_deleted (int): Files the clean deleted, counting those already gone.
+///     num_partitions_deleted (int): Partitions the clean deleted.
+///     earliest_commit_to_retain (Optional[str]): The earliest commit whose files the
+///         clean kept, if its plan had one.
+#[cfg(not(tarpaulin_include))]
+#[pyclass(frozen, get_all)]
+pub struct HudiCleanResult {
+    requested_time: Option<String>,
+    completion_time: Option<String>,
+    num_files_deleted: usize,
+    num_partitions_deleted: usize,
+    earliest_commit_to_retain: Option<String>,
+}
+
+#[cfg(not(tarpaulin_include))]
+#[pymethods]
+impl HudiCleanResult {
+    fn __repr__(&self) -> String {
+        let quoted = |t: &Option<String>| {
+            t.as_ref()
+                .map_or_else(|| "None".to_string(), |t| format!("'{t}'"))
+        };
+        format!(
+            "HudiCleanResult(requested_time={}, completion_time={}, num_files_deleted={}, num_partitions_deleted={}, earliest_commit_to_retain={})",
+            quoted(&self.requested_time),
+            quoted(&self.completion_time),
+            self.num_files_deleted,
+            self.num_partitions_deleted,
+            quoted(&self.earliest_commit_to_retain),
+        )
+    }
+}
+
+impl From<CleanResult> for HudiCleanResult {
+    fn from(r: CleanResult) -> Self {
+        Self {
+            requested_time: r.requested_time,
+            completion_time: r.completion_time,
+            num_files_deleted: r.num_files_deleted,
+            num_partitions_deleted: r.num_partitions_deleted,
+            earliest_commit_to_retain: r.earliest_commit_to_retain,
         }
     }
 }

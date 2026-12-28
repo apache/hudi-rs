@@ -40,6 +40,7 @@ def main() -> int:
             "cluster-schedule",
             "cluster-execute",
             "clean",
+            "clean-pending",
         ],
     )
     parser.add_argument(
@@ -98,6 +99,15 @@ def main() -> int:
             f"CREATE TABLE IF NOT EXISTS parity_clean_target USING hudi LOCATION '{args.path}'"
         )
         spark.sql("CALL run_clean(table => 'parity_clean_target')").show(truncate=False)
+        spark.sql("DROP TABLE IF EXISTS parity_clean_target")
+    elif args.service == "clean-pending":
+        # Runs the pending cleans only, without scheduling one.
+        spark.sql(
+            f"CREATE TABLE IF NOT EXISTS parity_clean_target USING hudi LOCATION '{args.path}'"
+        )
+        spark.sql(
+            "CALL run_clean(table => 'parity_clean_target', schedule_in_line => false)"
+        ).show(truncate=False)
         spark.sql("DROP TABLE IF EXISTS parity_clean_target")
     spark.stop()
     return 0

@@ -15,7 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 
-"""Planning a clean through the Python binding."""
+"""Planning and running a clean through the Python binding."""
 
 from pathlib import Path
 from zipfile import ZipFile
@@ -24,6 +24,7 @@ import pytest
 
 from hudi import (
     HudiCleanPlan,
+    HudiCleanResult,
     HudiCoreError,
     HudiTableBuilder,
     HudiUnsupportedError,
@@ -120,3 +121,38 @@ def test_plan_clean_rejects_clean_options(v9_cow_table, key, value, error):
     with pytest.raises(HudiCoreError) as raised:
         table.plan_clean()
     assert type(raised.value) is error
+
+
+def test_schedule_then_run_clean_deletes_the_planned_files(v9_cow_table):
+    retained = {"hoodie.clean.commits.retained": "2"}
+    table = _build(v9_cow_table, **retained)
+    plan = table.plan_clean()
+    instant = table.schedule_clean()
+    assert instant is not None
+    timeline = v9_cow_table / ".hoodie" / "timeline"
+    assert (timeline / f"{instant}.clean.requested").exists()
+    assert not (timeline / f"{instant}.clean.inflight").exists()
+
+    result = _build(v9_cow_table, **retained).run_clean(instant)
+    assert isinstance(result, HudiCleanResult)
+    assert result.requested_time == instant
+    assert result.completion_time is not None
+    assert result.num_files_deleted == 12
+    assert result.num_partitions_deleted == 1
+    assert result.earliest_commit_to_retain == plan.earliest_instant_to_retain
+    assert not (v9_cow_table / "c").exists()
+    for partition, paths in plan.files_to_delete.items():
+        for path in paths:
+            assert not (v9_cow_table / partition / path.rsplit("/", 1)[1]).exists()
+    assert "num_files_deleted=12" in repr(result)
+    with pytest.raises(HudiCoreError, match=instant):
+        table.run_clean(instant)
+
+
+def test_clean_with_nothing_due_completes_none(v9_cow_table):
+    table = _build(v9_cow_table, **{"hoodie.clean.commits.retained": "2"})
+    assert table.clean().requested_time is not None
+    again = _build(v9_cow_table, **{"hoodie.clean.commits.retained": "2"})
+    result = again.clean()
+    assert result.requested_time is None and result.num_files_deleted == 0
+    assert again.schedule_clean() is None

@@ -81,9 +81,10 @@ pub struct PartitionSnapshot {
 
 /// The savepoints a clean must honor and the data files they pin.
 ///
-/// Nothing in this crate reads savepoint metadata yet, so the snapshot the
-/// table builds refuses a table with a completed savepoint instead of
-/// planning with this empty.
+/// [`Table::savepoints`](crate::table::Table::savepoints) lists the completed
+/// savepoints and the crate's savepoint metadata decodes the files each pins,
+/// but the snapshot the table builds is not yet wired to them: it refuses a
+/// table with a completed savepoint instead of planning with this empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Savepoints {
     /// Requested times of the completed savepoints.
