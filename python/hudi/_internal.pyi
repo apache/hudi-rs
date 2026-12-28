@@ -1767,7 +1767,7 @@ class HudiTimeline:
         An instant from :meth:`get_archived_instants` that is no longer on the active timeline is
         read from the archive instead, rendered as JSON with sorted keys, or as an empty string
         when its archived entry carries no metadata, as an empty instant file on the active
-        timeline reads.
+        timeline reads before table version 8.
 
         Parameters:
             instant (HudiInstant): An instant from this timeline.

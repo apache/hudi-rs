@@ -661,8 +661,8 @@ impl TimelineLoader {
 
     /// The metadata of an instant on the archived timeline, as JSON with object
     /// keys sorted, or an empty string when the archived entry carries none:
-    /// Java gives no content there, and an empty instant file on the active
-    /// timeline reads the same.
+    /// Java gives no content there, and on layout 1 an empty instant file on
+    /// the active timeline reads the same.
     ///
     /// On layout 1 it is the archived entry's metadata field that Java's
     /// `ArchivedTimelineV1.getInstantDetails` reads. Archive files are read

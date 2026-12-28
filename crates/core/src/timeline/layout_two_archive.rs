@@ -163,7 +163,7 @@ async fn rows_in(
 /// commit, clean, rollback or replace commit with the schema of the Hudi it
 /// runs, so a payload an older Hudi wrote lacks the default-filled fields it
 /// shows. An empty payload, or one holding no record, reads as an empty
-/// string, as an empty instant file on the active timeline does.
+/// string.
 pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &str) -> Result<String> {
     if payload.is_empty() {
         return Ok(String::new());
