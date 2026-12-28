@@ -30,9 +30,10 @@ use super::heartbeat::{HeartbeatSettings, heartbeat_age};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
-    MetadataTableUpdates, WriteResult, WriteStatus, commit_metadata_bytes_with_extra,
-    complete_updated_write, ensure_partition_metadata, inflight_commit_metadata_bytes,
-    stats_by_partition, table_version, update_metadata_table, write_task_parallelism,
+    CompletionCheck, MetadataTableUpdates, WriteResult, WriteStatus,
+    commit_metadata_bytes_with_extra, complete_updated_write, ensure_partition_metadata,
+    inflight_commit_metadata_bytes, stats_by_partition, table_version, update_metadata_table,
+    write_task_parallelism,
 };
 use crate::Result;
 use crate::config::table::WRITABLE_TABLE_VERSIONS;
@@ -867,8 +868,16 @@ pub(crate) async fn commit(
         schema: &evolved,
         marker_files: &marker_files,
     };
-    let completed =
-        complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
+    let completed = complete_updated_write(
+        table,
+        instant,
+        action,
+        bytes,
+        updated,
+        &[],
+        CompletionCheck::Staged(staged),
+    )
+    .await?;
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result
