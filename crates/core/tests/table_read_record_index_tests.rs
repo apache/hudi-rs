@@ -692,3 +692,36 @@ async fn test_an_open_table_uses_the_index_after_later_writes() {
         assert_eq!(slices_and_ids(&opened, &lookup).await, found);
     }
 }
+
+/// Spark leaves the instant of a `create index` on the metadata table's timeline,
+/// below compactions that it has archived. The record index still finds every key
+/// in the base files of those compactions, for reads and for writes.
+#[tokio::test]
+async fn test_an_active_index_build_hides_no_key_of_an_archived_compaction() {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/secondary_index/cow_dropped.zip");
+    let path = hudi_test::extract_test_table_fresh(&zip).join("cow_dropped");
+    let path = path.to_str().unwrap();
+    let mut table = Table::new(path).await.unwrap();
+    let all = ReadOptions::new();
+    let (slices, ids) = slices_and_ids(&table, &all).await;
+    assert_eq!((slices, ids.len()), (3, 18));
+    for id in &ids {
+        assert_eq!(
+            slices_and_ids(&table, &filters(&[("id", "=", id)])).await,
+            (1, vec![id.clone()])
+        );
+    }
+
+    let rows: Vec<RecordBatch> = table
+        .read(&all.with_projection(["id", "city", "note", "ts", "p"]))
+        .await
+        .unwrap();
+    let result = table.upsert(rows).await.unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (18, 0));
+    assert_eq!(slices_and_ids(&table, &ReadOptions::new()).await, (3, ids));
+
+    assert_eq!(table.delete("id = 'b0'").await.unwrap().num_deletes, 1);
+    let (_, left) = slices_and_ids(&table, &ReadOptions::new()).await;
+    assert_eq!(left.len(), 17);
+}

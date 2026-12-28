@@ -623,7 +623,7 @@ impl Table {
 
 /// Hudi's sentinel prefix for a metadata delta commit written outside the data
 /// timeline (`HoodieTableMetadata.SOLO_COMMIT_TIMESTAMP`).
-const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
+pub(crate) const SOLO_COMMIT_TIMESTAMP: &str = "00000000000000";
 
 impl Table {
     /// The valid-instant set as of the data timeline in storage now rather than
@@ -827,20 +827,6 @@ impl Table {
         instant.starts_with(SOLO_COMMIT_TIMESTAMP)
     }
 
-    /// The earliest active instant of the metadata table's `timeline` that does
-    /// not build a partition, which is how far archival has come: a build's
-    /// instant sorts first whenever it is from.
-    fn earliest_active_non_build(timeline: &Timeline) -> Option<&str> {
-        timeline
-            .completed_commits
-            .iter()
-            .map(|instant| &instant.requested_time)
-            .chain(&timeline.pending_instants)
-            .filter(|instant| !Self::is_partition_build_instant(instant))
-            .min()
-            .map(String::as_str)
-    }
-
     /// Why a partition that `builds` wrote files of cannot be read as of this
     /// handle's snapshot, or `None` when it can.
     ///
@@ -881,8 +867,10 @@ impl Table {
                         .is_none_or(|built| built > unseen)
                 })
             } else if !Self::is_partition_build_instant(build) {
-                let archived = Self::earliest_active_non_build(timeline)
-                    .is_some_and(|earliest| build.as_str() < earliest);
+                let archived = timeline
+                    .earliest_active_non_build
+                    .as_ref()
+                    .is_some_and(|earliest| build < earliest);
                 !archived || unseen.is_some()
             } else {
                 if now.is_none() {
@@ -968,7 +956,7 @@ impl Table {
         if let Some(reason) = self.metadata_table_past_snapshot(mdt).await? {
             return Ok(Some(reason));
         }
-        match Self::earliest_active_non_build(&mdt.timeline) {
+        match mdt.timeline.earliest_active_non_build.as_deref() {
             // The compaction itself was archived since the partition was listed.
             None => Ok(Some(
                 "The metadata table archived the compaction of this partition".to_string(),
