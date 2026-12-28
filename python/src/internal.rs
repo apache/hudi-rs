@@ -101,7 +101,8 @@ create_exception!(
     HudiUnsupportedError,
     HudiCoreError,
     "The table, config or operation is valid Hudi but not supported here, such as an\n\
-     upsert with ``update_columns`` on a merge-on-read table."
+     upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose\n\
+     window reaches archived commits."
 );
 create_exception!(
     hudi._internal,
@@ -123,8 +124,8 @@ create_exception!(
      do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
      under a new instant.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
-     writer's commit changed a file group it writes, so roll it back and write again\n\
-     against the table's current state, or give up."
+     writer's commit changed a file group it writes or the table's schema, so roll it\n\
+     back and write again against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
@@ -438,6 +439,17 @@ impl HudiReadOptions {
     /// :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
     /// the commits after a given write. On earlier table versions it bounds the requested
     /// time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+    ///
+    /// Archived commits are not read, so on a table with archived commits a window that
+    /// starts before the active timeline, or has no start, raises
+    /// :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+    /// version 8 and later, a window starting there reads the active commits, but a window
+    /// starting there or later is refused when an archived commit that wrote rows completed
+    /// inside it (an archived compaction, clean or rollback does not count).
+    /// As in Java, the lookup assumes that no instant runs for more than about a day, so
+    /// one that ran for longer may be missed without an error. To read the
+    /// whole table, take a snapshot read and start the next incremental read at the
+    /// :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
     fn with_start_timestamp(&self, timestamp: &str) -> Self {
         Self {
             inner: self.inner.clone().with_start_timestamp(timestamp),
@@ -506,7 +518,7 @@ impl HudiReadOptions {
 
     // ---- typed accessors (read from hudi_options) ----
 
-    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type.
+    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type. Raises ``HudiUnsupportedError`` if the options hold ``hoodie.datasource.query.type``, ``hoodie.datasource.read.begin.instanttime`` or ``hoodie.datasource.read.end.instanttime``.
     fn query_type(&self) -> PyResult<HudiQueryType> {
         self.inner
             .query_type()
@@ -1907,6 +1919,8 @@ impl HudiTable {
     ///         batches (such as an empty ``pyarrow.Table``).
     ///     HudiCoreError: For batch input that does not match the table schema or does not
     ///         hold exactly one row.
+    ///     HudiUnsupportedError: On a merge-on-read table, when
+    ///         ``hoodie.read.file.group.reader.version`` is ``1``.
     fn update(
         &mut self,
         predicate: &str,
@@ -1946,6 +1960,10 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: No commit is created when nothing matches.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+    ///         by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
     fn delete(&mut self, predicate: &str, py: Python) -> PyResult<HudiWriteResult> {
         let result = py.detach(|| {
             rt().block_on(self.inner.delete(predicate))

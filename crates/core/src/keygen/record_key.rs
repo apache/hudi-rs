@@ -32,8 +32,8 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::RecordKeyFields;
 use crate::error::CoreError;
+use crate::keygen::ensure_complex_keygen_validated;
 use crate::keygen::{KeyGeneratorKind, encodes_single_key_field_name, key_generator_kind};
-use crate::write::ensure_complex_keygen_validated;
 
 /// Java `KeyGenerator.NULL_RECORDKEY_PLACEHOLDER`.
 pub(crate) const NULL_RECORDKEY_PLACEHOLDER: &str = "__null__";
@@ -173,16 +173,10 @@ fn entirely_null_or_empty_message(key: &str, fields: &[String]) -> String {
 /// Java `KeyGenUtils.getRecordKeyFields`: the configured record key fields,
 /// trimmed, with empty entries dropped. Empty means auto-generated keys.
 pub(crate) fn configured_record_key_fields(hudi_configs: &HudiConfigs) -> Result<Vec<String>> {
-    let fields: Vec<String> = hudi_configs
+    Ok(hudi_configs
         .try_get(RecordKeyFields)?
         .map(Into::into)
-        .unwrap_or_default();
-    Ok(fields
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .map(str::to_string)
-        .collect())
+        .unwrap_or_default())
 }
 
 /// Builds the `_hoodie_record_key` column of `batch` from the table's record
