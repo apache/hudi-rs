@@ -1925,24 +1925,30 @@ impl FileGroupReader {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut remaining = limit.unwrap_or(usize::MAX);
-        let mut batches = Vec::new();
-        for path in log_file_paths {
-            if remaining == 0 {
-                break;
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(async move {
+            let mut remaining = limit.unwrap_or(usize::MAX);
+            let mut batches = Vec::new();
+            for path in &log_file_paths {
+                if remaining == 0 {
+                    break;
+                }
+                let mut reader = LogFileReader::new_streaming(
+                    self.hudi_configs.clone(),
+                    self.storage.clone(),
+                    path,
+                )
+                .await?;
+                let read = reader
+                    .read_data_batches(remaining)
+                    .await
+                    .map_err(|e| error_at(path, e))?;
+                remaining -= read.iter().map(RecordBatch::num_rows).sum::<usize>();
+                batches.extend(read);
             }
-            let path = path.as_ref();
-            let mut reader =
-                LogFileReader::new_streaming(self.hudi_configs.clone(), self.storage.clone(), path)
-                    .await?;
-            let read = reader
-                .read_data_batches(remaining)
-                .await
-                .map_err(|e| error_at(path, e))?;
-            remaining -= read.iter().map(RecordBatch::num_rows).sum::<usize>();
-            batches.extend(read);
-        }
-        Ok(batches)
+            Ok(batches)
+        })
+        .await
     }
 
     // =========================================================================

@@ -22,7 +22,7 @@ SQL: 8 inserts, 3 updates (A, J, G fare=0), 2 deletes (F, J).
 import pyarrow as pa
 import pytest
 
-from hudi import HudiCoreError, HudiFileGroupReader, HudiTable
+from hudi import HudiFileGroupReader, HudiStorageError, HudiTable
 
 
 @pytest.fixture
@@ -57,5 +57,5 @@ def test_read_log_records_does_not_merge_and_applies_the_limit(
 
 
 def test_read_log_records_raises_for_a_missing_file(v8_trips_table):
-    with pytest.raises(HudiCoreError, match="missing.log"):
+    with pytest.raises(HudiStorageError, match="missing.log"):
         HudiFileGroupReader(v8_trips_table).read_log_records(["missing.log"])
