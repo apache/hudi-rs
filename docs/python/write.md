@@ -94,6 +94,36 @@ Data type error: append batch schema does not match table schema (table fields=[
 An empty input fails with `append requires at least one RecordBatch` rather than making an
 empty commit.
 
+## Write columns with names Avro does not allow
+
+By default a write rejects a column such as `observation.state` because the commit schema
+uses Avro field names. To rename input columns, including fields inside structs, enable
+the following option. Java Hudi applies it in HoodieStreamer. In hudi-rs it applies to
+ordinary table writes.
+
+```python
+episodes = HudiTable.create(
+    f"{tempfile.mkdtemp()}/episodes",
+    record_key="episode__id",
+    hudi_options={"hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"},
+)
+episodes.append(pa.table({"episode.id": ["a"], "observation.state": [3]}))
+print(pa.Table.from_batches(episodes.read())["observation__state"].to_pylist())
+```
+
+```text
+[3]
+```
+
+Each invalid character, including a leading digit, is replaced with `__` by default.
+Set `hoodie.streamer.source.sanitize.invalid.char.mask` to change the replacement.
+Two fields at the same level cannot end up with the same name, such as `a.b` and `a__b`.
+
+Reads return the stored names. Use those names for record keys, partition columns and
+ordering fields. For example, `meta__ts` is the stored name of a top-level column called
+`meta.ts`. As an ordering field, `meta.ts` still refers to the child `ts` of a struct named
+`meta`.
+
 ## Overwrite the table
 
 `overwrite` replaces every row in the table with the input, as one replace commit. The

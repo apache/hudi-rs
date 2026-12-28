@@ -781,8 +781,11 @@ pub async fn update_filter(
     updates: RecordBatch,
 ) -> Result<WriteResult> {
     table.reload_timeline_for_write().await?;
-    let updates =
-        crate::write::normalize_write_batch(&updates, crate::write::table_version(table))?;
+    let updates = crate::write::normalize_write_batch(
+        &updates,
+        crate::write::table_version(table),
+        crate::write::sanitize::mask(&table.hudi_configs),
+    )?;
     if updates.num_rows() != 1 {
         return Err(CoreError::Write(
             "update requires a single-row RecordBatch of SET values".to_string(),
@@ -863,10 +866,19 @@ pub async fn update_filter(
 /// as an upsert would (`keygen::delete_keys_for_batch`).
 pub async fn delete_records(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
     let mut keys = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    let mask = crate::write::sanitize::mask(&table.hudi_configs);
     for batch in batches {
+        // Look up partition fields by their stored names. Missing all of them
+        // means a delete by key across partitions.
+        let renamed = mask
+            .map(|mask| {
+                let schema = crate::write::sanitize::schema(batch.schema_ref(), mask)?;
+                crate::write::cast_batch_to(batch, &schema)
+            })
+            .transpose()?;
         keys.extend(crate::write::keygen::delete_keys_for_batch(
             &table.hudi_configs,
-            batch,
+            renamed.as_ref().unwrap_or(batch),
         )?);
     }
     delete_keys(table, &keys).await

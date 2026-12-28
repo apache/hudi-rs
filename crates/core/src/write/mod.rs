@@ -50,6 +50,7 @@ mod rewrite;
 mod variant;
 pub use variant::AppendOptions;
 pub(crate) mod rollback;
+mod sanitize;
 pub(crate) mod savepoint;
 pub(crate) mod sizing;
 pub(crate) mod transaction;
@@ -244,18 +245,23 @@ pub(crate) fn normalize_for_write(
     batches: &[arrow_array::RecordBatch],
 ) -> Result<Vec<arrow_array::RecordBatch>> {
     let version = table_version(table);
+    let mask = sanitize::mask(&table.hudi_configs);
     batches
         .iter()
-        .map(|batch| normalize_write_batch(batch, version))
+        .map(|batch| normalize_write_batch(batch, version, mask))
         .collect()
 }
 
 pub(crate) fn normalize_write_batch(
     batch: &arrow_array::RecordBatch,
     version: isize,
+    mask: Option<&str>,
 ) -> Result<arrow_array::RecordBatch> {
     let batch = strip_meta_columns(batch)?;
-    let source = batch.schema();
+    let mut source = batch.schema();
+    if let Some(mask) = mask {
+        source = sanitize::schema(&source, mask)?;
+    }
     for (field, column) in source.fields().iter().zip(batch.columns()) {
         check_variant_version(field, version)?;
         variant::validate(field, column)?;
@@ -278,6 +284,8 @@ pub(crate) fn cast_batch_to(
         .zip(batch.columns())
         .zip(target.fields())
     {
+        // A top-level rename changes the batch schema but not the array type.
+        changed |= field.name() != to.name();
         let to = to.data_type();
         if to == field.data_type() {
             columns.push(column.clone());
@@ -1989,7 +1997,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let batch = arrow_array::RecordBatch::new_empty(std::sync::Arc::new(schema));
-        let normalized = normalize_write_batch(&batch, 9).unwrap().schema();
+        let normalized = normalize_write_batch(&batch, 9, None).unwrap().schema();
         for ((_, expected), field) in cases.iter().zip(normalized.fields()) {
             assert_eq!(field.data_type(), expected, "{}", field.name());
         }
@@ -2021,7 +2029,7 @@ mod tests {
         )
         .unwrap();
 
-        let normalized = normalize_write_batch(&batch, 9).unwrap();
+        let normalized = normalize_write_batch(&batch, 9, None).unwrap();
         let field = normalized.schema().field(1).clone();
         assert_eq!(field.data_type(), &list_of("element", DataType::Float32));
         assert_eq!(field.metadata(), &field_metadata);
@@ -2037,9 +2045,12 @@ mod tests {
         assert_eq!(first.values(), &[1.0, 2.0]);
 
         // A batch without lists, or already normalized, comes back unchanged.
-        assert_eq!(normalize_write_batch(&normalized, 9).unwrap(), normalized);
+        assert_eq!(
+            normalize_write_batch(&normalized, 9, None).unwrap(),
+            normalized
+        );
         let ids = batch.project(&[0]).unwrap();
-        assert_eq!(normalize_write_batch(&ids, 9).unwrap(), ids);
+        assert_eq!(normalize_write_batch(&ids, 9, None).unwrap(), ids);
     }
 
     /// CPU-bound tasks run on the runtime's workers, not the awaiting thread,

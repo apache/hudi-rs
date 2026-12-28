@@ -751,6 +751,70 @@ def pandas():
     return pytest.importorskip("pandas")
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_avro_field_names(tmp_path, table_type):
+    path = str(tmp_path / "episodes")
+    table = HudiTable.create(
+        path,
+        table_type=table_type,
+        record_key="episode__id",
+        partition_by="part__name",
+        ordering_fields="meta.ts",
+        hudi_options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
+        },
+    )
+
+    def row(ts):
+        # The ordering field is the struct child, not the literal column "meta.ts".
+        return pa.table(
+            {
+                "episode.id": ["a"],
+                "part/name": ["p"],
+                "meta.ts": [-ts],
+                "meta": [{"ts": ts, "sensor.id": "left"}],
+            }
+        )
+
+    table.append(row(1))
+    table = HudiTable(path)
+    table.upsert(row(2))
+    read = pa.Table.from_batches(HudiTable(path).read())
+    assert read.select(
+        ["episode__id", "part__name", "meta__ts", "meta"]
+    ).to_pylist() == [
+        {
+            "episode__id": "a",
+            "part__name": "p",
+            "meta__ts": -2,
+            "meta": {"ts": 2, "sensor__id": "left"},
+        }
+    ]
+
+    # Missing a supplied partition field would turn this into a global delete.
+    other = pa.table({"episode__id": ["a"], "part/name": ["other"]})
+    assert table.delete_records(other).num_deletes == 0
+    assert table.delete_records(row(2)).num_deletes == 1
+
+
+def test_sanitize_avro_field_names_is_opt_in(tmp_path):
+    path = str(tmp_path / "t")
+    table = HudiTable.create(path, record_key="id")
+    data = pa.table({"id": ["a"], "observation.state": [3]})
+    with pytest.raises(HudiCoreError, match="not a legal Avro name"):
+        table.append(data)
+
+    table = HudiTable(
+        path,
+        options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+            "hoodie.streamer.source.sanitize.invalid.char.mask": "_",
+        },
+    )
+    table.append(data)
+    assert pa.Table.from_batches(table.read())["observation_state"].to_pylist() == [3]
+
+
 def test_nested_view_large_and_dictionary_columns_are_cast(tmp_path):
     table = HudiTable.create(str(tmp_path / "t"), record_key="id")
     addr = pa.field(
