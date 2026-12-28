@@ -211,15 +211,22 @@ file, once its requested file is stored, and fails with `WriteConflict`,
 removing both, when any other file has its instant time. Two cases stay open: a
 write verb does not see an instant of another action whose first file is stored
 after the listing at its start, and `start_commit` does not see a write verb's
-stored after its own. Both take two processes and the same millisecond. The
-write that completes second is then refused only at its commit, and on a table
-without a metadata table readers count the rows of its data files, before that
-and after, since its instant time is that of a completed commit. A rollback of
-an instant of `start_commit` is then refused as well, for the same reason, so
-those rows stay. `recommit` of an instant that completed reads the commit file
-and fails with `WriteConflict` when it does not hold the caller's files. That
-is one request, or two when both writes completed, made only in this case: a
-commit, and a `recommit` of an instant that is still inflight, make none for it.
+stored after its own. Both take two processes and the same millisecond. A
+staged commit is then refused, and so is the rollback of its instant: the
+markers, the metadata table files and the heartbeat are named by the instant
+time alone, so either would delete the other write's files. Both look for a
+second action in the timeline listing they already make. A commit lists the
+timeline once more before it deletes a marked file its statuses do not name, or
+metadata table files of its instant, so it also sees a write that stored its
+first file since. When neither listing shows the other write, both can succeed,
+and each keeps its files; on a table with a metadata table the second to store
+its metadata delta commit is refused instead. On a table without one, readers
+count the rows of a refused write's data files once the other write completes,
+since its instant time is then that of a completed commit. `recommit` of an
+instant that completed reads the commit file and fails with `WriteConflict`
+when it does not hold the caller's files. That is one request, or two when both
+writes completed, made only in this case: a commit, and a `recommit` of an
+instant that is still inflight, make none for it.
 
 `hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
 writer in another process that keeps a heartbeat, and fail. It adds a

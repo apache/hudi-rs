@@ -429,6 +429,31 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
         .unwrap_or(CommitState::Other)
 }
 
+/// Refuse `instant` when `files` show two actions at its instant time: its
+/// markers, metadata table files and heartbeat, all named by the instant time,
+/// may then be another write's.
+fn ensure_only_action(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+    step: &str,
+) -> Result<()> {
+    let mut actions = files
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|parsed| parsed.requested_time == instant)
+        .map(|parsed| parsed.action);
+    let first = actions.next();
+    if actions.all(|action| Some(&action) == first.as_ref()) {
+        return Ok(());
+    }
+    table.heartbeats.release(instant);
+    Err(CoreError::instant_lost(format!(
+        "cannot {step} {instant}: another write has the same instant time, and its files would be \
+         deleted too; once it has finished, read the table before writing again"
+    )))
+}
+
 /// [`ensure_inflight`], stopping the heartbeat of an instant that is no
 /// longer open: it guards nothing then.
 async fn ensure_open<'a>(
@@ -803,6 +828,7 @@ pub(crate) async fn commit(
             return Ok(write_result(instant, completion, &stats));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
+        ensure_only_action(table, &files, instant, "commit")?;
         action = started_action.clone();
         if action == Action::ReplaceCommit {
             ensure_indexes_from_base_files_only(table, "replacecommits")?;
@@ -865,7 +891,7 @@ pub(crate) async fn commit(
     // Independent: the partitions are those of the files the commit keeps.
     // Both run to the end, and reconciliation's error is reported first.
     let (reconciled, ensured) = futures::join!(
-        reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism),
+        reconcile_against_markers(table, instant, &paths, parallelism),
         futures::stream::iter(ensured)
             .buffer_unordered(parallelism)
             .try_collect::<Vec<()>>(),
@@ -1267,6 +1293,7 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
             "cannot roll back {instant}: it is already completed"
         )));
     }
+    ensure_only_action(table, &files, instant, "roll back")?;
     super::rollback::rollback_pending_write(table, &files, instant).await
 }
 
@@ -1281,6 +1308,7 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     }
     let storage = table.file_system_view.storage.as_ref();
     if super::metadata::has_metadata_commit(storage, instant).await? {
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
     // Only this writer fences the instant's metadata commit, under the lock
@@ -2011,11 +2039,12 @@ async fn ensure_files_exist(storage: &Storage, paths: &[&str], parallelism: usiz
 /// Returns every file the marker dir held, for the commit to delete once it
 /// completes.
 async fn reconcile_against_markers(
-    storage: &Storage,
+    table: &Table,
     instant: &str,
     paths: &[&str],
     parallelism: usize,
 ) -> Result<Vec<String>> {
+    let storage = table.file_system_view.storage.as_ref();
     let valid: HashSet<&str> = paths.iter().copied().collect();
     let (markers, listed) = markers::list_markers(storage, instant).await?;
     let invalid: Vec<String> = markers
@@ -2026,6 +2055,9 @@ async fn reconcile_against_markers(
         })
         .map(|(path, _)| path)
         .collect();
+    if !invalid.is_empty() {
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
+    }
     futures::stream::iter(invalid)
         .map(|path| async move { storage.delete_file(&path).await })
         .buffer_unordered(parallelism)

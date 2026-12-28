@@ -1839,6 +1839,254 @@ async fn test_recommit_refuses_another_writes_completed_instant() {
     }
 }
 
+/// When a write verb of another process, with an instant of another action at
+/// the staged commit's instant time, goes on past the start of its fencing.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VerbGoesOn {
+    /// Before the staged commit, up to its inflight file.
+    ToItsInflightFile,
+    /// Before the staged commit, up to its own completed instant.
+    BeforeCommit,
+    /// Once the staged commit lists its markers, up to its own completed instant.
+    AtMarkers,
+    /// Once the staged commit lists the metadata table's timeline.
+    AtMetadataTimeline,
+    /// Once the staged commit stores its completed instant.
+    AtCompletion,
+}
+
+/// Two processes start writes of different actions at one instant time, and
+/// neither sees the other's first file. Neither write deletes the other's data
+/// or metadata files: a staged commit that finds the other write is refused, and
+/// so is its rollback; one that does not find it commits beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_staged_commit_keeps_the_files_of_a_write_at_its_instant_time() {
+    use VerbGoesOn::*;
+    let on_timeline = |path: &str, state: &str| {
+        path.contains("/.hoodie/timeline/") && !path.contains("/metadata/") && path.ends_with(state)
+    };
+    for (metadata, goes_on, commits, read) in [
+        (
+            false,
+            ToItsInflightFile,
+            [false, true],
+            vec![("s", 1), ("v", 1)],
+        ),
+        (false, BeforeCommit, [false, true], vec![("s", 1), ("v", 1)]),
+        (true, BeforeCommit, [false, true], vec![("v", 1)]),
+        (false, AtMarkers, [false, true], vec![("s", 1), ("v", 1)]),
+        (true, AtMetadataTimeline, [false, true], vec![("v", 1)]),
+        (
+            true,
+            AtMarkers,
+            [true, false],
+            vec![("a", 1), ("b", 2), ("s", 1)],
+        ),
+        (false, AtCompletion, [true, true], vec![("s", 1), ("v", 1)]),
+        (
+            true,
+            AtCompletion,
+            [true, false],
+            vec![("a", 1), ("b", 2), ("s", 1)],
+        ),
+    ] {
+        let ctx = format!("metadata table enabled: {metadata}, verb goes on: {goes_on:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("table");
+        std::fs::create_dir(&base).unwrap();
+        commit_base(&mut create_table(&base, metadata).await).await;
+        // Another path to the table shares no lock or open instant with the
+        // first, as another process does not.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        let mut verb = Table::new(base.to_str().unwrap()).await.unwrap();
+        let mut staged = Table::new(link.to_str().unwrap()).await.unwrap();
+
+        let instant = Arc::new(std::sync::Mutex::new(String::new()));
+        let [go, finish] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+        let (minted_sender, minted) = tokio::sync::oneshot::channel();
+        let (paused_sender, paused) = tokio::sync::oneshot::channel::<()>();
+        let (seen, gate) = (instant.clone(), go.clone());
+        let store = BeforeRequestStore::before_put(
+            verb.file_system_view.storage.object_store.clone(),
+            move |path| {
+                let first = on_timeline(path.as_ref(), ".replacecommit.requested");
+                if first {
+                    let name = path.filename().unwrap();
+                    *seen.lock().unwrap() = name.split('.').next().unwrap().to_string();
+                }
+                first
+            },
+            async move {
+                minted_sender.send(()).unwrap();
+                gate.notified().await;
+            }
+            .boxed(),
+        );
+        let gate = finish.clone();
+        let store = BeforeRequestStore::before_put(
+            store,
+            move |path| {
+                let state = match goes_on {
+                    ToItsInflightFile => ".replacecommit.inflight",
+                    _ => ".replacecommit",
+                };
+                on_timeline(path.as_ref(), state)
+            },
+            async move {
+                let _ = paused_sender.send(());
+                gate.notified().await;
+            }
+            .boxed(),
+        );
+        set_store(&mut verb, store);
+        let verb = tokio::spawn(async move { verb.overwrite([batch("nyc", &[("v", 1)])]).await });
+        minted.await.unwrap();
+
+        let instant = instant.lock().unwrap().clone();
+        let storage = staged.file_system_view.storage.clone();
+        let operation = WriteOperationType::Upsert;
+        let action = crate::timeline::instant::Action::Commit;
+        super::fence_commit(
+            &staged,
+            &storage,
+            &instant,
+            &action,
+            vec![],
+            operation,
+            true,
+        )
+        .await
+        .unwrap();
+        let status = stage(&staged, &instant, "sf", "group-s", &[("s", 1)]).await;
+        // Ends once the verb waits before the file it goes on to, or is refused.
+        let verb_goes_on = async move {
+            go.notify_one();
+            let _ = paused.await;
+        }
+        .boxed();
+        let inner = storage.object_store.clone();
+        let marker_dir = format!(".hoodie/.temp/{instant}");
+        match goes_on {
+            ToItsInflightFile | BeforeCommit => verb_goes_on.await,
+            AtMarkers => {
+                let markers =
+                    move |path: &object_store::path::Path| path.as_ref().ends_with(&marker_dir);
+                let store = BeforeRequestStore::before_list(inner, markers, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+            AtMetadataTimeline => {
+                let timeline = |path: &object_store::path::Path| {
+                    path.as_ref().ends_with(".hoodie/metadata/.hoodie/timeline")
+                };
+                let store = BeforeRequestStore::before_list(inner, timeline, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+            AtCompletion => {
+                let completed =
+                    move |path: &object_store::path::Path| on_timeline(path.as_ref(), ".commit");
+                let store = BeforeRequestStore::before_put(inner, completed, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+        }
+        let lost = |error: CoreError, message: &str| {
+            assert!(
+                is_conflict(
+                    &error,
+                    WriteConflictReason::InstantLost,
+                    &[&instant, message]
+                ),
+                "{ctx}: {error}"
+            );
+        };
+        let committed = staged
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await;
+        let staged_commits = committed.is_ok();
+        if let Err(error) = committed {
+            lost(error, "another write has the same instant time");
+            assert!(!staged.heartbeats.runs_unscoped(&instant), "{ctx}");
+            let error = staged.rollback(&instant).await.unwrap_err();
+            lost(error, "another write has the same instant time");
+        }
+        finish.notify_one();
+        let verb = verb.await.unwrap();
+        assert_eq!([staged_commits, verb.is_ok()], commits, "{ctx}: {verb:?}");
+        if let Err(error) = verb {
+            lost(error, "another writer started an instant");
+        }
+        assert_eq!(rows(&base).await, expected(&read), "{ctx}");
+    }
+}
+
+/// Two writes of different actions that failed at one instant time: neither is
+/// rolled back by name, and the next write removes the files of both.
+#[tokio::test]
+async fn test_next_write_rolls_back_two_failed_writes_of_one_instant_time() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let operation = WriteOperationType::InsertOverwriteTable;
+        let requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref())
+            .to_avro_bytes()
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let action = crate::timeline::instant::Action::ReplaceCommit;
+        super::fence_commit(
+            &table, &storage, &instant, &action, requested, operation, false,
+        )
+        .await
+        .unwrap();
+        let files = [
+            path(&stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await),
+            path(&stage(&table, &instant, "nyc", "group-v", &[("v", 1)]).await),
+        ];
+        let error = table.rollback(&instant).await.unwrap_err();
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &[
+                    "cannot roll back",
+                    "another write has the same instant time"
+                ]
+            ),
+            "{ctx}: {error}"
+        );
+        assert!(
+            files.iter().all(|file| dir.path().join(file).exists()),
+            "{ctx}"
+        );
+        drop(table);
+
+        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        next.append([batch("la", &[("e", 5)])]).await.unwrap();
+        assert!(
+            files.iter().all(|file| !dir.path().join(file).exists()),
+            "{ctx}"
+        );
+        let timeline = dir.path().join(".hoodie/timeline");
+        assert_eq!(
+            instant_files(&timeline, &instant),
+            Vec::<String>::new(),
+            "{ctx}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("e", 5)]),
+            "{ctx}"
+        );
+    }
+}
+
 /// A recommit of a completed instant compares the files the commit kept: the
 /// statuses it was committed with pass, also when several flushes rewrote one
 /// file group, and one more staged file is refused. When the commit file
@@ -6921,7 +7169,13 @@ fn tally(counts: &crate::storage::counting::RequestCounts) -> [usize; 6] {
 
 /// Stages `files` new base files in one partition under one instant and
 /// commits or recommits them, returning its requests as [`tally`] counts them.
-async fn staged_commit_requests(metadata: bool, files: usize, recommit: bool) -> [usize; 6] {
+/// `unnamed` more are staged that no status names.
+async fn staged_commit_requests(
+    metadata: bool,
+    files: usize,
+    recommit: bool,
+    unnamed: usize,
+) -> [usize; 6] {
     use crate::storage::counting::CountingObjectStore;
     use crate::table::builder::TableBuilder;
     use object_store::local::LocalFileSystem;
@@ -6942,6 +7196,16 @@ async fn staged_commit_requests(metadata: bool, files: usize, recommit: bool) ->
     for n in 0..files {
         let key = format!("k{n}");
         statuses.push(stage(&table, &instant, "nyc", &format!("group-{n}"), &[(&key, 0)]).await);
+    }
+    for n in 0..unnamed {
+        stage(
+            &table,
+            &instant,
+            "nyc",
+            &format!("unnamed-{n}"),
+            &[("u", 0)],
+        )
+        .await;
     }
     let before = tally(&counts);
     let options = CommitOptions::default();
@@ -6969,8 +7233,8 @@ async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
 
     for (metadata, files) in [(false, 1), (false, 20), (true, 1), (true, 20)] {
         let ctx = format!("metadata table enabled: {metadata}, files: {files}");
-        let commit = staged_commit_requests(metadata, files, false).await;
-        let recommit = staged_commit_requests(metadata, files, true).await;
+        let commit = staged_commit_requests(metadata, files, false, 0).await;
+        let recommit = staged_commit_requests(metadata, files, true, 0).await;
         assert_eq!(recommit[0], commit[0], "{ctx}: {recommit:?}");
         let dir = tempfile::tempdir().unwrap();
         let mut table = create_table(dir.path(), metadata).await;
@@ -7018,16 +7282,31 @@ async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
     }
 }
 
+/// A commit lists the timeline once more before it deletes staged files no
+/// status names, however many, and makes no other request but the deletes.
+#[tokio::test]
+async fn test_commit_lists_the_timeline_again_only_to_delete_files() {
+    for metadata in [false, true] {
+        let mut listed_again = staged_commit_requests(metadata, 1, false, 0).await;
+        listed_again[2] += 1;
+        for unnamed in [1, 5] {
+            let ctx = format!("metadata table enabled: {metadata}, unnamed files: {unnamed}");
+            let made = staged_commit_requests(metadata, 1, false, unnamed).await;
+            assert_eq!(made[..4], listed_again[..4], "{ctx}: {made:?}");
+        }
+    }
+}
+
 /// A staged commit deletes its markers, one per file, in one delete stream,
 /// and makes no other request per file: against a one-file commit, it deletes
 /// one more object per file and opens no more delete streams.
 #[tokio::test]
 async fn test_staged_commit_deletes_markers_in_one_stream() {
     for metadata in [false, true] {
-        let one = staged_commit_requests(metadata, 1, false).await;
+        let one = staged_commit_requests(metadata, 1, false, 0).await;
         for files in [10, 100] {
             let ctx = format!("metadata table enabled: {metadata}, files: {files}");
-            let many = staged_commit_requests(metadata, files, false).await;
+            let many = staged_commit_requests(metadata, files, false, 0).await;
             assert_eq!(many[..4], one[..4], "{ctx}: {many:?} against {one:?}");
             assert_eq!(
                 many[4..],

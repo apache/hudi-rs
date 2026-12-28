@@ -3708,7 +3708,10 @@ impl Table {
     /// [`Self::has_live_heartbeat`] before taking over another writer's instant.
     /// Staged commits support one writer process per table, as for
     /// [`Self::recommit`]. An instant that a write verb on this handle, or a
-    /// clone of it, is still writing fails with [`CoreError::WriteConflict`].
+    /// clone of it, is still writing fails with [`CoreError::WriteConflict`], as
+    /// does one at whose instant time another process started a different action:
+    /// if neither write completes, the next write that rolls failed writes back
+    /// removes the files of both.
     pub async fn rollback(&mut self, instant: &str) -> Result<bool> {
         boxed(async move {
             self.validate_for_write_any_format(async { Ok(()) }).await?;

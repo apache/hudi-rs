@@ -316,7 +316,8 @@ following Java's write client:
    longer commit. A
    rollback plan that cannot be read fails the commit. An instant that a
    write verb on the same handle, or a clone of it, is still writing is
-   refused with `WriteConflict`.
+   refused with `WriteConflict`, and so is one whose instant time another
+   action has too, before the commit deletes anything (`writer-design.md`).
 4. A replacecommit records `partitionToReplaceFileIds`, read under the
    first table lock before the metadata table is touched, from the timeline
    as it is then: for `INSERT_OVERWRITE` the latest file groups of the
@@ -403,7 +404,11 @@ following Java's write client:
    writer that stopped before its heartbeat expired; the table lock is
    in-process, so the writer that started the instant must have stopped. An
    instant that a write verb on the same handle, or a clone of it, is still
-   writing is refused with `WriteConflict`.
+   writing is refused with `WriteConflict`, and so is one whose instant time
+   another action has too, as when two processes start writes in the same
+   millisecond: the markers may be the other write's. If neither write
+   completes, the next write that rolls failed writes back removes the files of
+   both. If the other completes, those of the refused one stay.
 
 A caller that acknowledges files before the commit keeps their statuses
 durable and calls `recommit` for each instant it checkpointed after a
