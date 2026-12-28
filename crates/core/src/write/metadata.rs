@@ -4369,13 +4369,13 @@ mod tests {
             .unwrap();
 
         assert!(value_range.range_known);
-        assert!(matches!(
-            &value_range.min_value,
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
-        assert!(matches!(
-            &value_range.max_value,
-            Some(ColumnStatValue::Double(value)) if value.is_nan()
-        ));
+        assert_eq!(
+            value_range.min_value,
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
+        assert_eq!(
+            value_range.max_value,
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
     }
 }
