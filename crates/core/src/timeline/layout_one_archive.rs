@@ -727,6 +727,40 @@ mod tests {
         }
     }
 
+    /// Hudi 0.10.1 and earlier stamp an Avro data block version 1, with the same
+    /// layout as later versions (version, record count, records), and Java still
+    /// reads such archive files. Version 0 was never written with a record count
+    /// and stays refused.
+    #[tokio::test]
+    async fn test_archive_block_version_1_reads_as_java_does() {
+        let mut bytes = fixture_file(COW_FILE);
+        let at = record_count_offset(&bytes) - 4;
+        let version = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(version, 3, "the COW fixture's first block is version 3");
+        for (rewritten, readable) in [(1u32, true), (0, false)] {
+            bytes[at..at + 4].copy_from_slice(&rewritten.to_be_bytes());
+            let table =
+                table_with(&[(".hoodie/archived/.commits_.archive.1_1-0-1", bytes.clone())]);
+            let configs = configs_for(&table, &[]);
+            let loader = archived_loader(&configs);
+            if readable {
+                assert_matches_java(
+                    &loader,
+                    &every_instant(&configs),
+                    &java_entries(Some("cow")),
+                )
+                .await;
+            } else {
+                let err = loader
+                    .load_archived_instants(&every_instant(&configs), false)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("Avro data block version V0"), "{err}");
+            }
+        }
+    }
+
     /// A merge plan, as Java's archiver writes it before merging small archive
     /// files, naming `merged`.
     fn merge_plan(merged: &str) -> Vec<u8> {

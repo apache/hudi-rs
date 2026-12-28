@@ -111,17 +111,30 @@ fn read_frame(reader: &mut impl Read, len: usize, frame: &mut Vec<u8>) -> Result
     Ok(())
 }
 
-/// Read an Avro data block's version and record count, which precede its
-/// records, and return the count.
+/// The Avro data block versions a data log file is read at.
+const DATA_LOG_AVRO_BLOCK_VERSIONS: &[LogBlockVersion] =
+    &[LogBlockVersion::V2, LogBlockVersion::V3];
+
+/// The Avro data block versions an archive file is read at: also V1, which
+/// Hudi 0.10.1 and earlier wrote, so an archive file left by such a writer
+/// reads as it does in Java.
+const ARCHIVE_AVRO_BLOCK_VERSIONS: &[LogBlockVersion] = &[
+    LogBlockVersion::V1,
+    LogBlockVersion::V2,
+    LogBlockVersion::V3,
+];
+
+/// Read an Avro data block's version, refusing one not in `supported`, and its
+/// record count, which precede its records, and return the count.
 ///
-/// V2 and V3 Avro data blocks share one layout (version, record count, records):
-/// Hudi's HoodieAvroDataBlockVersion reports a record count for every version.
-fn read_avro_data_block_prefix(reader: &mut impl Read) -> Result<u32> {
-    Decoder::validate_log_block_version(
-        &mut *reader,
-        &[LogBlockVersion::V2, LogBlockVersion::V3],
-        "Avro data",
-    )?;
+/// V1, V2 and V3 Avro data blocks share one layout (version, record count,
+/// records): Hudi's HoodieAvroDataBlockVersion reports a record count for every
+/// version.
+fn read_avro_data_block_prefix(
+    reader: &mut impl Read,
+    supported: &[LogBlockVersion],
+) -> Result<u32> {
+    Decoder::validate_log_block_version(&mut *reader, supported, "Avro data")?;
     let mut record_count_buf = [0u8; 4];
     reader.read_exact(&mut record_count_buf)?;
     Ok(u32::from_be_bytes(record_count_buf))
@@ -150,7 +163,9 @@ fn avro_data_block_writer_schema(header: &HashMap<BlockMetadataKey, String>) -> 
 /// `content` is the block's content from its content-length field on, when its
 /// format has one, as [`LogBlock::take_content_bytes`] returns it. For readers of
 /// Hudi's own records, such as the archived timeline's, that need each record as
-/// written rather than as Arrow columns.
+/// written rather than as Arrow columns. A block is read at
+/// [`ARCHIVE_AVRO_BLOCK_VERSIONS`], which includes the V1 of Hudi 0.10.1 and
+/// earlier.
 ///
 /// [`LogBlock::take_content_bytes`]: crate::file_group::log_file::log_block::LogBlock::take_content_bytes
 pub(crate) fn decode_avro_data_block_values(
@@ -167,7 +182,7 @@ pub(crate) fn decode_avro_data_block_values(
         content.len() as u64
     };
     let mut reader = reader.take(content_length);
-    let record_count = read_avro_data_block_prefix(&mut reader)?;
+    let record_count = read_avro_data_block_prefix(&mut reader, ARCHIVE_AVRO_BLOCK_VERSIONS)?;
     let writer_schema_json =
         resolve_null_namespace_references(avro_data_block_writer_schema(header)?);
     let writer_schema = apache_avro::Schema::parse_str(&writer_schema_json).map_err(|e| {
@@ -800,7 +815,7 @@ impl Decoder {
         mut reader: impl Read,
         header: &HashMap<BlockMetadataKey, String>,
     ) -> Result<RecordBatches> {
-        let record_count = read_avro_data_block_prefix(&mut reader)?;
+        let record_count = read_avro_data_block_prefix(&mut reader, DATA_LOG_AVRO_BLOCK_VERSIONS)?;
         let writer_schema_json = avro_data_block_writer_schema(header)?;
 
         // The block says how many records it holds, so it is decoded in batches
