@@ -6551,6 +6551,7 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
         let uri = other_process_uri(dir.path());
         commit_base(&mut table).await;
         let heartbeats = dir.path().join(".hoodie/.heartbeat");
+        let other_uri = uri.clone();
         let task = async move {
             // The running write's heartbeat, as old as a stalled writer's.
             for entry in std::fs::read_dir(&heartbeats).unwrap() {
@@ -6567,7 +6568,7 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
                 ("hoodie.client.heartbeat.interval_in_ms", "1000"),
                 ("hoodie.client.heartbeat.tolerable.misses", "1"),
             ];
-            let mut other = Table::new_with_options(&uri, short).await.unwrap();
+            let mut other = Table::new_with_options(&other_uri, short).await.unwrap();
             let store = DeleteFails(
                 other.file_system_view.storage.object_store.clone(),
                 |path| {
@@ -6608,7 +6609,9 @@ async fn test_verb_refused_when_another_writers_rollback_targets_it() {
             assert_eq!(completed_metadata_commits(dir.path(), &instant), 0, "{ctx}");
         }
 
-        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        // The plan names paths under the base its writer opened, the symlink
+        // under `.hoodie`, so it is resumed through the same base.
+        let mut next = Table::new(&uri).await.unwrap();
         next.append([batch("la", &[("e", 5)])]).await.unwrap();
         assert_eq!(rollback_plans(dir.path()), 1, "{ctx}");
         assert!(

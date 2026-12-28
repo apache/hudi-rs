@@ -1165,3 +1165,217 @@ async fn test_write_refuses_missing_table_version_before_rollback() {
         timeline_names(&hoodie)
     );
 }
+
+/// Writes a pending rollback, requested and inflight, whose single request
+/// deletes `files`, as another engine or a crash would leave it.
+fn write_pending_rollback_plan(
+    dir: &Path,
+    crashed_ts: &str,
+    rollback_ts: &str,
+    files: Vec<String>,
+) {
+    let timeline = dir.join(".hoodie/timeline");
+    let plan = HoodieRollbackPlan {
+        instant_to_rollback: Some(HoodieInstantInfo {
+            commit_time: crashed_ts.to_string(),
+            action: "commit".to_string(),
+        }),
+        rollback_requests: Some(vec![HoodieRollbackRequest {
+            partition_path: "city=sf".to_string(),
+            file_id: Some("11111111-2222-3333-4444-555555555555-0".to_string()),
+            latest_base_instant: Some(crashed_ts.to_string()),
+            files_to_be_deleted: files,
+            log_blocks_to_be_deleted: Some(Default::default()),
+        }]),
+        version: Some(1),
+    };
+    std::fs::write(
+        timeline.join(format!("{rollback_ts}.rollback.requested")),
+        plan.to_avro_bytes().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        timeline.join(format!("{rollback_ts}.rollback.inflight")),
+        b"",
+    )
+    .unwrap();
+}
+
+/// A plan path that reaches table metadata, the base itself, or anything
+/// outside the table fails the rollback before any file is deleted, and the
+/// rollback stays pending. Java writes plan paths as absolute paths under the
+/// base, never into `.hoodie`, so no plan it writes is refused.
+#[tokio::test]
+async fn test_pending_rollback_refuses_plan_paths_outside_the_table_data() {
+    let spellings: Vec<fn(&str) -> String> = vec![
+        |_| ".hoodie/hoodie.properties".to_string(),
+        |base| format!("{base}/.hoodie/hoodie.properties"),
+        |_| "../.hoodie/hoodie.properties".to_string(),
+        |_| "city=sf/../.hoodie/hoodie.properties".to_string(),
+        |_| "./.hoodie/hoodie.properties".to_string(),
+        |_| ".HOODIE/hoodie.properties".to_string(),
+        |base| format!("{base}/.Hoodie/hoodie.properties"),
+        |_| "\t.hoodie/hoodie.properties".to_string(),
+        |_| "../other_table/file.parquet".to_string(),
+        |base| format!("{base}/../other_table/file.parquet"),
+        |_| "city=sf/../../other_table/file.parquet".to_string(),
+        |_| ".\t./other_table/file.parquet".to_string(),
+        |_| ".\n./other_table/file.parquet".to_string(),
+        |_| ".\t.".to_string(),
+        |_| ".hoodie./hoodie.properties".to_string(),
+        |_| ".hoodie /hoodie.properties".to_string(),
+        |_| ".hoo\u{ad}die/hoodie.properties".to_string(),
+        |_| ".hoo\u{200c}die/hoodie.properties".to_string(),
+        |_| ".".to_string(),
+        |base| format!("{base}/./"),
+    ];
+    for spelling in spellings {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path().join("t");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let mut table = create_partitioned(&base_dir).await;
+        table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+        let neighbour = dir.path().join("other_table/file.parquet");
+        std::fs::create_dir_all(neighbour.parent().unwrap()).unwrap();
+        std::fs::write(&neighbour, b"neighbour").unwrap();
+        let properties = base_dir.join(".hoodie/hoodie.properties");
+        let planned = "city=sf/planned.parquet";
+        std::fs::write(base_dir.join(planned), b"partial").unwrap();
+
+        let base = table.base_url().as_str().trim_end_matches('/').to_string();
+        let unsafe_path = spelling(&base);
+        let crashed_ts = "30000101000000030";
+        let rollback_ts = "30000101000000031";
+        write_pending_rollback_plan(
+            &base_dir,
+            crashed_ts,
+            rollback_ts,
+            vec![absolute(&table, planned), unsafe_path.clone()],
+        );
+
+        let result = table.append([batch(vec![("b", "sf", 2)])]).await;
+
+        assert!(
+            neighbour.exists(),
+            "{unsafe_path:?} deleted the neighbour table's file"
+        );
+        assert!(
+            properties.exists(),
+            "{unsafe_path:?} deleted hoodie.properties"
+        );
+        assert!(
+            base_dir.join(planned).exists(),
+            "{unsafe_path:?}: nothing may be deleted before the plan is validated"
+        );
+        let err = result.expect_err(&format!("{unsafe_path:?} must fail the rollback"));
+        assert!(
+            matches!(&err, CoreError::InvalidValue(msg)
+                if msg.contains(rollback_ts) && msg.contains(&unsafe_path)),
+            "{unsafe_path:?}: {err}"
+        );
+        assert_eq!(
+            pending_rollbacks(&base_dir.join(".hoodie/timeline")),
+            vec![rollback_ts.to_string()]
+        );
+    }
+}
+
+/// Paths Spark writes into rollback plans stay deletable: nested partitions,
+/// literal percent escapes (`partitionpath.urlencode`), spaces, a trailing
+/// dot or space, a backslash and 8.3-shaped names (literal off Windows),
+/// names that only resemble `.hoodie`, and log files, in absolute and
+/// relative spellings.
+#[tokio::test]
+async fn test_pending_rollback_deletes_legitimate_plan_paths() {
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path()).await;
+    table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+    let ts = "30000101000000032";
+    let id = "11111111-2222-3333-4444-555555555555-0";
+    let mut relatives = vec![
+        format!("year=2024/month=01/day=02/{id}_0-1-1_{ts}.parquet"),
+        format!("city=san%20jose%2Fca/{id}_0-1-1_{ts}.parquet"),
+        format!("city=a b/{id}_0-1-1_{ts}.parquet"),
+        format!("city=.hoodie/{id}_0-1-1_{ts}.parquet"),
+        format!("hoodie/{id}_0-1-1_{ts}.parquet"),
+        format!("city=sf/.{id}_{ts}.log.1_0-1-1"),
+        format!("year=2024/month=01/.{id}_{ts}.log.2_1-0-1"),
+        format!("{id}_0-1-1_{ts}.parquet"),
+        format!("%2e%2e/{id}_0-1-1_{ts}.parquet"),
+        format!("city=sf/.%2E/{id}_0-1-1_{ts}.parquet"),
+    ];
+    if !cfg!(windows) {
+        relatives.push(format!("city=a./{id}_0-1-1_{ts}.parquet"));
+        relatives.push(format!("city=a /{id}_0-1-1_{ts}.parquet"));
+        relatives.push(format!("city=a\\b/{id}_0-1-1_{ts}.parquet"));
+        relatives.push(format!("HOME~2/{id}_0-1-1_{ts}.parquet"));
+        relatives.push(format!("HOODIE~1/{id}_0-1-1_{ts}.parquet"));
+    }
+    let mut files = Vec::new();
+    for (i, relative) in relatives.iter().enumerate() {
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"partial").unwrap();
+        files.push(if i % 2 == 0 {
+            absolute(&table, relative)
+        } else {
+            relative.clone()
+        });
+    }
+    let rollback_ts = "30000101000000033";
+    write_pending_rollback_plan(dir.path(), ts, rollback_ts, files);
+
+    table.append([batch(vec![("b", "sf", 2)])]).await.unwrap();
+
+    let timeline = dir.path().join(".hoodie/timeline");
+    assert_eq!(pending_rollbacks(&timeline), Vec::<String>::new());
+    for relative in &relatives {
+        assert!(
+            !dir.path().join(relative).exists(),
+            "{relative} must be deleted"
+        );
+    }
+    assert!(dir.path().join(".hoodie/hoodie.properties").exists());
+}
+
+/// A marker naming table metadata fails the rollback before its plan is
+/// persisted, so no engine resuming the plan can delete that path either.
+#[tokio::test]
+async fn test_rollback_refuses_marker_paths_before_persisting_the_plan() {
+    for marker in [
+        ".hoodie/hoodie.properties",
+        "city=sf/../.hoodie/hoodie.properties",
+        ".\t.",
+    ] {
+        let dir = tempdir().unwrap();
+        let mut table = create_partitioned(dir.path()).await;
+        table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+        let crashed_ts = "30000101000000034";
+        let partial = fabricate_crashed_write(dir.path(), crashed_ts, false);
+        let marker_dir = dir.path().join(".hoodie/.temp").join(crashed_ts);
+        std::fs::write(
+            marker_dir.join("MARKERS1"),
+            format!("{marker}.marker.CREATE\n"),
+        )
+        .unwrap();
+
+        let err = table
+            .append([batch(vec![("b", "sf", 2)])])
+            .await
+            .expect_err(marker);
+
+        assert!(
+            matches!(&err, CoreError::InvalidValue(msg) if msg.contains(marker)),
+            "{marker:?}: {err}"
+        );
+        let timeline = dir.path().join(".hoodie/timeline");
+        assert!(
+            !timeline_names(&timeline)
+                .iter()
+                .any(|name| name.contains(".rollback")),
+            "{marker:?}: no rollback plan may be persisted"
+        );
+        assert!(dir.path().join(".hoodie/hoodie.properties").exists());
+        assert!(dir.path().join("city=sf").join(&partial).exists());
+    }
+}

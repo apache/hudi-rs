@@ -40,6 +40,7 @@ use crate::metadata::rollback::{
 };
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
+use crate::storage::util::safe_table_relative_path;
 use crate::table::Table;
 use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
@@ -566,13 +567,20 @@ async fn rollback_requests_from_markers(
     // before markers means no data or MDT files were written (markers are
     // written first), so an empty list still produces a valid rollback.
     let markers = read_markers(storage, failed_ts).await?;
-    let base = table.base_url();
-    let base = base.as_str().trim_end_matches('/');
+    let base_url = table.base_url();
+    let base = base_url.as_str().trim_end_matches('/');
     let mut requests = Vec::new();
     for marker in &markers {
         let Some((file_path, _io_type)) = parse_marker_name(marker) else {
             continue;
         };
+        // Checked before the plan is persisted: another engine resuming a
+        // pending plan deletes its paths unchecked.
+        let file_path = safe_table_relative_path(&base_url, &file_path).map_err(|e| {
+            CoreError::InvalidValue(format!(
+                "marker {marker} of instant {failed_ts} names a path a rollback must not delete: {e}"
+            ))
+        })?;
         let (partition, file_name) = match file_path.rsplit_once('/') {
             Some((partition, name)) => (partition, name),
             None => ("", file_path.as_str()),
@@ -721,7 +729,8 @@ async fn rollback_instant(
     let mut partition_meta: HashMap<String, HoodieRollbackPartitionMetadata> = HashMap::new();
     let mut total_deleted = 0i32;
     // Validate the whole plan before deleting anything. A later request can
-    // contain an unsupported log block or a path outside the table.
+    // contain an unsupported log block, or a path outside the table or inside
+    // `.hoodie`.
     let mut paths = Vec::new();
     for request in plan.rollback_requests.into_iter().flatten() {
         if request
@@ -735,7 +744,12 @@ async fn rollback_instant(
             )));
         }
         for file in request.files_to_be_deleted {
-            paths.push(relative_to_base(&base, &file)?);
+            let relative = relative_to_base(&base, &file)?;
+            paths.push(safe_table_relative_path(&base, &relative).map_err(|e| {
+                CoreError::InvalidValue(format!(
+                    "rollback {rollback_ts} refuses to delete plan path {file}: {e}"
+                ))
+            })?);
             let meta = partition_meta
                 .entry(request.partition_path.clone())
                 .or_insert_with(|| HoodieRollbackPartitionMetadata {

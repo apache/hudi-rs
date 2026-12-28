@@ -127,6 +127,123 @@ pub fn join_url_segments(base_url: &Url, segments: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
+/// The table metadata directory under the base, upper-cased.
+const HOODIE_DIR_UPPER: &str = ".HOODIE";
+
+/// `relative`, a path a table service plan names under `base` for deletion,
+/// normalized, refused unless storage resolves it strictly under the base and
+/// outside `.hoodie`. Storage drops empty, `.` and `..` segments and the URL
+/// parser strips tab and newline before folding dot segments, so `.`, `"\t"`
+/// or `".\t."` would otherwise resolve to the base or above it.
+pub(crate) fn safe_table_relative_path(base: &Url, relative: &str) -> Result<String> {
+    safe_table_relative_path_for(base, relative, cfg!(windows) && base.scheme() == "file")
+}
+
+/// [`safe_table_relative_path`], with `windows_paths` when the path resolves
+/// to a Win32 file path, which takes `\` as a separator, `:` as a stream
+/// separator, drops trailing dots and spaces from a segment, and answers to
+/// 8.3 short names such as `HOODIE~1`. Elsewhere those are literal names Java
+/// may write in a partition value, since it escapes them only with
+/// `hoodie.datasource.write.partitionpath.urlencode`. On every platform a
+/// segment is compared to `.hoodie` upper-cased and without trailing dots,
+/// spaces or default-ignorable code points, as case-insensitive, FAT, HFS+
+/// and casefolded ext4 file systems resolve names.
+pub(crate) fn safe_table_relative_path_for(
+    base: &Url,
+    relative: &str,
+    windows_paths: bool,
+) -> Result<String> {
+    let refused = |why: &str| Err(InvalidPath(format!("{relative:?} {why}")));
+    if relative.chars().any(char::is_control) {
+        return refused("holds a control character");
+    }
+    if windows_paths && relative.contains(['\\', ':']) {
+        return refused("holds a separator of a Windows path");
+    }
+    let segments: Vec<&str> = relative
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if segments.is_empty() {
+        return refused("is the table base path");
+    }
+    if segments.contains(&"..") {
+        return refused("is not under the table base path");
+    }
+    if windows_paths
+        && segments
+            .iter()
+            .any(|segment| segment.trim_end_matches(['.', ' ']).is_empty())
+    {
+        return refused("has a segment that is empty in a Windows path");
+    }
+    if windows_paths && segments.iter().any(|segment| is_short_name(segment)) {
+        return refused("has a segment that may be a Windows short name of table metadata");
+    }
+    if segments.iter().any(|segment| is_table_metadata(segment)) {
+        return refused("is table metadata");
+    }
+    let normalized = segments.join("/");
+    let resolved = join_url_segments(base, &[&normalized])?;
+    let under_base = resolved
+        .path()
+        .strip_prefix(base.path().trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rest| !rest.is_empty());
+    match under_base {
+        Some(rest) if !rest.split('/').any(is_table_metadata) => Ok(normalized),
+        Some(_) => refused("resolves to table metadata"),
+        None => refused("does not resolve to a path under the table base path"),
+    }
+}
+
+fn is_table_metadata(segment: &str) -> bool {
+    let visible: String = segment
+        .chars()
+        .filter(|c| !is_default_ignorable(*c))
+        .collect();
+    visible.trim_end_matches(['.', ' ']).to_uppercase() == HOODIE_DIR_UPPER
+}
+
+/// An 8.3 short name without an extension, the shape Windows gives `.hoodie`:
+/// at most eight characters of the 8.3 character set ending in `~` and
+/// digits, such as `HOODIE~1` or the hashed `HO1A2B~1`.
+fn is_short_name(segment: &str) -> bool {
+    let segment = segment.trim_end_matches(['.', ' ']);
+    segment.chars().count() <= 8
+        && segment.rsplit_once('~').is_some_and(|(stem, digits)| {
+            !stem.is_empty()
+                && !stem.contains(['.', ' ', '=', '+', ',', ';', '[', ']'])
+                && !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
+/// Unicode `Default_Ignorable_Code_Point`, which HFS+ and casefolded ext4
+/// drop when they compare names.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +420,141 @@ mod tests {
         // Non-empty base with an empty segment returns the trimmed base.
         assert_eq!(join_path_segments("dt=2024", ""), "dt=2024");
         assert_eq!(join_path_segments("dt=2024/", ""), "dt=2024");
+    }
+
+    #[test]
+    fn safe_table_relative_path_refuses_the_base_its_parents_and_metadata() {
+        let base = Url::parse("file:///tmp/t/").unwrap();
+        for windows_paths in [false, true] {
+            for path in [
+                "",
+                ".",
+                "./",
+                "/",
+                "..",
+                "../t2/f.parquet",
+                "city=sf/../../t2/f.parquet",
+                ".\t.",
+                ".\n./t2/f.parquet",
+                "\t.hoodie/hoodie.properties",
+                "city=sf\r",
+                ".hoodie",
+                ".hoodie/hoodie.properties",
+                "./.hoodie/timeline",
+                "city=sf/.hoodie/f",
+                ".HOODIE/hoodie.properties",
+                ".Hoodie",
+                ".hoodie.",
+                ".hoodie /timeline",
+                ".hoodie. .",
+                ".hoo\u{200c}die/hoodie.properties",
+                "\u{feff}.hoodie",
+                ".hoo\u{ad}die/hoodie.properties",
+                ".hoodie\u{fe0f}/hoodie.properties",
+                ".hood\u{131}e/hoodie.properties",
+            ] {
+                let refused = safe_table_relative_path_for(&base, path, windows_paths);
+                assert!(
+                    matches!(refused, Err(InvalidPath(_))),
+                    "{path:?} windows={windows_paths}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safe_table_relative_path_refuses_windows_spellings_only_on_windows_paths() {
+        let base = Url::parse("file:///tmp/t/").unwrap();
+        for path in [
+            "x\\..\\..",
+            "city=sf\\..\\..\\t2\\f.parquet",
+            "a\\b",
+            ".hoodie::$INDEX_ALLOCATION",
+            "city=sf/f.parquet:stream",
+            " ",
+            "city=sf/ ",
+            "...",
+            "city=sf/. ./f.parquet",
+            "HOODIE~1/hoodie.properties",
+            "hoodie~1",
+            "HOODIE~2.",
+            "HO1A2B~1/timeline",
+            "HOME~2",
+        ] {
+            let refused = safe_table_relative_path_for(&base, path, true);
+            assert!(
+                matches!(refused, Err(InvalidPath(_))),
+                "{path:?}: {refused:?}"
+            );
+        }
+        for path in ["k=v~1", "a b~1", "x[1]~2"] {
+            assert_eq!(
+                safe_table_relative_path_for(&base, path, true).unwrap(),
+                path,
+                "{path:?}"
+            );
+        }
+        for path in [
+            "city=a.",
+            "city=a ",
+            "a\\b",
+            "a:b",
+            "...",
+            "city=sf/ /f.parquet",
+            "HOME~2",
+            "HOODIE~1",
+            "HO1A2B~1/f.parquet",
+            "city=a~1/f.parquet",
+        ] {
+            assert_eq!(
+                safe_table_relative_path_for(&base, path, false).unwrap(),
+                path,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_table_relative_path_keeps_partition_and_file_names() {
+        for base in ["file:///tmp/t", "file:///tmp/t/", "s3://bucket/a%20b/t"] {
+            let base = Url::parse(base).unwrap();
+            for windows_paths in [false, true] {
+                for (path, normalized) in [
+                    ("f.parquet", "f.parquet"),
+                    ("/city=sf//f.parquet", "city=sf/f.parquet"),
+                    (
+                        "./year=2024/month=01/day=02/f.parquet",
+                        "year=2024/month=01/day=02/f.parquet",
+                    ),
+                    (
+                        "city=san%20jose%2Fca/f.parquet",
+                        "city=san%20jose%2Fca/f.parquet",
+                    ),
+                    ("%2e%2e/f.parquet", "%2e%2e/f.parquet"),
+                    ("city=a b/f.parquet", "city=a b/f.parquet"),
+                    (
+                        "city=san jos\u{e9}/f.parquet",
+                        "city=san jos\u{e9}/f.parquet",
+                    ),
+                    ("city=.hoodie/f.parquet", "city=.hoodie/f.parquet"),
+                    (
+                        "hoodie/.hoodie_partition_metadata",
+                        "hoodie/.hoodie_partition_metadata",
+                    ),
+                    (
+                        "city=sf/.f1_20240101.log.1_0-1-1",
+                        "city=sf/.f1_20240101.log.1_0-1-1",
+                    ),
+                    ("..f/f.parquet", "..f/f.parquet"),
+                    ("home~2.parquet", "home~2.parquet"),
+                ] {
+                    assert_eq!(
+                        safe_table_relative_path_for(&base, path, windows_paths).unwrap(),
+                        normalized,
+                        "{base} {path:?} windows={windows_paths}"
+                    );
+                }
+            }
+        }
     }
 }
