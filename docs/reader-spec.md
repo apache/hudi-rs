@@ -238,7 +238,7 @@ Available pairs: `with_hudi_option` / `with_hudi_options`, `with_storage_option`
 | `Timeline::get_completed_commits(desc)` and `..._deltacommits` / `_replacecommits` / `_clustering_commits`    | Successful instants. `desc` reverses order.            |
 | `Timeline::get_latest_commit_time()`                                                                          | Requested time of the latest completed commit.         |
 | `Timeline::get_instants(actions, states, desc)`                                                               | Active-timeline instants, each once in its latest state; empty slices admit all. |
-| `Timeline::get_instant_metadata_in_json(&Instant)`                                                            | One instant's timeline file as JSON: commit metadata, or the Avro record of a plan, clean, rollback, restore or savepoint; `""` for an empty requested or inflight file. |
+| `Timeline::get_instant_metadata_in_json(&Instant)`                                                            | One instant's timeline file as JSON: commit metadata, or the Avro record of a plan, clean, rollback, restore or savepoint; `""` for an empty requested or inflight file, or on table version 6 any empty file. |
 | `Timeline::get_latest_avro_schema()` / `get_latest_schema()`                                                  | Latest schema (Avro string / Arrow `Schema`).          |
 | `FileSlice::file_id()` / `base_instant_time()` / `has_log_file()`                                             | Slice identity / version / MOR-with-deltas flag.       |
 | `FileSlice::base_file_relative_path()` / `log_file_relative_path(&LogFile)`                                   | Paths relative to the table base URI.                  |

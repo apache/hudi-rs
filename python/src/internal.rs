@@ -3038,11 +3038,11 @@ impl HudiTimeline {
 
     /// Returns the instants of the active timeline with the given actions and states.
     ///
-    /// A table service is listed under its own action only while pending; once
-    /// complete, a compaction appears as ``commit``, a log compaction as
-    /// ``deltacommit`` and a clustering as ``replacecommit``. On table version 6 a
-    /// pending clustering is a pending ``replacecommit``. Timeline files of other
-    /// actions, such as indexing, are not listed.
+    /// A compaction, log compaction or clustering is listed under its own action only
+    /// while pending; once complete, a compaction appears as ``commit``, a log
+    /// compaction as ``deltacommit`` and a clustering as ``replacecommit``. On table
+    /// version 6 a pending clustering is a pending ``replacecommit``. Timeline files of
+    /// other actions, such as indexing, are not listed.
     ///
     /// Parameters:
     ///     actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
@@ -3106,7 +3106,7 @@ impl HudiTimeline {
     ///     str: The contents as a JSON string, or an empty string when a requested or
     ///     inflight file is empty: the requested file of a ``commit`` or ``deltacommit``,
     ///     and the inflight file of a table service such as a compaction, clustering or
-    ///     clean.
+    ///     clean. On table version 6 an empty completed file is also an empty string.
     pub fn get_instant_metadata_in_json(
         &self,
         instant: &HudiInstant,

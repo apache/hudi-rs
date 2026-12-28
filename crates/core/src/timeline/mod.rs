@@ -2171,11 +2171,11 @@ mod tests {
     }
 
     /// Each timeline file reads as Java reads it: an Avro record with every
-    /// field it holds, a layout-1 commit as its stored JSON, and an empty file
-    /// as an empty string. Commit metadata on layout 2 goes through a typed
-    /// decoder that writes `null` for fields the file does not hold and does
-    /// not read a write stat's `runtimeStats`, so both are dropped before the
-    /// values are compared.
+    /// field it holds, a layout-1 commit as its stored JSON, and a requested or
+    /// inflight file with no contents as an empty string. Commit metadata on
+    /// layout 2 goes through a typed decoder that writes `null` for fields the
+    /// file does not hold and does not read a write stat's `runtimeStats`, so
+    /// both are dropped before the values are compared.
     #[tokio::test]
     async fn test_get_instant_metadata_in_json_reads_every_file_as_java_does() {
         for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
