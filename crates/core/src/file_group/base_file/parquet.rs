@@ -54,6 +54,18 @@ fn to_parquet_err(e: object_store::Error) -> parquet::errors::ParquetError {
     parquet::errors::ParquetError::External(Box::new(e))
 }
 
+/// Whether a footer read failed because the file does not exist.
+fn is_not_found(e: &StorageError) -> bool {
+    matches!(
+        e,
+        StorageError::ParquetError(parquet::errors::ParquetError::External(inner))
+            if matches!(
+                inner.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::NotFound { .. })
+            )
+    )
+}
+
 /// Footer fetch that does not touch [`ReadVolume`].
 ///
 /// Column-chunk counters intentionally exclude the footer: they measure what a
@@ -1517,6 +1529,39 @@ impl ParquetBaseFileReader {
             .open_builder_with_size(obj_path, file_size, None, false, None)
             .await?;
         Ok((builder.metadata().as_ref().clone(), file_size))
+    }
+
+    /// Read the footer metadata and file size, using a recorded size when
+    /// available to avoid first asking the store for the size.
+    ///
+    /// A recorded size that does not match the file falls back to asking.
+    /// Some writers record more than the file's size (Flink writers that sum
+    /// the sizes of a file's mini-batch writes), so on their tables the read at
+    /// the recorded size always fails and the fallback is what reads the
+    /// footer. A file that does not exist fails without the fallback, since its
+    /// size cannot be asked either.
+    pub(crate) async fn fetch_metadata_with_size_fallback(
+        &self,
+        relative_path: &str,
+        recorded_size: Option<u64>,
+    ) -> Result<(Arc<ParquetMetaData>, u64)> {
+        if let Some(recorded_size) = recorded_size {
+            match self
+                .fetch_metadata(relative_path, Some(recorded_size))
+                .await
+            {
+                Ok(metadata_and_size) => return Ok(metadata_and_size),
+                Err(e) if is_not_found(&e) => return Err(e),
+                Err(e) => {
+                    log::debug!(
+                        "Reading the footer of '{relative_path}' at its recorded size \
+                         {recorded_size} failed, asking the store for its size: {e}"
+                    );
+                }
+            }
+        }
+        let (parquet_meta, file_size) = self.get_parquet_metadata_and_size(relative_path).await?;
+        Ok((Arc::new(parquet_meta), file_size))
     }
 
     /// Read file metadata and column statistics for pruning, reusing the
@@ -3881,5 +3926,267 @@ mod tests {
                 .is_none(),
             "no column to fetch, no seed"
         );
+    }
+}
+
+#[cfg(test)]
+mod estimator_footer_tests {
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::ParquetBaseFileReader;
+    use crate::config::HudiConfigs;
+    use crate::config::table::HudiTableConfig::BasePath;
+    use crate::statistics::estimator::FileStatsEstimator;
+    use crate::storage::Storage;
+    use crate::storage::counting::CountingObjectStore;
+    use crate::storage::error::Result;
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use tempfile::tempdir;
+    use url::Url;
+
+    fn write_single_row_parquet_file(path: &Path) {
+        write_parquet_file_with_rows(path, &[1]);
+    }
+
+    fn write_parquet_file_with_rows(path: &Path, values: &[i64]) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(values.to_vec()))],
+        )
+        .unwrap();
+
+        let file = File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    /// Writes `num_rows` plain-encoded values plus `footer_bytes` of footer metadata,
+    /// standing in for the record-key bloom filter a Hudi writer keeps in the footer.
+    fn write_parquet_file_with_footer(path: &Path, num_rows: i64, footer_bytes: usize) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..num_rows))],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "bloom_filter".to_string(),
+                "0".repeat(footer_bytes),
+            )]))
+            .build();
+
+        let file = File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn write_empty_parquet_file(path: &Path) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let file = File::create(path).unwrap();
+        let writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.close().unwrap();
+    }
+
+    async fn new_storage_at(base_url: &Url) -> Arc<Storage> {
+        let hudi_configs = Arc::new(HudiConfigs::new([(BasePath.as_ref(), base_url.as_str())]));
+        Storage::new(Arc::new(HashMap::new()), hudi_configs).unwrap()
+    }
+
+    async fn estimate_from_footer(
+        storage: &Arc<Storage>,
+        relative_path: &str,
+        recorded_size: Option<u64>,
+    ) -> Result<FileStatsEstimator> {
+        let (parquet_meta, file_size) = ParquetBaseFileReader::new(storage.clone())
+            .fetch_metadata_with_size_fallback(relative_path, recorded_size)
+            .await?;
+        Ok(FileStatsEstimator::from_metadata(&parquet_meta, file_size))
+    }
+
+    #[tokio::test]
+    async fn from_parquet_footer_handles_success_and_edge_cases() {
+        let temp_dir = tempdir().unwrap();
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let storage = new_storage_at(&base_url).await;
+
+        let sample_path = temp_dir.path().join("sample.parquet");
+        write_single_row_parquet_file(&sample_path);
+        let estimator = estimate_from_footer(&storage, "sample.parquet", None)
+            .await
+            .unwrap();
+        let (_, rows) = estimator.estimate(1024);
+        assert!(rows > 0);
+
+        let empty_path = temp_dir.path().join("empty.parquet");
+        write_empty_parquet_file(&empty_path);
+        let empty_estimator = estimate_from_footer(&storage, "empty.parquet", None)
+            .await
+            .unwrap();
+        let (estimated_size, estimated_rows) = empty_estimator.estimate(1024);
+        assert_eq!(estimated_size, 1024);
+        assert_eq!(estimated_rows, 0);
+    }
+
+    /// The sample's own size must map back to its own row count, even when
+    /// file-level metadata dominates the file.
+    #[tokio::test]
+    async fn test_from_parquet_footer_small_file_estimates_own_row_count() {
+        let temp_dir = tempdir().unwrap();
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let storage = new_storage_at(&base_url).await;
+
+        let path = temp_dir.path().join("small.parquet");
+        write_parquet_file_with_rows(&path, &[1, 2, 3, 4, 5]);
+        let file_size = std::fs::metadata(&path).unwrap().len();
+
+        let estimator = estimate_from_footer(&storage, "small.parquet", None)
+            .await
+            .unwrap();
+        let (_, num_records) = estimator.estimate(file_size);
+        assert_eq!(num_records, 5);
+    }
+
+    /// The sample's footer is a fixed cost per file, not row data: a small sample must
+    /// not underestimate a large file, and a large sample must not overestimate a small one.
+    #[tokio::test]
+    async fn test_from_parquet_footer_excludes_fixed_footer_from_row_size() {
+        let temp_dir = tempdir().unwrap();
+        let base_url = Url::from_directory_path(temp_dir.path()).unwrap();
+        let storage = new_storage_at(&base_url).await;
+
+        let (small_rows, large_rows) = (10_000_i64, 250_000_i64);
+        let footer_bytes = 430_000;
+        write_parquet_file_with_footer(
+            &temp_dir.path().join("small.parquet"),
+            small_rows,
+            footer_bytes,
+        );
+        write_parquet_file_with_footer(
+            &temp_dir.path().join("large.parquet"),
+            large_rows,
+            footer_bytes,
+        );
+        let small_size = std::fs::metadata(temp_dir.path().join("small.parquet"))
+            .unwrap()
+            .len();
+        let large_size = std::fs::metadata(temp_dir.path().join("large.parquet"))
+            .unwrap()
+            .len();
+
+        let from_small = estimate_from_footer(&storage, "small.parquet", None)
+            .await
+            .unwrap();
+        let from_large = estimate_from_footer(&storage, "large.parquet", None)
+            .await
+            .unwrap();
+
+        assert_eq!(from_small.estimate(small_size).1, small_rows);
+        assert_eq!(from_large.estimate(large_size).1, large_rows);
+        // Inside the row groups only page headers (a few dozen bytes per page of up to
+        // 20,000 rows) do not scale exactly with rows, so 1% bounds the cross estimates.
+        let within_one_percent = |estimated: i64, actual: i64| {
+            assert!(
+                (estimated - actual).abs() * 100 <= actual,
+                "estimated {estimated} rows for a file of {actual}"
+            );
+        };
+        within_one_percent(from_small.estimate(large_size).1, large_rows);
+        within_one_percent(from_large.estimate(small_size).1, small_rows);
+    }
+
+    /// A recorded size that matches the file reads its footer with no metadata
+    /// lookup, in one request on a file large enough for the footer hint, and
+    /// gives the estimator the lookup does.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_reads_the_footer_without_a_lookup() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+        write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
+        write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
+
+        for (name, footer_gets) in [("small.parquet", 2), ("large.parquet", 1)] {
+            let size = std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
+            let looked_up = estimate_from_footer(&storage, name, None).await.unwrap();
+
+            let (heads, gets) = (counts.heads(), counts.gets());
+            let recorded = estimate_from_footer(&storage, name, Some(size))
+                .await
+                .unwrap();
+            assert_eq!(counts.heads() - heads, 0, "{name}");
+            assert_eq!(counts.gets() - gets, footer_gets, "{name}");
+            assert_eq!(recorded, looked_up, "{name}");
+        }
+    }
+
+    /// A recorded size that does not match the file, larger or smaller, falls
+    /// back to looking the size up and gives the estimator the lookup does. A
+    /// larger one on a file large enough for the footer hint reads a hinted
+    /// range past the file's end.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_falls_back_on_a_wrong_size() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+        write_parquet_file_with_footer(&temp_dir.path().join("small.parquet"), 10_000, 1_000);
+        write_parquet_file_with_footer(&temp_dir.path().join("large.parquet"), 1_000_000, 860_000);
+        let size_of = |name: &str| std::fs::metadata(temp_dir.path().join(name)).unwrap().len();
+        let (small, large) = (size_of("small.parquet"), size_of("large.parquet"));
+
+        for (name, wrong) in [
+            ("small.parquet", small + 4096),
+            ("small.parquet", small + 1),
+            ("small.parquet", small - 1),
+            ("small.parquet", small / 2),
+            ("small.parquet", 8),
+            ("large.parquet", large + 4096),
+        ] {
+            let looked_up = estimate_from_footer(&storage, name, None).await.unwrap();
+            let heads = counts.heads();
+            let estimator = estimate_from_footer(&storage, name, Some(wrong))
+                .await
+                .unwrap();
+            assert_eq!(counts.heads() - heads, 1, "{name} recorded at {wrong}");
+            assert_eq!(estimator, looked_up, "{name} recorded at {wrong}");
+        }
+    }
+
+    /// A sampled file that is gone fails without the size lookup, which would
+    /// fail the same way.
+    #[tokio::test]
+    async fn test_from_parquet_footer_of_size_fails_a_missing_file_without_a_lookup() {
+        let temp_dir = tempdir().unwrap();
+        let (storage, counts) =
+            CountingObjectStore::local_storage(Url::from_directory_path(temp_dir.path()).unwrap());
+
+        let err = estimate_from_footer(&storage, "gone.parquet", Some(4096))
+            .await
+            .unwrap_err();
+        assert_eq!((counts.heads(), counts.gets()), (0, 1), "{err:?}");
+        assert!(format!("{err:?}").contains("NotFound"), "{err:?}");
     }
 }
