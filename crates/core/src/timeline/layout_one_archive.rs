@@ -729,8 +729,8 @@ mod tests {
 
     /// Hudi 0.10.1 and earlier stamp an Avro data block version 1, with the same
     /// layout as later versions (version, record count, records), and Java still
-    /// reads such archive files. Version 0 was never written with a record count
-    /// and stays refused.
+    /// reads such archive files. No Java writer stamped version 0, which stays
+    /// refused.
     #[tokio::test]
     async fn test_archive_block_version_1_reads_as_java_does() {
         let mut bytes = fixture_file(COW_FILE);

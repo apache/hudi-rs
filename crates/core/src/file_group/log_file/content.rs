@@ -2242,9 +2242,11 @@ mod tests {
         );
     }
 
-    /// The block version is the first four bytes of a block's content. An Avro
-    /// data block is understood at V2 and V3; any other version is refused rather
-    /// than decoded as if it were V3, which would misread every byte after it.
+    /// The block version is the first four bytes of a block's content. A data
+    /// log's Avro data block is understood at V2 and V3 (an archive file's also
+    /// at V1, see `ARCHIVE_AVRO_BLOCK_VERSIONS`); any other version is refused
+    /// rather than decoded as if it were V3, which would misread every byte after
+    /// it.
     #[test]
     fn test_decode_content_rejects_an_unsupported_block_version() {
         let mut buf = Vec::new();

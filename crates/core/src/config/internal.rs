@@ -52,11 +52,9 @@ pub enum HudiInternalConfig {
     ///
     /// When enabled, on timeline layout 1, `Timeline::get_archived_instants` lists the archived
     /// instants, `Timeline::get_instant_metadata_in_json` falls back to the archive, and
-    /// timeline queries with a time range filter include archived instants, unless they select
-    /// only commit, delta commit, replace commit or compaction instants and the range starts at
-    /// or above the earliest active commit. Queries without a time range (e.g.,
-    /// `get_completed_commits()`) never load archived instants. Layout 2's LSM history is not
-    /// read yet.
+    /// timeline queries with a time range filter include archived instants. Queries without a
+    /// time range (e.g., `get_completed_commits()`) never load archived instants. Layout 2's LSM
+    /// history is not read yet.
     TimelineArchivedReadEnabled,
     /// The instant times an incremental read admits, comma-separated.
     ///
