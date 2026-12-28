@@ -1143,3 +1143,18 @@ def test_plan_clustering_groups_small_files(tmp_path):
             assert s["deltaFilePaths"] == []
             planned[s["fileId"]] = s["partitionPath"]
     assert planned == files
+
+
+def test_schedule_clustering_stores_the_plan_and_refuses_writes_to_it(tmp_path):
+    table = new_table(tmp_path)
+
+    instant = table.schedule_clustering()
+
+    assert instant is not None
+    requested = (
+        tmp_path / "trips" / ".hoodie" / "timeline" / f"{instant}.clustering.requested"
+    )
+    assert requested.is_file()
+    assert table.schedule_clustering() is None
+    with pytest.raises(HudiCoreError, match=f"pending clustering {instant}"):
+        table.upsert(trips(("t1", "sf", 3, 11.0)))

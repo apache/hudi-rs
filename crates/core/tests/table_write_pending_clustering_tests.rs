@@ -316,30 +316,48 @@ async fn test_compaction_leaves_the_planned_group_out() {
 
 #[tokio::test]
 async fn test_unreadable_plan_refuses_a_write() {
-    for (case, bytes) in [("empty", Vec::new()), ("garbage", b"not avro".to_vec())] {
-        let path = pending_clustering_table_fresh(false);
-        let instant = clustering_instant(&path);
-        std::fs::write(
-            path.join(format!(".hoodie/timeline/{instant}.clustering.requested")),
-            bytes,
-        )
+    let path = pending_clustering_table_fresh(false);
+    let instant = clustering_instant(&path);
+    std::fs::write(
+        path.join(format!(".hoodie/timeline/{instant}.clustering.requested")),
+        b"not avro",
+    )
+    .unwrap();
+    let before = tree(&path);
+    // Not even a write to the unplanned group can tell that it is safe.
+    let error = open(&path)
+        .await
+        .upsert(vec![batch(&[("c", 3, 30, "p2")])])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "cannot read the plan of pending clustering {instant}"
+        )),
+        "{error}"
+    );
+    assert_eq!(tree(&path), before);
+}
+
+/// An empty requested file holds no plan, as Java's
+/// `ClusteringUtils#getClusteringPlan` reads it, so it refuses no write, not
+/// even one into the group the plan it replaced covered.
+#[tokio::test]
+async fn test_empty_requested_clustering_file_refuses_no_write() {
+    let path = pending_clustering_table_fresh(false);
+    let instant = clustering_instant(&path);
+    std::fs::write(
+        path.join(format!(".hoodie/timeline/{instant}.clustering.requested")),
+        Vec::<u8>::new(),
+    )
+    .unwrap();
+    open(&path)
+        .await
+        .upsert(vec![batch(&[("a", 2, 10, "p1")])])
+        .await
         .unwrap();
-        let before = tree(&path);
-        // Not even a write to the unplanned group can tell that it is safe.
-        let error = open(&path)
-            .await
-            .upsert(vec![batch(&[("c", 3, 30, "p2")])])
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(&format!(
-                "cannot read the plan of pending clustering {instant}"
-            )),
-            "{case}: {error}"
-        );
-        assert_eq!(tree(&path), before, "{case}");
-    }
+    assert_eq!(values_of(&path, "a").await, [10]);
 }
 
 /// The values of every stored copy of `id`, ascending.

@@ -104,7 +104,19 @@ impl ScheduleLock {
             .await?;
         let path =
             requested_instant(instant, &action)?.relative_path_with_base(&timeline_dir(table))?;
-        if let Err(error) = storage.put_file_if_absent(&path, plan).await {
+        // Moved before the put, which can land and still report a failure, and
+        // after it, so a write that read the count while the put was under way
+        // finds it moved on. Only a clustering plan refuses writes.
+        let scheduled = (action == Action::Clustering)
+            .then(|| crate::write::lock::scheduled_clustering_count(table));
+        if let Some(scheduled) = &scheduled {
+            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let put = storage.put_file_if_absent(&path, plan).await;
+        if let Some(scheduled) = &scheduled {
+            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Err(error) = put {
             if started {
                 match error {
                     // The heartbeat, named by the instant time alone, is the

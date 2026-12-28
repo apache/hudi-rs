@@ -308,12 +308,19 @@ blocks of an instant that is active on neither timeline (§3.3).
   instant (Java's default `SparkRejectUpdateStrategy`). The planned group is
   never written; a copy-on-write update or delete by filter learns which
   groups match only as it merges them, so it removes what it wrote to other
-  groups before it fails, and a refused write leaves no instant behind. New inserts skip it when packing small files
+  groups before it fails, and a write refused as it plans leaves no instant
+  behind. New inserts skip it when packing small files
   (`UpsertPartitioner#filterSmallFilesInClustering`), and compaction leaves it
   out (`BaseHoodieCompactionPlanGenerator`). The plans are those of the
-  timeline the write listed when it started: a clustering another writer
-  schedules while the write runs is a concurrent writer, which this check does
-  not cover. Staged commits keep the stricter check of the writer spec.
+  timeline the write listed when it started, and, when a clustering was
+  scheduled in this process since, those pending under the completion lock:
+  a write into a group such a clustering planned is refused there as a
+  conflicting write, removes its data files and metadata table logs, and
+  leaves its pending instant for the next write's rollback. A clustering
+  another process schedules while the write runs is seen only when the write
+  starts, as in Java, whose single-writer commit runs no conflict check;
+  catching it takes a multi-writer concurrency mode, not yet implemented.
+  Staged commits keep the stricter check of the writer spec.
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Java's RLI keeps the record in its old partition by

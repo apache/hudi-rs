@@ -186,6 +186,20 @@ pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
     map.entry(base_path).or_default().clone()
 }
 
+/// A count of the clusterings this process has scheduled on the table, moved
+/// under the table lock before and after each requested file is put. A write
+/// reads it before it lists the timeline, and finds it moved on at its
+/// completion when another handle scheduled a plan its listing may lack.
+pub(crate) fn scheduled_clustering_count(table: &Table) -> Arc<AtomicU64> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+    let base_path = table_base_path(table);
+    let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(base_path).or_default().clone()
+}
+
 /// The lock provider for a table. Always in-process today; later this reads
 /// `hoodie.write.lock.provider` to construct external providers.
 pub(crate) fn lock_provider_for(table: &Table) -> Arc<dyn LockProvider> {

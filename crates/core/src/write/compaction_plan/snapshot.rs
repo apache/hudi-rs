@@ -28,7 +28,6 @@ use super::{
 use crate::Result;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::metadata::clustering::ClusteringPlan;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::compaction::CompactionPlan;
 use crate::metadata::replace_commit::{
@@ -117,17 +116,6 @@ async fn read_plan(storage: &Storage, dir: &str, requested_time: &str) -> Result
     CompactionPlan::from_avro_bytes(&bytes)
 }
 
-/// `(partition path, file id)` of the file groups a clustering plan's input
-/// groups read.
-fn clustering_file_groups(plan: &ClusteringPlan) -> Vec<(String, String)> {
-    plan.input_groups
-        .iter()
-        .flatten()
-        .flat_map(|group| group.slices.iter().flatten())
-        .filter_map(|slice| Some((slice.partition_path.clone()?, slice.file_id.clone()?)))
-        .collect()
-}
-
 /// Java `ClusteringUtils#getAllFileGroupsInPendingClusteringPlans`: a pending
 /// `clustering` (layout 2) or `replacecommit` (layout 1) instant whose
 /// requested file records a `CLUSTER` operation. An empty requested file, as
@@ -152,10 +140,11 @@ async fn pending_clustering_file_groups(
     if metadata.operation_type.as_deref() != Some("CLUSTER") {
         return Ok(Vec::new());
     }
-    Ok(metadata
-        .clustering_plan
-        .map(|plan| clustering_file_groups(&plan))
-        .unwrap_or_default())
+    // Strict, as a write reads it (`PendingClustering`), so compaction never
+    // plans a file group a write would refuse as clustered, or the reverse.
+    metadata.clustering_file_groups().map_err(|e| {
+        CoreError::Timeline(format!("cannot read the clustering plan in '{path}': {e}"))
+    })
 }
 
 fn stat_partitions<'a>(
@@ -480,6 +469,36 @@ mod tests {
             table.plan_compaction(None).await,
             Err(CoreError::Timeline(_))
         ));
+
+        // A pending clustering plan's file group is left out, and a plan
+        // whose slice names no partition path refuses the schedule, as a
+        // write refuses it.
+        let operation = &plan.operations.as_ref().unwrap()[0];
+        let cluster = |partition: Option<String>| {
+            crate::metadata::clustering::ClusteringPlan {
+                input_groups: Some(vec![crate::metadata::clustering::ClusteringGroup {
+                    slices: Some(vec![crate::metadata::clustering::ClusteringSliceInfo {
+                        file_id: operation.file_id.clone(),
+                        partition_path: partition,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }
+            .to_requested_avro_bytes()
+            .unwrap()
+        };
+        storage
+            .put_file(&clustering, cluster(operation.partition_path.clone()))
+            .await
+            .unwrap();
+        assert_eq!(table.plan_compaction(None).await.unwrap(), None);
+        storage.put_file(&clustering, cluster(None)).await.unwrap();
+        assert!(matches!(
+            table.plan_compaction(None).await,
+            Err(CoreError::Timeline(_))
+        ));
     }
 
     #[test]
@@ -537,35 +556,5 @@ mod tests {
             ]
         );
         assert_eq!(instants[1].completion_time.as_deref(), Some("3"));
-    }
-
-    #[test]
-    fn test_clustering_file_groups_reads_input_slices() {
-        use crate::metadata::clustering::{ClusteringGroup, ClusteringSliceInfo};
-        let slice = |partition: &str, file_id: &str| ClusteringSliceInfo {
-            partition_path: Some(partition.to_string()),
-            file_id: Some(file_id.to_string()),
-            ..Default::default()
-        };
-        let group = |slices| ClusteringGroup {
-            slices: Some(slices),
-            ..Default::default()
-        };
-        let plan = ClusteringPlan {
-            input_groups: Some(vec![
-                group(vec![slice("p1", "f1"), slice("p1", "f2")]),
-                group(vec![slice("p2", "f3")]),
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(
-            clustering_file_groups(&plan),
-            vec![
-                ("p1".to_string(), "f1".to_string()),
-                ("p1".to_string(), "f2".to_string()),
-                ("p2".to_string(), "f3".to_string())
-            ]
-        );
-        assert!(clustering_file_groups(&ClusteringPlan::default()).is_empty());
     }
 }

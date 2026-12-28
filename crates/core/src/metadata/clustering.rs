@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::error::CoreError;
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 
 /// Java `HoodieSliceInfo`: one file slice a clustering group rewrites.
@@ -127,6 +128,43 @@ impl ClusteringPlan {
             .iter()
             .flatten()
             .flat_map(ClusteringGroup::file_group_ids)
+    }
+
+    /// `(partition path, file id)` of every file slice the plan reads, refused
+    /// when the plan has no input groups, a group has no slices, or a slice
+    /// does not name both. Java reads both lists without a null check
+    /// (`ClusteringUtils#getFileGroupsFromClusteringPlan`), so such a plan is
+    /// one whose coverage cannot be told; every reader that excludes or
+    /// refuses planned file groups uses this rather than
+    /// [`Self::file_group_ids`].
+    pub fn planned_file_groups(&self) -> Result<Vec<(String, String)>> {
+        let missing =
+            |what: &str| CoreError::CommitMetadata(format!("a clustering plan has no {what}"));
+        let mut groups = Vec::new();
+        for group in self
+            .input_groups
+            .as_ref()
+            .ok_or_else(|| missing("input groups"))?
+        {
+            for slice in group
+                .slices
+                .as_ref()
+                .ok_or_else(|| missing("slices in an input group"))?
+            {
+                match (&slice.partition_path, &slice.file_id) {
+                    (Some(partition), Some(file_id)) => {
+                        groups.push((partition.clone(), file_id.clone()))
+                    }
+                    _ => {
+                        return Err(CoreError::CommitMetadata(
+                            "a clustering plan slice names no partition path or file id"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(groups)
     }
 
     /// The requested-instant content that carries this plan, as Java's

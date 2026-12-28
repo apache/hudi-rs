@@ -69,7 +69,7 @@ pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
     await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
     dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, run_compaction,
-    schedule_compaction, update_filter, upsert_batches,
+    schedule_clustering, schedule_compaction, update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
@@ -1584,6 +1584,15 @@ pub(crate) async fn complete_updated_write(
     let is_table_service = table_service_action.is_some();
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
+    } else if table_service_action.is_none() {
+        transaction::ensure_written_groups_not_clustering(
+            table,
+            instant,
+            &action,
+            &commit_bytes,
+            written_paths,
+        )
+        .await?;
     }
     // Before the metadata delta commit, which a refused table service must not
     // complete under an instant another runner may be completing.

@@ -1273,6 +1273,23 @@ class HudiTable:
                 timeline cannot be read.
         """
         ...
+    def schedule_clustering(self) -> Optional[str]:
+        """
+        Schedule a clustering (experimental): plan it as :meth:`plan_clustering`
+        previews it, under the table lock, and store the plan in a
+        ``.clustering.requested`` instant for any engine to run. While it is pending,
+        writes that would change a file group in its plan are refused.
+
+        Returns:
+            Optional[str]: The clustering instant time, or ``None`` when there is
+            nothing to cluster and no instant is written.
+
+        Raises:
+            HudiCoreError: If a clustering option is unsupported or invalid, the table
+                version is not written by this library, or the table does not populate
+                meta fields.
+        """
+        ...
     def start_commit(
         self, operation: str, *, partition_paths: Optional[List[str]] = None
     ) -> str:

@@ -2226,6 +2226,27 @@ impl HudiTable {
         Ok(Some(loads.call1((json,))?.unbind()))
     }
 
+    /// Schedule a clustering (experimental): plan it as :meth:`plan_clustering`
+    /// previews it, under the table lock, and store the plan in a
+    /// ``.clustering.requested`` instant for any engine to run. While it is pending,
+    /// writes that would change a file group in its plan are refused.
+    ///
+    /// Returns:
+    ///     Optional[str]: The clustering instant time, or ``None`` when there is
+    ///     nothing to cluster and no instant is written.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a clustering option is unsupported or invalid, the table
+    ///         version is not written by this library, or the table does not populate
+    ///         meta fields.
+    fn schedule_clustering(&mut self, py: Python) -> PyResult<Option<String>> {
+        py.detach(|| {
+            rt().block_on(self.inner.schedule_clustering())
+                .map_err(PythonError::from)
+        })
+        .map_err(PyErr::from)
+    }
+
     /// Start a write whose files are staged by write handles, possibly on other
     /// processes or machines, and return its instant time.
     ///

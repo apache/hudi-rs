@@ -22,8 +22,8 @@
 //!
 //! [`build_clustering_plan`] is a pure function from what the strategy reads
 //! of a table, a [`ClusteringSnapshot`], to the plan Java would schedule.
-//! [`ClusteringSnapshot::from_table`] gathers that from a table. Writing the
-//! plan to the timeline and running it are not yet implemented.
+//! [`ClusteringSnapshot::from_table`] gathers that from a table.
+//! [`Table::schedule_clustering`] stores the plan on the timeline.
 //!
 //! The behavior is Java 1.2's, which agrees with 1.1 under default settings.
 //! Where they differ, 1.2 sorts the partitions it schedules, applies the
@@ -848,7 +848,12 @@ impl ClusteringSnapshot {
                     if let Some(plan) =
                         requested_clustering_plan(table, &pending.timestamp, &names).await?
                     {
-                        excluded_file_groups.extend(plan.file_group_ids());
+                        excluded_file_groups.extend(plan.planned_file_groups().map_err(|e| {
+                            CoreError::CommitMetadata(format!(
+                                "cannot read the plan of pending clustering {}: {e}",
+                                pending.timestamp
+                            ))
+                        })?);
                         last_pending_clustering = Some(pending.timestamp);
                     }
                 }

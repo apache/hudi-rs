@@ -22,6 +22,7 @@ use std::str::FromStr;
 use super::*;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::log_file::LogFile;
+use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::storage::file_metadata::FileMetadata;
 
 // ---------------------------------------------------------------------------
@@ -223,6 +224,78 @@ java_parity_tests! {
     test_build_clustering_plan_v6_cow_incremental_matches_java => "v6_cow_incremental", &LIMITS;
     test_build_clustering_plan_v8_cow_incremental_matches_java => "v8_cow_incremental", &LIMITS;
     test_build_clustering_plan_v9_cow_incremental_matches_java => "v9_cow_incremental", &LIMITS;
+}
+
+/// `Table::schedule_clustering` stores what Java's `ClusteringPlanActionExecutor`
+/// stores for the fixture's newest plan: the same plan, in a
+/// `.clustering.requested` file whose requested metadata says `CLUSTER`, with
+/// empty extra metadata, and nothing else on the timeline.
+async fn assert_scheduled_plan_matches_java(name: &str) {
+    let root = hudi_test::extract_test_table_fresh(&fixture_zip(name));
+    let table_path = root.join(name);
+    let (_, path, java_plan) = java_plans(&table_path).pop().unwrap();
+    let java_bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let timeline = table_path.join(".hoodie/timeline");
+    let before: HashSet<_> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let mut table = Table::new(table_path.to_str().unwrap()).await.unwrap();
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let added: Vec<_> = std::fs::read_dir(&timeline)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|file| !before.contains(std::ffi::OsStr::new(file)))
+        .collect();
+    assert_eq!(added, [format!("{instant}.clustering.requested")], "{name}");
+    let ours = HoodieRequestedReplaceMetadata::from_avro_bytes(
+        &std::fs::read(timeline.join(&added[0])).unwrap(),
+    )
+    .unwrap();
+    let java = HoodieRequestedReplaceMetadata::from_avro_bytes(&java_bytes).unwrap();
+    assert_eq!(ours.operation_type, java.operation_type, "{name}");
+    assert_eq!(ours.extra_metadata, java.extra_metadata, "{name}");
+    assert_eq!(ours.version, java.version, "{name}");
+    assert_eq!(
+        normalized(ours.clustering_plan.unwrap(), name),
+        normalized(java_plan, name),
+        "{name}"
+    );
+    assert!(
+        !table_path
+            .join(crate::write::heartbeat::heartbeat_path(&instant))
+            .exists(),
+        "{name}: a requested clustering keeps no heartbeat"
+    );
+}
+
+#[tokio::test]
+async fn test_schedule_clustering_matches_java_v8_cow() {
+    assert_scheduled_plan_matches_java("v8_cow").await;
+}
+
+#[tokio::test]
+async fn test_schedule_clustering_matches_java_v9_mor() {
+    assert_scheduled_plan_matches_java("v9_mor").await;
+}
+
+/// Table version 6 is refused before anything is written.
+#[tokio::test]
+async fn test_schedule_clustering_refuses_table_version_6() {
+    let root = hudi_test::extract_test_table_fresh(&fixture_zip("v6_cow"));
+    let table_path = root.join("v6_cow");
+    let names = |dir: &Path| -> HashSet<_> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let before = names(&table_path.join(".hoodie"));
+    let mut table = Table::new(table_path.to_str().unwrap()).await.unwrap();
+    let error = table.schedule_clustering().await.unwrap_err();
+    assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+    assert_eq!(names(&table_path.join(".hoodie")), before);
 }
 
 // ---------------------------------------------------------------------------

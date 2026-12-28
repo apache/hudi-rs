@@ -3952,20 +3952,53 @@ async fn test_commit_replace_conflicts_with_replacecommit_between_locks() {
     }
 }
 
-/// While a clustering is pending, whose plan this crate does not read, a
-/// replacecommit and a merge into an existing file group are refused, and a
-/// commit that only creates file groups is not; once it is gone, both
-/// commit.
+/// The bytes of a requested clustering whose plan reads `groups`, given as
+/// (partition path, file id).
+fn clustering_plan(groups: &[(&str, &str)]) -> Vec<u8> {
+    use crate::metadata::clustering::{ClusteringGroup, ClusteringPlan, ClusteringSliceInfo};
+    ClusteringPlan {
+        input_groups: Some(vec![ClusteringGroup {
+            slices: Some(
+                groups
+                    .iter()
+                    .map(|(partition, file_id)| ClusteringSliceInfo {
+                        partition_path: Some(partition.to_string()),
+                        file_id: Some(file_id.to_string()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            num_output_file_groups: Some(1),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }
+    .to_requested_avro_bytes()
+    .unwrap()
+}
+
+/// While a clustering is pending, a replacecommit that replaces a file group
+/// its plan reads and a merge into such a group are refused; a merge into a
+/// group the plan does not read and a commit that only creates file groups
+/// are not. A requested file whose plan cannot be read refuses the merge too.
+/// Once the clustering is gone, the merge commits.
 #[tokio::test]
 async fn test_commit_refused_while_clustering_pending() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = create_table(dir.path(), true).await;
     let base = commit_base(&mut table).await;
+    let first = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let other = stage(&table, &first, "ny", "group-1", &[("c", 3)]).await;
+    let other_base = path(&other);
+    commit_all(&mut table, &first, vec![other]).await;
     let overwrite = table
         .start_commit(WriteOperationType::InsertOverwrite)
         .await
         .unwrap();
-    let replacement = stage(&table, &overwrite, "nyc", "group-9", &[("z", 26)]).await;
+    let replacement = stage(&table, &overwrite, "sf", "group-9", &[("z", 26)]).await;
     let upsert = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -3974,7 +4007,7 @@ async fn test_commit_refused_while_clustering_pending() {
     let clustering = dir
         .path()
         .join(".hoodie/timeline/20200101000000000.clustering.requested");
-    std::fs::write(&clustering, b"").unwrap();
+    std::fs::write(&clustering, clustering_plan(&[("city=sf", "group-0")])).unwrap();
     for (instant, status) in [(&overwrite, &replacement), (&upsert, &merged)] {
         let error = table
             .commit(
@@ -3987,11 +4020,19 @@ async fn test_commit_refused_while_clustering_pending() {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("clustering 20200101000000000 is pending"),
+            error.contains(
+                "group-0 in partition 'city=sf' is in pending clustering 20200101000000000"
+            ),
             "{error}"
         );
         assert!(metadata_writes(dir.path(), instant).is_empty());
     }
+    let elsewhere = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let merged_elsewhere = merge(&table, &elsewhere, "ny", &other_base, &[("c", 30)]).await;
+    commit_all(&mut table, &elsewhere, vec![merged_elsewhere]).await;
     let insert = table
         .start_commit(WriteOperationType::Insert)
         .await
@@ -4001,16 +4042,37 @@ async fn test_commit_refused_while_clustering_pending() {
         .commit(&insert, vec![created], &schema(), &CommitOptions::new())
         .await
         .unwrap();
-    std::fs::remove_file(&clustering).unwrap();
-    for (instant, status) in [(&overwrite, replacement), (&upsert, merged)] {
-        table
-            .commit(instant, vec![status], &schema(), &CommitOptions::new())
+    // As Java's `ClusteringUtils#getClusteringPlan` reads them, a requested
+    // file of another operation type and an empty one hold no plan.
+    std::fs::write(
+        &clustering,
+        HoodieRequestedReplaceMetadata::for_operation("INSERT_OVERWRITE")
+            .to_avro_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let timeline = table
+        .file_system_view
+        .storage
+        .list_files(Some(".hoodie/timeline"))
+        .await
+        .unwrap();
+    assert!(
+        crate::write::clustering::PendingClustering::of_timeline_files(&table, &timeline)
             .await
-            .unwrap();
-    }
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::write(&clustering, b"").unwrap();
+    table
+        .commit(&upsert, vec![merged], &schema(), &CommitOptions::new())
+        .await
+        .unwrap();
+    std::fs::remove_file(&clustering).unwrap();
+    assert!(table.rollback(&overwrite).await.unwrap());
     assert_eq!(
         rows(dir.path()).await,
-        expected(&[("a", 10), ("b", 2), ("d", 4), ("z", 26)])
+        expected(&[("a", 10), ("b", 2), ("c", 30), ("d", 4)])
     );
 }
 
@@ -4039,7 +4101,7 @@ async fn test_commit_replace_between_locks() {
         let task = async move {
             if landing == "clustering" {
                 let requested = timeline.join("20200101000000000.clustering.requested");
-                std::fs::write(requested, b"").unwrap();
+                std::fs::write(requested, clustering_plan(&[("city=sf", "group-0")])).unwrap();
                 return;
             }
             // Stored late, as by a stalled refresher: the other handle sees it
@@ -4072,7 +4134,7 @@ async fn test_commit_replace_between_locks() {
         if landing == "clustering" {
             let error = committed.unwrap_err().to_string();
             assert!(
-                error.contains("clustering 20200101000000000 is pending"),
+                error.contains("is in pending clustering 20200101000000000"),
                 "{ctx}: {error}"
             );
             assert_eq!(table.pending_commits().await.unwrap(), [overwrite.as_str()]);
@@ -4978,7 +5040,7 @@ async fn test_commit_log_refused_while_clustering_pending() {
     let clustering = dir
         .path()
         .join(".hoodie/timeline/20200101000000000.clustering.requested");
-    std::fs::write(&clustering, b"").unwrap();
+    std::fs::write(&clustering, clustering_plan(&[("city=sf", "group-0")])).unwrap();
     let error = table
         .commit(
             &instant,
@@ -4990,7 +5052,7 @@ async fn test_commit_log_refused_while_clustering_pending() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("clustering 20200101000000000 is pending"),
+        error.contains("is in pending clustering 20200101000000000"),
         "{error}"
     );
     assert!(metadata_writes(dir.path(), &instant).is_empty());

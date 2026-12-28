@@ -108,42 +108,10 @@ impl HoodieRequestedReplaceMetadata {
     /// The (partition path, file id) of every file slice the clustering plan
     /// reads. Refused when there is no plan or a slice does not name both.
     pub fn clustering_file_groups(&self) -> Result<Vec<(String, String)>> {
-        let plan = self
-            .clustering_plan
+        self.clustering_plan
             .as_ref()
-            .ok_or_else(|| CoreError::CommitMetadata("no clustering plan".to_string()))?;
-        // Java reads both lists without a null check
-        // (`ClusteringUtils#getFileGroupsFromClusteringPlan`), so a null one
-        // is a plan this crate cannot tell the coverage of either.
-        let missing =
-            |what: &str| CoreError::CommitMetadata(format!("a clustering plan has no {what}"));
-        let mut groups = Vec::new();
-        let mut slices = Vec::new();
-        for group in plan
-            .input_groups
-            .as_ref()
-            .ok_or_else(|| missing("input groups"))?
-        {
-            slices.extend(
-                group
-                    .slices
-                    .as_ref()
-                    .ok_or_else(|| missing("slices in an input group"))?,
-            );
-        }
-        for slice in slices {
-            match (&slice.partition_path, &slice.file_id) {
-                (Some(partition), Some(file_id)) => {
-                    groups.push((partition.clone(), file_id.clone()))
-                }
-                _ => {
-                    return Err(CoreError::CommitMetadata(
-                        "a clustering plan slice names no partition path or file id".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(groups)
+            .ok_or_else(|| CoreError::CommitMetadata("no clustering plan".to_string()))?
+            .planned_file_groups()
     }
 }
 

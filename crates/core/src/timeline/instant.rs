@@ -61,6 +61,13 @@ pub enum Action {
     ///
     /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
     Compaction,
+    /// A clustering, which rewrites file groups into new ones. Pending states
+    /// carry this action on timeline layout 2; the completed instant is a
+    /// [`Action::ReplaceCommit`], as Java writes it, so like
+    /// [`Action::Compaction`] it is absent from [`DEFAULT_LOADING_ACTIONS`].
+    ///
+    /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
+    Clustering,
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
@@ -81,6 +88,7 @@ impl FromStr for Action {
             "rollback" => Ok(Action::Rollback),
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
+            "clustering" => Ok(Action::Clustering),
             "clean" => Ok(Action::Clean),
             "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
@@ -97,6 +105,7 @@ impl AsRef<str> for Action {
             Action::Rollback => "rollback",
             Action::Restore => "restore",
             Action::Compaction => "compaction",
+            Action::Clustering => "clustering",
             Action::Clean => "clean",
             Action::Savepoint => "savepoint",
         }
@@ -835,6 +844,7 @@ mod tests {
             Action::Compaction,
             Action::Clean,
             Action::Savepoint,
+            Action::Clustering,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

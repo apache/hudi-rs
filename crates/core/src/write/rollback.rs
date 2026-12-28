@@ -212,7 +212,7 @@ pub(crate) async fn pending_table_services(
 /// overwrite's, a data write whose requested file is no plan to claim.
 fn ensure_planned_table_service(action: &Action) -> Result<()> {
     match action {
-        Action::Compaction | Action::Clean => Ok(()),
+        Action::Compaction | Action::Clean | Action::Clustering => Ok(()),
         other => Err(CoreError::InvalidValue(format!(
             "{} is not a table service that runs from a plan",
             other.as_ref()
@@ -1319,6 +1319,33 @@ mod table_service_tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// A pending clustering is listed by its own action and claimed through
+    /// the generic claim, which starts its heartbeat.
+    #[tokio::test]
+    async fn test_a_pending_clustering_is_a_planned_table_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let instant = "20260101000000001";
+        let table = table_with_pending(
+            dir.path(),
+            &[
+                &format!("{instant}.clustering.requested"),
+                "20260101000000002.replacecommit.requested",
+            ],
+        )
+        .await;
+        let listed = pending_table_services(&table, &Action::Clustering)
+            .await
+            .unwrap();
+        assert_eq!(listed, [(instant.to_string(), false)]);
+        assert!(
+            claim_pending_table_service(&table, instant, &Action::Clustering)
+                .await
+                .unwrap()
+        );
+        assert!(dir.path().join(".hoodie/.heartbeat").join(instant).exists());
+        table.heartbeats.stop(instant).await;
     }
 
     /// A pending insert overwrite is a replace commit too: neither the listing

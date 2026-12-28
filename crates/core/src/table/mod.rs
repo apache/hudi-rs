@@ -134,6 +134,9 @@ pub struct Table {
     /// [`crate::write::lock::completed_write_count`] as read before the
     /// timeline listing of the write under way, or `None` outside a write.
     pub(crate) completed_writes_before_listing: Option<u64>,
+    /// [`crate::write::lock::scheduled_clustering_count`] as read before the
+    /// timeline listing of the write under way, or `None` outside a write.
+    pub(crate) scheduled_clusterings_before_listing: Option<u64>,
     /// The [`WriteScope`] of the write verb running on this handle, if any.
     write_scope: std::sync::Weak<()>,
     /// What staged commits on this handle have learned of committed file IDs.
@@ -221,6 +224,7 @@ impl Clone for Table {
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
+            scheduled_clusterings_before_listing: self.scheduled_clusterings_before_listing,
             write_scope: self.write_scope.clone(),
             committed_file_ids: self.committed_file_ids.clone(),
             heartbeats: self.heartbeats.clone(),
@@ -749,6 +753,10 @@ impl Table {
             crate::write::lock::completed_write_count(self)
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
+        self.scheduled_clusterings_before_listing = Some(
+            crate::write::lock::scheduled_clustering_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
         // What a read cached, or a failed write left, does not serve this
         // write; what the checks below open and list does.
         self.clear_read_caches_for_write();
@@ -839,6 +847,7 @@ impl Table {
         self.clear_read_caches();
         self.validate_for_write(async { Ok(()) }).await?;
         self.completed_writes_before_listing = None;
+        self.scheduled_clusterings_before_listing = None;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();
         Ok(())
@@ -1261,6 +1270,32 @@ impl Table {
     pub async fn schedule_compaction(&mut self) -> Result<Option<String>> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::schedule_compaction(self)).await;
+        self.end_write(result).await
+    }
+
+    /// Schedule a clustering (experimental): plan it as
+    /// [`plan_clustering`](crate::write::clustering::plan_clustering) does,
+    /// with Java's default size-based strategy and the table's
+    /// `hoodie.clustering.*` options, under the table lock, and store the plan
+    /// in a `.clustering.requested` instant for any engine to run. Returns the
+    /// instant time, or `None` when nothing is to be clustered and no instant
+    /// is written (Java `scheduleClustering`).
+    ///
+    /// While the clustering is pending, a write that updates, deletes from or
+    /// replaces a file group its plan reads is refused, as in Java.
+    ///
+    /// # Errors
+    ///
+    /// The errors of
+    /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
+    /// [`CoreError::Unsupported`] on a table version this crate does not
+    /// write (version 6 included), on a table that does not populate meta
+    /// fields, while the table holds a bootstrap skeleton, and when
+    /// `hoodie.read.file.group.reader.version` is `1`, and
+    /// [`CoreError::WriteConflict`] when another writer took the instant time.
+    pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::schedule_clustering(self)).await;
         self.end_write(result).await
     }
 
