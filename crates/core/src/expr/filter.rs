@@ -25,13 +25,15 @@ use crate::expr::ExprOperator;
 use crate::statistics::ColumnStatistics;
 use arrow_arith::boolean;
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayAccessor, ArrayRef, BooleanArray, Datum, Scalar, StringArray};
+use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::{Array, ArrayAccessor, ArrayRef, BooleanArray, Datum, Scalar, StringArray};
 use arrow_buffer::BooleanBuffer;
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
 use arrow_schema::{DataType, Field, Schema};
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// A comparison of one column against one or more values, such as `city = 'sf'`.
 ///
@@ -432,7 +434,10 @@ impl TryFrom<(Filter, &Schema)> for SchemableFilter {
         let values: Result<Vec<_>> = filter
             .values
             .iter()
-            .map(|v| Self::cast_value(&[v.as_str()], arrow_field.data_type()))
+            .map(|v| {
+                let value = Self::cast_value(&[v.as_str()], arrow_field.data_type())?.into_inner();
+                Ok(Scalar::new(normalize_floats(&value).unwrap_or(value)))
+            })
             .collect();
 
         Ok(SchemableFilter {
@@ -465,11 +470,23 @@ impl SchemableFilter {
     ///
     /// An empty `IN` list matches no row and an empty `NOT IN` list matches every row.
     ///
+    /// Floats compare as in Spark SQL: -0.0 equals 0.0, and NaN equals NaN and is above every
+    /// other value.
+    ///
     /// # Panics
     ///
     /// Panics if [`values`](Self::values) is empty for any other operator, which
     /// `SchemableFilter::try_from` rules out.
     pub fn apply_comparison(&self, value: &dyn Datum) -> Result<BooleanArray> {
+        let (array, is_scalar) = value.get();
+        match normalize_floats(array) {
+            Some(floats) if is_scalar => self.compare(&Scalar::new(floats)),
+            Some(floats) => self.compare(&floats),
+            None => self.compare(value),
+        }
+    }
+
+    fn compare(&self, value: &dyn Datum) -> Result<BooleanArray> {
         match self.operator {
             ExprOperator::Eq => eq(value, &self.values[0]),
             ExprOperator::Ne => neq(value, &self.values[0]),
@@ -563,6 +580,35 @@ impl SchemableFilter {
                 .as_string_view_opt()
                 .map(|column| probe(column, &set, negate))
         }
+    }
+}
+
+/// `values` with -0.0 as 0.0 and every NaN as one positive NaN, or `None` if they are not floats.
+///
+/// The comparison kernels follow IEEE 754 `totalOrder`, which puts -0.0 below 0.0, and a NaN
+/// with its sign bit set, such as the result of 0.0 / 0.0 on x86, below every number.
+fn normalize_floats(values: &dyn Array) -> Option<ArrayRef> {
+    macro_rules! normalize {
+        ($arrow_type:ty, $float:ty) => {
+            Some(Arc::new(
+                values
+                    .as_primitive::<$arrow_type>()
+                    .unary::<_, $arrow_type>(|v| {
+                        if v.is_nan() {
+                            <$float>::NAN.abs()
+                        } else if v == 0.0 {
+                            0.0
+                        } else {
+                            v
+                        }
+                    }),
+            ))
+        };
+    }
+    match values.data_type() {
+        DataType::Float32 => normalize!(Float32Type, f32),
+        DataType::Float64 => normalize!(Float64Type, f64),
+        _ => None,
     }
 }
 
@@ -747,9 +793,8 @@ impl SchemableFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
-    use std::sync::Arc;
 
     fn create_test_schema() -> Schema {
         Schema::new(vec![
@@ -1183,6 +1228,52 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_comparison_treats_zeros_as_equal_and_nan_as_the_largest_float() -> Result<()> {
+        let values = [-1.0, -0.0, 0.0, 1.0, f64::NAN.abs(), -f64::NAN.abs()];
+        let cases: [(&str, &str, [bool; 6]); 11] = [
+            ("<", "0", [true, false, false, false, false, false]),
+            ("<=", "0", [true, true, true, false, false, false]),
+            ("=", "0", [false, true, true, false, false, false]),
+            ("=", "-0.0", [false, true, true, false, false, false]),
+            ("!=", "0", [true, false, false, true, true, true]),
+            (">=", "0", [false, true, true, true, true, true]),
+            (">", "0", [false, false, false, true, true, true]),
+            ("IN", "0,1", [false, true, true, true, false, false]),
+            ("NOT IN", "0,1", [true, false, false, false, true, true]),
+            ("=", "NaN", [false, false, false, false, true, true]),
+            ("<", "NaN", [true, true, true, true, false, false]),
+        ];
+        for data_type in [DataType::Float32, DataType::Float64] {
+            let column = cast_with_options(
+                &Float64Array::from(values.to_vec()),
+                &data_type,
+                &CastOptions::default(),
+            )
+            .unwrap();
+            let schema = Schema::new(vec![Field::new("v", data_type.clone(), false)]);
+            for (operator, value, expected) in cases {
+                let filter = Filter::try_from(("v", operator, value))?;
+                let filter = SchemableFilter::try_from((filter, &schema))?;
+                let case = format!("{data_type} {operator} {value}");
+                assert_eq!(
+                    filter.apply_comparison(&column)?,
+                    BooleanArray::from(expected.to_vec()),
+                    "{case}"
+                );
+                for (row, expected) in expected.into_iter().enumerate() {
+                    let scalar = Scalar::new(column.slice(row, 1));
+                    assert_eq!(
+                        filter.apply_comparison(&scalar)?.value(0),
+                        expected,
+                        "{case}, row {row} as a scalar"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

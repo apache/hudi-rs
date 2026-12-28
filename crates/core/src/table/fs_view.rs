@@ -1948,12 +1948,12 @@ mod tests {
             };
 
             for (filters, expected_ids, expected_slices) in [
-                (vec![("f64_col", ">", "50")], vec!["a2"], 2usize),
-                (vec![("f64_col", "<", "0")], vec!["b2"], 2usize),
-                (vec![("f32_col", ">", "50")], vec!["a2"], 2usize),
-                (vec![("f32_col", "<", "0")], vec!["b2"], 2usize),
+                (vec![("f64_col", ">", "50")], vec!["a2", "b2"], 2usize),
+                (vec![("f64_col", "<", "0")], vec![], 2usize),
+                (vec![("f32_col", ">", "50")], vec!["a2", "b2"], 2usize),
+                (vec![("f32_col", "<", "0")], vec![], 2usize),
                 (
-                    vec![("id", ">=", "b1"), ("f64_col", "<", "0")],
+                    vec![("id", ">=", "b1"), ("f64_col", ">", "50")],
                     vec!["b2"],
                     1usize,
                 ),
