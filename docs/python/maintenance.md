@@ -143,7 +143,8 @@ Archived instants move to the timeline history under
 which every handle lists when it opens, short, and it bounds two features:
 
 - `get_timeline()` lists active instants only.
-- [Incremental reads](incremental-reads.md#limits) see commits on the active timeline only.
+- [Incremental reads](incremental-reads.md#archived-commits) cannot read archived commits, so a
+  window that reaches them fails.
 
 Set both configs in `hudi_options` to keep more or fewer commits active. The metadata table's
 own timeline is not archived yet.
@@ -158,6 +159,11 @@ If the process was killed in the middle of a write, that write's last heartbeat 
 10 minutes by default. Until it expires, new writes raise `HudiWriteConflictError`, because they
 cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
 after that time.
+
+A write can also fail after the metadata table compacted its changes in. hudi-rs then refuses to
+roll it back, because the metadata table would still list its files, and later writes raise an
+error until the table is restored with Spark to an instant before the failed write. hudi-rs has no
+restore yet.
 
 An append to a version 6 table writes no markers and rolls nothing back. If it crashes after
 storing its data file, the file stays on storage without a commit, and it reads as committed

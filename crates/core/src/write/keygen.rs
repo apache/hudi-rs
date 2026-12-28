@@ -22,12 +22,11 @@ use arrow::record_batch::RecordBatch;
 
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig::TableVersion;
 use crate::error::CoreError;
 use crate::index::HoodieKey;
+use crate::keygen::encodes_single_key_field_name;
 use crate::keygen::partition_path::PartitionPathFormat;
 use crate::keygen::record_key::{configured_record_key_fields, encode_record_keys};
-use crate::keygen::{declares_complex_key_generator, encodes_single_key_field_name};
 use crate::storage::util::join_path_segments;
 
 /// Build per-row [`HoodieKey`]s from a write batch.
@@ -51,44 +50,9 @@ use crate::storage::util::join_path_segments;
 /// is requested.
 pub(crate) const VALIDATION_INSTANT: &str = "00000000000000000";
 
-/// Java `HoodieWriteConfig.ENABLE_COMPLEX_KEYGEN_VALIDATION`.
-pub(crate) const COMPLEX_KEYGEN_VALIDATION: &str = "hoodie.write.complex.keygen.validation.enable";
-
 /// Fail a write on a table whose key generator the writer cannot reproduce.
 pub(crate) fn ensure_supported_key_generator(hudi_configs: &HudiConfigs) -> Result<()> {
     encodes_single_key_field_name(hudi_configs).map(|_| ())
-}
-
-/// Java `BaseHoodieWriteClient.validateAgainstTableProperties`: below table
-/// version 9, a table declaring the complex key generator with one record key
-/// field may hold bare keys from releases that did not encode the field name,
-/// so writing `field:value` keys would duplicate its records. Writes are
-/// refused until the validation is turned off.
-pub(crate) fn ensure_complex_keygen_validated(hudi_configs: &HudiConfigs) -> Result<()> {
-    let table_version: Option<isize> = hudi_configs.try_get(TableVersion)?.map(Into::into);
-    let record_key_fields = configured_record_key_fields(hudi_configs)?;
-    if table_version.is_none_or(|v| v >= 9)
-        || record_key_fields.len() != 1
-        || !complex_keygen_validation_enabled(|key| hudi_configs.get_raw(key))
-        || !declares_complex_key_generator(hudi_configs)
-    {
-        return Ok(());
-    }
-    Err(CoreError::Unsupported(format!(
-        "this table version {} table uses the complex key generator with the single record \
-         key field '{}'; Hudi 0.14.1 through 1.0.2 writers may have stored its keys without the \
-         field name, so writing it can duplicate records. Set {COMPLEX_KEYGEN_VALIDATION}=false \
-         once the table is known to be unaffected",
-        table_version.unwrap_or_default(),
-        record_key_fields[0]
-    )))
-}
-
-/// Whether [`COMPLEX_KEYGEN_VALIDATION`] is on (the default).
-pub(crate) fn complex_keygen_validation_enabled<'a>(
-    get_raw: impl Fn(&str) -> Option<&'a str>,
-) -> bool {
-    !get_raw(COMPLEX_KEYGEN_VALIDATION).is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
 }
 
 /// Run key/partition derivation for its error side only — call before fencing
