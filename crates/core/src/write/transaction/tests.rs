@@ -6935,9 +6935,9 @@ async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
         };
         let without = requests(Vec::new()).await;
         let with = requests(statuses).await;
-        println!("RECOMMIT {ctx}: without statuses {without:?}, with {with:?}");
-        assert_eq!(with[0], without[0] + 1, "{ctx}: {with:?}");
-        assert_eq!(with[1..], without[1..], "{ctx}: {with:?}");
+        // The timeline and the markers are listed either way.
+        assert_eq!(without, [0, 0, 2, 0, 0, 0], "{ctx}");
+        assert_eq!(with, [1, 0, 2, 0, 0, 0], "{ctx}");
     }
 }
 
