@@ -322,6 +322,14 @@ pub async fn for_table_checked(table: &Table) -> TableIndex {
     }
 }
 
+/// Return whether `index_type` names a non-global Java Hudi index type.
+pub(crate) fn is_non_global_index_type(index_type: &str) -> bool {
+    matches!(
+        index_type.trim().to_ascii_uppercase().as_str(),
+        "SIMPLE" | "BLOOM" | "BUCKET" | "RECORD_LEVEL_INDEX"
+    )
+}
+
 /// Warn when `hoodie.index.type` names a non-global Java Hudi index.
 ///
 /// Tagging in `hudi-rs` is always global and moves an existing record to its
@@ -335,94 +343,49 @@ pub(crate) fn warn_non_global_index_type(configs: &HudiConfigs) {
     else {
         return;
     };
-    match raw.to_ascii_uppercase().as_str() {
-        "SIMPLE" | "BLOOM" | "BUCKET" | "SIMPLE_BUCKET" | "CONSISTENT_HASHING_BUCKET" => {
-            log::warn!(
-                "hoodie.index.type={raw} is non-global in Java Hudi, but hudi-rs always tags \
-                 globally and moves updated keys to their new partition"
-            );
-        }
-        _ => {}
+    if is_non_global_index_type(raw) {
+        log::warn!(
+            "hoodie.index.type={raw} is non-global in Java Hudi, but hudi-rs always tags \
+             globally and moves updated keys to their new partition"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    struct CaptureWarnLogger(Mutex<Vec<String>>);
-
-    impl log::Log for CaptureWarnLogger {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Warn
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            if record.level() == log::Level::Warn {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(record.args().to_string());
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
-    fn captured_warnings(run: impl FnOnce()) -> Vec<String> {
-        static LOGGER: OnceLock<&'static CaptureWarnLogger> = OnceLock::new();
-        let logger = *LOGGER.get_or_init(|| {
-            let leaked: &'static CaptureWarnLogger =
-                Box::leak(Box::new(CaptureWarnLogger(Mutex::new(Vec::new()))));
-            let _ = log::set_logger(leaked);
-            log::set_max_level(log::LevelFilter::Warn);
-            leaked
-        });
-        logger.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        run();
-        logger.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
 
     #[test]
-    fn test_warn_non_global_index_type() {
-        for non_global in ["SIMPLE", "simple", "BLOOM", "BUCKET"] {
-            let configs = HudiConfigs::new(HashMap::from([(
-                "hoodie.index.type".to_string(),
-                non_global.to_string(),
-            )]));
-            let warnings = captured_warnings(|| warn_non_global_index_type(&configs));
+    fn test_is_non_global_index_type() {
+        for non_global in [
+            "SIMPLE",
+            "simple",
+            "BLOOM",
+            "BUCKET",
+            "RECORD_LEVEL_INDEX",
+            " record_level_index ",
+        ] {
             assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.contains("hoodie.index.type") && w.contains(non_global)),
-                "expected non-global index warning for {non_global}, got {warnings:?}"
+                is_non_global_index_type(non_global),
+                "expected {non_global:?} to be recognized as a non-global index type"
             );
         }
 
-        for global_or_empty in [
+        for global_or_unknown in [
             "",
             "   ",
             "GLOBAL_SIMPLE",
             "GLOBAL_BLOOM",
             "RECORD_INDEX",
             "GLOBAL_RECORD_LEVEL_INDEX",
+            "SIMPLE_BUCKET",
+            "CONSISTENT_HASHING_BUCKET",
         ] {
-            let configs = HudiConfigs::new(HashMap::from([(
-                "hoodie.index.type".to_string(),
-                global_or_empty.to_string(),
-            )]));
-            let warnings = captured_warnings(|| warn_non_global_index_type(&configs));
             assert!(
-                !warnings.iter().any(|w| w.contains("hoodie.index.type")),
-                "unexpected warning for {global_or_empty:?}: {warnings:?}"
+                !is_non_global_index_type(global_or_unknown),
+                "did not expect {global_or_unknown:?} to be flagged as non-global"
             );
         }
-
-        let unset = HudiConfigs::empty();
-        let warnings = captured_warnings(|| warn_non_global_index_type(&unset));
-        assert!(!warnings.iter().any(|w| w.contains("hoodie.index.type")));
     }
 
     #[test]
