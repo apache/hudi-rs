@@ -31,7 +31,7 @@ async fn assert_snapshot_rows(zip_name: &str, expected_first_ten_v: i32) {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../test/data/consistent_hashing_resize/{zip_name}.zip"
     ));
-    let table_dir = hudi_test::extract_test_table(&zip);
+    let table_dir = hudi_test::extract_test_table_fresh(&zip);
     let uri = Url::from_directory_path(&table_dir).unwrap();
     let table = Table::new(uri.as_str()).await.unwrap();
     let batches = table.read(&ReadOptions::new()).await.unwrap();
@@ -92,7 +92,7 @@ async fn assert_overwrite_replaces_all_file_groups(zip_name: &str) {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../test/data/consistent_hashing_resize/{zip_name}.zip"
     ));
-    let table_dir = hudi_test::extract_test_table(&zip);
+    let table_dir = hudi_test::extract_test_table_fresh(&zip);
     let uri = Url::from_directory_path(&table_dir).unwrap();
     let mut table = Table::new(uri.as_str()).await.unwrap();
 
@@ -138,4 +138,57 @@ async fn test_overwrite_replaces_leftover_resize_file_groups_active_rollback() {
 #[tokio::test]
 async fn test_overwrite_replaces_leftover_resize_file_groups_archived_rollback() {
     assert_overwrite_replaces_all_file_groups("rollback_archived").await;
+}
+
+async fn assert_delete_reaches_all_file_groups(zip_name: &str) {
+    use hudi_core::metadata::commit::HoodieCommitMetadata;
+    use std::collections::BTreeSet;
+
+    let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../test/data/consistent_hashing_resize/{zip_name}.zip"
+    ));
+    let table_dir = hudi_test::extract_test_table_fresh(&zip);
+    let uri = Url::from_directory_path(&table_dir).unwrap();
+    let mut table = Table::new(uri.as_str()).await.unwrap();
+
+    let result = table.delete("v >= 0").await.unwrap();
+    let requested = result
+        .requested_time
+        .as_deref()
+        .expect("expected requested_time on delete result");
+    let timeline_dir = table_dir.join(".hoodie/timeline");
+    let commit_file = std::fs::read_dir(&timeline_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with(requested)
+                && (name.ends_with(".deltacommit") || name.ends_with(".commit"))
+        })
+        .expect("expected completed delete commit file");
+    let bytes = std::fs::read(&commit_file).unwrap();
+    let meta = HoodieCommitMetadata::from_avro_bytes(&bytes).unwrap();
+    let touched_ids: BTreeSet<String> = meta
+        .partition_to_write_stats
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .filter_map(|stat| stat.file_id)
+        .collect();
+    assert_eq!(
+        touched_ids.len(),
+        6,
+        "{zip_name}: expected delete commit to touch all 6 file groups, got {touched_ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_reaches_leftover_resize_file_groups_active_rollback() {
+    assert_delete_reaches_all_file_groups("rollback_active").await;
+}
+
+#[tokio::test]
+async fn test_delete_reaches_leftover_resize_file_groups_archived_rollback() {
+    assert_delete_reaches_all_file_groups("rollback_archived").await;
 }

@@ -72,7 +72,7 @@ pub(super) async fn data_for_filter_matches(
     table: &Table,
     filter: &Filter,
 ) -> Result<Option<(RecordBatch, Vec<String>, Vec<Option<String>>, Vec<String>)>> {
-    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
+    let slices = table.plan_file_slices_for_replace().await?;
     let reader = table.create_file_group_reader_for_write().await?;
     let mut batches = Vec::new();
     let mut kept_ids = Vec::new();
