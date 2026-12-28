@@ -117,7 +117,7 @@ pub fn hfile_whole_read_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
 /// so a keyed read stays ranged past the keyed bound while still honoring a
 /// lower [`CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB`] (such as `0` for always ranged)
 /// and propagating invalid config errors.
-pub fn hfile_whole_read_with_keys_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
+pub(crate) fn hfile_whole_read_with_keys_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
     Ok(hfile_whole_read_max_size(hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE))
 }
 

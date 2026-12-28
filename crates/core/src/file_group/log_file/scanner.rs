@@ -570,8 +570,8 @@ mod tests {
     const SAO_PAULO_UUID: &str = "8aa68f7e-afd6-4c94-b86c-8a886552e08d";
 
     /// The key predicate narrows HFile data blocks and must keep tombstones
-    /// for requested keys, even when the delete block also names unrequested
-    /// keys. Tombstones for unrequested keys may or may not be returned.
+    /// for requested keys, including keys that appear only in the delete block.
+    /// Tombstones for unrequested keys may or may not be returned.
     #[tokio::test]
     async fn test_scan_hfile_records_key_predicate_keeps_requested_tombstones() -> crate::Result<()>
     {
@@ -595,6 +595,7 @@ mod tests {
             &[
                 ("b".to_string(), String::new()),
                 ("d".to_string(), String::new()),
+                ("e".to_string(), String::new()),
             ],
             0,
         )?);
@@ -602,8 +603,10 @@ mod tests {
         std::fs::write(dir.path().join(log), bytes)?;
 
         let storage = Storage::new_with_base_url(parse_uri(dir.path().to_str().unwrap())?)?;
-        let scanner = LogFileScanner::new(Arc::new(HudiConfigs::empty()), storage)
-            .with_key_predicate(Some(KeyPredicate::Keys(vec!["b".to_string()])));
+        let scanner =
+            LogFileScanner::new(Arc::new(HudiConfigs::empty()), storage).with_key_predicate(Some(
+                KeyPredicate::Keys(vec!["b".to_string(), "d".to_string()]),
+            ));
         let records = scanner
             .scan_hfile_records(
                 vec![log.to_string()],
@@ -615,19 +618,23 @@ mod tests {
             .flat_map(|group| &group.records)
             .map(|r| (r.key_as_str().unwrap(), r.value().is_empty()))
             .collect();
-        // `b`'s data record is followed by its tombstone.
-        let requested: Vec<bool> = entries
-            .iter()
-            .filter(|(k, _)| *k == "b")
-            .map(|(_, is_tombstone)| *is_tombstone)
-            .collect();
-        assert_eq!(requested, vec![false, true]);
+        let records_for = |key: &str| -> Vec<bool> {
+            entries
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, is_tombstone)| *is_tombstone)
+                .collect()
+        };
+        // `b`'s data record is followed by its tombstone, and `d`'s tombstone
+        // survives even though `d` appears only in the delete block.
+        assert_eq!(records_for("b"), vec![false, true]);
+        assert_eq!(records_for("d"), vec![true]);
         // `a` and `c` were narrowed out of the HFile data block; tombstones for
-        // unrequested delete-block keys like `d` may or may not be returned.
+        // unrequested delete-block keys like `e` may or may not be returned.
         assert!(
             entries
                 .iter()
-                .all(|(k, is_tombstone)| *k == "b" || (*is_tombstone && *k == "d")),
+                .all(|(k, is_tombstone)| matches!(*k, "b" | "d") || (*is_tombstone && *k == "e")),
             "unexpected records: {entries:?}"
         );
         Ok(())
