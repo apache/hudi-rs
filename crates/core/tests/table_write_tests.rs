@@ -6047,6 +6047,77 @@ async fn test_mor_create_refuses_ordering_fields_without_meta_fields() {
     assert!(!dir.path().join(".hoodie").exists());
 }
 
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_partial_update_mode() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["value"])
+        .with_populates_meta_fields(false)
+        .with_option("hoodie.table.partial.update.mode", "IGNORE_DEFAULTS")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([nullable_city_batch(vec![("a", Some("sf"), 10)])])
+        .await
+        .unwrap();
+    let rows = table.read(&ReadOptions::new()).await.unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    // IGNORE_DEFAULTS would keep the stored city instead of overwriting it with null.
+    let result = table
+        .upsert([nullable_city_batch(vec![("a", None, 20)])])
+        .await;
+    let reopened = Table::new(path).await.unwrap();
+    assert_eq!(reopened.read(&ReadOptions::new()).await.unwrap(), rows);
+    assert_eq!(timelines_and_markers(dir.path()), before);
+    assert!(
+        matches!(&result, Err(CoreError::Unsupported(msg)) if msg.contains("hoodie.table.partial.update.mode")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_partial_partition_move() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap();
+    let rows = table.read(&ReadOptions::new()).await.unwrap();
+    let before = timelines_and_markers(dir.path());
+
+    let result = table
+        .upsert_with(
+            [partitioned_batch(vec![("a", "ny", 20)])],
+            UpsertOptions {
+                update_columns: Some(vec!["city".into(), "value".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(timelines_and_markers(dir.path()), before, "{result:?}");
+    let reopened = Table::new(path).await.unwrap();
+    assert_eq!(reopened.read(&ReadOptions::new()).await.unwrap(), rows);
+    assert!(
+        matches!(&result, Err(CoreError::Unsupported(msg)) if msg.contains("update_columns")),
+        "{result:?}"
+    );
+}
+
 /// A table without meta fields whose merge mode cannot be resolved, such as
 /// one naming a custom merger only by its strategy id, refuses upserts rather
 /// than merging them as last write wins.

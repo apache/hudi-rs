@@ -76,6 +76,7 @@ pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpsertOptions {
     /// Data columns to overwrite for matched rows. `None` replaces complete rows.
+    /// Selecting columns requires populated meta fields.
     ///
     /// On an event-time ordered table, matched rows merge by ordering value
     /// only when these columns include every ordering field. Otherwise the
@@ -282,7 +283,7 @@ pub async fn upsert_batches(
         return mor_upsert_batches(table, batches, options).await;
     }
     ensure_rewrite_supported(table)?;
-    ensure_cow_upsert_ordering_supported(table)?;
+    ensure_cow_upsert_supported(table, &options)?;
     if batches.is_empty() {
         return Err(CoreError::Write(
             "upsert requires at least one RecordBatch".to_string(),

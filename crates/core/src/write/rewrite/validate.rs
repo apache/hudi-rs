@@ -201,19 +201,30 @@ pub(super) fn ensure_merging_reader_version(table: &Table, operation: &str) -> R
     }
 }
 
-/// Without meta fields an unresolved merge mode must not silently fall back
-/// to last write wins. Check before requesting an instant.
-pub(super) fn ensure_cow_upsert_ordering_supported(table: &Table) -> Result<()> {
+/// Reject unsupported partial updates and unresolved merge modes before
+/// requesting an instant. A full-row rewrite would discard stored values.
+pub(super) fn ensure_cow_upsert_supported(table: &Table, options: &UpsertOptions) -> Result<()> {
     use crate::file_group::reader_v2::reader_context::MergeMode;
-    if !populates_meta_fields(&table.hudi_configs)
-        && crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)?
-            == MergeMode::Custom
-    {
+    let configs = &table.hudi_configs;
+    if populates_meta_fields(configs) {
+        return Ok(());
+    }
+    if options.update_columns.is_some() {
         return Err(CoreError::Unsupported(
-            "upsert without meta fields does not support custom merge modes".to_string(),
+            "upsert with update_columns requires populated meta fields".into(),
         ));
     }
-    Ok(())
+    match crate::file_group::reader_v2::resolver::resolve_merge_mode(configs)? {
+        MergeMode::EventTimeOrdering if configs.contains("hoodie.table.partial.update.mode") => {
+            Err(CoreError::Unsupported(
+                "event-time upsert without meta fields does not support hoodie.table.partial.update.mode".into(),
+            ))
+        }
+        MergeMode::Custom => Err(CoreError::Unsupported(
+            "upsert without meta fields does not support custom merge modes".into(),
+        )),
+        MergeMode::CommitTimeOrdering | MergeMode::EventTimeOrdering => Ok(()),
+    }
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
