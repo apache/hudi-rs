@@ -246,10 +246,26 @@ pub(crate) fn normalize_for_write(
 ) -> Result<Vec<arrow_array::RecordBatch>> {
     let version = table_version(table);
     let mask = sanitize::mask(&table.hudi_configs);
-    batches
+    let normalized = batches
         .iter()
         .map(|batch| normalize_write_batch(batch, version, mask))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    // Full write batches share a schema. A partial update may omit the ordering field.
+    if mask.is_some()
+        && let Some(batch) = normalized.first()
+        && let Some(fields) = table
+            .hudi_configs
+            .try_get(crate::config::table::HudiTableConfig::OrderingFields)?
+    {
+        for field in Vec::<String>::from(fields) {
+            if crate::util::arrow::nested_field(batch.schema_ref().fields(), &field).is_none() {
+                return Err(CoreError::Schema(format!(
+                    "ordering field '{field}' is missing after Avro name sanitization"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 pub(crate) fn normalize_write_batch(

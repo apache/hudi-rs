@@ -1998,7 +1998,9 @@ impl HudiTable {
     /// stores it, so a pyarrow table of just the key columns (or whole rows)
     /// deletes without building key strings in Python. When the rows also carry
     /// every partition column, each key is deleted only in its row's partition;
-    /// without partition columns, in any partition. Other columns are ignored.
+    /// without partition columns, in any partition. Other column values are ignored.
+    /// On a partitioned table, a batch with no partition columns must use legal
+    /// Avro column names or names that sanitize to fields of the table.
     ///
     /// Parameters:
     ///     data (WriteData): Rows holding the record key columns; see

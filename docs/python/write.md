@@ -122,7 +122,8 @@ Two fields at the same level cannot end up with the same name, such as `a.b` and
 Reads return the stored names. Use those names for record keys, partition columns and
 ordering fields. For example, `meta__ts` is the stored name of a top-level column called
 `meta.ts`. As an ordering field, `meta.ts` still refers to the child `ts` of a struct named
-`meta`.
+`meta`. With sanitization enabled, the write fails if the ordering field cannot be
+found after renaming.
 
 ## Overwrite the table
 

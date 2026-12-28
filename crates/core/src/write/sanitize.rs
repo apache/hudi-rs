@@ -144,16 +144,54 @@ mod tests {
     fn test_sanitize_struct_inside_a_list() {
         let configs = HudiConfigs::new([(ENABLED, "true")]);
         let child = Field::new("sensor.id", DataType::Int64, false);
-        let item = Field::new_struct("element", vec![child], true);
-        let source = Schema::new(vec![Field::new_list("frames", item, true)]);
-        let batch = arrow_array::RecordBatch::new_empty(Arc::new(source));
-        let stored = crate::write::normalize_write_batch(&batch, 9, mask(&configs)).unwrap();
+        let item = Arc::new(Field::new_struct("element", vec![child], true));
         let child = Field::new("sensor__id", DataType::Int64, false);
-        let item = Field::new_struct("element", vec![child], true);
-        assert_eq!(
-            stored.schema().field(0),
-            &Field::new_list("frames", item, true)
+        let expected = Field::new_list(
+            "frames",
+            Field::new_struct("element", vec![child], true),
+            true,
         );
+        for list in [
+            DataType::List(item.clone()),
+            DataType::LargeList(item.clone()),
+            DataType::FixedSizeList(item, 2),
+        ] {
+            let source = Schema::new(vec![Field::new("frames", list, true)]);
+            let batch = arrow_array::RecordBatch::new_empty(Arc::new(source));
+            let stored = crate::write::normalize_write_batch(&batch, 9, mask(&configs)).unwrap();
+            assert_eq!(stored.schema().field(0), &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_records_checks_all_batches_before_deleting() {
+        use crate::table::Table;
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("events")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["part__name"])
+            .with_option(ENABLED, "true")
+            .create()
+            .await
+            .unwrap();
+        let row = |field: &str| {
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+                (field, Arc::new(StringArray::from(vec!["p"])) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        table.append([row("part/name")]).await.unwrap();
+        let error = table
+            .delete_records([row("part/name"), row("other/name")])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("other/name"));
+        let deleted = table.delete_records([row("part/name")]).await.unwrap();
+        assert_eq!(deleted.num_deletes, 1);
     }
 
     #[test]

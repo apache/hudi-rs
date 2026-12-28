@@ -1196,7 +1196,10 @@ impl Table {
     /// store it, so a batch of the table's own rows, or of just their key columns, names them
     /// without building key strings first. When the rows also carry every partition field, each
     /// key is deleted only in its row's partition; without partition fields, in any partition, as
-    /// a bare key does for [`Self::delete_keys`]. Other columns are ignored.
+    /// a bare key does for [`Self::delete_keys`]. Other column values are ignored.
+    /// To avoid mistaking an unrecognized partition column for a key-only delete, a batch
+    /// missing all partition fields on a partitioned table must use legal Avro column names
+    /// or names that sanitize to fields of the table.
     ///
     /// # Errors
     ///

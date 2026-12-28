@@ -134,7 +134,13 @@ show(table)
 Since 0.7.0, `delete_records` takes the same inputs as `append` and deletes the record named by
 each row's key columns, so a table of keys from a query deletes without building key strings.
 When the rows also carry every partition column, each key is deleted only in its row's
-partition. Other columns are ignored, so whole rows work too.
+partition. Without partition columns, the key matches in any partition.
+
+If you [sanitize column names](write.md#write-columns-with-names-avro-does-not-allow),
+use the same options for `delete_records` or pass the stored names. For example, if
+`part/name` was stored as `part__name`, pass `part__name` even on a handle without those
+options. When no partition column is recognized on a partitioned table, the delete fails
+if any name is invalid in Avro and does not map to a table column.
 
 ```python
 result = table.delete_records(pa.table({"uuid": ["b", "d"]}))

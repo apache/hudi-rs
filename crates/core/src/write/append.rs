@@ -857,17 +857,18 @@ pub(crate) fn arrow_schema_to_avro_json(schema: &arrow_schema::Schema) -> Result
     ))
 }
 
-/// Avro field names must match [A-Za-z_][A-Za-z0-9_]*. A name that does not is
-/// rejected rather than renamed: renaming would diverge from the parquet column
-/// and silently mislabel the data, while an unparseable commit schema makes the
-/// table unreadable by every engine (including this one).
-fn ensure_legal_avro_name(name: &str) -> Result<()> {
+/// Avro field names must match `[A-Za-z_][A-Za-z0-9_]*`.
+pub(super) fn is_legal_avro_name(name: &str) -> bool {
     let mut chars = name.chars();
-    let legal = chars
+    chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if legal {
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+// Renaming here would diverge from the Parquet column and silently mislabel the data.
+fn ensure_legal_avro_name(name: &str) -> Result<()> {
+    if is_legal_avro_name(name) {
         return Ok(());
     }
     Err(CoreError::Unsupported(format!(
