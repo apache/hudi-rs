@@ -32,8 +32,8 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::RecordKeyFields;
 use crate::error::CoreError;
+use crate::keygen::ensure_complex_keygen_validated;
 use crate::keygen::{KeyGeneratorKind, encodes_single_key_field_name, key_generator_kind};
-use crate::write::ensure_complex_keygen_validated;
 
 /// Java `KeyGenerator.NULL_RECORDKEY_PLACEHOLDER`.
 pub(crate) const NULL_RECORDKEY_PLACEHOLDER: &str = "__null__";
@@ -55,6 +55,15 @@ const RECORD_KEY_PARTS_SEPARATOR: char = ',';
 /// a JVM-zone `java.sql.Timestamp` or epoch millis; and float keys depend on
 /// the JDK's `Double.toString` digits.
 pub(crate) fn render_key_field(column: &dyn Array, field: &str) -> Result<StringArray> {
+    render_key_field_within(column, field, MAX_KEY_BYTES)
+}
+
+/// [`render_key_field`], failing instead of overflowing the offsets past `max_bytes`.
+fn render_key_field_within(
+    column: &dyn Array,
+    field: &str,
+    max_bytes: usize,
+) -> Result<StringArray> {
     // Each value is written into the rendered array's own buffer.
     macro_rules! render {
         ($array:ty) => {{
@@ -68,6 +77,9 @@ pub(crate) fn render_key_field(column: &dyn Array, field: &str) -> Result<String
                                 "record key field '{field}' could not be rendered: {e}"
                             ))
                         })?;
+                        if rendered.values_slice().len() > max_bytes {
+                            return Err(keys_exceed_limit());
+                        }
                         rendered.append_value("");
                     }
                     None => rendered.append_null(),
@@ -161,16 +173,10 @@ fn entirely_null_or_empty_message(key: &str, fields: &[String]) -> String {
 /// Java `KeyGenUtils.getRecordKeyFields`: the configured record key fields,
 /// trimmed, with empty entries dropped. Empty means auto-generated keys.
 pub(crate) fn configured_record_key_fields(hudi_configs: &HudiConfigs) -> Result<Vec<String>> {
-    let fields: Vec<String> = hudi_configs
+    Ok(hudi_configs
         .try_get(RecordKeyFields)?
         .map(Into::into)
-        .unwrap_or_default();
-    Ok(fields
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .map(str::to_string)
-        .collect())
+        .unwrap_or_default())
 }
 
 /// Builds the `_hoodie_record_key` column of `batch` from the table's record
@@ -231,7 +237,8 @@ pub(crate) fn record_keys_for_batch(
     )?))
 }
 
-fn configured_record_key_column(
+/// [`record_keys_for_batch`] as a string column.
+pub(crate) fn configured_record_key_column(
     hudi_configs: &HudiConfigs,
     batch: &RecordBatch,
 ) -> Result<StringArray> {
@@ -335,13 +342,15 @@ fn build_composite_keys(
             )));
         }
         if keys.values_slice().len() + key.len() > max_bytes {
-            return Err(CoreError::Write(
-                "record keys of one batch exceed 2 GiB; split the batch".to_string(),
-            ));
+            return Err(keys_exceed_limit());
         }
         keys.append_value(&key);
     }
     Ok(keys.finish())
+}
+
+fn keys_exceed_limit() -> CoreError {
+    CoreError::Write("record keys of one batch exceed 2 GiB; split the batch".to_string())
 }
 
 fn downcast<'a, A: 'static>(column: &'a dyn Array, field: &str) -> Result<&'a A> {
@@ -742,6 +751,26 @@ mod tests {
         ]
         .concat();
         assert_record_key_column(&key_configs(&new_encoding), &batch, &["1"]);
+    }
+
+    #[test]
+    fn test_render_key_field_fails_past_the_byte_limit() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(LargeStringArray::from(vec!["abc", "de"])),
+            Arc::new(StringViewArray::from(vec!["abc", "de"])),
+            Arc::new(Int64Array::from(vec![100, 10])),
+        ];
+        for column in columns {
+            let rendered = render_key_field_within(column.as_ref(), "k", 5).unwrap();
+            assert_eq!(rendered.value_offsets(), &[0, 3, 5]);
+            let err = render_key_field_within(column.as_ref(), "k", 4).unwrap_err();
+            assert!(matches!(err, CoreError::Write(_)), "{err:?}");
+            assert!(
+                err.to_string()
+                    .contains("record keys of one batch exceed 2 GiB; split the batch"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

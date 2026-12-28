@@ -20,3 +20,17 @@ pub mod arrow;
 pub mod collection;
 pub(crate) mod concurrency;
 pub mod path;
+
+use futures::future::BoxFuture;
+use std::future::Future;
+
+/// Erases `future` to a `Send` trait object.
+///
+/// A public async method awaits its body through this so the future it returns
+/// holds no concrete type from the storage, metadata table or Parquet layers.
+/// Otherwise a caller's `Send` check, for example `tokio::spawn` of a task
+/// that awaits the method a few calls deep, walks every one of those types and
+/// can exceed the caller crate's recursion limit.
+pub(crate) fn boxed<'a, T>(future: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
+    Box::pin(future)
+}

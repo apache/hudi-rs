@@ -21,7 +21,7 @@ use crate::config::table::TimelineTimezoneValue;
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::util::join_path_segments;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc};
 use std::cmp::Ordering;
 use std::str::FromStr;
 
@@ -64,6 +64,10 @@ pub enum Action {
     /// A clean, which deletes file slices older than its earliest commit to
     /// retain. Not a commit, so it is loaded only by a caller that names it.
     Clean,
+    /// A savepoint, which pins the file slices of the completed commit it
+    /// shares its requested time with. Not a commit, so it is loaded only by a
+    /// caller that names it.
+    Savepoint,
 }
 
 impl FromStr for Action {
@@ -78,6 +82,7 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
     }
@@ -93,6 +98,7 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Savepoint => "savepoint",
         }
     }
 }
@@ -160,10 +166,40 @@ impl PartialOrd for Instant {
 }
 
 impl Ord for Instant {
+    /// By instant time string, as Java compares instant times, not by `epoch_millis`: a local
+    /// time skipped by a clock change maps past the times just after the gap, so ordering by
+    /// the moment would put its commit after later ones.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.epoch_millis
-            .cmp(&other.epoch_millis)
+        instant_time_sort_key(&self.requested_time)
+            .cmp(&instant_time_sort_key(&other.requested_time))
             .then_with(|| self.state.cmp(&other.state))
+    }
+}
+
+/// `instant_time` in a form whose string order is time order: a seconds-only
+/// `yyyyMMddHHmmss` time is read as its first millisecond, as it parses.
+pub(crate) fn instant_time_sort_key(instant_time: &str) -> std::borrow::Cow<'_, str> {
+    if instant_time.len() == 14 {
+        format!("{instant_time}000").into()
+    } else {
+        instant_time.into()
+    }
+}
+
+/// The moment a local wall-clock time names, resolved as Java's `LocalDateTime.atZone` does:
+/// the earlier of two moments in the hour repeated when clocks go back, and, for a time
+/// skipped when clocks go forward, the moment it would be under the offset before the gap.
+/// A commit minted in either hour stays on the timeline rather than failing to parse.
+fn local_to_utc(naive_dt: NaiveDateTime) -> DateTime<Utc> {
+    match Local.from_local_datetime(&naive_dt) {
+        LocalResult::Single(dt) => dt.to_utc(),
+        LocalResult::Ambiguous(a, b) => a.min(b).to_utc(),
+        LocalResult::None => {
+            // Offsets change at most a few times a year, so a day earlier is before the gap.
+            let before = Local.offset_from_utc_datetime(&(naive_dt - TimeDelta::days(1)));
+            let offset = TimeDelta::seconds(i64::from(before.local_minus_utc()));
+            DateTime::from_naive_utc_and_offset(naive_dt - offset, Utc)
+        }
     }
 }
 
@@ -327,8 +363,14 @@ impl Instant {
         let naive_dt = NaiveDateTime::parse_from_str(&timestamp[..14], "%Y%m%d%H%M%S")
             .map_err(|e| CoreError::Timeline(format!("Failed to parse timestamp: {e}")))?;
 
-        if timestamp.len() == 17 {
-            let millis: u32 = timestamp[14..]
+        if timestamp.len() >= 17 {
+            let millis: u32 = timestamp
+                .get(14..17)
+                .ok_or_else(|| {
+                    CoreError::Timeline(format!(
+                        "Cannot parse timestamp '{timestamp}': milliseconds do not end at a character boundary"
+                    ))
+                })?
                 .parse()
                 .map_err(|e| CoreError::Timeline(format!("Failed to parse milliseconds: {e}")))?;
             naive_dt
@@ -342,11 +384,7 @@ impl Instant {
     fn convert_to_timezone(naive_dt: NaiveDateTime, timezone: &str) -> Result<DateTime<Utc>> {
         match TimelineTimezoneValue::from_str(timezone)? {
             TimelineTimezoneValue::UTC => Ok(DateTime::from_naive_utc_and_offset(naive_dt, Utc)),
-            TimelineTimezoneValue::Local => Ok(Local
-                .from_local_datetime(&naive_dt)
-                .single()
-                .ok_or_else(|| CoreError::Timeline("Invalid local datetime".to_string()))?
-                .to_utc()),
+            TimelineTimezoneValue::Local => Ok(local_to_utc(naive_dt)),
         }
     }
 
@@ -409,7 +447,6 @@ impl Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
     fn test_action_methods() {
@@ -468,6 +505,21 @@ mod tests {
         let instant = Instant::from_str("20240103153000123.replacecommit.inflight")?;
         assert_eq!(instant.requested_time, "20240103153000123");
         assert_eq!(instant.action, Action::ReplaceCommit);
+        assert_eq!(instant.state, State::Inflight);
+
+        // Savepoint, in the layout 1 and layout 2 completed forms and inflight.
+        let instant = Instant::from_str("20240103153000123.savepoint")?;
+        assert_eq!(instant.action, Action::Savepoint);
+        assert_eq!(instant.state, State::Completed);
+        let instant = Instant::from_str("20240103153000123_20240103153001456.savepoint")?;
+        assert_eq!(instant.requested_time, "20240103153000123");
+        assert_eq!(
+            instant.completion_time.as_deref(),
+            Some("20240103153001456")
+        );
+        assert_eq!(instant.action, Action::Savepoint);
+        let instant = Instant::from_str("20240103153000123.savepoint.inflight")?;
+        assert_eq!(instant.action, Action::Savepoint);
         assert_eq!(instant.state, State::Inflight);
 
         Ok(())
@@ -537,12 +589,13 @@ mod tests {
     // (Windows ignores `TZ` and uses the OS timezone). Exercised off-Windows.
     #[cfg(not(windows))]
     #[test]
-    #[serial(env_vars)]
     fn test_create_instant_using_local_timezone() {
-        // Set a fixed timezone for consistent testing
-        let original_tz = std::env::var("TZ").ok();
-        unsafe {
-            std::env::set_var("TZ", "Etc/GMT+5"); // UTC-5 fixed timezone with no DST
+        // A fixed zone with no daylight saving time, UTC-5.
+        if !hudi_test::util::in_child_with_timezone(
+            "timeline::instant::tests::test_create_instant_using_local_timezone",
+            "Etc/GMT+5",
+        ) {
+            return;
         }
 
         let file_name = "20240103153000.commit";
@@ -552,14 +605,6 @@ mod tests {
 
         // Expected: In UTC+5, the offset should be exactly 5 hours
         assert_eq!(offset_seconds, 5 * 3600);
-
-        // Restore original TZ
-        unsafe {
-            match original_tz {
-                Some(tz) => std::env::set_var("TZ", tz),
-                None => std::env::remove_var("TZ"),
-            }
-        }
     }
 
     #[test]
@@ -653,6 +698,19 @@ mod tests {
         assert_eq!(dt.timestamp_millis() % 1000, 500);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_datetime_longer_than_17_digits_keeps_milliseconds() -> Result<()> {
+        let dt = Instant::parse_datetime("20240101000000123001", "UTC")?;
+        assert_eq!(dt.timestamp_millis(), 1_704_067_200_123);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_datetime_longer_value_with_multibyte_char_errors() {
+        assert!(Instant::parse_datetime("2024010100000012\u{e9}", "UTC").is_err());
     }
 
     #[test]
@@ -776,6 +834,7 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Savepoint,
         ] {
             let suffix = action.as_ref();
             assert_eq!(

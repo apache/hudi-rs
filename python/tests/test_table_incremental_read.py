@@ -33,8 +33,14 @@ admits exactly the update, whose completion sits between them — where
 """
 
 import pyarrow as pa
+import pytest
 
-from hudi import HudiQueryType, HudiReadOptions, HudiTable
+from hudi import (
+    HudiQueryType,
+    HudiReadOptions,
+    HudiTable,
+    HudiUnsupportedError,
+)
 from hudi._internal import get_test_table_path
 
 
@@ -169,3 +175,48 @@ def test_completion_time_on_table_version_6():
     assert all(commit.completion_time is None for commit in commits)
     # Incremental reads bound requested times on version 6.
     assert timeline.get_latest_completion_time() == commits[-1].requested_time
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_incremental_read_of_an_archived_table_is_refused_with_default_settings(
+    tmp_path, table_type
+):
+    """62 one-row upserts with default settings archive the early commits. A read
+    starting after the first commit, or with no start, used to return only the
+    rows of the active commits, with no error."""
+    path = str(tmp_path / table_type)
+    table = HudiTable.create(path, record_key="id", table_type=table_type)
+
+    def incremental():
+        return HudiReadOptions().with_query_type(HudiQueryType.Incremental)
+
+    from_zero = incremental().with_start_timestamp("0")
+    results = []
+    for i in range(62):
+        if i == 2:
+            # Nothing is archived yet, so "0" reads from the first commit.
+            batches = HudiTable(path).read(from_zero)
+            assert sum(batch.num_rows for batch in batches) == 2
+        results.append(table.upsert(pa.table({"id": [f"k{i}"], "v": [i]})))
+    table = HudiTable(path)
+
+    for options in (
+        incremental().with_start_timestamp(results[0].completion_time),
+        from_zero,
+        incremental(),
+    ):
+        with pytest.raises(
+            HudiUnsupportedError, match="before the active timeline begins"
+        ):
+            table.read(options)
+
+    # The error names where the active timeline begins, and a window starting
+    # there reads the active commits: the newest upserts, with none skipped.
+    with pytest.raises(HudiUnsupportedError) as refused:
+        table.read(incremental())
+    boundary = str(refused.value).split("begins at '")[1].split("'")[0]
+    assert f"start the window at '{boundary}'" in str(refused.value)
+    batches = table.read(incremental().with_start_timestamp(boundary))
+    ids = {i for b in batches for i in b.column("id").to_pylist()}
+    assert 0 < len(ids) < 62
+    assert ids == {f"k{i}" for i in range(62 - len(ids), 62)}

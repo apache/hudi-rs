@@ -29,7 +29,9 @@ use url::Url;
 use super::{AppendHandle, CreateHandle, DELETE_FIELD, MergeHandle, StagedWrite, write_error};
 use crate::Result;
 use crate::config::HudiConfigs;
-use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
+use crate::config::table::{
+    BaseFileFormatValue, HudiTableConfig, TableTypeValue, WRITABLE_TABLE_VERSIONS,
+};
 use crate::error::CoreError;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::{base_file::BaseFile, log_file::LogFile};
@@ -57,6 +59,8 @@ pub struct WriteHandleBuilder<H> {
     task_partition: Option<u32>,
     slice: InputSlice,
     log_version: Option<i32>,
+    empty_group: bool,
+    precombine: bool,
     handle: PhantomData<fn() -> H>,
 }
 
@@ -81,6 +85,8 @@ impl<H> WriteHandleBuilder<H> {
             task_partition: None,
             slice: InputSlice::default(),
             log_version: None,
+            empty_group: false,
+            precombine: true,
             handle: PhantomData,
         }
     }
@@ -186,7 +192,7 @@ impl<H> WriteHandleBuilder<H> {
         let version: isize = configs.get(HudiTableConfig::TableVersion)?.into();
         let table_type: String = configs.get(HudiTableConfig::TableType)?.into();
         let table_type: TableTypeValue = table_type.parse()?;
-        if !matches!(version, 8 | 9) {
+        if !WRITABLE_TABLE_VERSIONS.contains(&version) {
             return Err(CoreError::Unsupported(format!(
                 "staged writes support table versions 8 and 9, got {version}"
             )));
@@ -219,7 +225,7 @@ impl<H> WriteHandleBuilder<H> {
                 }
             }
         }
-        if let Some((field, _)) = DeleteContext::get_custom_delete_marker(&self.options) {
+        if let Some((field, _)) = DeleteContext::get_custom_delete_marker(&self.options)? {
             return Err(CoreError::Unsupported(format!(
                 "staged writes do not support custom delete marker field '{field}'"
             )));
@@ -282,16 +288,25 @@ impl<H> WriteHandleBuilder<H> {
                         "MergeHandle requires a COW base slice without log files".into(),
                     ));
                 }
-                let base = base
-                    .as_ref()
-                    .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
-                if base.commit_time > self.instant {
-                    return Err(write_error(format!(
-                        "base file from instant '{}' is newer than write instant '{}'",
-                        base.commit_time, self.instant
-                    )));
-                }
-                let token = merge_token(base, &self.instant, &self.token)?;
+                let token = if self.empty_group {
+                    if base.is_some() {
+                        return Err(write_error(
+                            "MergeHandle for an empty file group takes no base file",
+                        ));
+                    }
+                    self.token.clone()
+                } else {
+                    let base = base
+                        .as_ref()
+                        .ok_or_else(|| write_error("MergeHandle requires a base file"))?;
+                    if base.commit_time > self.instant {
+                        return Err(write_error(format!(
+                            "base file from instant '{}' is newer than write instant '{}'",
+                            base.commit_time, self.instant
+                        )));
+                    }
+                    merge_token(base, &self.instant, &self.token)?
+                };
                 format!("{}_{token}_{}.parquet", self.file_id, self.instant)
             }
             HandleKind::Append(version) => {
@@ -355,8 +370,10 @@ impl<H> WriteHandleBuilder<H> {
             first_file: logs.is_empty() && self.slice.base.is_none(),
             limit,
             marker_io_type: match kind {
-                HandleKind::Merge => MarkerIoType::Merge,
-                HandleKind::Create | HandleKind::Append(_) => MarkerIoType::Create,
+                HandleKind::Merge if self.slice.base.is_some() => MarkerIoType::Merge,
+                HandleKind::Create | HandleKind::Merge | HandleKind::Append(_) => {
+                    MarkerIoType::Create
+                }
             },
             marked: Arc::default(),
         })
@@ -374,6 +391,19 @@ impl WriteHandleBuilder<CreateHandle> {
 }
 
 impl WriteHandleBuilder<MergeHandle> {
+    /// Apply upserts and deletes to a COW file group with no committed base
+    /// file, instead of rewriting a supplied slice. Use it for the group's
+    /// flushes of the instant until one returns a status; a later flush passes
+    /// that output as its base file.
+    /// The output is the group's first base file under the supplied write token,
+    /// so its marker is CREATE, as Java's `FlinkCreateHandle` stores for a new
+    /// bucket. Each key keeps its winning operation, and winning deletes are
+    /// counted but write nothing.
+    pub fn with_empty_file_group(mut self) -> Self {
+        self.empty_group = true;
+        self
+    }
+
     /// Supply a table-relative base-file path. COW rewrites require an empty log list.
     pub fn with_file_slice(
         mut self,
@@ -394,6 +424,21 @@ impl WriteHandleBuilder<MergeHandle> {
 }
 
 impl WriteHandleBuilder<AppendHandle> {
+    /// Whether to reduce each key to its winning operation before writing the
+    /// blocks. On by default, which keeps the handle's behavior; off matches
+    /// Flink's `write.precombine=false`, Flink's own default outside COW upserts.
+    /// When off, every data row goes to the data block and every delete to the
+    /// delete block, in input order, and readers merge them. Because the delete
+    /// block follows the data block, a key's delete beats its upserts from the
+    /// same flush under commit-time ordering, and under event-time ordering
+    /// when its ordering value ties a later upsert's or is null. This holds for
+    /// file group reader version 2, the default; version 1 can resolve such
+    /// ties differently.
+    pub fn with_precombine(mut self, enabled: bool) -> Self {
+        self.precombine = enabled;
+        self
+    }
+
     /// Supply table-relative input paths. Omit this for the first log file of a group.
     pub fn with_file_slice(
         mut self,
@@ -419,8 +464,9 @@ impl WriteHandleBuilder<AppendHandle> {
             .log_version
             .filter(|v| *v > 0)
             .ok_or_else(|| write_error("a positive log version is required"))?;
+        let precombine = self.precombine;
         let staged = self.resolve(HandleKind::Append(version))?;
-        Ok(AppendHandle::new(staged, version))
+        Ok(AppendHandle::new(staged, version, precombine))
     }
 }
 

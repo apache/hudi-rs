@@ -31,7 +31,9 @@ use crate::file_group::log_file::BlockType;
 use crate::file_group::log_file::log_block::LogBlockContent;
 use crate::file_group::log_file::reader::LogFileReader;
 use crate::table::Table;
+use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
+use crate::write::append::{generate_instant_time, timeline_dir};
 
 const URI: &str = "memory://bucket/table";
 const FIRST: &str = "20261201000000001";
@@ -390,7 +392,7 @@ async fn test_append_coalesces_batches_and_preserves_ordered_tombstones() -> Res
     );
     let mut log = LogFileReader::new(configs, storage, &path).await?;
     let blocks = log
-        .read_all_blocks(&InstantRange::up_to(FIRST, "UTC"))
+        .read_all_blocks(&InstantRange::up_to(FIRST, "local"))
         .await?;
     assert_eq!(blocks[0].block_type, BlockType::ParquetData);
     assert_eq!(blocks[1].block_type, BlockType::Delete);
@@ -498,6 +500,329 @@ async fn test_append_reads_back_against_mor_base() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+fn timestamp_rows(
+    keys: &[&str],
+    millis: Vec<i64>,
+    micros: Vec<i64>,
+    deleted: bool,
+) -> Result<RecordBatch> {
+    use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+
+    Ok(RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMillisecondArray::from(millis)) as ArrayRef,
+        ),
+        (
+            "source_time",
+            Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef,
+        ),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![deleted; keys.len()])) as ArrayRef,
+        ),
+    ])?)
+}
+
+async fn timestamp_delete_fixture(
+    store: &Arc<InMemory>,
+) -> Result<(String, SchemaRef, RecordBatch)> {
+    use arrow_schema::TimeUnit;
+
+    let timestamp = |name: &str, unit| Field::new(name, DataType::Timestamp(unit, None), false);
+    let schema = Arc::new(Schema::new(vec![
+        timestamp("time", TimeUnit::Millisecond),
+        timestamp("source_time", TimeUnit::Microsecond),
+    ]));
+    let keys = &["older", "equal", "newer", "epoch"];
+    let mut base = create(store, FIRST)
+        .with_resolved_options(MOR)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base_path = base.path().to_owned();
+    base.write(&timestamp_rows(
+        keys,
+        vec![20, 20, -20, 1],
+        vec![1001; 4],
+        false,
+    )?)
+    .await?;
+    base.close().await?;
+    let deletes = timestamp_rows(
+        keys,
+        vec![19, 20, -19, 0],
+        vec![1001, 1000, 1001, 1002],
+        true,
+    )?;
+    Ok((base_path, schema, deletes))
+}
+
+fn sorted_record_keys(batch: &RecordBatch) -> Result<Vec<&str>> {
+    let mut keys: Vec<_> = string_column(batch, "_hoodie_record_key")?
+        .iter()
+        .flatten()
+        .collect();
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+#[tokio::test]
+async fn test_append_timestamp_deletes_respect_event_time_in_both_readers() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, deletes) = timestamp_delete_fixture(&store).await?;
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append.write(&deletes).await?;
+    append.close().await?;
+
+    assert_timestamp_keys(&store, &base_path, &[&log_path], &["epoch", "older"]).await
+}
+
+#[tokio::test]
+async fn test_cdc_delta_compares_timestamp_deletes_in_milliseconds() -> Result<()> {
+    use crate::cdc::CdcFileSplit;
+    use crate::file_group::file_slice::FileSlicePaths;
+    use crate::metadata::meta_field::Operation;
+    use futures::TryStreamExt;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    // Keep both mutations for each key so CDC must merge them within the delta.
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .with_precombine(false)
+        .build()?;
+    let log_file = append.path().to_owned();
+    let keys = &["older", "equal"];
+    append
+        .write(&timestamp_rows(keys, vec![22, 22], vec![1001; 2], false)?)
+        .await?;
+    append
+        .write(&timestamp_rows(keys, vec![21, 22], vec![1001; 2], true)?)
+        .await?;
+    append.close().await?;
+
+    let reader = FileGroupReader::builder(URI)
+        .with_object_store(store)
+        .with_resolved_options(
+            MOR.into_iter()
+                .chain([("hoodie.timeline.layout.version", "2")]),
+        )
+        .build()?;
+    for (base_file, expected) in [
+        (
+            Some(base_path),
+            vec![
+                ("older", Operation::UpdateBefore),
+                ("older", Operation::UpdateAfter),
+                ("equal", Operation::Delete),
+            ],
+        ),
+        (None, vec![("older", Operation::Insert)]),
+    ] {
+        let split = CdcFileSplit::LogFile {
+            before_file_slice: FileSlicePaths {
+                base_file,
+                log_files: vec![],
+            },
+            log_file: log_file.clone(),
+        };
+        let changes: Vec<_> = reader
+            .read_cdc_file_split_stream(SECOND, &split, &ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        let mut actual = Vec::new();
+        for change in &changes {
+            let keys = string_column(&change.rows, "_hoodie_record_key")?;
+            for (i, op) in change.operations.values().iter().enumerate() {
+                actual.push((keys.value(i), Operation::try_from(*op)?));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_submillisecond_delete_beats_a_later_upsert_in_both_readers() -> Result<()> {
+    use arrow_array::TimestampMicrosecondArray;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    let keys = &["older", "equal", "newer", "epoch"];
+    // The delete block can carry finer timestamps than the data column.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                19_999, 20_000, 20_001, 21_000,
+            ])) as ArrayRef,
+        ),
+    ])?;
+    let delete_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(&deletes, &[0, 1, 2, 3], SECOND, "p=1", &["time".into()])?;
+    store
+        .put(&Path::from(format!("table/{delete_path}")), block.into())
+        .await
+        .map_err(crate::storage::error::StorageError::from)?;
+
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time("20261201000000003")
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[&delete_path])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append
+        .write(&timestamp_rows(keys, vec![20; 4], vec![1001; 4], false)?)
+        .await?;
+    append.close().await?;
+
+    // Only an exact tie at 20 ms lets commit time decide the winner.
+    assert_timestamp_keys(
+        &store,
+        &base_path,
+        &[&delete_path, &log_path],
+        &["equal", "older"],
+    )
+    .await
+}
+
+async fn assert_timestamp_keys(
+    store: &Arc<InMemory>,
+    base_path: &str,
+    log_paths: &[&str],
+    expected: &[&str],
+) -> Result<()> {
+    for version in ["1", "2"] {
+        let reader = FileGroupReader::builder(URI)
+            .with_object_store(store.clone())
+            .with_resolved_options(MOR.into_iter().chain([
+                ("hoodie.timeline.layout.version", "2"),
+                ("hoodie.read.file.group.reader.version", version),
+            ]))
+            .build()?;
+        let result = reader
+            .read_file_slice_from_paths(base_path, log_paths, &ReadOptions::new())
+            .await?;
+        assert_eq!(sorted_record_keys(&result)?, expected, "reader v{version}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_block_timestamp_ordering_compares_each_composite_field_in_v2() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, deletes) = timestamp_delete_fixture(&store).await?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["source_time", "time"]).await?;
+    // A 1 µs difference decides "equal" and "epoch". For the other keys
+    // the first field ties, so the millisecond field must break the tie.
+    assert_eq!(sorted_record_keys(&result)?, ["equal", "older"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_composite_delete_long_wrapper_preserves_milliseconds() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, _) = timestamp_delete_fixture(&store).await?;
+    // Java can store native column ticks in LongWrapper. Both rows tie
+    // on source_time, so only the delete at exactly 20 ms should win.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["older", "equal"])) as ArrayRef,
+        ),
+        ("time", Arc::new(Int64Array::from(vec![19, 20])) as ArrayRef),
+        (
+            "source_time",
+            Arc::new(Int64Array::from(vec![1001; 2])) as ArrayRef,
+        ),
+    ])?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["source_time", "time"]).await?;
+    assert_eq!(sorted_record_keys(&result)?, ["epoch", "newer", "older"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_block_submillisecond_difference_precedes_next_field() -> Result<()> {
+    use arrow_array::TimestampMicrosecondArray;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, _) = timestamp_delete_fixture(&store).await?;
+    // Both base rows start at (20 ms, 1001 µs). Only an exact tie on
+    // the first field lets the lower second field save the row.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["older", "equal"])) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![20_000, 20_001])) as ArrayRef,
+        ),
+        (
+            "source_time",
+            Arc::new(TimestampMicrosecondArray::from(vec![1000; 2])) as ArrayRef,
+        ),
+    ])?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["time", "source_time"]).await?;
+    assert_eq!(sorted_record_keys(&result)?, ["epoch", "newer", "older"]);
+    Ok(())
+}
+
+async fn read_composite_deletes(
+    store: Arc<InMemory>,
+    base_path: &str,
+    deletes: &RecordBatch,
+    fields: [&str; 2],
+) -> Result<RecordBatch> {
+    // Table config validation accepts only one ordering field. Exercise the
+    // composite block encoder and v2 reader with an externally planned slice.
+    let configs = Arc::new(HudiConfigs::new(MOR.into_iter().chain([
+        ("hoodie.base.path", URI),
+        ("hoodie.timeline.layout.version", "2"),
+        ("hoodie.read.file.group.reader.version", "2"),
+        ("hoodie.table.ordering.fields", &fields.join(",")),
+    ])));
+    let storage =
+        Storage::new_with_object_store(url::Url::parse(URI).unwrap(), store, configs.clone());
+    let log_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(
+        deletes,
+        &(0..deletes.num_rows() as u32).collect::<Vec<_>>(),
+        SECOND,
+        "p=1",
+        &fields.map(str::to_owned),
+    )?;
+    storage.put_file(&log_path, block).await?;
+    FileGroupReader::from_storage(configs, storage)?
+        .read_file_slice_from_paths(base_path, [&log_path], &ReadOptions::new())
+        .await
 }
 
 #[tokio::test]
@@ -666,6 +991,372 @@ async fn test_invalid_input_cannot_publish_an_earlier_valid_batch() -> Result<()
             result,
             Err(CoreError::Unsupported(message)) if message.contains("custom delete marker")
         ));
+    }
+    Ok(())
+}
+
+/// A table on local storage without the metadata table, so the completed
+/// instant alone publishes the staged files.
+async fn local_table(dir: &std::path::Path, table_type: &str, ordering: bool) -> Result<Table> {
+    let mut builder = Table::create(dir.to_str().unwrap())
+        .with_table_name("test")
+        .with_table_type(table_type.parse()?)
+        .with_metadata_table_enabled(false)
+        .with_record_index_enabled(false);
+    if ordering {
+        builder = builder.with_ordering_fields(["time"]);
+    }
+    builder.create().await
+}
+
+/// Request and fence an instant the way an external coordinator does
+/// before its handles stage files.
+async fn begin(table: &Table, action: Action) -> Result<String> {
+    let instant = generate_instant_time("local").await;
+    crate::write::fence_timeline_instant(
+        &table.file_system_view.storage,
+        &timeline_dir(table),
+        &instant,
+        action,
+        Vec::new(),
+        crate::write::inflight_commit_metadata_bytes("UPSERT", true)?,
+    )
+    .await?;
+    Ok(instant)
+}
+
+/// Complete `instant` with the handles' statuses and return the snapshot as
+/// sorted `(record key, value)` pairs.
+async fn commit_and_read(
+    table: &Table,
+    instant: &str,
+    action: Action,
+    statuses: Vec<WriteStatus>,
+) -> Result<Vec<(String, i64)>> {
+    let bytes = crate::write::commit_metadata_bytes(
+        table,
+        "UPSERT",
+        crate::write::stats_by_partition(statuses.into_iter().map(|s| s.stat).collect()),
+        None,
+        schema().as_ref(),
+    )?;
+    let completed =
+        Instant::new_completed(instant, action, Some(generate_instant_time("local").await))?;
+    table
+        .file_system_view
+        .storage
+        .put_file_if_absent(
+            &completed.relative_path_with_base(&timeline_dir(table))?,
+            bytes,
+        )
+        .await?;
+    let table = Table::new(table.base_url().as_str()).await?;
+    let mut rows = Vec::new();
+    for batch in table.read(&ReadOptions::new()).await? {
+        let keys = string_column(&batch, "_hoodie_record_key")?;
+        let values = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        rows.extend(
+            keys.iter()
+                .zip(values.iter())
+                .map(|(key, value)| (key.unwrap().to_owned(), value.unwrap())),
+        );
+    }
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+fn local<H>(builder: WriteHandleBuilder<H>, table: &Table, instant: &str) -> WriteHandleBuilder<H> {
+    builder
+        .with_resolved_options(table.hudi_configs.as_options())
+        .with_data_schema(schema())
+        .with_instant_time(instant)
+        .with_partition_path("")
+        .with_file_id("group-0")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(5)
+}
+
+#[tokio::test]
+async fn test_merge_can_apply_mutations_to_a_new_cow_group() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let options = OPTIONS.into_iter().chain([
+        ("hoodie.record.merge.mode", "EVENT_TIME_ORDERING"),
+        ("hoodie.table.ordering.fields", "time"),
+    ]);
+    let empty_group = || {
+        group(MergeHandle::builder(URI), &store)
+            .with_instant_time(FIRST)
+            .with_resolved_options(options.clone())
+            .with_empty_file_group()
+    };
+    let mut handle = empty_group().build()?;
+    let output = handle.path().to_owned();
+    assert_eq!(output, format!("p=1/group-0_0-1-0_{FIRST}.parquet"));
+    handle
+        .write(&batch(
+            &["a", "a", "b", "b", "absent"],
+            &[Some(13), Some(12), Some(25), None, None],
+            &[Some(3), Some(2), Some(5), Some(5), None],
+            &[false, false, false, true, true],
+        ))
+        .await?;
+    let stat = handle.close().await?.unwrap();
+    assert_eq!(stat.stat().num_writes, Some(1));
+    assert_eq!(stat.stat().num_inserts, Some(1));
+    assert_eq!(stat.stat().num_update_writes, Some(0));
+    assert_eq!(stat.stat().num_deletes, Some(2));
+    assert_eq!(stat.stat().prev_commit.as_deref(), Some("null"));
+    assert_eq!(stat.stat().prev_base_file, None);
+    let rows = read_base(&store, &output).await?;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(string_column(&rows, "_hoodie_record_key")?.value(0), "a");
+    assert_eq!(
+        string_column(&rows, "_hoodie_file_name")?.value(0),
+        output.rsplit('/').next().unwrap()
+    );
+    assert!(rows.column_by_name(DELETE_FIELD).is_none());
+    assert_eq!(
+        rows.column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        13
+    );
+    assert_eq!(
+        merge(&store, &output)
+            .with_instant_time(FIRST)
+            .build()?
+            .path(),
+        format!("p=1/group-0_0-1-0-0_{FIRST}.parquet")
+    );
+
+    let mut deletes = empty_group().with_write_token("0-1-1").build()?;
+    let deleted_path = deletes.path().to_owned();
+    deletes
+        .write(&batch(
+            &["a", "a", "absent"],
+            &[Some(1), None, None],
+            &[Some(1), Some(2), None],
+            &[false, true, true],
+        ))
+        .await?;
+    assert!(deletes.close().await?.is_none());
+    assert!(
+        store
+            .get(&Path::from(format!("table/{deleted_path}")))
+            .await
+            .is_err()
+    );
+
+    let base_supplied = empty_group()
+        .with_write_token("0-1-2")
+        .with_file_slice(Some(&output), &[])
+        .build();
+    assert!(
+        matches!(base_supplied, Err(CoreError::Write(ref m)) if m.contains("takes no base file"))
+    );
+    assert!(matches!(
+        empty_group().with_resolved_options(MOR).build(),
+        Err(CoreError::Unsupported(ref m)) if m.contains("requires a COW base slice")
+    ));
+    Ok(())
+}
+
+/// An empty-group merge, committed, reads back one winner per key under
+/// event-time and commit-time ordering.
+#[tokio::test]
+async fn test_empty_group_merge_commits_and_reads_back() -> Result<()> {
+    for (event_time, expected) in [(true, vec![("a", 13), ("d", 40)]), (false, vec![("a", 12)])] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = local_table(dir.path(), "COPY_ON_WRITE", event_time).await?;
+        let instant = begin(&table, Action::Commit).await?;
+        let mut handle = local(
+            MergeHandle::builder(table.base_url().as_str()),
+            &table,
+            &instant,
+        )
+        .with_empty_file_group()
+        .build()?;
+        handle
+            .write(&batch(
+                &["a", "a", "b", "b", "absent"],
+                &[Some(13), Some(12), Some(25), None, None],
+                &[Some(3), Some(2), Some(5), Some(5), None],
+                &[false, false, false, true, true],
+            ))
+            .await?;
+        handle
+            .write(&batch(
+                &["d", "d"],
+                &[Some(40), None],
+                &[Some(1), Some(0)],
+                &[false, true],
+            ))
+            .await?;
+        let status = handle.close().await?.unwrap();
+        let rows = commit_and_read(&table, &instant, Action::Commit, vec![status]).await?;
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        assert_eq!(rows, expected, "event time: {event_time}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_append_can_keep_all_mutations_in_flushed_blocks() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(FIRST)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_precombine(false)
+        .build()?;
+    let path = handle.path().to_owned();
+    handle
+        .write(&batch(
+            &["a", "a", "a"],
+            &[Some(13), None, Some(16)],
+            &[Some(3), Some(5), Some(6)],
+            &[false, true, false],
+        ))
+        .await?;
+    handle
+        .write(&batch(&["a"], &[None], &[Some(4)], &[true]))
+        .await?;
+    let stat = handle.close().await?;
+    assert_eq!(stat.stat().num_writes, Some(2));
+    assert_eq!(stat.stat().num_inserts, Some(2));
+    assert_eq!(stat.stat().num_deletes, Some(2));
+    assert_eq!(stat.stat().total_log_records, Some(4));
+    assert_eq!(stat.stat().total_log_blocks, Some(2));
+    let configs = Arc::new(HudiConfigs::new(MOR));
+    let storage = Storage::new_with_object_store(
+        url::Url::parse(URI).unwrap(),
+        store.clone(),
+        configs.clone(),
+    );
+    let mut log = LogFileReader::new(configs, storage, &path).await?;
+    let blocks = log
+        .read_all_blocks(&InstantRange::up_to(FIRST, "UTC"))
+        .await?;
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].block_type, BlockType::ParquetData);
+    assert_eq!(blocks[1].block_type, BlockType::Delete);
+    let LogBlockContent::Records(data) = &blocks[0].content else {
+        panic!("expected Parquet records");
+    };
+    let rows = &data.data_batches[0];
+    let values = rows
+        .column_by_name("value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(values.values().as_ref(), &[13, 16]);
+    let LogBlockContent::Records(deletes) = &blocks[1].content else {
+        panic!("expected delete records");
+    };
+    let deletes = &deletes.delete_batches[0].0;
+    assert_eq!(
+        string_column(deletes, "recordKey")?
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        ["a", "a"]
+    );
+    let ordering = deletes
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(ordering.values().as_ref(), &[5, 4]);
+    Ok(())
+}
+
+/// A flush without precombine, committed, reads back with the reader's
+/// merge, which applies the delete block last: under commit time its deletes
+/// win, and under event time they win ties (`c`) and with no ordering value
+/// (`e`). The default still reduces before writing.
+#[tokio::test]
+async fn test_append_without_precombine_commits_and_reads_back() -> Result<()> {
+    for (event_time, precombine, writes, expected) in [
+        (true, false, 6, vec![("a", 16), ("b", 20)]),
+        (
+            true,
+            true,
+            4,
+            vec![("a", 16), ("b", 20), ("c", 31), ("e", 51)],
+        ),
+        (false, false, 6, vec![("b", 21)]),
+        (
+            false,
+            true,
+            4,
+            vec![("a", 16), ("b", 21), ("c", 31), ("e", 51)],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = local_table(dir.path(), "MERGE_ON_READ", event_time).await?;
+        let instant = begin(&table, Action::DeltaCommit).await?;
+        let mut builder = local(
+            AppendHandle::builder(table.base_url().as_str()),
+            &table,
+            &instant,
+        )
+        .with_log_version(1);
+        if !precombine {
+            builder = builder.with_precombine(false);
+        }
+        let mut handle = builder.build()?;
+        handle
+            .write(&batch(
+                &["a", "a", "a", "b", "c", "c", "e", "e"],
+                &[
+                    Some(13),
+                    None,
+                    Some(16),
+                    Some(20),
+                    None,
+                    Some(31),
+                    None,
+                    Some(51),
+                ],
+                &[
+                    Some(3),
+                    Some(5),
+                    Some(6),
+                    Some(2),
+                    Some(4),
+                    Some(4),
+                    None,
+                    Some(9),
+                ],
+                &[false, true, false, false, true, false, true, false],
+            ))
+            .await?;
+        handle
+            .write(&batch(&["b"], &[Some(21)], &[Some(1)], &[false]))
+            .await?;
+        let status = handle.close().await?;
+        assert_eq!(status.stat().num_writes, Some(writes));
+        let rows = commit_and_read(&table, &instant, Action::DeltaCommit, vec![status]).await?;
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        assert_eq!(
+            rows, expected,
+            "event time: {event_time}, precombine: {precombine}"
+        );
     }
     Ok(())
 }

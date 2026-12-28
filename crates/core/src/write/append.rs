@@ -55,6 +55,12 @@ use crate::write::{WriteResult, table_version};
 
 static LAST_EPOCH_MILLIS: AtomicI64 = AtomicI64::new(0);
 
+/// The last instant time minted in UTC and in local time, guarded by
+/// `generate_instant_time`'s lock. Instants order by their time strings, and a local
+/// time can go back when clocks do, so each zone's strings must rise on their own.
+static LAST_MINTED: std::sync::Mutex<[String; 2]> =
+    std::sync::Mutex::new([String::new(), String::new()]);
+
 /// Append one or more record batches as a single INSERT commit.
 pub async fn append_batches(
     table: &mut Table,
@@ -64,6 +70,9 @@ pub async fn append_batches(
     // Ahead of the version dispatch: the version 6 path never reaches the
     // checks every other write takes.
     crate::write::ensure_parquet_base_file_format(table)?;
+    crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+        table.hudi_configs.raw_options(),
+    )?;
     let version = table_version(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     if version < 9 && !options.variant_shredding.is_empty() {
@@ -100,8 +109,9 @@ pub async fn append_batches(
     } else {
         Action::Commit
     };
-    let timeline_dir = timeline_dir(table);
     let storage = table.file_system_view.storage.clone();
+    let fence = crate::write::WriteFence::new(table, false)?;
+    let inflight_bytes = crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?;
     let lock = crate::write::lock::lock_provider_for(table);
     // Critical section 1: mint the instant and fence it, then work unlocked.
     let cs1 = lock.lock().await?;
@@ -109,16 +119,16 @@ pub async fn append_batches(
         &table.hudi_configs,
     ))
     .await;
-    crate::write::fence_timeline_instant(
-        storage.as_ref(),
-        &timeline_dir,
-        &request_instant,
-        action.clone(),
-        Vec::new(),
-        crate::write::inflight_commit_metadata_bytes("INSERT", layout_two)?,
-    )
-    .await?;
-    drop(cs1);
+    fence
+        .fence(
+            &request_instant,
+            action.clone(),
+            Vec::new(),
+            inflight_bytes,
+            cs1,
+            async { Ok(()) },
+        )
+        .await?;
 
     // Group rows across batches by partition path: per partition, each batch's
     // rows in batch order.
@@ -154,8 +164,14 @@ pub async fn append_batches(
 
     let mut write_stats: HashMap<String, Vec<HoodieWriteStat>> = HashMap::new();
     let mut files_mdt = Vec::new();
-    let rli_instant_millis = crate::index::is_record_index_enabled(table)
-        .then(|| crate::write::metadata::instant_millis(&table.hudi_configs, &request_instant));
+    let rli_instant_millis = if crate::index::is_record_index_enabled(table) {
+        Some(crate::write::metadata::instant_millis(
+            &table.hudi_configs,
+            &request_instant,
+        )?)
+    } else {
+        None
+    };
     let mut stats_updates = Vec::new();
     let mut written_paths: Vec<String> = Vec::new();
     let max_records = max_records_per_file(table);
@@ -166,6 +182,20 @@ pub async fn append_batches(
     // Stable partition iteration so partition_id assignment is deterministic.
     let mut partition_rows_sorted: Vec<_> = partition_rows.into_iter().collect();
     partition_rows_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // The partition metadata checks run together (bounded) rather than one per
+    // partition in the planning loop below, so their round trips do not grow
+    // with the partitions this write touches (#1444). They still land before
+    // any data file is put.
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        partition_rows_sorted
+            .iter()
+            .map(|(partition, _)| partition.clone()),
+        &request_instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
 
     // Plan every output file name up front and write markers before any data
     // file is put — rollback of a crashed write is driven by these markers.
@@ -209,12 +239,6 @@ pub async fn append_batches(
             .iter()
             .map(|(batch_idx, rows)| take_rows(&batches[*batch_idx], rows))
             .collect::<Result<Vec<_>>>()?;
-        crate::write::ensure_partition_metadata(
-            storage.as_ref(),
-            &partition_path,
-            &request_instant,
-        )
-        .await?;
         // The partition's record keys, in the order its pieces hold the rows,
         // moved out of the derived keys file by file. Made after the await: a
         // borrowing iterator held across it defeats the future's Send check.
@@ -573,6 +597,7 @@ fn ensure_rows_present(batches: &[RecordBatch]) -> Result<usize> {
 /// `complete_write` with the version 8 path, and a crashed write leaves
 /// nothing on the timeline for a later writer to roll back.
 async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<WriteResult> {
+    crate::write::lock::ensure_supported_concurrency(&table.hudi_configs)?;
     ensure_batches_share_schema(batches)?;
     let batches = &match_table_schema(table, batches).await?;
     let schema = batches[0].schema();
@@ -705,7 +730,7 @@ async fn ensure_no_metadata_table(table: &Table) -> Result<()> {
         .await?
         .iter()
         .any(|dir| dir == "metadata");
-    if partitions.iter().any(|p| !p.is_empty()) || has_metadata_dir {
+    if !partitions.is_empty() || has_metadata_dir {
         return Err(CoreError::Unsupported(
             "append below table version 8 supports only tables without a metadata table"
                 .to_string(),
@@ -744,30 +769,46 @@ const MAX_EXPECTED_CLOCK_SKEW_MS: u64 = 1;
 ///
 /// Under a process-wide lock: capture the clock, wait out the max expected
 /// clock skew, and return the captured time — retrying (never bumping +1) until
-/// it exceeds every previously minted instant. Used for both requested and
-/// completion timestamps, so completion times are strictly greater than the
-/// requested times minted before them. Format `yyyyMMddHHmmssSSS`, in
-/// `timezone`: the table's `hoodie.table.timeline.timezone` as
+/// it exceeds every previously minted instant, both as epoch millis and as a
+/// time string in its zone. Java compares the strings: after clocks go back, a
+/// local time string falls below the ones minted before the change, and the
+/// mint waits until local time passes them again, up to the hour the clocks
+/// repeat. The lock is released between attempts, so a mint waiting for its
+/// zone's clock does not hold up mints in the other zone. Used for both
+/// requested and completion timestamps, so completion times are strictly
+/// greater than the requested times minted before them. Format
+/// `yyyyMMddHHmmssSSS`, in `timezone`: the table's `hoodie.table.timeline.timezone` as
 /// [`crate::write::metadata::timeline_timezone`] resolves it, so each table's
 /// instants follow its own zone even when tables in other zones are written in
 /// the same process.
 pub(crate) async fn generate_instant_time(timezone: &str) -> String {
     let local = !timezone.eq_ignore_ascii_case("utc");
     static TIME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = TIME_LOCK.lock().await;
     loop {
+        // Tokio's mutex is fair, so a mint queued behind a rejected attempt
+        // runs before that attempt's retry.
+        let _guard = TIME_LOCK.lock().await;
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        // Store is race-free: all mints serialize through TIME_LOCK.
-        if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire) {
-            LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
-            let format = "%Y%m%d%H%M%S%3f";
-            return if local {
-                now.with_timezone(&chrono::Local).format(format).to_string()
-            } else {
-                now.format(format).to_string()
-            };
+        let format = "%Y%m%d%H%M%S%3f";
+        let minted = if local {
+            now.with_timezone(&chrono::Local).format(format).to_string()
+        } else {
+            now.format(format).to_string()
+        };
+        // Stores are race-free: all mints serialize through TIME_LOCK. The guard is
+        // dropped before the next await, so the write futures stay `Send`.
+        {
+            let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
+            let last_in_zone = &mut last[usize::from(local)];
+            if candidate_millis > LAST_EPOCH_MILLIS.load(Ordering::Acquire)
+                && minted.as_str() > last_in_zone.as_str()
+            {
+                LAST_EPOCH_MILLIS.store(candidate_millis, Ordering::Release);
+                *last_in_zone = minted.clone();
+                return minted;
+            }
         }
     }
 }
@@ -1746,6 +1787,41 @@ mod tests {
         )
         .unwrap();
         assert!(table.append([id_batch(1), other]).await.is_err());
+    }
+
+    /// A local-time mint that waits for local time to pass its last instant,
+    /// as after clocks go back, must not hold up mints in UTC.
+    #[tokio::test]
+    async fn test_generate_instant_time_local_wait_does_not_block_utc() {
+        // Seconds ahead only: other tests in this binary mint local times too,
+        // and they wait out the seed as well.
+        let ahead = (Utc::now() + chrono::Duration::seconds(3))
+            .with_timezone(&chrono::Local)
+            .format("%Y%m%d%H%M%S%3f")
+            .to_string();
+        {
+            let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
+            if last[1] < ahead {
+                last[1] = ahead.clone();
+            }
+        }
+        let local = tokio::spawn(generate_instant_time("local"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!local.is_finished(), "the local mint must wait for {ahead}");
+
+        let utc = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            generate_instant_time("UTC"),
+        )
+        .await
+        .expect("a UTC mint must not wait for a local-time mint");
+        assert_eq!(utc.len(), 17);
+
+        let local = tokio::time::timeout(std::time::Duration::from_secs(30), local)
+            .await
+            .expect("the local mint must finish once local time passes the seed")
+            .unwrap();
+        assert!(local > ahead, "{local} must follow {ahead}");
     }
 }
 

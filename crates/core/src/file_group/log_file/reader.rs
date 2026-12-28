@@ -1062,7 +1062,7 @@ mod tests {
             let eager_storage = Storage::new_with_base_url(base_url.clone())?;
             let mut eager = LogFileReader::new(configs.clone(), eager_storage, name).await?;
             let eager_blocks = eager
-                .read_all_blocks(&InstantRange::up_to("99991231235959999", "UTC"))
+                .read_all_blocks(&InstantRange::up_to("99991231235959999", "local"))
                 .await?;
             assert_eq!(eager_blocks.len(), blocks.len());
             for (lazy, eager) in blocks.iter().zip(eager_blocks.iter()) {
@@ -1178,7 +1178,7 @@ mod tests {
         let mut eager =
             LogFileReader::new(hudi_configs.clone(), storage.clone(), file_name).await?;
         let eager_blocks = eager
-            .read_all_blocks(&InstantRange::up_to("99991231235959999", "utc"))
+            .read_all_blocks(&InstantRange::up_to("99991231235959999", "local"))
             .await?;
 
         let mut lazy =
@@ -1277,7 +1277,7 @@ mod tests {
 
             let eager = create_log_file_reader(dir, &file_name)
                 .await?
-                .read_all_blocks(&InstantRange::up_to("99991231235959999", "utc"))
+                .read_all_blocks(&InstantRange::up_to("99991231235959999", "local"))
                 .await?;
             let types: Vec<_> = eager.iter().map(|b| b.block_type.clone()).collect();
             assert_eq!(types, expected, "{bytes_after_magic} bytes after the magic");
@@ -1603,7 +1603,7 @@ mod tests {
 
         let mut eager_reader = create_log_file_reader(&dir, &file_name).await?;
         let eager = eager_reader
-            .read_all_blocks(&InstantRange::up_to("29991231235959999", "utc"))
+            .read_all_blocks(&InstantRange::up_to("29991231235959999", "local"))
             .await?;
 
         let dir_url = parse_uri(&dir)?;
@@ -1645,7 +1645,7 @@ mod tests {
         let (dir, file_name) = get_valid_log_avro_data();
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
         let mut blocks = reader
-            .read_all_blocks(&InstantRange::up_to("29991231235959999", "utc"))
+            .read_all_blocks(&InstantRange::up_to("29991231235959999", "local"))
             .await?;
         let decoder = Decoder::new(Arc::new(HudiConfigs::new([(
             HudiTableConfig::OrderingFields,
@@ -1687,20 +1687,24 @@ mod tests {
             "20250316025816068".to_string(),
         )]);
         assert!(
-            !reader
-                .should_skip_block(&in_window, &InstantRange::up_to("20250316025816068", "utc"))?,
+            !reader.should_skip_block(
+                &in_window,
+                &InstantRange::up_to("20250316025816068", "local")
+            )?,
             "a block at the window's inclusive end must be read"
         );
         assert!(
-            reader
-                .should_skip_block(&in_window, &InstantRange::up_to("20250316025816067", "utc"))?,
+            reader.should_skip_block(
+                &in_window,
+                &InstantRange::up_to("20250316025816067", "local")
+            )?,
             "a block past the window's end must be skipped"
         );
 
         let err = reader
             .should_skip_block(
                 &HashMap::new(),
-                &InstantRange::up_to("20250316025816068", "utc"),
+                &InstantRange::up_to("20250316025816068", "local"),
             )
             .expect_err("a header with no instant time must be an error");
         assert!(err.to_string().contains("Instant time"), "got: {err}");
@@ -1824,7 +1828,7 @@ mod tests {
         let mut eager =
             LogFileReader::new(hudi_configs.clone(), storage.clone(), &file_name).await?;
         let eager_blocks = eager
-            .read_all_blocks(&InstantRange::up_to("99991231235959999", "utc"))
+            .read_all_blocks(&InstantRange::up_to("99991231235959999", "local"))
             .await?;
         assert_eq!(
             eager_blocks
@@ -1896,7 +1900,7 @@ mod tests {
         let mut reader = LogFileReader::new(hudi_configs, storage, &file_name).await?;
 
         // Everything is out of the window, so every block takes the skip path.
-        let instant_range = InstantRange::up_to("20200101000000000", "utc");
+        let instant_range = InstantRange::up_to("20200101000000000", "local");
         let mut skipped = 0;
         while let Some(block) = reader.read_next_block(&instant_range).await? {
             assert!(block.skipped, "a block below the window must be skipped");
@@ -1915,7 +1919,7 @@ mod tests {
     async fn test_read_log_file_with_avro_data_block() -> Result<()> {
         let (dir, file_name) = get_valid_log_avro_data();
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
-        let instant_range = InstantRange::up_to("20250316025828811", "utc");
+        let instant_range = InstantRange::up_to("20250316025828811", "local");
         let blocks = reader.read_all_blocks(&instant_range).await?;
         assert_eq!(blocks.len(), 1);
 
@@ -1941,7 +1945,7 @@ mod tests {
     async fn test_read_log_file_with_parquet_data_block() -> Result<()> {
         let (dir, file_name) = get_valid_log_parquet_data();
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
-        let instant_range = InstantRange::up_to("20250113230424191", "utc");
+        let instant_range = InstantRange::up_to("20250113230424191", "local");
         let blocks = reader.read_all_blocks(&instant_range).await?;
         assert_eq!(blocks.len(), 1);
 
@@ -1967,7 +1971,7 @@ mod tests {
     async fn test_read_log_file_with_delete_block() -> Result<()> {
         let (dir, file_name) = get_valid_log_delete();
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
-        let instant_range = InstantRange::up_to("20250618054714114", "utc");
+        let instant_range = InstantRange::up_to("20250618054714114", "local");
         let blocks = reader.read_all_blocks(&instant_range).await?;
         assert_eq!(blocks.len(), 1, "Expected one delete block");
 
@@ -2021,7 +2025,7 @@ mod tests {
     async fn test_read_log_file_with_rollback_block() -> Result<()> {
         let (dir, file_name) = get_valid_log_rollback();
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
-        let instant_range = InstantRange::up_to("20250126040936578", "utc");
+        let instant_range = InstantRange::up_to("20250126040936578", "local");
         let blocks = reader.read_all_blocks(&instant_range).await?;
         assert_eq!(blocks.len(), 1, "Expected one rollback block");
 
@@ -2071,7 +2075,7 @@ mod tests {
         let mut reader = create_log_file_reader(&dir, &file_name).await?;
 
         // choose an end timestamp earlier than the block's instant time so it should be skipped
-        let instant_range = InstantRange::up_to("20200101000000000", "utc");
+        let instant_range = InstantRange::up_to("20200101000000000", "local");
 
         // call the internal reader to inspect the skipped block
         let maybe_block = reader.read_next_block(&instant_range).await?;

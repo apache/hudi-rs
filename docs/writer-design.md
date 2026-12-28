@@ -147,11 +147,68 @@ registry). Two short critical sections per write:
 The data-writing work between the two sections runs outside any lock.
 
 A table supports one writer handle at a time, including across `Table`
-handles in the same process. The lock does not make concurrent writers safe:
-planning reads a snapshot taken before the request section, nothing detects
-conflicts at completion, and eager rollback (§3.4) treats every pending write
-instant as failed, so a second writer can roll back a write that is still
-running.
+handles in the same process. A write refuses `hoodie.write.concurrency.mode`
+other than `SINGLE_WRITER` and `hoodie.write.lock.provider` other than
+`InProcessLockProvider`, which it cannot honor. The lock does not make
+concurrent writers safe, since it spans one process and planning reads a
+snapshot taken before the request section; a second writer is refused instead:
+
+- **Heartbeat.** The request section stores an empty
+  `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
+  `HoodieHeartbeatClient` does, and a background task stores it again every
+  `hoodie.client.heartbeat.interval_in_ms` (default 60000), or every half
+  expiry when one tolerable miss makes the expiry a single interval. The write
+  deletes it once its instant completes, or when it fails. It expires once
+  older than the interval times `hoodie.client.heartbeat.tolerable.misses`
+  (default 10). A writer judges another writer's heartbeat by its own
+  settings, as Java does, so every writer of a table must use the same
+  interval and tolerable misses: a writer with a shorter expiry rolls back a
+  write that is still running.
+- **Start guard.** Eager rollback (§3.4) does not roll back a pending write
+  whose heartbeat is live; the write that found it fails with
+  `CoreError::WriteConflict`.
+- **Post-fence check.** Once its fencing files are stored, a write lists the
+  timeline again and fails with `WriteConflict` when it shows another pending
+  write, or a completed write the plan did not see (a compaction completing on
+  a merge-on-read table aside), removing its own fencing files. An instant of
+  another action at the write's own instant time is another write's. Of two
+  writes that overlap, at least one sees the other this way; both may fail.
+- **Same instant time.** Two processes can mint the same instant time, and
+  the heartbeat is named by the instant time alone. A write that loses a
+  fencing file to another write of the same instant time (the requested file
+  to one of its action, the metadata table's to one of another), or that the
+  post-fence check refuses for one, fails with `WriteConflict`, stops
+  refreshing the heartbeat without deleting it, and removes only the fencing
+  files it stored.
+- **Own expiry.** A write whose own heartbeat has not been stored within the
+  expiry fails before the complete section, since another writer may be
+  rolling it back.
+- **Completion check.** In the complete section, right before it stores its
+  completed instant, a write verb or staged commit lists the timeline and
+  fails with `WriteConflict` when its inflight file is gone or a pending
+  rollback targets it. It rolls back what it wrote to the metadata table, and
+  a write verb deletes the data files it stored, since a rollback planned from
+  the markers before a file was stored does not delete it; a staged commit
+  leaves its files to the caller's rollback. An instant another commit
+  completed meanwhile is refused too, with the metadata table left as that
+  commit wrote it. The check narrows the window rather than closing it:
+  completion and rollback in different processes are not mutually excluded.
+
+This covers the data writes of the verbs above on table version 8 and later.
+An instant started with `Table::start_commit` keeps a heartbeat the same way,
+from before its requested file until it is committed or rolled back, so the
+verbs refuse to roll it back while its heartbeat is live. `start_commit` applies
+the start guard, the post-fence check and the same-instant-time rule too, but
+rolls back no failed write: it passes over pending writes whose heartbeats it
+found missing or expired, and the other open instants of its own `Table`
+handle, and counts a completed write only at its own instant time
+(`writer-spec.md`, Commit).
+It does not cover table services: a compaction of the table, or of its
+metadata table, keeps no heartbeat and makes no post-fence check, so one run
+by another process can still race a write. A writer killed without cleanup
+leaves a heartbeat that blocks other writers until it expires. Writers that
+keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
+by, and still roll back, the writers that do.
 
 ### 3.3 Ordering and fencing
 
@@ -168,16 +225,19 @@ before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
-`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
-deltacommit is trusted unless its data instant is *pending* on the data
-timeline, plus the MDT bootstrap prefix and rolled-back instants. Because the
-writer fences the data instant before touching the MDT, a crash between the
-MDT deltacommit and the data commit leaves a pending data instant, and that MDT
-commit stays invisible until rollback removes it. The valid set has the same
-sources as Java's and never reads the archived timeline: an archived data
-instant is never pending, and the MDT keeps its deltacommit active until MDT
-compaction folds the instant's log blocks into a base file, so the MDT
-deltacommit source already admits it.
+`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
+reader admits completed actions on the active data timeline, including cleans,
+and completed MDT deltacommits whose data instant is not pending. It also
+accounts for bootstrap, rollback and restore instants. A crash between the MDT
+deltacommit and the data commit leaves the data instant pending, so the reader
+ignores that MDT update.
+
+The reader builds this set without opening either archive. A completed clean
+on the active data timeline still makes its file deletions visible if another
+writer archives its MDT deltacommit before compaction. Conversely, an active
+MDT deltacommit can admit an archived data instant because archival only moves
+completed instants. If both timelines have archived the instant, readers skip
+its unmerged log blocks (§5.1).
 
 ### 3.4 Markers and rollback
 
@@ -185,8 +245,11 @@ deltacommit source already admits it.
   node): `.hoodie/.temp/{instant}/MARKERS{N}` files listing
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
   file.
-- Failed writes are rolled back **eagerly** on the next table load for write:
-  markers identify files to delete, orphan MDT deltacommits are removed, and a
+- Failed writes are rolled back **eagerly** on the next table load for write.
+  A pending write is failed when its heartbeat (§3.2) is missing or expired,
+  checked against a second listing, since a write that completed meanwhile has
+  deleted its heartbeat. Markers identify files to delete, orphan MDT
+  deltacommits are removed, the heartbeat is deleted, and a
   rollback plan + metadata (Avro OCF) are written like the Java writer's
   rollback action. The plan takes Java's table-version-8 marker-based shape
   (one request per file, absolute paths) and is persisted before any delete;
@@ -206,13 +269,16 @@ never passes a pending instant. Commit visibility never opens the history: an
 instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. Slice planning on layout 2 reads it only to place the log file of an
+archived. The instants that build an MDT partition sort before every other, so
+they do not count as the earliest, and a pending one is refused by name. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
 instants from the history files whose range holds them. The MDT's own
-timeline is *not* archived yet. Java's archiver also holds data archival behind
-the latest MDT compaction; this one does not, since an archived instant's MDT
-log blocks stay readable through its active MDT deltacommit (§3.3).
+timeline is *not* archived yet. Like Java's archiver, this one keeps every data
+commit from the first that completed after the latest MDT compaction was
+requested, and archives nothing before the first MDT compaction: Java's MDT
+archiver goes as far as the active data timeline, and a reader skips the MDT log
+blocks of an instant that is active on neither timeline (§3.3).
 
 ## 4. Writing data
 
@@ -235,6 +301,19 @@ log blocks stay readable through its active MDT deltacommit (§3.3).
 - **SimpleIndex** (scan-based) is the fallback when RLI is unavailable.
 - Locations found by the index are validated against the live file-system
   view, so records moved by clustering land in their new file groups.
+- A file group that a pending clustering plan reads takes no write, because
+  the clustering rewrites it from the slice its plan names. An upsert,
+  update, delete or overwrite that would write to or replace one is refused,
+  with an error naming the partition, the file group and the clustering
+  instant (Java's default `SparkRejectUpdateStrategy`). The planned group is
+  never written; a copy-on-write update or delete by filter learns which
+  groups match only as it merges them, so it removes what it wrote to other
+  groups before it fails, and a refused write leaves no instant behind. New inserts skip it when packing small files
+  (`UpsertPartitioner#filterSmallFilesInClustering`), and compaction leaves it
+  out (`BaseHoodieCompactionPlanGenerator`). The plans are those of the
+  timeline the write listed when it started: a clustering another writer
+  schedules while the write runs is a concurrent writer, which this check does
+  not cover. Staged commits keep the stricter check of the writer spec.
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Java's RLI keeps the record in its old partition by
@@ -371,19 +450,42 @@ After a data write completes, still inside its completion critical section,
 the writer compacts the metadata table once it holds
 `hoodie.metadata.compact.max.delta.commits` (default 20, twice Java's) delta
 commits since its latest compaction, and only while no data instant is pending:
-the compaction leaves out a pending instant's metadata log blocks, and when
-that instant's metadata delta commit has already completed, its logs also stay
-on the superseded slice, since a log belongs to the slice of the last
+a pending instant's metadata delta commit may have completed already, and
+merging its logs would put a write that can still fail into a base file, while
+leaving them out would lose them, since a log belongs to the slice of the last
 compaction before its delta commit completed. Java instead schedules the
 compaction 1 ms below the earliest pending data instant whose metadata delta
-commit completed and leaves out logs that completed later; that rule is not
-yet implemented here. Every slice of the
-`files`, `column_stats`, `partition_stats` and `record_index` partitions with
-log files gets a new base HFile (1 MiB data blocks), under a `compaction`
-instant with a `HoodieCompactionPlan` that completes as a `commit`.
+commit completed; that rule is not yet implemented here.
 
-Log blocks are admitted with the reader's valid-instant set. A base record no
-log block touches is copied as its key and value bytes without being decoded.
+The compaction takes its instant before it checks for pending data instants
+and lists the slices. A write from another process that stores its requested
+file after the check then completes after that instant, so its logs belong to
+the new slice. This relies on timeline times that are comparable between the
+two hosts: their clocks differ by less than such a write takes until it reads
+the clock for its metadata commit's completion time, they use the same time
+zone, and local time does not go back, as it does when daylight saving ends.
+After the listing the compaction looks for pending data instants again and does
+not run if it would merge the logs of one.
+
+The plan and the merge take exactly the logs whose delta commit completed before
+the instant, as in Java's planner. The completion time comes from the active
+metadata timeline or else from its history. A commit can be archived from both
+active timelines before a compaction has merged it, when a writer archives it
+from the data timeline without waiting for one: Java archives the metadata
+timeline up to the first active data commit. A log whose instant is in neither
+stays out. A history entry that has no completion time counts as completed at
+its requested time, as in Java. Java 1.2.1 also leaves out an archived log that
+sorts above its first active instant, which the instant of a partition build can
+hold back, because it does not look such a log up in the history. The set of
+instants whose blocks a reader accepts does not apply here: it comes from the
+active timelines, and a block that the compaction leaves out is lost with the
+slice. Every slice of the `files`, `column_stats`, `partition_stats` and
+`record_index` partitions with such log files gets a new base HFile (1 MiB data
+blocks), under a `compaction` instant with a `HoodieCompactionPlan` that
+completes as a `commit`.
+
+A base record no log block touches is copied as its key and value bytes
+without being decoded.
 A touched record merges with `HoodieMetadataPayload` semantics; for
 `record_index` that is the newest record's bytes, so a record index compaction
 decodes nothing. A key whose last record is a delete-block tombstone is
@@ -468,6 +570,12 @@ The acceptance gate for interop lives in
   upserts on the new base files, and rs then compacts Spark's log files. A
   pending rs compaction plan is read through by both engines and rolled back
   by the next rs compaction.
+- **M — rs writes around a pending Spark clustering**: Spark schedules a
+  clustering on an rs-written COW/MOR table; rs updates and deletes into the
+  planned file group are refused, other writes and rs compaction go around
+  it, and after Spark runs the clustering both engines read every write rs
+  made.
+- **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
 
 ## 8. Module map
 
@@ -490,7 +598,8 @@ crates/core/src/write/
   markers.rs    marker files (timeline-server-based format)
   rollback.rs   eager rollback of failed writes
   archival.rs   LSM timeline archival
-  lock.rs       LockProvider + InProcessLockProvider
+  lock.rs       LockProvider + InProcessLockProvider, refused lock settings
+  heartbeat.rs  writer heartbeats (Java HoodieHeartbeatClient)
   keygen.rs     record keys and partition paths for write batches
                 (key encoding shared with readers: crates/core/src/keygen/)
 

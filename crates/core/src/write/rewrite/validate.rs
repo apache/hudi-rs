@@ -29,9 +29,10 @@ use super::*;
 /// 0.x readers half-understand.
 pub(crate) fn ensure_writable_table_version(table: &Table) -> Result<()> {
     use crate::config::table::HudiTableConfig::{TableVersion, TimelineLayoutVersion};
+    use crate::config::table::WRITABLE_TABLE_VERSIONS;
 
     let version: isize = table.hudi_configs.get(TableVersion)?.into();
-    if !(8..=9).contains(&version) {
+    if !WRITABLE_TABLE_VERSIONS.contains(&version) {
         return Err(CoreError::Unsupported(format!(
             "writing to table version {version} is not supported; supported versions are 8 and 9"
         )));
@@ -168,6 +169,64 @@ pub(super) fn ensure_mor_merge_supported(table: &Table) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Refuses a merge-on-read write that would persist rows merged by file group
+/// reader version 1.
+///
+/// Version 1 keeps rows marked `_hoodie_is_deleted` and ignores the record merge
+/// mode. A query with it returns those rows once; a write makes them permanent.
+/// Called before an instant is requested, so a refused write leaves nothing on
+/// the timeline.
+pub(super) fn ensure_merging_reader_version(table: &Table, operation: &str) -> Result<()> {
+    use crate::config::read::{FileGroupReaderVersion, HudiReadConfig};
+
+    let Some(value) = table
+        .hudi_configs
+        .try_get(HudiReadConfig::FileGroupReaderVersion)?
+    else {
+        return Ok(());
+    };
+    match FileGroupReaderVersion::try_from(usize::from(value))? {
+        FileGroupReaderVersion::Two => Ok(()),
+        FileGroupReaderVersion::One => {
+            let key = HudiReadConfig::FileGroupReaderVersion;
+            Err(CoreError::Unsupported(format!(
+                "{operation} on a MERGE_ON_READ table does not support {}=1: that reader \
+                 ignores _hoodie_is_deleted and the record merge mode, so wrong rows would \
+                 be written. Unset it or set it to 2",
+                key.as_ref()
+            )))
+        }
+    }
+}
+
+/// Refuses a copy-on-write upsert that would not honor the table's merge mode.
+///
+/// With `hoodie.populate.meta.fields=false` the merge strategy resolves to
+/// append-only, so the upsert never compares ordering values and an older row
+/// could replace a newer one. Called before the instant is requested, so a
+/// refused upsert leaves nothing on the timeline.
+pub(super) fn ensure_cow_upsert_ordering_supported(table: &Table) -> Result<()> {
+    use crate::file_group::reader_v2::reader_context::MergeMode;
+    let populates_meta_fields: bool = table
+        .hudi_configs
+        .get_or_default(crate::config::table::HudiTableConfig::PopulatesMetaFields)
+        .into();
+    if populates_meta_fields {
+        return Ok(());
+    }
+    // Only commit-time ordering can be honored: event-time ordering is never
+    // compared, and a merge mode that cannot be resolved (such as a custom
+    // merger named only by its strategy id) would run as last write wins.
+    match crate::file_group::reader_v2::resolver::resolve_merge_mode(&table.hudi_configs)? {
+        MergeMode::CommitTimeOrdering => Ok(()),
+        _ => Err(CoreError::Unsupported(
+            "upsert on a table with hoodie.populate.meta.fields=false supports only \
+             COMMIT_TIME_ORDERING"
+                .to_string(),
+        )),
+    }
 }
 
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
