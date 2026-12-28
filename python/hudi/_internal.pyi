@@ -1172,6 +1172,36 @@ class HudiTable:
                 ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
+    def plan_compaction(self, instant_time: Optional[str] = None) -> Optional[str]:
+        """
+        Return the compaction plan Java would schedule for this merge-on-read table
+        now, as JSON, without writing it; ``None`` when Java would schedule nothing.
+
+        The plan follows Java's ``ScheduleCompactionActionExecutor`` with the table's
+        options: the trigger (``hoodie.compact.inline.trigger.strategy``,
+        ``hoodie.compact.inline.max.delta.commits``,
+        ``hoodie.compact.inline.max.delta.seconds``), incremental partitions
+        (``hoodie.table.services.incremental.enabled``), file groups under a pending
+        compaction or clustering left out, and the strategy
+        (``hoodie.compaction.strategy``: ``LogFileSizeBasedCompactionStrategy``, the
+        default, ``LogFileNumBasedCompactionStrategy``, ``BoundedIOCompactionStrategy``
+        or ``UnBoundedCompactionStrategy``, with ``hoodie.compaction.target.io`` and the
+        log file thresholds). This reloads the table's timeline.
+
+        Parameters:
+            instant_time (Optional[str]): The compaction instant to plan for; ``None``
+                mints one in the table's timeline timezone.
+
+        Returns:
+            Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
+            (``operations``, ``extraMetadata``, ``version``, ``strategy``,
+            ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
+
+        Raises:
+            HudiCoreError: If the table is copy-on-write, a compaction option is invalid
+                or unsupported, or the timeline or file slices cannot be read.
+        """
+        ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
         """
         Wait for a background compaction started by a write of this process under

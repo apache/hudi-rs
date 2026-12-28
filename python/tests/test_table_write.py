@@ -18,6 +18,7 @@
 """Tests for the HudiTable write API."""
 
 import datetime
+import json
 import math
 import multiprocessing
 from decimal import Decimal
@@ -31,8 +32,10 @@ from hudi import (
     HudiQueryType,
     HudiReadOptions,
     HudiTable,
+    HudiTableBuilder,
     HudiWriteResult,
 )
+from hudi._internal import get_test_table_path
 
 SCHEMA = pa.schema(
     [
@@ -971,6 +974,61 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     nothing = table.compact()
     assert nothing.requested_time is None and nothing.num_file_groups == 0
     assert table.await_compaction() is None
+
+
+def test_plan_compaction_returns_the_plan_java_would_schedule():
+    # A Spark-written table: a compaction, then two delta commits into its one
+    # file group. The plan takes their logs, not the ones the compaction folded.
+    path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
+    instant = "20991231000000000"
+    assert HudiTableBuilder.from_base_uri(path).build().plan_compaction(instant) is None
+    table = (
+        HudiTableBuilder.from_base_uri(path)
+        .with_hudi_option("hoodie.compact.inline.max.delta.commits", "2")
+        .build()
+    )
+    plan = json.loads(table.plan_compaction(instant))
+    file_id = "71682de1-30cf-46a9-ae33-f473d7b0960c-0"
+    assert plan == {
+        "operations": [
+            {
+                "baseInstantTime": "20260807223529164",
+                "deltaFilePaths": [
+                    f".{file_id}_20260807223530452.log.1_0-22-29",
+                    f".{file_id}_20260807223531562.log.1_0-27-34",
+                ],
+                "dataFilePath": f"{file_id}_0-17-24_20260807223529164.parquet",
+                "fileId": file_id,
+                "partitionPath": "",
+                "metrics": {
+                    "TOTAL_IO_READ_MB": 0.0,
+                    "TOTAL_IO_WRITE_MB": 0.0,
+                    "TOTAL_IO_MB": 0.0,
+                    "TOTAL_LOG_FILES_SIZE": 1826.0,
+                    "TOTAL_LOG_FILES": 2.0,
+                },
+                "bootstrapFilePath": None,
+            }
+        ],
+        "extraMetadata": {},
+        "version": 2,
+        "strategy": None,
+        "preserveHoodieMetadata": False,
+        "missingSchedulePartitions": [],
+    }
+
+
+def test_plan_compaction_refuses_copy_on_write_and_bad_options(tmp_path):
+    with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
+        new_table(tmp_path).plan_compaction()
+    path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
+    table = (
+        HudiTableBuilder.from_base_uri(path)
+        .with_hudi_option("hoodie.compaction.strategy", "DayBasedCompactionStrategy")
+        .build()
+    )
+    with pytest.raises(HudiCoreError, match="not supported"):
+        table.plan_compaction()
 
 
 @pytest.mark.parametrize("codec", [None, "NONE"])
