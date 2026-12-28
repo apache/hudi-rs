@@ -1886,9 +1886,10 @@ impl FileGroupReader {
     ///
     /// This shows what the files hold, not what a query returns: a key that was
     /// written twice appears twice, and records are returned even if they were
-    /// later deleted or rolled back, or their commit did not complete. Delete,
-    /// rollback and corrupt blocks hold no records and are passed over;
-    /// [`Self::read_log_blocks`] lists them.
+    /// later deleted or rolled back, or their commit did not complete. Only the
+    /// records of data blocks are returned: the keys of a delete block are not,
+    /// and rollback and corrupt blocks are passed over; [`Self::read_log_blocks`]
+    /// lists them.
     ///
     /// Each batch has the columns its block was written with. Batches can differ in
     /// schema, for example when the table's schema changed between writes, or for

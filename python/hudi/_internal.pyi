@@ -446,14 +446,17 @@ class HudiFileGroupReader:
 
         This shows what the files hold, not what a query returns: a key that was written
         twice appears twice, and records are returned even if they were later deleted or
-        rolled back, or their commit did not complete. Delete, rollback and corrupt blocks
-        hold no records and are passed over; :meth:`read_log_blocks` lists them.
+        rolled back, or their commit did not complete. Only the records of data blocks are
+        returned: the keys of a delete block are not, and rollback and corrupt blocks are
+        passed over; :meth:`read_log_blocks` lists them.
 
         Parameters:
             log_file_paths (List[str]): The paths of the log files, relative to the table's
                 base path. They are read in the given order.
             limit (Optional[int]): The most records to return. ``None`` returns all of them,
-                held in memory, so set a limit for large files.
+                held in memory, so set a limit for large files. The limit bounds what is
+                returned, not what is decoded: blocks after it are not read, but the block
+                it falls in is decoded whole.
 
         Returns:
             List[pyarrow.RecordBatch]: The records in file order. Each batch has the columns
