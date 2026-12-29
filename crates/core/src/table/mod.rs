@@ -2222,7 +2222,14 @@ impl Table {
                             .lists_file_groups(&snapshot.files, timeline_view.borrow(), &missing)
                             .unwrap_or(false)
                     }));
-            if agrees {
+            // A repeated key can match in another partition when the timestamp
+            // in its indexed path cannot establish whether the indexed row matches.
+            if agrees
+                && (by_value
+                    || !located
+                        .iter()
+                        .any(|(path, _)| partition_pruner.needs_timestamp_recheck(path)))
+            {
                 file_slices.retain(|fs| {
                     located.contains(&(fs.partition_path.clone(), fs.file_id().to_string()))
                 });
