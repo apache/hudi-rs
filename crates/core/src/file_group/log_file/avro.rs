@@ -876,7 +876,8 @@ mod variant_tests {
             None,
         );
 
-        let list_item = Arc::new(Field::new("item", utc_alias.clone(), true).with_metadata(ts_meta.clone()));
+        let list_item =
+            Arc::new(Field::new("item", utc_alias.clone(), true).with_metadata(ts_meta.clone()));
         let list_array = ListArray::new(
             list_item,
             OffsetBuffer::new(vec![0i32, 2].into()),
@@ -932,7 +933,11 @@ mod variant_tests {
 
         let normalized = normalize_utc_timestamps(batch).unwrap();
         assert_eq!(
-            normalized.schema().metadata().get("schema_key").map(String::as_str),
+            normalized
+                .schema()
+                .metadata()
+                .get("schema_key")
+                .map(String::as_str),
             Some("schema_val")
         );
 
