@@ -249,6 +249,7 @@ impl StagedWrite {
                     let field = source.field_with_name(name).map_err(|e| {
                         CoreError::Schema(format!("cannot find input column '{name}': {e}"))
                     })?;
+                    crate::write::variant::validate(field, array)?;
                     let version = self.configs.get(TableVersion).map_or(0, isize::from);
                     let normalized =
                         normalize_write_schema(&Schema::new(vec![field.clone()]), version)?;

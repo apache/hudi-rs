@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{Int64Array, RecordBatch, StringArray, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -38,6 +38,7 @@ use hudi_core::metadata::table::records::{FilesPartitionRecord, decode_files_par
 use hudi_core::storage::Storage;
 use hudi_core::table::Table;
 use hudi_core::timeline::InstantRange;
+use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
 use tempfile::tempdir;
 use url::Url;
 
@@ -786,6 +787,74 @@ async fn test_view_string_append_preserves_stats_and_filtered_rows() {
             .collect();
         assert_eq!(ids, vec!["view"], "{table_type:?}");
     }
+}
+
+#[tokio::test]
+async fn test_staged_view_schema_is_normalized_for_column_stats_index() {
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("label", DataType::Utf8View, false),
+    ]));
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut handle = CreateHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(schema.clone())
+        .with_instant_time(&instant)
+        .with_partition_path("city=sf")
+        .with_file_id("group-0")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .build()
+        .unwrap();
+    let rows = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("label", DataType::Utf8View, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["z"])),
+            Arc::new(StringArray::from(vec!["z"])),
+            Arc::new(StringArray::from(vec!["sf"])),
+            Arc::new(StringViewArray::from(vec!["zzz"])),
+        ],
+    )
+    .unwrap();
+    handle.write(&rows).await.unwrap();
+    let status = handle.close().await.unwrap();
+    table
+        .commit(
+            &instant,
+            vec![status],
+            schema.as_ref(),
+            &CommitOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    let definition_path = dir.path().join(".hoodie/.index_defs/index.json");
+    let definitions: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(definition_path).unwrap()).unwrap();
+    let source_fields = definitions["indexDefinitions"]["column_stats"]["sourceFields"]
+        .as_array()
+        .unwrap();
+    assert!(
+        source_fields.iter().any(|field| field == "label"),
+        "{source_fields:?}"
+    );
+    let records = read_stats_records(&table, dir.path(), "column_stats").await;
+    assert!(records.values().any(|stats| {
+        stats.column_name == "label"
+            && stats.min_value == string_stat("zzz")
+            && stats.max_value == string_stat("zzz")
+    }));
 }
 
 /// Spark lays out column_stats as log-only MDT file groups (no HFile base).

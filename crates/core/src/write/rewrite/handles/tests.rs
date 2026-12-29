@@ -1889,6 +1889,43 @@ async fn test_handle_rejects_invalid_variant_and_stages_nothing() -> Result<()> 
 }
 
 #[tokio::test]
+async fn test_handle_refuses_shredded_variant_before_cast() -> Result<()> {
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let target = DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into());
+    let shredded = parquet::variant::shred_variant(&logical, &target)?;
+    let shredded_field = shredded.field("v");
+    let variant_values: ArrayRef = Arc::new(shredded.into_inner());
+
+    let store = Arc::new(InMemory::new());
+    let schema = schema_with(variant_field("v"));
+    let mut handle = create(&store, FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(shredded_field));
+    let mut columns = base.columns().to_vec();
+    columns.push(variant_values);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply logical unshredded Variant values"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut table = Table::create(dir.path().to_str().unwrap())
