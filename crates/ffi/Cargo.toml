@@ -47,7 +47,7 @@ lance = ["hudi/lance"]
 ffi-test-hooks = []
 
 [dependencies]
-hudi = { path = "../hudi", version = "0.8.0-rc.1", default-features = false }
+hudi = { path = "../hudi", version = "0.8.0-rc.2", default-features = false }
 arrow = { workspace = true, features = ["ffi"] }
 tokio = { workspace = true }
 serde_json = { workspace = true }
