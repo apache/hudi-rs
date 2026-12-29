@@ -812,12 +812,13 @@ impl Timeline {
     /// A completed instant is read from the requested file of the action it
     /// was requested with: a commit's is a compaction's, a delta commit's a log
     /// compaction's, and on layout 2 a replace commit's a clustering's when
-    /// there is one, else its own. The plan is decoded through the schema its
-    /// file carries, with every field it holds, and returned as stored: Java's
+    /// there is one, else its own. An Avro plan is decoded through the schema
+    /// its file carries, with every field it holds (a layout-1 requested file
+    /// that is not Avro is returned as its text), and returned as stored: Java's
     /// readers upgrade an older plan version to the latest, which this does
-    /// not. An empty requested file gives an empty
-    /// string. An instant with no such file, such as a savepoint, or a commit
-    /// that was not a compaction, is an error.
+    /// not. An empty requested file gives an empty string. An instant with no
+    /// such file, such as a savepoint, or a commit that was not a compaction,
+    /// is an error.
     pub async fn get_instant_plan_in_json(&self, instant: &Instant) -> Result<String> {
         self.active_loader.load_instant_plan_as_json(instant).await
     }
