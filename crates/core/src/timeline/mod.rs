@@ -44,6 +44,7 @@ use crate::schema::resolver::{
 };
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::timeline::builder::TimelineBuilder;
 use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
@@ -696,6 +697,7 @@ impl Timeline {
     /// asking for [`Action::Clustering`] there lists each pending replace
     /// commit whose requested file plans a clustering, as Java's
     /// `filterPendingClusteringTimeline` does, under its replace commit action.
+    /// One rolled back before that file is read is left out.
     /// Timeline files of actions [`Action`] does not name, such as indexing,
     /// are not listed. To read the plan of a pending table service, see
     /// [`Self::get_instant_plan_in_json`].
@@ -722,21 +724,48 @@ impl Timeline {
         let clusterings_are_replace_commits =
             !self.is_layout_two() && actions.contains(&Action::Clustering);
         let mut admitted = Vec::new();
+        let mut missing_plans = Vec::new();
         for instant in latest_state_of_each(instants) {
             if !(states.is_empty() || states.contains(&instant.state)) {
                 continue;
             }
-            let admit = actions.is_empty()
-                || actions.contains(&instant.action)
-                || (clusterings_are_replace_commits
-                    && instant.action == Action::ReplaceCommit
-                    && instant.state != State::Completed
-                    && self
-                        .active_loader
-                        .is_clustering_replace_commit(&instant)
-                        .await?);
-            if admit {
+            if actions.is_empty() || actions.contains(&instant.action) {
                 admitted.push(instant);
+            } else if clusterings_are_replace_commits
+                && instant.action == Action::ReplaceCommit
+                && instant.state != State::Completed
+            {
+                match self
+                    .active_loader
+                    .is_clustering_replace_commit(&instant)
+                    .await
+                {
+                    Ok(true) => admitted.push(instant),
+                    Ok(false) => {}
+                    Err(
+                        error @ CoreError::Storage(StorageError::ObjectStoreError(
+                            object_store::Error::NotFound { .. },
+                        )),
+                    ) => missing_plans.push((instant, error)),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        // As Java's `ClusteringUtils.getClusteringPlan` does, tell an instant
+        // another writer removed after the listing from a plan that is lost.
+        // One listing taken after every read settles them all. An instant that
+        // has completed since is no longer a pending clustering either.
+        if !missing_plans.is_empty() {
+            let relisted = latest_state_of_each(self.load_instants_inner(&selector, desc).await?);
+            for (instant, error) in missing_plans {
+                let still_pending = relisted.iter().any(|listed| {
+                    listed.requested_time == instant.requested_time
+                        && listed.action == instant.action
+                        && listed.state != State::Completed
+                });
+                if still_pending {
+                    return Err(error);
+                }
             }
         }
         let mut instants = admitted;
@@ -2591,6 +2620,179 @@ mod tests {
             };
             assert_eq!(both, expected_both, "{table:?}");
         }
+    }
+
+    /// `timeline` read through the store `wrap` builds around its own.
+    async fn with_wrapped_store(
+        timeline: &Timeline,
+        wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
+    ) -> Timeline {
+        let storage = Storage::new_with_object_store(
+            timeline.storage.base_url.as_ref().clone(),
+            wrap(timeline.storage.object_store.clone()),
+            timeline.hudi_configs.clone(),
+        );
+        TimelineBuilder::new(timeline.hudi_configs.clone(), storage)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    fn is_not_found(error: &CoreError) -> bool {
+        matches!(
+            error,
+            CoreError::Storage(StorageError::ObjectStoreError(
+                object_store::Error::NotFound { .. }
+            ))
+        )
+    }
+
+    /// A pending replace commit whose requested file is gone when layout 1
+    /// reads it for a clustering listing: one that is no longer pending is left
+    /// out and the others are still listed, at the cost of one more listing
+    /// however many are gone, while one still pending fails the call.
+    #[tokio::test]
+    async fn test_get_instants_leaves_out_a_clustering_removed_before_its_plan_is_read() {
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+        use crate::storage::counting::CountingObjectStore;
+        use crate::storage::fault::BeforeRequestStore;
+
+        let (requested, inflight, kept) = (
+            "20261221170000000",
+            "20261221170000100",
+            "20261221170000200",
+        );
+        let requested_file = |time: &str| format!("{time}.replacecommit.requested");
+        let inflight_file = |time: &str| format!("{time}.replacecommit.inflight");
+        let completed_file = |time: &str| format!("{time}.replacecommit");
+        let both_requested = vec![requested_file(requested), requested_file(inflight)];
+        let mut rolled_back = both_requested.clone();
+        rolled_back.push(inflight_file(inflight));
+
+        // What another writer removes and adds before the first plan is read,
+        // and the instant whose missing plan fails the listing, if any.
+        let cases = [
+            ("rolled back", rolled_back, vec![], None),
+            (
+                "completed, and archival has removed the requested files",
+                both_requested.clone(),
+                vec![completed_file(requested), completed_file(inflight)],
+                None,
+            ),
+            (
+                "still inflight",
+                vec![requested_file(inflight)],
+                vec![],
+                Some(inflight),
+            ),
+            (
+                "went inflight after the listing",
+                vec![requested_file(requested)],
+                vec![inflight_file(requested)],
+                Some(requested),
+            ),
+        ];
+        for (case, removed, added, lost) in cases {
+            let (base, dir) = fresh_table_services_copy(&SampleTable::V6TableServices);
+            let plan = HoodieRequestedReplaceMetadata::for_operation("CLUSTER")
+                .to_avro_bytes()
+                .unwrap();
+            for time in [requested, inflight, kept] {
+                std::fs::write(dir.join(requested_file(time)), &plan).unwrap();
+            }
+            std::fs::write(dir.join(inflight_file(inflight)), b"").unwrap();
+            let timeline = create_test_timeline(Url::from_file_path(&base).unwrap()).await;
+            let times = |instants: Vec<Instant>| -> Vec<String> {
+                instants.into_iter().map(|i| i.requested_time).collect()
+            };
+            let before = times(
+                timeline
+                    .get_instants(&[Action::Clustering], &[], false)
+                    .await
+                    .unwrap(),
+            );
+            assert!(
+                before.ends_with(&[requested, inflight, kept].map(str::to_string)),
+                "{case}: {before:?}"
+            );
+
+            let mut counts = None;
+            let timeline = with_wrapped_store(&timeline, |inner| {
+                let (counting, requests) = CountingObjectStore::new(inner);
+                counts = Some(requests);
+                BeforeRequestStore::before_get(
+                    counting,
+                    |path| path.as_ref().ends_with(".replacecommit.requested"),
+                    Box::pin(async move {
+                        for file in removed {
+                            std::fs::remove_file(dir.join(file)).unwrap();
+                        }
+                        for file in added {
+                            std::fs::write(dir.join(file), b"{}").unwrap();
+                        }
+                    }),
+                )
+            })
+            .await;
+            let counts = counts.unwrap();
+            let lists_before = counts.lists();
+            let listed = timeline
+                .get_instants(&[Action::Clustering], &[], false)
+                .await;
+            let lists = counts.lists() - lists_before;
+            match lost {
+                None => {
+                    let mut expected = before;
+                    expected.retain(|time| time != requested && time != inflight);
+                    assert_eq!(times(listed.unwrap()), expected, "{case}");
+                }
+                Some(time) => {
+                    let error = listed.unwrap_err();
+                    assert!(is_not_found(&error), "{case}: {error:?}");
+                    assert!(format!("{error:?}").contains(time), "{case}: {error:?}");
+                }
+            }
+            assert_eq!(lists, 2, "{case}");
+        }
+    }
+
+    /// Only a missing file is checked against a new listing: any other failed
+    /// read fails the clustering listing, even of an instant that is gone. A
+    /// plan asked for by its instant fails when the instant was rolled back.
+    #[tokio::test]
+    async fn test_a_failed_plan_read_still_fails() {
+        use crate::storage::fault::{BeforeRequestStore, GetFails};
+
+        let (base, dir) = fresh_table_services_copy(&SampleTable::V6TableServices);
+        let timeline = create_test_timeline(Url::from_file_path(&base).unwrap()).await;
+        let clusterings = timeline
+            .get_instants(&[Action::Clustering], &[], false)
+            .await
+            .unwrap();
+        assert_eq!(clusterings.len(), 1);
+        let requested = dir.join(clusterings[0].file_name());
+
+        let failing = with_wrapped_store(&timeline, |inner| {
+            BeforeRequestStore::before_get(
+                Arc::new(GetFails(inner, |path| {
+                    path.ends_with(".replacecommit.requested")
+                })),
+                |path| path.as_ref().ends_with(".replacecommit.requested"),
+                Box::pin(async move { std::fs::remove_file(requested).unwrap() }),
+            )
+        })
+        .await;
+        let error = failing
+            .get_instants(&[Action::Clustering], &[], false)
+            .await
+            .unwrap_err();
+        assert!(!is_not_found(&error), "{error:?}");
+
+        let error = timeline
+            .get_instant_plan_in_json(&clusterings[0])
+            .await
+            .unwrap_err();
+        assert!(is_not_found(&error), "{error:?}");
     }
 
     /// An active partition build of the metadata table does not hide archived
