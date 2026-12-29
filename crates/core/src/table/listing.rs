@@ -65,7 +65,7 @@ impl FileLister {
         }
     }
 
-    fn should_exclude_for_listing(file_name: &str) -> bool {
+    fn is_partition_marker(file_name: &str) -> bool {
         file_name.starts_with(PARTITION_METAFIELD_PREFIX)
     }
 
@@ -106,6 +106,18 @@ impl FileLister {
             let Some(ids) = groups.get(partition_path) else {
                 return Ok(Vec::new());
             };
+            // Incremental reads bypass partitions_from. Check its marker rule
+            // against the existing listing, before parsing any foreign files.
+            if partition_path
+                .split('/')
+                .next()
+                .is_some_and(|root| LAKE_FORMAT_METADATA_DIRS.contains(&root))
+                && !listed_file_metadata
+                    .iter()
+                    .any(|file| Self::is_partition_marker(&file.name))
+            {
+                return Ok(Vec::new());
+            }
             Some(ids)
         } else {
             None
@@ -115,7 +127,7 @@ impl FileLister {
         let mut file_id_to_log_files: HashMap<String, Vec<LogFile>> = HashMap::new();
 
         for file_metadata in listed_file_metadata {
-            if FileLister::should_exclude_for_listing(&file_metadata.name) {
+            if Self::is_partition_marker(&file_metadata.name) {
                 continue;
             }
 
@@ -192,14 +204,13 @@ impl FileLister {
         let Some(paths) = self.partition_pruner.touched_partitions(view) else {
             return self.list_relevant_partition_paths().await;
         };
-        // These paths come from commit metadata. Skip paths that directory
-        // discovery could never have returned, including metadata directories.
+        // Only .hoodie is always reserved. A partition marker can distinguish
+        // a data partition named metadata or _delta_log from a foreign directory.
         Ok(paths
             .filter(|path| {
                 path.is_empty()
                     || path.split('/').enumerate().all(|(i, part)| {
-                        !matches!(part, "" | "." | "..")
-                            && (i != 0 || !LAKE_FORMAT_METADATA_DIRS.contains(&part))
+                        !matches!(part, "" | "." | "..") && (i != 0 || part != HUDI_METADATA_DIR)
                     })
             })
             .map(str::to_owned)
@@ -301,9 +312,7 @@ impl FileLister {
             let (child_dirs, files) = self.storage.list_dir_and_file_names(&dir).await?;
             drop(permit);
 
-            let has_metadata_file = files
-                .iter()
-                .any(|file| file.starts_with(PARTITION_METAFIELD_PREFIX));
+            let has_metadata_file = files.iter().any(|file| Self::is_partition_marker(file));
             let mut partitions = Vec::new();
             if has_metadata_file
                 || (child_dirs.is_empty() && !inside_partition && !inside_lake_format_metadata_dir)
@@ -483,6 +492,56 @@ mod test {
             &Arc::new(HudiConfigs::new([("hoodie.timeline.layout.version", "1")])),
             Some("99999999999999999".to_string()),
         )
+    }
+
+    #[tokio::test]
+    async fn test_incremental_listing_requires_markers_under_metadata_directories() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+
+        let dir = tempdir().unwrap();
+        let marked = ["metadata", "_delta_log", "metadata/2025"];
+        let unmarked = "_delta_log/_sidecars";
+        let mut touched = HashSet::new();
+        for partition in marked.into_iter().chain([unmarked]) {
+            let path = dir.path().join(partition);
+            std::fs::create_dir_all(&path).unwrap();
+            if partition != unmarked {
+                std::fs::write(path.join(".hoodie_partition_metadata"), []).unwrap();
+            }
+            std::fs::write(path.join("a_0-7-24_20250101120000000.parquet"), []).unwrap();
+            touched.insert(FileGroup::new("a".into(), partition.into()));
+        }
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), url.as_str()),
+            (PartitionFields.as_ref(), "partition"),
+        ]));
+        let mut storage = Storage::new(Arc::new(HashMap::new()), configs.clone())?;
+        let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+        Arc::get_mut(&mut storage).unwrap().object_store = store;
+        let pruner = PartitionPruner::new(&[], &arrow_schema::Schema::empty(), &configs)?;
+        let lister = FileLister::new(configs, storage, pruner);
+        let view = layout_v1_view().with_touched_file_groups(touched);
+        let eager = lister
+            .list_file_groups_for_relevant_partitions(&view, None)
+            .await?;
+        let streamed = lister
+            .list_file_groups_for_relevant_partitions_stream(Arc::new(view), None)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        for groups in [eager.into_iter().collect::<Vec<_>>(), streamed] {
+            let listed = groups
+                .into_iter()
+                .filter(|(_, files)| !files.is_empty())
+                .map(|(path, _)| path)
+                .collect::<HashSet<_>>();
+            assert_eq!(listed, HashSet::from(marked.map(str::to_owned)));
+        }
+        // Each planner can check the marker in its one listing per touched path.
+        assert_eq!(counts.lists(), 2 * (marked.len() + 1));
+        assert_eq!((counts.heads(), counts.gets()), (0, 0));
+        Ok(())
     }
 
     #[tokio::test]
