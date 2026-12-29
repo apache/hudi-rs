@@ -1844,7 +1844,8 @@ fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
 // versions 8 and 9, and the table keeps its version. N4: Spark's restore upgrades
 // a version 8 table to 9, as it does by default, and rs goes on with that table.
 // N5: an rs savepoint of an older commit names the files Spark's names, and Spark
-// keeps them and restores the table to it.
+// keeps them and restores the table to it. N6: Spark's restore deletes and rebuilds a
+// metadata table that rs compacted after the savepoint, and both engines go on.
 // ---------------------------------------------------------------------------
 
 fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
@@ -2301,6 +2302,167 @@ async fn parity_n5_rs_savepoint_of_an_older_commit_spark_honours() {
         spark_savepoint(&env, path, "rollback", &["--instant", older.as_str()]);
         assert_eq!(rs_read(path).await, at_older, "[{type_name}] rs read");
         assert_eq!(spark_read(&env, path), at_older, "[{type_name}] spark read");
+    }
+}
+
+/// Requested times of the metadata table's completed compactions.
+fn metadata_compaction_times(path: &Path) -> Vec<String> {
+    let metadata_table = path.join(".hoodie/metadata");
+    if !metadata_table.exists() {
+        return Vec::new();
+    }
+    let names = timeline_names(&metadata_table).into_iter();
+    names
+        .filter(|name| name.ends_with(".commit"))
+        .filter_map(|name| Some(name.split_once('_')?.0.to_string()))
+        .collect()
+}
+
+fn has_record_index(path: &Path) -> bool {
+    let partitions = table_property(path, "hoodie.table.metadata.partitions");
+    partitions.split(',').any(|name| name == "record_index")
+}
+
+/// Completed delta commits of the metadata table, with their completion times.
+fn metadata_delta_commits(path: &Path) -> Vec<String> {
+    let names = timeline_names(&path.join(".hoodie/metadata")).into_iter();
+    names
+        .filter(|name| name.ends_with(".deltacommit"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n6_spark_restore_rebuilds_a_compacted_metadata_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, type_name, record_index) in [
+        (TableTypeValue::CopyOnWrite, "cow", false),
+        (TableTypeValue::CopyOnWrite, "cow", true),
+        (TableTypeValue::MergeOnRead, "mor", false),
+        (TableTypeValue::MergeOnRead, "mor", true),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create(path, table_type, true).await;
+        let upsert = |ts, fare| [batch(&[row("a", Some("sf"), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert(2, 11)).await.unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let instant = savepoint.requested_time.clone();
+        let at_savepoint = rs_read(path).await;
+        assert!(
+            metadata_compaction_times(path).is_empty(),
+            "[{type_name} index={record_index}]"
+        );
+
+        let mut table = Table::new_with_options(path.to_str().unwrap(), [(MDT_COMPACT_EVERY, "2")])
+            .await
+            .unwrap();
+        for ts in 3..6 {
+            table.upsert(upsert(ts, 100 + ts)).await.unwrap();
+        }
+        let compactions = metadata_compaction_times(path);
+        assert!(
+            !compactions.is_empty() && compactions.iter().all(|time| *time >= instant),
+            "[{type_name} index={record_index}] rs compacted the metadata table after {instant}: {compactions:?}"
+        );
+
+        // A metadata table that was only rolled back would keep the delta commits
+        // rs created it with; a new one has its own.
+        let before = metadata_delta_commits(path);
+        let mut restore = vec!["--instant", instant.as_str()];
+        if record_index {
+            restore.push("--record-index");
+        }
+        assert!(has_record_index(path), "[{type_name} index={record_index}]");
+        spark_savepoint(&env, path, "rollback", &restore);
+        let after = metadata_delta_commits(path);
+        assert!(
+            !after.is_empty() && after.iter().all(|name| !before.contains(name)),
+            "[{type_name} index={record_index}] spark rebuilt the metadata table: {before:?} {after:?}"
+        );
+        assert_eq!(
+            has_record_index(path),
+            record_index,
+            "[{type_name} index={record_index}] the record index is kept only if the session enables it"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{type_name} index={record_index}] rs read"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            at_savepoint,
+            "[{type_name} index={record_index}] spark read"
+        );
+
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(table.savepoints().await.unwrap(), [savepoint]);
+        let written = table
+            .upsert([batch(&[
+                row("a", Some("sf"), 6, 13),
+                row("b", Some("nyc"), 6, 22),
+                row("c", Some("sf"), 6, 30),
+            ])])
+            .await
+            .unwrap();
+        // A key the index lookup misses counts as an insert.
+        assert_eq!(
+            (written.num_updates, written.num_inserts),
+            (2, 1),
+            "[{type_name} index={record_index}]"
+        );
+        assert_eq!(
+            has_record_index(path),
+            record_index,
+            "[{type_name} index={record_index}]"
+        );
+        let mut expected = vec![
+            row("a", Some("sf"), 6, 13),
+            row("b", Some("nyc"), 6, 22),
+            row("c", Some("sf"), 6, 30),
+        ];
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "[{type_name} index={record_index}] rs read after an rs write"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{type_name} index={record_index}] spark read after an rs write"
+        );
+
+        let rows = [row("b", Some("nyc"), 7, 21)];
+        spark_write(&env, path, "upsert", type_name, true, &rows);
+        expected[1] = row("b", Some("nyc"), 7, 21);
+        assert!(
+            !has_record_index(path),
+            "[{type_name} index={record_index}] a spark write without the setting drops the record index"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "[{type_name} index={record_index}] rs read after a spark write"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{type_name} index={record_index}] spark read after a spark write"
+        );
     }
 }
 

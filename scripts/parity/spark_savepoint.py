@@ -42,6 +42,11 @@ def main() -> int:
         action="store_true",
         help="let rollback_to_savepoint upgrade a version 8 table, as it does by default",
     )
+    parser.add_argument(
+        "--record-index",
+        action="store_true",
+        help="enable the record index in the session; a rollback drops it otherwise",
+    )
     args = parser.parse_args()
 
     spark = (
@@ -56,6 +61,10 @@ def main() -> int:
             "org.apache.spark.sql.hudi.catalog.HoodieCatalog",
         )
         .config("hoodie.write.auto.upgrade", str(args.auto_upgrade).lower())
+        .config(
+            "hoodie.metadata.global.record.level.index.enable",
+            str(args.record_index).lower(),
+        )
         .getOrCreate()
     )
     path = args.path
