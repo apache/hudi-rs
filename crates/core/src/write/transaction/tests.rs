@@ -7265,3 +7265,108 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
 }
+
+/// Commits one staged file per partition of `partitions`, on this handle.
+async fn commit_into(table: &mut Table, partitions: &[&str], file_id: &str) -> String {
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut statuses = Vec::new();
+    for partition in partitions {
+        statuses.push(stage(table, &instant, partition, file_id, &[(file_id, 1)]).await);
+    }
+    table
+        .commit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    instant
+}
+
+#[tokio::test]
+async fn test_first_staged_file_at_the_root_stores_the_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            let ctx = format!("{table_type:?} metadata: {metadata}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table =
+                create_table_with(dir.path(), metadata, false, table_type.clone()).await;
+            let stored = dir.path().join(".hoodie_partition_metadata");
+            let instant = commit_into(&mut table, &[""], "group-0").await;
+            assert_eq!(
+                std::fs::read_to_string(&stored).unwrap(),
+                format!("#partition metadata\ncommitTime={instant}\npartitionDepth=0\n"),
+                "{ctx}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_commit_of_no_files_stores_no_root_partition_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table_with(dir.path(), true, false, TableTypeValue::CopyOnWrite).await;
+    commit_into(&mut table, &[], "none").await;
+    assert!(!dir.path().join(".hoodie_partition_metadata").exists());
+}
+
+#[tokio::test]
+async fn test_file_at_the_root_of_a_partitioned_table_stores_no_root_partition_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table_with(dir.path(), true, true, TableTypeValue::CopyOnWrite).await;
+    commit_into(&mut table, &[""], "group-0").await;
+    assert!(!dir.path().join(".hoodie_partition_metadata").exists());
+}
+
+/// The second handle opened the table while it was empty.
+#[tokio::test]
+async fn test_stale_handle_stores_no_root_partition_metadata_beside_partitions() {
+    for metadata in [true, false] {
+        let ctx = format!("metadata: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut first =
+            create_table_with(dir.path(), metadata, false, TableTypeValue::CopyOnWrite).await;
+        let mut stale = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        commit_into(&mut first, &["sf"], "group-0").await;
+        commit_into(&mut stale, &[""], "group-1").await;
+        assert!(
+            dir.path()
+                .join("city=sf/.hoodie_partition_metadata")
+                .is_file(),
+            "{ctx}"
+        );
+        assert!(
+            !dir.path().join(".hoodie_partition_metadata").exists(),
+            "{ctx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_staged_commit_into_a_partition_stores_no_root_partition_metadata() {
+    for partitioned in [true, false] {
+        let ctx = format!("partition fields in the config: {partitioned}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table =
+            create_table_with(dir.path(), false, partitioned, TableTypeValue::CopyOnWrite).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("city=sf/.hoodie_partition_metadata")
+                .is_file(),
+            "{ctx}"
+        );
+        assert!(
+            !dir.path().join(".hoodie_partition_metadata").exists(),
+            "{ctx}"
+        );
+    }
+}

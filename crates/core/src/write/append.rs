@@ -624,6 +624,7 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     )
     .await?;
     let file_size = encoded.bytes.len() as i64;
+    crate::write::ensure_root_partition_metadata(table, &instant).await?;
     storage.put_file(&base_file_path, encoded.bytes).await?;
 
     let write_stat = HoodieWriteStat {
@@ -1874,10 +1875,19 @@ mod version_6_tests {
     }
 
     fn fault_commit_put(table: &mut Table, fault: PutFault) -> Arc<FaultyPutStore> {
+        fault_put(table, fault, |path| path.ends_with(".commit"))
+    }
+
+    fn fault_put(
+        table: &mut Table,
+        fault: PutFault,
+        matches: fn(&str) -> bool,
+    ) -> Arc<FaultyPutStore> {
         let storage = table.file_system_view.storage.clone();
-        let store = FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, |path| {
-            path.as_ref().ends_with(".commit")
-        });
+        let store =
+            FaultyPutStore::new_for_any_put(storage.object_store.clone(), fault, move |path| {
+                matches(path.as_ref())
+            });
         table.file_system_view.storage = Storage::new_with_object_store(
             storage.base_url.as_ref().clone(),
             store.clone(),
@@ -1902,6 +1912,44 @@ mod version_6_tests {
             assert!(!store.is_armed(), "{fault:?}: the commit PUT was not hit");
             assert_eq!(row_count(uri).await, rows_after_error, "{fault:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_first_append_stores_the_root_partition_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join(".hoodie_partition_metadata");
+        let mut table = version_6_table(dir.path()).await;
+        let first = table.append([id_batch(vec![1, 2])]).await.unwrap();
+        let expected = format!(
+            "#partition metadata\ncommitTime={}\npartitionDepth=0\n",
+            first.requested_time.unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
+        table.append([id_batch(vec![3])]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
+        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 3);
+    }
+
+    #[tokio::test]
+    async fn test_failed_root_partition_metadata_put_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = version_6_table(dir.path()).await;
+        let store = fault_put(&mut table, PutFault::NotLanded, |path| {
+            path.ends_with("/.hoodie_partition_metadata")
+        });
+        assert!(table.append([id_batch(vec![1, 2])]).await.is_err());
+        assert!(!store.is_armed());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != ".hoodie")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        table.append([id_batch(vec![3])]).await.unwrap();
+        assert!(dir.path().join(".hoodie_partition_metadata").is_file());
+        assert_eq!(row_count(uri).await, 1);
     }
 
     /// A later commit moves the timeline start past the failed instant, so a

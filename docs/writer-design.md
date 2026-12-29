@@ -224,6 +224,32 @@ its MDT files while its data files are stored: no reader trusts the MDT files
 before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
+The first commit of an unpartitioned table also stores
+`.hoodie_partition_metadata` at the table root if it writes a file there and
+the root has none, before the commit completes, with `partitionDepth=0`. Later
+commits neither check nor store it. Java's metadata table bootstrap
+(`HoodieBackedTableMetadataWriter#listAllPartitionsFromFilesystem`) lists the
+data files of a directory only if it holds that file, so without it a Spark
+write that builds the metadata table leaves the earlier rows out of default
+reads.
+
+The same bootstrap does not look below a directory that holds the file, so a
+file at the root of a partitioned table would hide every partition, or make
+Spark's reads fail. The properties of a table can lack its partition fields,
+and an open handle can hold the properties and timeline of an earlier table at
+the same path, so storage decides: the file is not stored when the stored
+`hoodie.properties` make the table partitioned, or when any directory other
+than the root `.hoodie` holds partition metadata. Other directories, such as a
+checkpoint or `_temporary`, do not matter. The file still hides a partition
+that any writer creates later.
+
+The check reads `hoodie.properties` and lists the root and, recursively, each
+directory in it up to the first partition metadata. With the metadata table
+enabled it runs beside the MDT updates. Without it, and in a table below
+version 8, the commit waits for it. When the check fails, the commit logs a
+warning and goes on without the file. A commit that fails can leave the file
+behind, which changes no reads.
+
 MDT reads are **fenced by the data timeline** through the reader's
 `Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
 reader admits completed actions on the active data timeline, including cleans,
