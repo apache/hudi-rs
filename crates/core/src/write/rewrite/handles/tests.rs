@@ -208,6 +208,43 @@ async fn read_base(store: &InMemory, relative: &str) -> Result<RecordBatch> {
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
 }
 
+#[tokio::test]
+async fn test_create_handle_ignores_null_typed_metadata() -> Result<()> {
+    for label in [
+        Arc::new(StringArray::from(vec!["hello"])) as ArrayRef,
+        Arc::new(StringViewArray::from(vec!["hello"])) as ArrayRef,
+    ] {
+        let store = Arc::new(InMemory::new());
+        let mut handle = create(&store, FIRST)
+            .with_data_schema(schema_with(Field::new("label", DataType::Utf8, false)))
+            .build()?;
+        let path = handle.path().to_owned();
+        let rows = RecordBatch::try_from_iter([
+            (
+                "_hoodie_record_key",
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ),
+            ("value", Arc::new(Int64Array::from(vec![10])) as ArrayRef),
+            ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+            ("label", label),
+            (
+                "_hoodie_commit_time",
+                Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
+            ),
+        ])?;
+        handle.write(&rows).await?;
+        handle.close().await?;
+
+        let saved = read_base(&store, &path).await?;
+        assert_eq!(string_column(&saved, "label")?.value(0), "hello");
+        assert_eq!(
+            string_column(&saved, "_hoodie_commit_time")?.value(0),
+            FIRST
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_relative_base_path_resolves_to_a_file_url_with_a_store() -> Result<()> {
     let store = Arc::new(InMemory::new());

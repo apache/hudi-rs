@@ -240,17 +240,19 @@ impl StagedWrite {
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
         let mut targets = Vec::with_capacity(fields.capacity());
         let mut arrays = Vec::with_capacity(fields.capacity());
-        let version = self.configs.get(TableVersion).map_or(0, isize::from);
-        let normalized_input = normalize_write_schema(batch.schema().as_ref(), version)?;
         for (input, target) in self.input.fields().iter().zip(self.schema.fields()) {
             let name = input.name();
             let array = match batch.column_by_name(name) {
                 Some(array) if array.data_type() == target.data_type() => array.clone(),
                 Some(array) => {
-                    let normalized_type = normalized_input.field_with_name(name).map_err(|_| {
-                        CoreError::Schema(format!("write batch is missing data column '{name}'"))
+                    let source = batch.schema();
+                    let field = source.field_with_name(name).map_err(|e| {
+                        CoreError::Schema(format!("cannot find input column '{name}': {e}"))
                     })?;
-                    let normalized_type = normalized_type.data_type();
+                    let version = self.configs.get(TableVersion).map_or(0, isize::from);
+                    let normalized =
+                        normalize_write_schema(&Schema::new(vec![field.clone()]), version)?;
+                    let normalized_type = normalized.field(0).data_type();
                     if normalized_type != target.data_type() {
                         return Err(CoreError::Schema(format!(
                             "input column '{name}' has type {}, expected {}",
