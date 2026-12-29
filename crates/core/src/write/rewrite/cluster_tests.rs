@@ -965,6 +965,109 @@ async fn test_run_clustering_overtaken_at_its_record_index_log_keeps_the_winners
     overtaken_runner_keeps_the_winners_files("record_index", "already exists").await;
 }
 
+/// A runner overtaken as it stores its first group's file, whose next group
+/// then fails, removes the file: it landed after the other runner rolled back
+/// from the markers, so no later rollback finds it. The other runner has
+/// completed the clustering, or holds it to run it again; its files or its
+/// heartbeat stay.
+#[tokio::test]
+async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrote() {
+    use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
+    use crate::write::heartbeat::{HeartbeatClient, heartbeat_path};
+    use crate::write::rollback::{claim_pending_table_service, revert_clustering_to_requested};
+
+    for completes in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+        let before = without_files(&snapshot(&table).await);
+        let instant = table.schedule_clustering().await.unwrap().unwrap();
+        let data_file = {
+            let suffix = format!("_{instant}.parquet");
+            move |location: &object_store::path::Path| location.as_ref().ends_with(&suffix)
+        };
+
+        // The second of the runner's two groups, rewritten one at a time.
+        let puts = std::sync::atomic::AtomicUsize::new(0);
+        let failing = FaultyPutStore::new_for_any_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            PutFault::NotLanded,
+            {
+                let data_file = data_file.clone();
+                move |location| {
+                    data_file(location)
+                        && puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                }
+            },
+        );
+        let heartbeats = Arc::new(std::sync::Mutex::new(None::<Arc<HeartbeatClient>>));
+        let other = Arc::new(std::sync::Mutex::new(None));
+        let store = BeforeRequestStore::before_put(
+            failing.clone(),
+            data_file,
+            Box::pin({
+                let (instant, heartbeats, uri, other) = (
+                    instant.clone(),
+                    heartbeats.clone(),
+                    uri.clone(),
+                    other.clone(),
+                );
+                async move {
+                    let stalled = heartbeats.lock().unwrap().clone().unwrap();
+                    stalled.expire_for_test(&instant);
+                    let path = Path::new(&uri);
+                    std::fs::remove_file(path.join(heartbeat_path(&instant))).unwrap();
+                    let mut runner = Table::new(&uri).await.unwrap();
+                    if completes {
+                        runner.run_clustering(&instant).await.unwrap();
+                    } else {
+                        claim_pending_table_service(&runner, &instant, &Action::Clustering)
+                            .await
+                            .unwrap();
+                        revert_clustering_to_requested(&runner, &instant)
+                            .await
+                            .unwrap();
+                    }
+                    let files = data_files_of(path, &instant);
+                    *other.lock().unwrap() = Some((runner, files));
+                }
+            }),
+        );
+        let mut stalled = crate::table::builder::TableBuilder::from_base_uri(&uri)
+            .with_option("hoodie.clustering.max.parallelism", "1")
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+        let error = stalled.run_clustering(&instant).await.unwrap_err();
+        assert!(!store.is_armed() && !failing.is_armed());
+
+        let (runner, files) = other.lock().unwrap().take().unwrap();
+        assert_eq!(files.len(), if completes { 2 } else { 0 });
+        assert_eq!(data_files_of(dir.path(), &instant), files, "{completes}");
+        assert!(
+            matches!(error, CoreError::WriteConflict { .. }),
+            "{completes}: {error}"
+        );
+        assert_eq!(
+            dir.path().join(heartbeat_path(&instant)).exists(),
+            !completes
+        );
+        runner.heartbeats.stop(&instant).await;
+        let mut table = Table::new(&uri).await.unwrap();
+        if !completes {
+            table.run_clustering(&instant).await.unwrap();
+        }
+        assert_eq!(
+            without_files(&snapshot(&table).await),
+            before,
+            "{completes}"
+        );
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2, "{completes}");
+    }
+}
+
 /// A clustering that is not pending is refused, and one of an execution
 /// strategy this build does not implement is refused and stays pending.
 #[tokio::test]

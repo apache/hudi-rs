@@ -534,6 +534,8 @@ async fn execute_clustering(
         restamp: (plan.preserve_hoodie_metadata == Some(false)).then(|| instant.to_string()),
     };
 
+    let schema = table.data_schema_for_read().await?;
+
     // Java's write token, `{task partition}-{stage}-{task attempt}`: a re-run
     // after a crash names its files apart from the crashed run's, which a
     // paused runner could otherwise overwrite or delete.
@@ -560,6 +562,17 @@ async fn execute_clustering(
     // nothing a rollback from the markers does not find. A group with fewer
     // rows than outputs leaves some unwritten, which the rollback skips.
     crate::write::markers::write_markers(storage.as_ref(), instant, &markers).await?;
+
+    // Every file a group may have stored, whichever group fails.
+    let planned_paths: Vec<String> = groups
+        .iter()
+        .zip(&outputs)
+        .flat_map(|(group, files)| {
+            files
+                .iter()
+                .map(|file| relative_data_path(&group.partition, &file.name))
+        })
+        .collect();
 
     let mut replaced_paths = Vec::new();
     let mut partition_to_replace_file_ids: HashMap<String, Vec<String>> = HashMap::new();
@@ -602,7 +615,7 @@ async fn execute_clustering(
         }
     }
     if let Some(error) = failure {
-        return Err(error);
+        return Err(failed_run(table, instant, &planned_paths, error).await);
     }
 
     let mut additions = Vec::new();
@@ -647,29 +660,24 @@ async fn execute_clustering(
             Ok(updates) => updates,
             Err(error) => {
                 // A runner that overtook this one rolls back its files, so a
-                // file gone here is first checked against the instant.
-                crate::write::table_service::ensure_still_inflight(
-                    table,
-                    instant,
-                    &Action::Clustering,
-                    &written_paths,
-                    false,
-                )
-                .await?;
+                // file gone here may be that rather than a failed read.
+                let error = failed_run(table, instant, &planned_paths, error).await;
                 for path in &written_paths {
                     let _ = storage.delete_file(path).await;
                 }
                 return Err(error);
             }
         };
-    let schema = table.data_schema_for_read().await?;
-    let commit_bytes = crate::write::commit_metadata_bytes(
+    let commit_bytes = match crate::write::commit_metadata_bytes(
         table,
         "CLUSTER",
         crate::write::stats_by_partition(stats),
         Some(partition_to_replace_file_ids),
         &schema,
-    )?;
+    ) {
+        Ok(commit_bytes) => commit_bytes,
+        Err(error) => return Err(failed_run(table, instant, &planned_paths, error).await),
+    };
     let completed = crate::write::table_service::complete(
         table,
         instant,
@@ -698,6 +706,40 @@ async fn execute_clustering(
         num_new_file_groups: written.len(),
         num_writes,
     })
+}
+
+/// What a run of clustering `instant` that failed with `error`, after its
+/// groups' rewrites ended, fails with: `error` while the instant is still this
+/// runner's, whose markers the next run rolls its files back from.
+///
+/// A runner that overtook this one has rolled back from those markers and
+/// deleted them, so nothing else would remove a file stored since: those of
+/// `planned_paths` are removed here, and the refusal is returned.
+async fn failed_run(
+    table: &Table,
+    instant: &str,
+    planned_paths: &[String],
+    error: CoreError,
+) -> CoreError {
+    let refusal = crate::write::table_service::ensure_still_inflight(
+        table,
+        instant,
+        &Action::Clustering,
+        planned_paths,
+        false,
+    )
+    .await;
+    match refusal {
+        Ok(()) => error,
+        Err(refusal @ CoreError::WriteConflict { .. }) => {
+            log::warn!("clustering {instant} failed before it was refused: {error}");
+            refusal
+        }
+        Err(check) => {
+            log::warn!("whether another runner holds clustering {instant} is unknown: {check}");
+            error
+        }
+    }
 }
 
 const KIB: u64 = 1024;
