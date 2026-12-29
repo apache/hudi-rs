@@ -36,7 +36,7 @@ use std::sync::Arc;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
-use hudi_core::index::HoodieKey;
+use hudi_core::index::{HoodieIndex, HoodieKey, RecordIndex};
 use hudi_core::metadata::compaction::{CompactionOperation, CompactionPlan};
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use tempfile::tempdir;
@@ -1902,4 +1902,124 @@ async fn parity_n2_spark_savepoint_rs_honours() {
     );
     assert_eq!(rs_read(path).await, expected);
     assert_eq!(spark_read(&env, path), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario O: Spark builds the metadata table of an unpartitioned rs-written
+// table from the files on storage.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_o1_spark_adds_a_metadata_table_to_an_unpartitioned_rs_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t");
+        let mut table = Table::create(path.to_str().unwrap())
+            .with_table_name("parity")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[row("a", None, 1, 10), row("b", None, 1, 20)])])
+            .await
+            .unwrap();
+        assert!(!path.join(".hoodie/metadata").exists());
+
+        let from_spark = [row("c", None, 1, 30)];
+        spark_write(&env, &path, "insert", type_name, false, &from_spark);
+        assert!(path.join(".hoodie/metadata").exists());
+        let expected = vec![
+            row("a", None, 1, 10),
+            row("b", None, 1, 20),
+            row("c", None, 1, 30),
+        ];
+        assert_eq!(rs_read(&path).await, expected, "[{type_name}] rs read");
+        assert_eq!(
+            spark_read(&env, &path),
+            expected,
+            "[{type_name}] spark read"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_o2_spark_rebuilds_the_metadata_table_of_an_unpartitioned_rs_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t");
+        let mut table = rs_create(&path, table_type, false).await;
+        table
+            .append([batch(&[row("a", None, 1, 10), row("b", None, 1, 20)])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[row("b", None, 2, 21), row("c", None, 1, 30)])])
+            .await
+            .unwrap();
+
+        run_spark(
+            &env,
+            "spark_sql.py",
+            &[
+                "--path",
+                &path.to_string_lossy(),
+                "--db",
+                "parity_db",
+                "--table",
+                &format!("parity_{type_name}"),
+                "--warehouse",
+                &dir.path().join("warehouse").to_string_lossy(),
+                "--sql",
+                "call delete_metadata_table(table => '{table}')",
+                "--sql",
+                "set hoodie.metadata.record.index.enable=true",
+                "--sql",
+                "insert into {table} (id, part, ts, value) values ('d', null, 1, 40)",
+            ],
+        );
+        let expected = vec![
+            row("a", None, 1, 10),
+            row("b", None, 2, 21),
+            row("c", None, 1, 30),
+            row("d", None, 1, 40),
+        ];
+        assert_eq!(rs_read(&path).await, expected, "[{type_name}] rs read");
+        assert_eq!(
+            spark_read(&env, &path),
+            expected,
+            "[{type_name}] spark read"
+        );
+        let keys: Vec<HoodieKey> = expected
+            .iter()
+            .map(|(id, ..)| HoodieKey {
+                record_key: id.clone(),
+                partition_path: String::new(),
+            })
+            .collect();
+        let table = Table::new(path.to_str().unwrap()).await.unwrap();
+        let located = RecordIndex.tag_location(&table, &keys).await.unwrap();
+        assert!(
+            keys.iter().all(|key| located[key].is_some()),
+            "[{type_name}] record index: {located:?}"
+        );
+    }
 }
