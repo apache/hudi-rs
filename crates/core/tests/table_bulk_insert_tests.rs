@@ -363,7 +363,7 @@ impl log::Log for WarnCollector {
 
 fn warn_collector() -> &'static WarnCollector {
     static COLLECTOR: OnceLock<&'static WarnCollector> = OnceLock::new();
-    *COLLECTOR.get_or_init(|| {
+    COLLECTOR.get_or_init(|| {
         let collector: &'static WarnCollector =
             Box::leak(Box::new(WarnCollector(Mutex::new(Vec::new()))));
         let _ = log::set_logger(collector);
