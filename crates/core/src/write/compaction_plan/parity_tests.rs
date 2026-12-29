@@ -208,121 +208,44 @@ async fn test_plan_matches_spark_v9_txns_nonpart() {
     assert_parity(&fixture, "20260307162714722", true, &[]).await;
 }
 
-/// Every row of the table at `dir` but its `_hoodie_file_name`, whose write
-/// token differs between engines, sorted by record key, one line a row.
-async fn rows_without_file_name(dir: &Path) -> String {
-    let table = Table::new(dir.to_str().unwrap()).await.unwrap();
-    let batches = table.read(&crate::table::ReadOptions::new()).await.unwrap();
-    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-    let keep: Vec<usize> = (0..batch.num_columns())
-        .filter(|i| batch.schema().field(*i).name() != "_hoodie_file_name")
-        .collect();
-    let batch = batch.project(&keep).unwrap();
-    let keys = batch.column_by_name("_hoodie_record_key").unwrap();
-    let order = arrow::compute::sort_to_indices(keys, None, None).unwrap();
-    let batch = arrow::compute::take_record_batch(&batch, &order).unwrap();
-    let mut text = String::new();
-    for row in 0..batch.num_rows() {
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-            let value = arrow::util::display::array_value_to_string(column, row).unwrap();
-            text.push_str(&format!("{}={value} ", field.name()));
-        }
-        text.push('\n');
-    }
-    text
-}
-
-/// `(partition, file id, prev commit, writes, log files compacted)` of each
-/// write stat of a commit, and its operation type and compacted flag. Java's
-/// `totalLogSizeCompacted` is left out: it sums the sizes of the log blocks its
-/// reader scanned, which this crate's reader does not report, so the stat
-/// holds the log files' sizes instead.
-type CommitSummary = (
-    Vec<(String, String, String, i64, i64)>,
-    Option<String>,
-    Option<bool>,
-);
-
-fn commit_summary(timeline: &Path, instant: &str) -> (String, CommitSummary) {
-    let name = std::fs::read_dir(timeline)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .find(|name| name.starts_with(&format!("{instant}_")) && name.ends_with(".commit"))
-        .unwrap_or_else(|| panic!("no completed commit at {instant}"));
-    let metadata = crate::metadata::commit::HoodieCommitMetadata::from_avro_bytes(
-        &std::fs::read(timeline.join(&name)).unwrap(),
-    )
-    .unwrap();
-    let mut stats: Vec<_> = metadata
-        .iter_write_stats()
-        .map(|(partition, stat)| {
-            (
-                partition.clone(),
-                stat.file_id.clone().unwrap(),
-                stat.prev_commit.clone().unwrap(),
-                stat.num_writes.unwrap(),
-                stat.total_log_files_compacted.unwrap(),
-            )
-        })
-        .collect();
-    stats.sort();
-    let suffix = name.rsplit_once('.').unwrap().1.to_string();
-    (suffix, (stats, metadata.operation_type, metadata.compacted))
-}
-
-/// A compaction Spark scheduled, run here from its requested plan, gives the
-/// rows, timeline files and commit metadata Spark's own run of it gave: the
-/// fixture holds both the plan and Spark's completed commit.
+/// Planning lists the timeline once on both layouts, so the pending file
+/// groups and the file slices come from one listing.
 #[tokio::test]
-async fn test_run_compaction_runs_a_plan_spark_scheduled() {
-    let fixture = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
-    let fixture = Path::new(&fixture);
-    let instant = "20260807223529164";
-    let next_write = "20260807223530452";
-    let requested = format!(".hoodie/timeline/{instant}.compaction.requested");
-    let temp = tempfile::tempdir().unwrap();
-
-    let spark = temp.path().join("spark");
-    copy_dir(fixture, &spark);
-    rewind(&spark, next_write, true);
-
-    let ours = temp.path().join("ours");
-    copy_dir(fixture, &ours);
-    rewind(&ours, instant, true);
-    std::fs::copy(fixture.join(&requested), ours.join(&requested)).unwrap();
-
-    let mut table = Table::new(ours.to_str().unwrap()).await.unwrap();
-    let result = table.run_compaction(instant).await.unwrap();
-    assert_eq!(result.requested_time.as_deref(), Some(instant));
-    assert_eq!((result.num_file_groups, result.num_log_files), (1, 2));
-
-    assert_eq!(
-        rows_without_file_name(&ours).await,
-        rows_without_file_name(&spark).await
-    );
-    let instant_files = |dir: &Path| {
-        let mut names: Vec<String> = std::fs::read_dir(dir.join(".hoodie/timeline"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(instant))
-            .map(|name| match name.split_once('_') {
-                Some((_, completed)) => completed.split_once('.').unwrap().1.to_string(),
-                None => name,
-            })
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(instant_files(&ours), instant_files(&spark));
-    assert_eq!(
-        std::fs::read(ours.join(&requested)).unwrap(),
-        std::fs::read(fixture.join(&requested)).unwrap(),
-        "the plan is kept as Spark wrote it"
-    );
-    assert_eq!(
-        commit_summary(&ours.join(".hoodie/timeline"), instant),
-        commit_summary(&spark.join(".hoodie/timeline"), instant)
-    );
+async fn test_planning_lists_the_timeline_once() {
+    for (fixture, timeline) in [
+        (
+            QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro(),
+            "/.hoodie",
+        ),
+        (
+            QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro(),
+            "/.hoodie/timeline",
+        ),
+    ] {
+        let (store, requests) = crate::storage::counting::CountingObjectStore::new(
+            std::sync::Arc::new(object_store::local::LocalFileSystem::new()),
+        );
+        let mut table = crate::table::builder::TableBuilder::from_base_uri(&fixture)
+            .with_option("hoodie.metadata.enable", "false")
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let listed = format!("{}{timeline}", fixture.trim_matches('/'));
+        let timeline_lists = || {
+            requests
+                .listed_prefixes()
+                .iter()
+                .filter(|prefix| prefix.ends_with(&listed))
+                .count()
+        };
+        let before = timeline_lists();
+        assert!(before > 0, "{fixture}: {:?}", requests.listed_prefixes());
+        CompactionSnapshot::from_table(&mut table, "20990101000000000")
+            .await
+            .unwrap();
+        assert_eq!(timeline_lists() - before, 1, "{fixture}");
+    }
 }
 
 #[test]

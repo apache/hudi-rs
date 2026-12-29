@@ -3342,6 +3342,116 @@ mod tests {
         assert!(compacted.is_empty(), "{compacted:?}");
     }
 
+    /// Compact a table whose compaction stalls past its heartbeat's expiry
+    /// as it stores its files log, so before it takes the lock to complete.
+    /// `held_elsewhere` leaves a live heartbeat file, as a runner that claimed
+    /// the instant since stores; otherwise there is none. Returns the rows
+    /// before, the compaction's instant, and the files named by it that are
+    /// left in the table's partition and its metadata table's files partition.
+    async fn compaction_expired_before_completing(
+        path: &Path,
+        held_elsewhere: bool,
+    ) -> (Vec<(String, String, i64, i64)>, String, Vec<String>) {
+        let mut writer = mor_table(path, &[]).await;
+        writer.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        writer.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+        let before = data_only(&snapshot(&writer).await);
+
+        let heartbeats = Arc::new(std::sync::Mutex::new(None));
+        let instant = Arc::new(std::sync::Mutex::new(String::new()));
+        let compacting = path.to_path_buf();
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let (instant, timeline) = (instant.clone(), compacting.join(".hoodie/timeline"));
+                move |location| {
+                    let compaction = std::fs::read_dir(&timeline)
+                        .unwrap()
+                        .filter_map(|entry| {
+                            let name = entry.unwrap().file_name().into_string().unwrap();
+                            name.strip_suffix(".compaction.inflight").map(String::from)
+                        })
+                        .next();
+                    let Some(compaction) = compaction else {
+                        return false;
+                    };
+                    let stalls = location.as_ref().contains("/.hoodie/metadata/files/")
+                        && location.as_ref().contains(&compaction);
+                    *instant.lock().unwrap() = compaction;
+                    stalls
+                }
+            },
+            Box::pin({
+                let (heartbeats, instant) = (heartbeats.clone(), instant.clone());
+                async move {
+                    let heartbeats: Arc<crate::write::heartbeat::HeartbeatClient> =
+                        heartbeats.lock().unwrap().clone().unwrap();
+                    let instant = instant.lock().unwrap().clone();
+                    heartbeats.expire_for_test(&instant);
+                    let file = compacting.join(crate::write::heartbeat::heartbeat_path(&instant));
+                    if held_elsewhere {
+                        std::fs::write(file, b"").unwrap();
+                    } else {
+                        std::fs::remove_file(file).unwrap();
+                    }
+                }
+            }),
+        );
+        let mut table = TableBuilder::from_base_uri(path.to_str().unwrap())
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *heartbeats.lock().unwrap() = Some(table.heartbeats.clone());
+
+        let error = table.compact().await.unwrap_err();
+        assert!(!store.is_armed(), "the compaction stored its files log");
+        assert!(
+            matches!(&error, CoreError::WriteConflict { message, .. } if message.contains("expired")),
+            "{error}"
+        );
+        assert!(completed_commits(path).is_empty());
+        let instant = instant.lock().unwrap().clone();
+        let mut left: Vec<String> = ["city=sf", ".hoodie/metadata/files"]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(path.join(dir)).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(&format!("_{instant}.")))
+            .collect();
+        left.sort();
+        (before, instant, left)
+    }
+
+    /// A compaction whose heartbeat expired before it reached completion is
+    /// refused and removes its base files and metadata table logs, and the
+    /// next compaction rolls it back.
+    #[tokio::test]
+    async fn test_compact_expired_before_completing_removes_what_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, instant, left) = compaction_expired_before_completing(dir.path(), false).await;
+        assert!(left.is_empty(), "{left:?}");
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table.compact().await.unwrap();
+        assert_ne!(result.requested_time.unwrap(), instant);
+        assert_eq!(data_only(&snapshot(&table).await), before);
+    }
+
+    /// Once another runner holds the instant, what is stored under it may be
+    /// that runner's: the expired compaction is refused and removes nothing,
+    /// the runner's heartbeat included.
+    #[tokio::test]
+    async fn test_compact_expired_before_completing_keeps_the_files_of_a_runner_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, instant, left) = compaction_expired_before_completing(dir.path(), true).await;
+        assert_eq!(left.len(), 2, "a base file and a files log: {left:?}");
+        assert!(
+            dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&instant))
+                .exists()
+        );
+    }
+
     /// A store over `dir` that, before the first put of a compaction's
     /// inflight file, records the instant in `instant` and runs `task`.
     fn pause_at_inflight(

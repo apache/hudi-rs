@@ -486,6 +486,20 @@ impl HeartbeatClient {
         }
     }
 
+    /// Make this handle's record of the heartbeat of `instant` older than its
+    /// expiry, as when the writer stalled, so its refresher stops at its next
+    /// tick. The heartbeat file is left as it is.
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, instant: &str) {
+        let state = locked(&self.state);
+        if let Some(heartbeat) = state.running.get(instant) {
+            let by = heartbeat.expiry * 2 + Duration::from_secs(1);
+            let mut beat = locked(&heartbeat.last_beat);
+            beat.monotonic = beat.monotonic.checked_sub(by).unwrap_or(beat.monotonic);
+            beat.wall -= by;
+        }
+    }
+
     /// Whether `instant` belongs to a write of this handle that was dropped
     /// before it ended, forgetting it.
     pub(crate) fn take_abandoned(&self, instant: &str) -> bool {
