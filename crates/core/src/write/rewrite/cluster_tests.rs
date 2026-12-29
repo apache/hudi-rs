@@ -33,6 +33,8 @@ use crate::metadata::clustering::ClusteringPlan;
 use crate::write::clustering::SORT_COLUMNS;
 use crate::write::{ClusteringResult, CommitOptions, CreateHandle, WriteOperationType};
 
+mod takeover;
+
 fn batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
