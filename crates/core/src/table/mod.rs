@@ -785,8 +785,8 @@ impl Table {
             .await?;
         self.reopen_metadata_table_if_behind();
         if self.is_metadata_table_enabled()
-            && let Ok(mdt) = self.metadata_table_now().await
-            && let Some(reason) = self.metadata_table_gap(&mdt).await?
+            && let Ok(mdt) = self.get_or_init_metadata_table().await
+            && let Some(reason) = self.metadata_table_gap(mdt).await?
         {
             return Err(CoreError::Write(format!(
                 "{reason}; rebuild the metadata table before writing"
