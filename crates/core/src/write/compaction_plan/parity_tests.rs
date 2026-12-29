@@ -208,6 +208,46 @@ async fn test_plan_matches_spark_v9_txns_nonpart() {
     assert_parity(&fixture, "20260307162714722", true, &[]).await;
 }
 
+/// Planning lists the timeline once on both layouts, so the pending file
+/// groups and the file slices come from one listing.
+#[tokio::test]
+async fn test_planning_lists_the_timeline_once() {
+    for (fixture, timeline) in [
+        (
+            QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro(),
+            "/.hoodie",
+        ),
+        (
+            QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro(),
+            "/.hoodie/timeline",
+        ),
+    ] {
+        let (store, requests) = crate::storage::counting::CountingObjectStore::new(
+            std::sync::Arc::new(object_store::local::LocalFileSystem::new()),
+        );
+        let mut table = crate::table::builder::TableBuilder::from_base_uri(&fixture)
+            .with_option("hoodie.metadata.enable", "false")
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        let listed = format!("{}{timeline}", fixture.trim_matches('/'));
+        let timeline_lists = || {
+            requests
+                .listed_prefixes()
+                .iter()
+                .filter(|prefix| prefix.ends_with(&listed))
+                .count()
+        };
+        let before = timeline_lists();
+        assert!(before > 0, "{fixture}: {:?}", requests.listed_prefixes());
+        CompactionSnapshot::from_table(&mut table, "20990101000000000")
+            .await
+            .unwrap();
+        assert_eq!(timeline_lists() - before, 1, "{fixture}");
+    }
+}
+
 #[test]
 fn test_data_file_instant_reads_base_and_log_names() {
     assert_eq!(
