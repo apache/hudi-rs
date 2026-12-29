@@ -523,12 +523,13 @@ async fn execute_compaction(
         variant_shredding: Default::default(),
     };
 
+    let attempt = super::next_attempt_id();
     let mut groups = Vec::with_capacity(slices.len());
     let mut plans = Vec::with_capacity(slices.len());
     let mut planned_markers = Vec::with_capacity(slices.len());
     for slice in slices {
         let file_id = slice.file_id().to_string();
-        let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
+        let out_name = format!("{file_id}_0-0-{attempt}_{instant}.parquet");
         let base_path = slice.base_file_relative_path()?;
         // Java merges into an existing base file and creates one for a
         // log-only group, and names the previous commit accordingly.
@@ -867,18 +868,16 @@ mod tests {
             upsert.requested_time,
             "compaction preserves commit time"
         );
-        assert_eq!(
-            row_a.5,
-            format!(
-                "{}_0-0-0_{}.parquet",
-                with_logs
-                    .iter()
-                    .find(|s| s.partition_path == "city=sf")
-                    .unwrap()
-                    .file_id(),
-                instant
-            ),
-            "compaction stamps the new base file name"
+        let sf_group = with_logs
+            .iter()
+            .find(|s| s.partition_path == "city=sf")
+            .unwrap()
+            .file_id();
+        assert!(
+            row_a.5.starts_with(&format!("{sf_group}_"))
+                && row_a.5.ends_with(&format!("_{instant}.parquet")),
+            "compaction stamps the new base file name: {}",
+            row_a.5
         );
         let slices = latest_slices(&table).await;
         assert!(slices.iter().all(|s| !s.has_log_file()));
@@ -1320,14 +1319,15 @@ mod tests {
         assert_eq!(data_only(&snapshot(&table).await), before);
     }
 
-    /// Once another runner holds the instant, what is stored under it may be
-    /// that runner's: the expired compaction is refused and removes nothing,
-    /// the runner's heartbeat included.
+    /// Once another runner holds the instant, a metadata table log stored under
+    /// it may be that runner's: the expired compaction is refused and removes
+    /// only its base file, whose name is its own, and leaves the log and the
+    /// runner's heartbeat.
     #[tokio::test]
     async fn test_compact_expired_before_completing_keeps_the_files_of_a_runner_holding_it() {
         let dir = tempfile::tempdir().unwrap();
         let (_, instant, left) = compaction_expired_before_completing(dir.path(), true).await;
-        assert_eq!(left.len(), 2, "a base file and a files log: {left:?}");
+        assert_eq!(left, [format!(".files-0000-0_{instant}.log.1_0-0-0")]);
         assert!(
             dir.path()
                 .join(crate::write::heartbeat::heartbeat_path(&instant))

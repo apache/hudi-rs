@@ -26,11 +26,17 @@
 //! marker dir is cleaned up. A rollback interrupted after its plan was
 //! persisted is resumed from that plan.
 //!
+//! A clustering a crash left inflight is rolled back the same way when it is
+//! next run, but keeps its requested file and the heartbeat of the runner that
+//! claimed it, so it runs again from the same plan (Java
+//! `HoodieTable#rollbackInflightClustering`). A compaction is rolled back with
+//! its plan before a new one is planned.
+//!
 //! A pending instant whose heartbeat is live belongs to a write still running
 //! in another handle or process. Nothing is rolled back then, and the write
 //! that found it is refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::Result;
 use crate::error::CoreError;
@@ -41,6 +47,7 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
+use crate::timeline::instant::Action;
 use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
@@ -82,11 +89,13 @@ struct PendingRollback {
 enum PendingKind {
     /// Commits, delta commits and replace commits: the data writes.
     DataWrite,
-    /// Table services of the named action run from a plan (compaction,
-    /// clustering), which belong to their verb rather than to the eager
-    /// rollback every write runs: one that reached inflight is rolled back and
-    /// reverted to requested, and a requested one is left as is.
-    TableService { action: &'static str },
+    /// Compactions, which belong to the compaction verb rather than to the
+    /// eager rollback every write runs.
+    Compaction,
+    /// Clusterings, which belong to their verb too: one that reached inflight
+    /// is rolled back and reverted to requested, and a requested one is left
+    /// as is.
+    Clustering,
 }
 
 impl PendingKind {
@@ -95,29 +104,16 @@ impl PendingKind {
             PendingKind::DataWrite => {
                 matches!(action, "commit" | "deltacommit" | "replacecommit")
             }
-            PendingKind::TableService { action: name } => action == name,
+            PendingKind::Compaction => action == "compaction",
+            PendingKind::Clustering => action == "clustering",
         }
-    }
-
-    fn table_service(action: &Action) -> Result<Self> {
-        let action = match action {
-            Action::Compaction => "compaction",
-            Action::Clustering => "clustering",
-            other => {
-                return Err(CoreError::InvalidValue(format!(
-                    "{} is not a table service that reverts to its plan",
-                    other.as_ref()
-                )));
-            }
-        };
-        Ok(PendingKind::TableService { action })
     }
 }
 
 /// Whether a rollback of a target of `action` that a crash left pending is
-/// resumed keeping the target's plan: a compaction's or a clustering's.
+/// resumed keeping the target's plan: a clustering's.
 fn reverts_to_requested(action: &str) -> bool {
-    matches!(action, "compaction" | "clustering")
+    action == "clustering"
 }
 
 /// Roll back all pending data instants (Java `rollbackFailedWrites`, EAGER).
@@ -148,6 +144,7 @@ pub(crate) async fn rollback_failed_writes(
     // Wait for any in-flight commit completion task to finish and release the
     // table lock, then re-list so we never delete files of an instant that just
     // completed.
+    table.heartbeats.settle_all().await;
     let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let relisted = list_timeline(
         table.file_system_view.storage.as_ref(),
@@ -204,6 +201,7 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
     // the table lock before listing, so we never roll back a compaction whose
     // commit file is still being stored. Released on return before
     // `request_compaction` takes the lock.
+    table.heartbeats.settle_all().await;
     let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
@@ -235,6 +233,173 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
     Ok(())
 }
 
+/// The pending table services of `action` on the timeline, oldest first, each
+/// with whether its heartbeat looks live now. Only a hint, for ordering and for
+/// deciding whether to start a runner: [`claim_pending_table_service`] decides,
+/// and this reads the heartbeats without consuming what the handle records
+/// about them.
+///
+/// A table service keeps a heartbeat while it runs, so one whose heartbeat is
+/// live is running in another handle or process, not crashed.
+pub(crate) async fn pending_table_services(
+    table: &Table,
+    action: &Action,
+) -> Result<Vec<(String, bool)>> {
+    ensure_planned_table_service(action)?;
+    let storage = table.file_system_view.storage.clone();
+    let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    let mut services = Vec::new();
+    for instant in listing
+        .pending
+        .iter()
+        .filter(|i| i.action == action.as_ref())
+    {
+        table.heartbeats.settle(&instant.timestamp).await;
+        let live = match table.heartbeats.is_live_here(&instant.timestamp) {
+            Some(live) => live,
+            None => heartbeat_age(storage.as_ref(), &instant.timestamp)
+                .await?
+                .is_some_and(|age| age <= expiry),
+        };
+        services.push((instant.timestamp.clone(), live));
+    }
+    Ok(services)
+}
+
+/// Refuse an action that is not a table service run from a plan in its
+/// requested file. A replace commit in particular is also an insert
+/// overwrite's, a data write whose requested file is no plan to claim.
+fn ensure_planned_table_service(action: &Action) -> Result<()> {
+    match action {
+        Action::Compaction | Action::Clean | Action::Clustering => Ok(()),
+        other => Err(CoreError::InvalidValue(format!(
+            "{} is not a table service that runs from a plan",
+            other.as_ref()
+        ))),
+    }
+}
+
+/// Claim the pending table service `instant` of `action` for this handle to
+/// run (Java `BaseHoodieTableServiceClient#compact` and its peers): under the
+/// table lock, refuse it when it is not pending with a plan, or when its
+/// heartbeat is live because another handle or process runs it, and start its
+/// heartbeat. Checking and starting in one critical section keeps two runners
+/// from both taking it. Returns whether this call started the heartbeat, which
+/// only then is this handle's to stop.
+///
+/// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
+/// `action` with a plan, and with [`CoreError::WriteConflict`] when its
+/// heartbeat is live.
+pub(crate) async fn claim_pending_table_service(
+    table: &Table,
+    instant: &str,
+    action: &Action,
+) -> Result<bool> {
+    ensure_planned_table_service(action)?;
+    let action = action.as_ref();
+    // A stop of this handle's dropped run of the instant can wait on a slow
+    // refresh; waited for under the lock, it would hold up every writer.
+    table.heartbeats.settle(instant).await;
+    let _lease = crate::write::lock::lock_provider_for(table).lock().await?;
+    let storage = table.file_system_view.storage.clone();
+    let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+    if let Some((_, completed_action)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
+        return Err(CoreError::InvalidValue(format!(
+            "{service} {instant} cannot run: {completed} {instant} is already completed",
+            service = action,
+            completed = completed_action
+        )));
+    }
+    let pending = listing
+        .pending
+        .iter()
+        .find(|pending| pending.timestamp == instant && pending.action == action)
+        .filter(|pending| {
+            pending
+                .fencing_files
+                .iter()
+                .any(|name| name.ends_with(".requested"))
+        })
+        .ok_or_else(|| {
+            CoreError::InvalidValue(format!(
+                "{action} {instant} cannot run: the timeline holds no requested {action} \
+                 at that instant"
+            ))
+        })?;
+    ensure_no_live_heartbeat(table, storage.as_ref(), &[pending]).await?;
+    table
+        .heartbeats
+        .start(
+            storage.clone(),
+            instant,
+            HeartbeatSettings::from_configs(&table.hudi_configs)?,
+            table.current_write_scope(),
+        )
+        .await
+}
+
+/// Make the pending clustering `instant`, which this handle has claimed, ready
+/// to run from its plan (Java `HoodieTable#rollbackInflightClustering`): one a
+/// crash left inflight is rolled back from its markers by a rollback instant
+/// and reverted to requested, keeping the plan; a rollback a crash left
+/// pending on it is resumed. A requested one is left as is.
+pub(crate) async fn revert_clustering_to_requested(table: &Table, instant: &str) -> Result<()> {
+    let storage = table.file_system_view.storage.clone();
+    let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+    rollback_pending_instants(table, PendingKind::Clustering, listing, Some(instant)).await?;
+    Ok(())
+}
+
+/// Resume the pending rollbacks of clusterings whose plans are gone, as an
+/// interrupted rollback that also deleted its target's requested file leaves
+/// them: nothing runs that clustering again, so nothing else would finish what
+/// the rollback started. One whose target completed is left, with a warning,
+/// for the engine that scheduled it.
+pub(crate) async fn resume_orphaned_clustering_rollbacks(table: &Table) -> Result<()> {
+    let storage = table.file_system_view.storage.clone();
+    let timeline = timeline_dir(table);
+    let listing = list_timeline(storage.as_ref(), &timeline).await?;
+    let (pending, pending_rollbacks, completed) = find_pending_instants(listing.clone());
+    let mut orphaned = Vec::new();
+    for rollback in pending_rollbacks {
+        let rollback_ts = rollback.timestamp.clone();
+        let Some(rollback) =
+            load_pending_rollback(storage.as_ref(), &timeline, rollback, false, false).await?
+        else {
+            continue;
+        };
+        let Some(target) = rollback.plan.instant_to_rollback else {
+            continue;
+        };
+        if !PendingKind::Clustering.matches(&target.action)
+            || pending.iter().any(|p| p.timestamp == target.commit_time)
+        {
+            continue;
+        }
+        if completed.contains(&target.commit_time) {
+            log::warn!(
+                "pending rollback {rollback_ts} targets completed {} {}; it is left for the \
+                 engine that scheduled it",
+                target.action,
+                target.commit_time
+            );
+            continue;
+        }
+        orphaned.push(target.commit_time);
+    }
+    for target in orphaned {
+        rollback_pending_instants(
+            table,
+            PendingKind::Clustering,
+            listing.clone(),
+            Some(&target),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Roll back the pending instants of `kind` in `listing`, or only the one
 /// at `only` when given, and resume the pending rollbacks that target one. Returns
 /// whether there was any.
@@ -248,7 +413,11 @@ async fn rollback_pending_instants(
     let timeline = timeline_dir(table);
     let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
     pending.retain(|instant| {
-        kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
+        kind.matches(&instant.action)
+            && only.is_none_or(|only| instant.timestamp == only)
+            // A requested clustering wrote nothing, so it runs as it is.
+            && (kind != PendingKind::Clustering
+                || instant.fencing_files.iter().any(|n| n.ends_with(".inflight")))
     });
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
@@ -319,6 +488,7 @@ async fn ensure_no_live_heartbeat(
 ) -> Result<()> {
     let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
     let ages = futures::future::try_join_all(candidates.iter().map(|instant| async {
+        table.heartbeats.settle(&instant.timestamp).await;
         if table.heartbeats.take_abandoned(&instant.timestamp) {
             return Ok(None);
         }
@@ -793,18 +963,24 @@ async fn rollback_instant(
 
     // Java order: inflight first, then requested, before the rollback
     // completes (`finishRollback`). A failure leaves the rollback pending, so
-    // the next write resumes it instead of planning a second one.
+    // the next write resumes it instead of planning a second one. A
+    // clustering keeps both until the rollback completes, and then only its
+    // plan (`rollbackInflightInstant` then
+    // `revertInstantFromInflightToRequested`).
     let fencing_files = pending
         .map(|p| p.fencing_files.as_slice())
         .unwrap_or_default();
-    for fencing in fencing_files
-        .iter()
-        .filter(|n| n.ends_with(".inflight"))
-        .chain(fencing_files.iter().filter(|n| n.ends_with(".requested")))
-    {
-        storage
-            .delete_file(&format!("{timeline_dir}/{fencing}"))
-            .await?;
+    let reverts_to_requested = reverts_to_requested(&target.action);
+    if !reverts_to_requested {
+        for fencing in fencing_files
+            .iter()
+            .filter(|n| n.ends_with(".inflight"))
+            .chain(fencing_files.iter().filter(|n| n.ends_with(".requested")))
+        {
+            storage
+                .delete_file(&format!("{timeline_dir}/{fencing}"))
+                .await?;
+        }
     }
 
     let metadata = HoodieRollbackMetadata {
@@ -830,7 +1006,21 @@ async fn rollback_instant(
         )
         .await?;
 
+    if reverts_to_requested {
+        for fencing in fencing_files.iter().filter(|n| n.ends_with(".inflight")) {
+            storage
+                .delete_file(&format!("{timeline_dir}/{fencing}"))
+                .await?;
+        }
+    }
+
     delete_marker_dir(storage, failed_ts).await;
+    // A reverted clustering stays pending and the runner that claimed it
+    // holds its heartbeat; deleting that would let another runner take the
+    // instant. One whose plan is gone has no runner, so its heartbeat goes.
+    if reverts_to_requested && pending.is_some() {
+        return Ok(());
+    }
     // Java `WriterHeartbeatUtils.deleteHeartbeatFile`: never fatal, since the
     // rollback is complete and no write reads the heartbeat of an instant that
     // is not pending.
@@ -896,23 +1086,9 @@ fn refuse_rollback_folded_into_compaction(
     Ok(())
 }
 
-/// Delete what a failed data instant wrote to the MDT: its instant-named log
-/// files in every MDT partition, then its MDT timeline files. The log files
-/// are written while the MDT instant is fenced, and a write can fail with
-/// either done first, so each is deleted whether or not the other exists.
-/// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
-/// the single-writer equivalent, since the log files are per-instant and never
-/// shared.)
-pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
-    let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
-    let timeline_names = mdt_timeline_names(storage).await?;
-    refuse_rollback_folded_into_compaction(&timeline_names, failed_ts)?;
-    let mdt_instant_files: Vec<String> = timeline_names
-        .into_iter()
-        .filter(|name| {
-            name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
-        })
-        .collect();
+/// The log files named by `instant` in every metadata table partition, as
+/// paths from the table's base.
+pub(crate) async fn metadata_logs_of(storage: &Storage, instant: &str) -> Result<Vec<String>> {
     let mut partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
         Ok(partitions) => partitions,
         Err(crate::storage::error::StorageError::ObjectStoreError(
@@ -920,8 +1096,8 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    // Collect matching paths across all partitions before deleting any logs.
-    let log_pattern = &format!("_{failed_ts}.log.");
+    // Only the listings are independent.
+    let log_pattern = &format!("_{instant}.log.");
     partitions.retain(|partition| partition != ".hoodie");
     let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
@@ -940,9 +1116,54 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
             .collect::<Vec<_>>())
     })
     .await?;
-    // Keep the MDT instant files in place for retry if any log deletion fails.
+    Ok(logs.into_iter().flatten().collect())
+}
+
+/// Delete the logs of `instant` in the metadata table that its delta commit
+/// does not name, `named` holding the paths its write stats give, from the
+/// metadata table's base (Java `HoodieTable#reconcileAgainstMarkers`, which
+/// deletes files a marker records and no write stat names). A table service
+/// runner another one overtook can store such a log in a file group the
+/// completing runner never writes, which the completed instant would
+/// otherwise hand to readers.
+pub(crate) async fn remove_unnamed_metadata_logs(
+    storage: &Storage,
+    instant: &str,
+    named: &HashSet<String>,
+) -> Result<()> {
+    for path in metadata_logs_of(storage, instant).await? {
+        let relative = path
+            .strip_prefix(&format!("{METADATA_BASE}/"))
+            .unwrap_or(&path);
+        if !named.contains(relative) {
+            log::warn!("removing metadata table log {path}, which {instant} does not commit");
+            storage.delete_file(&path).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete what a failed data instant wrote to the MDT: its instant-named log
+/// files in every MDT partition, then its MDT timeline files. The log files
+/// are written while the MDT instant is fenced, and a write can fail with
+/// either done first, so each is deleted whether or not the other exists.
+/// (Java rolls the MDT deltacommit back via the MDT write client; deletion is
+/// the single-writer equivalent, since the log files are per-instant and never
+/// shared.)
+pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
+    let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    let timeline_names = mdt_timeline_names(storage).await?;
+    refuse_rollback_folded_into_compaction(&timeline_names, failed_ts)?;
+    let mdt_instant_files: Vec<String> = timeline_names
+        .into_iter()
+        .filter(|name| {
+            name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
+        })
+        .collect();
+    // Every log goes before the MDT instant files do, so they stay in place
+    // for a retry if any log deletion fails.
     storage
-        .delete_files(logs.into_iter().flatten().collect())
+        .delete_files(metadata_logs_of(storage, failed_ts).await?)
         .await?;
     for name in mdt_instant_files {
         storage
@@ -1096,6 +1317,120 @@ mod tests {
             action_from_fencing_name("30000101000000000.rollback.requested", ts),
             "rollback"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_service_tests {
+    use super::{claim_pending_table_service, pending_table_services};
+    use crate::config::table::TableTypeValue;
+    use crate::error::CoreError;
+    use crate::table::Table;
+    use crate::timeline::instant::Action;
+
+    async fn table_with_pending(path: &std::path::Path, names: &[&str]) -> Table {
+        let table = Table::create(path.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        for name in names {
+            std::fs::write(path.join(".hoodie/timeline").join(name), b"plan").unwrap();
+        }
+        table
+    }
+
+    /// The listing reads every pending action, not only those the eager
+    /// rollback of failed writes considers.
+    #[tokio::test]
+    async fn test_pending_table_services_lists_only_the_given_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = table_with_pending(
+            dir.path(),
+            &[
+                "20260101000000001.clean.requested",
+                "20260101000000002.compaction.requested",
+                "20260101000000003.clean.requested",
+                "20260101000000003.clean.inflight",
+            ],
+        )
+        .await;
+        let instants = |listed: Vec<(String, bool)>| -> Vec<String> {
+            listed.into_iter().map(|(instant, _)| instant).collect()
+        };
+        assert_eq!(
+            instants(
+                pending_table_services(&table, &Action::Clean)
+                    .await
+                    .unwrap()
+            ),
+            ["20260101000000001", "20260101000000003"]
+        );
+        assert_eq!(
+            instants(
+                pending_table_services(&table, &Action::Compaction)
+                    .await
+                    .unwrap()
+            ),
+            ["20260101000000002"]
+        );
+        assert!(
+            claim_pending_table_service(&table, "20260101000000001", &Action::Clean)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A pending clustering is listed by its own action and claimed through
+    /// the generic claim, which starts its heartbeat.
+    #[tokio::test]
+    async fn test_a_pending_clustering_is_a_planned_table_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let instant = "20260101000000001";
+        let table = table_with_pending(
+            dir.path(),
+            &[
+                &format!("{instant}.clustering.requested"),
+                "20260101000000002.replacecommit.requested",
+            ],
+        )
+        .await;
+        let listed = pending_table_services(&table, &Action::Clustering)
+            .await
+            .unwrap();
+        assert_eq!(listed, [(instant.to_string(), false)]);
+        assert!(
+            claim_pending_table_service(&table, instant, &Action::Clustering)
+                .await
+                .unwrap()
+        );
+        assert!(dir.path().join(".hoodie/.heartbeat").join(instant).exists());
+        table.heartbeats.stop(instant).await;
+    }
+
+    /// A pending insert overwrite is a replace commit too: neither the listing
+    /// nor the claim takes a replace commit, so no runner claims a data write.
+    #[tokio::test]
+    async fn test_a_replace_commit_is_not_a_planned_table_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let instant = "20260101000000001";
+        let table =
+            table_with_pending(dir.path(), &[&format!("{instant}.replacecommit.requested")]).await;
+        let listed = pending_table_services(&table, &Action::ReplaceCommit).await;
+        assert!(
+            matches!(listed, Err(CoreError::InvalidValue(_))),
+            "{listed:?}"
+        );
+        let claimed = claim_pending_table_service(&table, instant, &Action::ReplaceCommit).await;
+        assert!(
+            matches!(claimed, Err(CoreError::InvalidValue(_))),
+            "{claimed:?}"
+        );
+        assert!(!dir.path().join(".hoodie/.heartbeat").join(instant).exists());
     }
 }
 

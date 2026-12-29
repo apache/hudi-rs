@@ -106,6 +106,23 @@ enum RewriteKind {
 /// then releases the table lock.
 type Fencing = futures::future::BoxFuture<'static, Result<()>>;
 
+/// An attempt id for a table service run's write tokens: the run's start in
+/// milliseconds, raised past the previous one so two runs in this process
+/// never share it. A re-run in another process starts after the crashed
+/// run's heartbeat expired, so later than any time the crashed run took.
+fn next_attempt_id() -> i64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let previous = LAST
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |last| Some(now.max(last + 1)),
+        )
+        .unwrap_or_else(|last| last);
+    now.max(previous + 1)
+}
+
 /// Critical section 1: request the action. Mints the instant time under the
 /// table lock and returns it with the [`Fencing`] that starts its heartbeat,
 /// stores its fencing files (requested + inflight), releases the lock and

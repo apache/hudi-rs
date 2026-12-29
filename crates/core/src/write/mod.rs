@@ -67,9 +67,9 @@ pub use rewrite::handles::{
 };
 pub use rewrite::{ClusteringResult, CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
-    await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
-    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
-    schedule_clustering, update_filter, upsert_batches,
+    await_async_compaction, cluster_table, compact_table, delete_filter, delete_keys,
+    delete_records, dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
+    run_clustering, schedule_clustering, update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
@@ -1335,11 +1335,47 @@ pub(crate) async fn complete_write_checked(
     written_paths: &[String],
     check: CompletionCheck<'_>,
 ) -> Result<CompletedWrite> {
-    let updated = match update_metadata_table(table, instant, schema, updates).await {
-        Ok(updated) => updated,
+    // The metadata table logs of an instant are named by the instant alone, so
+    // a table service runner another one overtook would write over that
+    // runner's: it is refused before it writes them, and they are stored only
+    // where none is, for one overtaken after this check.
+    let created_logs = std::sync::Mutex::new(Vec::new());
+    let log_put = match &check {
+        CompletionCheck::TableService(pending_action) => {
+            table_service::ensure_still_inflight(
+                table,
+                instant,
+                pending_action,
+                written_paths,
+                false,
+            )
+            .await?;
+            metadata::LogPut::CreateOnly(&created_logs)
+        }
+        CompletionCheck::Write | CompletionCheck::Staged(_) => metadata::LogPut::Overwrite,
+    };
+    let updated = match update_metadata_table(table, instant, schema, updates, log_put).await {
+        Ok(mut updated) => {
+            updated.created_logs = created_logs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            updated
+        }
         Err(error) => {
+            let created_logs = created_logs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let storage = table.file_system_view.storage.clone();
             for path in written_paths {
-                let _ = table.file_system_view.storage.delete_file(path).await;
+                let _ = storage.delete_file(path).await;
+            }
+            if let Err(cleanup) =
+                table_service::remove_refused_metadata_logs(table, instant, &created_logs).await
+            {
+                log::warn!(
+                    "the metadata table logs {instant} stored before it was refused were not \
+                     removed: {cleanup}"
+                );
             }
             return Err(error);
         }
@@ -1363,17 +1399,24 @@ pub(crate) struct UpdatedMetadataTable {
     codec: crate::hfile::CompressionCodec,
     fences_metadata_commit: bool,
     fenced_with_instant: bool,
+    /// The logs a table service runner stored create-only, for it to remove
+    /// those no delta commit takes if it is refused under the lock.
+    created_logs: Vec<metadata::CreatedLog>,
 }
 
 /// The first half of [`complete_write`]: the metadata table partition
 /// updates. A write may run them beside its data file puts once it knows what
 /// it writes, since the metadata delta commit, completed only after both,
 /// keeps them from every reader until then.
+///
+/// `log_put` is how the logs of every partition are stored, the record
+/// index's included, which a clustering moves keys in.
 pub(crate) async fn update_metadata_table(
     table: &crate::table::Table,
     instant: &str,
     schema: &arrow_schema::Schema,
     mut updates: MetadataTableUpdates,
+    log_put: metadata::LogPut<'_>,
 ) -> Result<UpdatedMetadataTable> {
     let storage = table.file_system_view.storage.clone();
     // Resolved once so every metadata HFile of this write, compaction
@@ -1403,6 +1446,7 @@ pub(crate) async fn update_metadata_table(
                 instant,
                 &updates.files,
                 codec,
+                log_put,
             )
             .await
             .map(Some)
@@ -1451,6 +1495,7 @@ pub(crate) async fn update_metadata_table(
                 &updates.replaced_paths,
                 tight,
                 codec,
+                log_put,
             )
             .await
         };
@@ -1485,6 +1530,7 @@ pub(crate) async fn update_metadata_table(
         codec,
         fences_metadata_commit,
         fenced_with_instant,
+        created_logs: Vec::new(),
     })
 }
 
@@ -1516,6 +1562,7 @@ pub(crate) async fn complete_updated_write(
         codec,
         fences_metadata_commit,
         fenced_with_instant,
+        created_logs,
     } = updated;
     if let Some(index_definitions) = index_definitions
         && let Err(error) = index_definitions.put(storage.as_ref()).await
@@ -1526,19 +1573,15 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     // A write whose heartbeat expired may be rolled back by another writer
-    // already, so it must not complete. A table service removes what it wrote
-    // too, under the lock, where rollbacks run.
-    if let Err(expired) = table.heartbeats.ensure_not_expired(instant) {
-        if let Some(pending_action) = &table_service_action {
-            let _lease = lock::lock_provider_for(table).lock().await?;
-            table_service::ensure_still_inflight(table, instant, pending_action, written_paths)
-                .await?;
-        }
-        return Err(expired);
+    // already, so it must not complete. A table service's check under the lock
+    // covers it, and removes what the service wrote.
+    if table_service_action.is_none() {
+        table.heartbeats.ensure_not_expired(instant)?;
     }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let is_staged = staged.is_some();
+    let is_table_service = table_service_action.is_some();
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     } else if table_service_action.is_none() {
@@ -1550,6 +1593,59 @@ pub(crate) async fn complete_updated_write(
             written_paths,
         )
         .await?;
+    }
+    // Before the metadata delta commit, which a refused table service must not
+    // complete under an instant another runner may be completing.
+    if let Some(pending_action) = &table_service_action {
+        if let Err(error) = table_service::ensure_still_inflight(
+            table,
+            instant,
+            pending_action,
+            written_paths,
+            true,
+        )
+        .await
+        {
+            // Completed by another runner: the logs this one stored that its
+            // delta commit does not take go too.
+            if let Err(cleanup) =
+                metadata::remove_uncommitted_created_logs(storage.as_ref(), instant, &created_logs)
+                    .await
+            {
+                log::warn!(
+                    "the metadata table logs {instant} stored before it was refused were not \
+                     removed: {cleanup}"
+                );
+            }
+            return Err(error);
+        }
+        // A runner this one overtook may have stored a log of the instant in a
+        // file group this one never wrote, after this one's claim rolled its
+        // earlier logs back; the delta commit below would hand it to readers.
+        // Under the lock, so no refused runner's cleanup runs meanwhile.
+        if table.is_metadata_table_enabled() {
+            let named: std::collections::HashSet<String> = mdt_stats
+                .values()
+                .flatten()
+                .filter_map(|stat| stat.path.clone())
+                .collect();
+            if let Err(error) = crate::write::rollback::remove_unnamed_metadata_logs(
+                storage.as_ref(),
+                instant,
+                &named,
+            )
+            .await
+            {
+                // As on a refusal: what this attempt wrote goes, and the
+                // stopped heartbeat lets the next run roll the instant back
+                // from its markers at once.
+                table.heartbeats.stop_if_unexpired(instant).await;
+                for path in written_paths {
+                    let _ = storage.delete_file(path).await;
+                }
+                return Err(error);
+            }
+        }
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);
     let timeline_dir = append::timeline_dir(table);
@@ -1602,25 +1698,16 @@ pub(crate) async fn complete_updated_write(
             } else {
                 None
             };
-            match &table_service_action {
-                Some(pending_action) => {
-                    table_service::ensure_still_inflight(
-                        &task_table,
-                        &instant_owned,
-                        pending_action,
-                        &written_paths_owned,
-                    )
-                    .await?
-                }
-                None => {
-                    transaction::ensure_not_rolled_back(
-                        &task_table,
-                        &instant_owned,
-                        &action,
-                        &written_paths_owned,
-                    )
-                    .await?
-                }
+            // A table service was checked under this lock before the metadata
+            // delta commit.
+            if !is_table_service {
+                transaction::ensure_not_rolled_back(
+                    &task_table,
+                    &instant_owned,
+                    &action,
+                    &written_paths_owned,
+                )
+                .await?;
             }
             let completed =
                 Instant::new_completed(instant_owned.clone(), action, completion.clone())?;

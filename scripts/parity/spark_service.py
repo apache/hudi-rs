@@ -35,6 +35,9 @@ def main() -> int:
         choices=["compact", "cluster", "cluster-schedule", "cluster-execute", "clean"],
     )
     parser.add_argument(
+        "--instant", help="the pending instant cluster-execute runs"
+    )
+    parser.add_argument(
         "--partitions", help="partition paths a scheduled clustering selects, comma-separated"
     )
     args = parser.parse_args()

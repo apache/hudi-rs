@@ -86,6 +86,9 @@ fn ensure_clusterable(table: &Table) -> Result<()> {
 /// [`Table::schedule_clustering`].
 pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<String>> {
     ensure_clusterable(table)?;
+    // A plan stored with settings its run cannot read would be skipped by
+    // every run, so they are refused before anything is stored.
+    group_admission(table, 1)?;
     table.reload_timeline_for_clustering().await?;
     let scheduled = schedule(table).await?;
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
@@ -131,9 +134,8 @@ pub(super) async fn schedule(table: &mut Table) -> Result<Option<String>> {
 pub(crate) async fn cluster_table(table: &mut Table) -> Result<ClusteringResult> {
     ensure_clusterable(table)?;
     group_admission(table, 1)?;
-    table.reload_timeline_for_compaction().await?;
-    crate::write::rollback::resume_orphaned_table_service_rollbacks(table, &Action::Clustering)
-        .await?;
+    table.reload_timeline_for_clustering().await?;
+    crate::write::rollback::resume_orphaned_clustering_rollbacks(table).await?;
     let mut result = ClusteringResult::default();
     // The listing only orders the candidates: each is claimed again before it
     // runs, since another runner may take one meanwhile.
@@ -155,7 +157,7 @@ pub(crate) async fn cluster_table(table: &mut Table) -> Result<ClusteringResult>
 /// [`Table::run_clustering`].
 pub(crate) async fn run_clustering(table: &mut Table, instant: &str) -> Result<ClusteringResult> {
     ensure_clusterable(table)?;
-    table.reload_timeline_for_compaction().await?;
+    table.reload_timeline_for_clustering().await?;
     run_pending(table, instant, Claim::Pending, false)
         .await?
         .ok_or_else(|| CoreError::Write(format!("clustering {instant} was not run")))
@@ -248,8 +250,7 @@ async fn run_claimed(
         }
         Err(error) => return Err(error),
     };
-    crate::write::rollback::revert_table_service_to_requested(table, instant, &Action::Clustering)
-        .await?;
+    crate::write::rollback::revert_clustering_to_requested(table, instant).await?;
     table.timeline.reload_completed_commits().await?;
     table.clear_read_caches();
     execute_clustering(table, instant, &plan, runnable)
@@ -536,7 +537,7 @@ async fn execute_clustering(
     // Java's write token, `{task partition}-{stage}-{task attempt}`: a re-run
     // after a crash names its files apart from the crashed run's, which a
     // paused runner could otherwise overwrite or delete.
-    let attempt = super::compaction::next_attempt_id();
+    let attempt = super::next_attempt_id();
     let mut markers = Vec::new();
     let mut outputs: Vec<Vec<OutputFile>> = Vec::with_capacity(groups.len());
     let mut task = 0u32;
