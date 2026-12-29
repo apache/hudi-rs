@@ -76,6 +76,7 @@ pub use transaction::{CommitOptions, StartCommitOptions};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::atomic::Ordering::Relaxed;
 
 use futures::TryStreamExt;
 
@@ -132,17 +133,34 @@ pub(crate) async fn ensure_root_partition_metadata(
     table: &crate::table::Table,
     instant: &str,
 ) -> Result<()> {
-    if !table.timeline.completed_commits.is_empty() || is_table_partitioned(&table.hudi_configs)? {
+    let settled = table.root_partition_metadata_settled.load(Relaxed)
+        && !table.timeline.completed_commits.is_empty();
+    if settled || is_table_partitioned(&table.hudi_configs)? {
         return Ok(());
     }
     let storage = table.file_system_view.storage.as_ref();
     match lacks_root_partition_metadata(storage).await {
-        Ok(true) => put_partition_metadata(storage, PARTITION_METAFIELD_PREFIX, 0, instant).await,
-        Ok(false) => Ok(()),
+        Ok(true) => {
+            put_partition_metadata(storage, PARTITION_METAFIELD_PREFIX, 0, instant).await?;
+        }
+        Ok(false) => {}
         Err(error) => {
             log::warn!("storing no partition metadata at the table root: {error}");
-            Ok(())
+            return Ok(());
         }
+    }
+    table.root_partition_metadata_settled.store(true, Relaxed);
+    Ok(())
+}
+
+pub(crate) async fn find_root_partition_metadata(table: &crate::table::Table) {
+    let settled = &table.root_partition_metadata_settled;
+    if settled.load(Relaxed) || is_table_partitioned(&table.hudi_configs).unwrap_or(true) {
+        return;
+    }
+    let storage = table.file_system_view.storage.as_ref();
+    if let Ok(true) = storage.exists(PARTITION_METAFIELD_PREFIX).await {
+        settled.store(true, Relaxed);
     }
 }
 

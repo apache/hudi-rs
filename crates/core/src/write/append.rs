@@ -605,7 +605,11 @@ async fn append_version_6(table: &mut Table, batches: &[RecordBatch]) -> Result<
     ensure_version_6_append_only(table)?;
     ensure_unpartitioned(table)?;
     ensure_no_meta_fields(table)?;
-    ensure_no_metadata_table(table).await?;
+    let (no_metadata_table, ()) = futures::join!(
+        ensure_no_metadata_table(table),
+        crate::write::find_root_partition_metadata(table)
+    );
+    no_metadata_table?;
     // The commit records the write schema as Avro; refuse before any file is written.
     let schema_json = arrow_schema_to_avro_json(schema.as_ref())?;
 
@@ -1836,7 +1840,9 @@ mod version_6_tests {
 
     use crate::storage::Storage;
     use crate::storage::fault::{FaultyPutStore, PutFault};
+    use crate::storage::recording::record_all_storage_requests;
     use crate::table::{ReadOptions, Table};
+    use crate::write::request_tests::root_partition_metadata_requests;
 
     async fn version_6_table(base_dir: &std::path::Path) -> Table {
         let hoodie_dir = base_dir.join(".hoodie");
@@ -1915,7 +1921,7 @@ mod version_6_tests {
     }
 
     #[tokio::test]
-    async fn test_first_append_stores_the_root_partition_metadata() {
+    async fn test_append_stores_missing_root_partition_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let metadata = dir.path().join(".hoodie_partition_metadata");
         let mut table = version_6_table(dir.path()).await;
@@ -1927,7 +1933,23 @@ mod version_6_tests {
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
         table.append([id_batch(vec![3])]).await.unwrap();
         assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
-        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 3);
+
+        std::fs::remove_file(&metadata).unwrap();
+        let recording = record_all_storage_requests(std::time::Duration::ZERO);
+        let so_far = || root_partition_metadata_requests(&recording.log.all_requests(), dir.path());
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let later = table.append([id_batch(vec![4])]).await.unwrap();
+        let expected = format!(
+            "#partition metadata\ncommitTime={}\npartitionDepth=0\n",
+            later.requested_time.unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(), expected);
+        assert_eq!(so_far(), ["HEAD", "LIST", "PUT"]);
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        table.append([id_batch(vec![5])]).await.unwrap();
+        assert_eq!(so_far(), ["HEAD", "LIST", "PUT", "HEAD"]);
+        drop(recording);
+        assert_eq!(row_count(dir.path().to_str().unwrap()).await, 5);
     }
 
     #[tokio::test]

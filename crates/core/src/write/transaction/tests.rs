@@ -7292,12 +7292,63 @@ async fn test_first_staged_file_at_the_root_stores_the_root_partition_metadata()
             let mut table =
                 create_table_with(dir.path(), metadata, false, table_type.clone()).await;
             let stored = dir.path().join(".hoodie_partition_metadata");
+            commit_into(&mut table, &[], "none").await;
+            assert!(!stored.exists(), "{ctx}");
             let instant = commit_into(&mut table, &[""], "group-0").await;
             assert_eq!(
                 std::fs::read_to_string(&stored).unwrap(),
                 format!("#partition metadata\ncommitTime={instant}\npartitionDepth=0\n"),
                 "{ctx}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_staged_commit_checks_once_for_the_root_partition_metadata() {
+    use crate::storage::recording::record_all_storage_requests;
+    use crate::write::request_tests::root_partition_metadata_requests;
+    for metadata in [true, false] {
+        let ctx = format!("metadata: {metadata}");
+        let recording = record_all_storage_requests(std::time::Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        // The check for reused file IDs lists the root too.
+        let so_far = || {
+            let mut requests =
+                root_partition_metadata_requests(&recording.log.all_requests(), dir.path());
+            requests.retain(|kind| *kind != "LIST");
+            requests
+        };
+        let mut table =
+            create_table_with(dir.path(), metadata, false, TableTypeValue::CopyOnWrite).await;
+        commit_into(&mut table, &[""], "group-0").await;
+        commit_into(&mut table, &[""], "group-1").await;
+        assert_eq!(so_far(), ["HEAD", "PUT"], "{ctx}");
+        let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        commit_into(&mut reopened, &[""], "group-2").await;
+        assert_eq!(so_far(), ["HEAD", "PUT", "HEAD"], "{ctx}");
+    }
+}
+
+#[tokio::test]
+async fn test_staged_commit_to_a_recreated_table_stores_root_partition_metadata_if_unpartitioned() {
+    for metadata in [true, false] {
+        let ctx = format!("metadata: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("t");
+        std::fs::create_dir(&base).unwrap();
+        let create = |partitioned| {
+            create_table_with(&base, metadata, partitioned, TableTypeValue::CopyOnWrite)
+        };
+        let mut table = create(false).await;
+        commit_into(&mut table, &[""], "group-0").await;
+        for (partitioned, file_id) in [(false, "group-1"), (true, "group-2")] {
+            std::fs::remove_dir_all(&base).unwrap();
+            std::fs::create_dir(&base).unwrap();
+            create(partitioned).await;
+            commit_into(&mut table, &[""], file_id).await;
+            let stored = base.join(".hoodie_partition_metadata").exists();
+            assert_eq!(stored, !partitioned, "{ctx}, partitioned: {partitioned}");
         }
     }
 }

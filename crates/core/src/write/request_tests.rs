@@ -503,7 +503,7 @@ pub(crate) fn root_partition_metadata_requests(
 }
 
 #[tokio::test]
-async fn test_only_the_first_commit_checks_the_root_partition_metadata() {
+async fn test_handle_checks_once_for_the_root_partition_metadata() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let ctx = format!("{table_type:?}");
         let recording = record_all_storage_requests(DELAY);
@@ -519,13 +519,20 @@ async fn test_only_the_first_commit_checks_the_root_partition_metadata() {
         let so_far = || root_partition_metadata_requests(&recording.log.all_requests(), dir.path());
         assert!(so_far().is_empty(), "{ctx}: {:?}", so_far());
         table.append([batch(&ids(0..100), 1)]).await.unwrap();
-        assert_eq!(so_far(), ["LIST", "PUT"], "{ctx}");
+        assert_eq!(so_far(), ["HEAD", "LIST", "PUT"], "{ctx}");
         table.append([batch(&ids(100..110), 1)]).await.unwrap();
         table.upsert([batch(&ids(90..115), 2)]).await.unwrap();
         delete(&mut table).await;
         let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         reopened.append([batch(&ids(200..210), 3)]).await.unwrap();
-        assert_eq!(so_far(), ["LIST", "PUT"], "{ctx}");
+        assert_eq!(so_far(), ["HEAD", "LIST", "PUT", "HEAD"], "{ctx}");
+        reopened.append([batch(&ids(210..220), 3)]).await.unwrap();
+        assert_eq!(so_far(), ["HEAD", "LIST", "PUT", "HEAD"], "{ctx}");
+        if table_type == TableTypeValue::MergeOnRead {
+            let mut reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            assert!(reopened.compact().await.unwrap().requested_time.is_some());
+            assert_eq!(so_far(), ["HEAD", "LIST", "PUT", "HEAD", "HEAD"], "{ctx}");
+        }
     }
 }
 
