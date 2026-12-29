@@ -22,11 +22,9 @@
 //! `HoodieLSMTimelineInstant` records, one per completed instant.
 
 use crate::Result;
-use crate::error::CoreError;
 use crate::storage::Storage;
 use crate::timeline::instant::{Action, Instant};
-use crate::timeline::layout_one_archive::avro_value_to_json;
-use crate::timeline::loader::check_archived_time;
+use crate::timeline::loader::{check_archived_time, first_avro_record_to_json};
 use crate::timeline::lsm_tree::{
     HistoryColumns, HistoryRow, LsmFileEntry, files_holding, read_current_history,
     read_history_file,
@@ -157,29 +155,18 @@ async fn rows_in(
     Ok(per_file.into_iter().flatten().collect())
 }
 
-/// An archived instant's serialized metadata as JSON. Java serializes each
-/// payload as an Avro data file carrying its writer's schema; this renders the
-/// record it holds with that schema and object keys sorted. hudi-cli decodes a
-/// commit, clean, rollback or replace commit with the schema of the Hudi it
-/// runs, so a payload an older Hudi wrote lacks the default-filled fields it
-/// shows. An empty payload, or one holding no record, reads as an empty
-/// string.
-pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &str) -> Result<String> {
+/// An archived instant's serialized metadata as JSON. Java archives the bytes of
+/// the completed instant's file, an Avro data file carrying its writer's schema,
+/// so this renders the record it holds as the active timeline renders a clean,
+/// rollback, restore or savepoint file. hudi-cli decodes a commit, clean,
+/// rollback or replace commit with the schema of the Hudi it runs, so a payload
+/// an older Hudi wrote lacks the default-filled fields it shows. An empty
+/// payload, or one holding no record, reads as an empty string.
+pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &Instant) -> Result<String> {
     if payload.is_empty() {
         return Ok(String::new());
     }
-    let render_error = |e: String| {
-        CoreError::Timeline(format!(
-            "Failed to read the metadata of archived instant {instant}: {e}"
-        ))
-    };
-    let mut records = apache_avro::Reader::new(payload).map_err(|e| render_error(e.to_string()))?;
-    let Some(record) = records.next() else {
-        return Ok(String::new());
-    };
-    let record = record.map_err(|e| render_error(e.to_string()))?;
-    let json = avro_value_to_json(record).map_err(|e| render_error(e.to_string()))?;
-    serde_json::to_string(&json).map_err(|e| render_error(e.to_string()))
+    Ok(first_avro_record_to_json(instant, payload)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -193,6 +180,7 @@ mod tests {
     use crate::timeline::loader::TimelineLoader;
     use crate::timeline::lsm_tree::lsm_instant_schema;
     use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray};
+    use hudi_test::{SampleTable, TableFormat};
     use serde_json::Value as Json;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -541,7 +529,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("Failed to read the metadata of archived instant"),
+            err.contains("The metadata of 20240101000002000_20240101000002500.clean"),
             "{err}"
         );
         // The history holds completed instants only, so no file is read.
@@ -849,9 +837,10 @@ mod tests {
 
     #[test]
     fn test_metadata_payload_renders_its_record() {
-        assert_eq!(layout_two_metadata_json(&[], "x").unwrap(), "");
+        let instant = Instant::from_str("20240101000000000_20240101000000500.clean").unwrap();
+        assert_eq!(layout_two_metadata_json(&[], &instant).unwrap(), "");
         assert_eq!(
-            layout_two_metadata_json(&avro_payload(1.5), "x").unwrap(),
+            layout_two_metadata_json(&avro_payload(1.5), &instant).unwrap(),
             r#"{"ratio":1.5}"#
         );
         let schema = apache_avro::Schema::parse_str(
@@ -861,7 +850,7 @@ mod tests {
         let no_record = apache_avro::Writer::new(&schema, Vec::new())
             .into_inner()
             .unwrap();
-        assert_eq!(layout_two_metadata_json(&no_record, "x").unwrap(), "");
+        assert_eq!(layout_two_metadata_json(&no_record, &instant).unwrap(), "");
     }
 
     #[tokio::test]
@@ -926,5 +915,161 @@ mod tests {
         let json: Json =
             serde_json::from_str(&on.get_instant_metadata_in_json(instant).await.unwrap()).unwrap();
         assert_eq!(Some(json), entry.metadata);
+    }
+
+    /// A timeline of `table` that reads its archive.
+    async fn archived_timeline(table: &tempfile::TempDir, version: &str) -> Timeline {
+        let configs = Arc::new(HudiConfigs::new([
+            (
+                HudiTableConfig::BasePath.as_ref().to_string(),
+                format!("file://{}", table.path().display()),
+            ),
+            (
+                HudiTableConfig::TableVersion.as_ref().to_string(),
+                version.to_string(),
+            ),
+            (
+                TimelineArchivedReadEnabled.as_ref().to_string(),
+                "true".to_string(),
+            ),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), configs.clone()).unwrap();
+        Timeline::new_from_storage(configs, storage, None)
+            .await
+            .unwrap()
+    }
+
+    /// The archived instant named `file` reads as `java` both while its file,
+    /// holding `bytes`, is still on the active timeline and once it is gone.
+    async fn assert_reads_as_java_on_both_timelines_and_archived_only(
+        table: &tempfile::TempDir,
+        version: &str,
+        file: &str,
+        bytes: &[u8],
+        java: &Json,
+    ) {
+        let active_file = table.path().join(".hoodie/timeline").join(file);
+        std::fs::write(&active_file, bytes).unwrap();
+        let mut read = Vec::new();
+        for on_both in [true, false] {
+            if !on_both {
+                std::fs::remove_file(&active_file).unwrap();
+            }
+            // A new timeline each time, as the loader keeps files it has read.
+            let timeline = archived_timeline(table, version).await;
+            let archived = timeline.get_archived_instants(false).await.unwrap();
+            let instant = archived.iter().find(|i| i.file_name() == file).unwrap();
+            let active = timeline
+                .active_loader
+                .load_instant_metadata_as_json(instant)
+                .await;
+            assert_eq!(active.is_ok(), on_both, "v{version} {file}");
+            let json = timeline
+                .get_instant_metadata_in_json(instant)
+                .await
+                .unwrap();
+            assert_eq!(
+                &serde_json::from_str::<Json>(&json).unwrap(),
+                java,
+                "v{version} {file}, on both timelines: {on_both}"
+            );
+            read.push(json);
+        }
+        assert_eq!(read[0], read[1], "v{version} {file}");
+    }
+
+    /// While archival removes a clean, rollback, restore or savepoint, it is on
+    /// both timelines and is read from its active file, whose bytes Java
+    /// archives as they are, so it reads the same before and after.
+    #[tokio::test]
+    async fn test_table_service_metadata_reads_the_same_on_both_timelines_and_archived_only() {
+        let format = TableFormat::MorAvro;
+        let source = PathBuf::from(SampleTable::V9TableServices.path(format));
+        let gold =
+            Path::new(&SampleTable::V9TableServices.gold_timeline_dir(format)).join("files.jsonl");
+        // The completed instants Java read: file name, bytes and metadata.
+        let completed: Vec<(String, Vec<u8>, Json)> = std::fs::read_to_string(gold)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Json>(line).unwrap())
+            .filter(|java| java["file"].as_str().unwrap().contains('_'))
+            .map(|java| {
+                let file = java["file"].as_str().unwrap().to_string();
+                let bytes = std::fs::read(source.join(".hoodie/timeline").join(&file)).unwrap();
+                let metadata = serde_json::from_str(java["body"].as_str().unwrap()).unwrap();
+                (file, bytes, metadata)
+            })
+            .collect();
+        // The whole timeline archived: the savepoint shares its requested time
+        // with the delta commit it saves.
+        let instants: Vec<Instant> = completed
+            .iter()
+            .map(|(file, _, _)| Instant::from_str(file).unwrap())
+            .collect();
+        let rows: Vec<Row> = instants
+            .iter()
+            .zip(&completed)
+            .map(|(instant, (_, bytes, _))| {
+                (
+                    instant.requested_time.as_str(),
+                    instant.completion_time.as_deref(),
+                    Some(instant.action.as_ref()),
+                    Some(bytes.as_slice()),
+                )
+            })
+            .collect();
+        let times = || instants.iter().map(|i| i.requested_time.as_str());
+        let name = format!(
+            "{}_{}_0.parquet",
+            times().min().unwrap(),
+            times().max().unwrap()
+        );
+        let table = table_with_files(&[(name.as_str(), history_file(&rows))]);
+
+        for version in ["8", "9"] {
+            for action in ["clean", "rollback", "restore", "savepoint"] {
+                let (file, bytes, java) = completed
+                    .iter()
+                    .find(|(file, _, _)| file.ends_with(&format!(".{action}")))
+                    .unwrap();
+                assert_reads_as_java_on_both_timelines_and_archived_only(
+                    &table, version, file, bytes, java,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// The same for the cleans in a history Java archived.
+    #[tokio::test]
+    async fn test_java_archived_clean_reads_the_same_on_both_timelines_and_archived_only() {
+        let table = table_with_history("v9_mor");
+        let storage = Storage::new(Arc::new(HashMap::new()), configs_for(&table)).unwrap();
+        let cleans: Vec<_> = java_entries("v9_mor")
+            .into_iter()
+            .filter(|e| e.action == "clean")
+            .collect();
+        assert!(!cleans.is_empty());
+        for clean in cleans {
+            let payload = read_layout_two_archived_metadata(
+                &storage,
+                HISTORY,
+                &clean.requested_time,
+                "clean",
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let file = format!("{}_{}.clean", clean.requested_time, clean.completion_time);
+            assert_reads_as_java_on_both_timelines_and_archived_only(
+                &table,
+                "9",
+                &file,
+                &payload,
+                &clean.metadata.unwrap(),
+            )
+            .await;
+        }
     }
 }

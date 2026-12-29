@@ -28,13 +28,12 @@ use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::instant::{Action, Instant, State};
-use crate::timeline::layout_one_archive::visit_layout_one_archive;
+use crate::timeline::layout_one_archive::{avro_value_to_json, visit_layout_one_archive};
 use crate::timeline::layout_two_archive::{
     ArchivedRow, classify_archived_row, layout_two_metadata_json, read_layout_two_archive,
     read_layout_two_archived_metadata,
 };
 use crate::timeline::selector::TimelineSelector;
-use apache_avro::types::Value as AvroValue;
 use bytes::Bytes;
 use log::{debug, warn};
 use serde_json::{Map, Value};
@@ -695,7 +694,7 @@ impl TimelineLoader {
                 .await?
                 .ok_or_else(not_archived)?;
                 return match metadata {
-                    Some(payload) => layout_two_metadata_json(&payload, &instant.file_name()),
+                    Some(payload) => layout_two_metadata_json(&payload, instant),
                     None => Ok(String::new()),
                 };
             }
@@ -894,7 +893,19 @@ pub(crate) fn sort_and_dedup(instants: &mut Vec<Instant>) {
 /// The first bytes of an Avro object container file.
 const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
 
-/// The first record of the Avro object container `bytes`, as JSON.
+/// The first record of the Avro object container `bytes`, as JSON; an error
+/// when it holds none.
+fn avro_container_to_json(instant: &Instant, bytes: &[u8]) -> Result<String> {
+    first_avro_record_to_json(instant, bytes)?.ok_or_else(|| {
+        CoreError::Timeline(format!(
+            "Instant file {} holds no record",
+            instant.file_name()
+        ))
+    })
+}
+
+/// The first record of the Avro object container `bytes`, which `instant`'s
+/// active file or archived entry holds, as JSON; `None` when it holds none.
 ///
 /// Java's `TimelineMetadataUtils.deserializeAvroMetadata` likewise reads one
 /// record and ignores any after it. Unions are written as their value, without
@@ -902,66 +913,29 @@ const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
 /// A float that is not finite, which a plan's metrics can hold, is written as
 /// the string Java prints for it, since JSON has no such number. The result
 /// is the JSON value Java gives, not its text: keys are ordered by name.
-fn avro_container_to_json(instant: &Instant, bytes: &[u8]) -> Result<String> {
+pub(crate) fn first_avro_record_to_json(instant: &Instant, bytes: &[u8]) -> Result<Option<String>> {
     let file_name = instant.file_name();
     let mut reader = apache_avro::Reader::new(bytes).map_err(|e| {
         CoreError::Timeline(format!(
-            "Instant file {file_name} is not an Avro container: {e}"
+            "The metadata of {file_name} is not an Avro container: {e}"
         ))
     })?;
-    let value = reader
-        .next()
-        .ok_or_else(|| CoreError::Timeline(format!("Instant file {file_name} holds no record")))?
-        .map_err(|e| {
-            CoreError::Timeline(format!("Failed to read the record of {file_name}: {e}"))
-        })?;
-    let json = serde_json::Value::try_from(non_finite_floats_as_strings(value)).map_err(|e| {
+    let Some(value) = reader.next() else {
+        return Ok(None);
+    };
+    let value = value.map_err(|e| {
+        CoreError::Timeline(format!("Failed to read the record of {file_name}: {e}"))
+    })?;
+    let json = avro_value_to_json(value).map_err(|e| {
         CoreError::Timeline(format!(
             "Failed to convert the record of {file_name} to JSON: {e}"
         ))
     })?;
-    serde_json::to_string(&json).map_err(|e| {
+    serde_json::to_string(&json).map(Some).map_err(|e| {
         CoreError::Timeline(format!(
             "Failed to serialize the record of {file_name}: {e}"
         ))
     })
-}
-
-/// `value` with each NaN or infinite float replaced by Java's name for it.
-fn non_finite_floats_as_strings(value: AvroValue) -> AvroValue {
-    fn java_name(value: f64) -> String {
-        match value {
-            v if v.is_nan() => "NaN".to_string(),
-            v if v > 0.0 => "Infinity".to_string(),
-            _ => "-Infinity".to_string(),
-        }
-    }
-    match value {
-        AvroValue::Float(v) if !v.is_finite() => AvroValue::String(java_name(f64::from(v))),
-        AvroValue::Double(v) if !v.is_finite() => AvroValue::String(java_name(v)),
-        AvroValue::Union(branch, inner) => {
-            AvroValue::Union(branch, Box::new(non_finite_floats_as_strings(*inner)))
-        }
-        AvroValue::Array(items) => AvroValue::Array(
-            items
-                .into_iter()
-                .map(non_finite_floats_as_strings)
-                .collect(),
-        ),
-        AvroValue::Map(entries) => AvroValue::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, non_finite_floats_as_strings(value)))
-                .collect(),
-        ),
-        AvroValue::Record(fields) => AvroValue::Record(
-            fields
-                .into_iter()
-                .map(|(name, value)| (name, non_finite_floats_as_strings(value)))
-                .collect(),
-        ),
-        value => value,
-    }
 }
 
 #[cfg(test)]
@@ -969,6 +943,7 @@ mod tests {
     use super::*;
     use crate::config::HudiConfigs;
     use crate::config::table::HudiTableConfig;
+    use apache_avro::types::Value as AvroValue;
     use std::collections::HashMap;
 
     /// A plan's metrics are doubles, and Java writes NaN and the infinities

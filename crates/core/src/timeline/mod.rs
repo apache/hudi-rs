@@ -781,6 +781,11 @@ impl Timeline {
     /// [`Self::get_archived_instants`]. An instant on both, as one is while
     /// archival is removing it from the active timeline, is read from the active
     /// one; Java's merged timeline serves the archived copy there.
+    ///
+    /// On timeline layout 2 a clean, rollback, restore or savepoint reads the
+    /// same from either. A commit, delta commit or replace commit read from the
+    /// archive also has the write stat fields the active read leaves out, such
+    /// as `runtimeStats`.
     pub async fn get_instant_metadata_in_json(&self, instant: &Instant) -> Result<String> {
         let active = self
             .active_loader
