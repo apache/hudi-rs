@@ -4878,8 +4878,9 @@ mod file_group_reader_version_tests {
 
     /// Issue #1461: the CUSTOM gate admits a version 6 or 8 table whose payload
     /// Hudi maps to a standard merge mode, and the reader behind it resolves
-    /// that mode, so the two still admit or refuse together. Another payload
-    /// class on the same table is still refused.
+    /// that mode, so the two still admit or refuse together. A payload outside
+    /// the mapping on the same table, such as `PartialUpdateAvroPayload`, is
+    /// still refused.
     ///
     /// The fixture's own properties are kept and only the payload is swapped,
     /// the way a table written with that payload records it; going through the
@@ -4907,7 +4908,6 @@ mod file_group_reader_version_tests {
         };
 
         for payload in [
-            "org.apache.hudi.common.model.PartialUpdateAvroPayload",
             "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
             "org.apache.hudi.common.model.AWSDmsAvroPayload",
         ] {
@@ -4924,15 +4924,19 @@ mod file_group_reader_version_tests {
             );
         }
 
-        let reader =
-            with_payload("org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload")?;
-        assert!(
-            matches!(
-                reader.version_two_unsupported_reason(false),
-                Err(CoreError::Unsupported(_))
-            ),
-            "a payload outside the mapping keeps the refusal"
-        );
+        for payload in [
+            "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+            "org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload",
+        ] {
+            let reader = with_payload(payload)?;
+            assert!(
+                matches!(
+                    reader.version_two_unsupported_reason(false),
+                    Err(CoreError::Unsupported(_))
+                ),
+                "{payload} is outside the mapping and keeps the refusal"
+            );
+        }
         Ok(())
     }
 

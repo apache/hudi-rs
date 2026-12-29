@@ -257,13 +257,14 @@ const FIRST_VERSION_WITHOUT_LEGACY_PAYLOADS: isize = 9;
 /// upgrades a table from version 8 (`EightToNineUpgradeHandler`), so reading an
 /// older table under it gives the rows the upgraded table gives.
 ///
-/// The Debezium payloads are mapped by Java too, but are not served here yet:
-/// MySQL's needs two ordering fields, and Postgres's unavailable-value
-/// placeholder behaves differently before version 9.
+/// Some payloads Java maps are not served here yet. `PartialUpdateAvroPayload`
+/// maps to event time, but before version 9 it applies a delete in the order
+/// the records were written, whatever its ordering value, which event time
+/// ordering does not. The Debezium payloads too: MySQL's needs two ordering
+/// fields, and Postgres's unavailable-value placeholder behaves differently
+/// before version 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LegacyPayload {
-    /// `PartialUpdateAvroPayload`: event time, partial update mode `IGNORE_DEFAULTS`.
-    PartialUpdate,
     /// `OverwriteNonDefaultsWithLatestAvroPayload`: commit time, partial update
     /// mode `IGNORE_DEFAULTS`.
     OverwriteNonDefaultsWithLatest,
@@ -273,11 +274,7 @@ pub(crate) enum LegacyPayload {
 }
 
 impl LegacyPayload {
-    const CLASSES: [(&'static str, Self); 3] = [
-        (
-            "org.apache.hudi.common.model.PartialUpdateAvroPayload",
-            Self::PartialUpdate,
-        ),
+    const CLASSES: [(&'static str, Self); 2] = [
         (
             "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
             Self::OverwriteNonDefaultsWithLatest,
@@ -291,7 +288,6 @@ impl LegacyPayload {
     /// The merge mode Java maps the payload to.
     pub(crate) fn merge_mode(self) -> MergeMode {
         match self {
-            Self::PartialUpdate => MergeMode::EventTimeOrdering,
             Self::OverwriteNonDefaultsWithLatest | Self::AwsDms => MergeMode::CommitTimeOrdering,
         }
     }
@@ -299,10 +295,7 @@ impl LegacyPayload {
     /// Whether Java maps the payload to partial update mode `IGNORE_DEFAULTS`: a
     /// field the incoming record leaves at its default keeps the stored value.
     pub(crate) fn ignores_defaults(self) -> bool {
-        matches!(
-            self,
-            Self::PartialUpdate | Self::OverwriteNonDefaultsWithLatest
-        )
+        matches!(self, Self::OverwriteNonDefaultsWithLatest)
     }
 
     /// The payload of a table before version 9 whose merge is one of these, from
@@ -1210,7 +1203,6 @@ mod tests {
     #[test]
     fn resolves_legacy_payloads_to_the_mode_hudi_maps_them_to() {
         let cases = [
-            (PARTIAL_UPDATE_PAYLOAD, "EVENT_TIME_ORDERING", true),
             (OVERWRITE_NON_DEFAULTS_PAYLOAD, "COMMIT_TIME_ORDERING", true),
             (AWS_DMS_PAYLOAD, "COMMIT_TIME_ORDERING", false),
         ];
@@ -1235,11 +1227,11 @@ mod tests {
     fn resolves_a_version_8_legacy_payload_without_a_strategy_id() {
         let configs = legacy_configs(
             "8",
-            PARTIAL_UPDATE_PAYLOAD,
+            OVERWRITE_NON_DEFAULTS_PAYLOAD,
             &[("hoodie.record.merge.mode", "CUSTOM")],
         );
         let ctx = resolve_reader_context(&configs, true, /* base */ None).unwrap();
-        assert_eq!(ctx.merge_mode, "EVENT_TIME_ORDERING");
+        assert_eq!(ctx.merge_mode, "COMMIT_TIME_ORDERING");
     }
 
     /// A partial update mode the table states is the one that applies; the
@@ -1248,7 +1240,7 @@ mod tests {
     fn a_stated_partial_update_mode_wins_over_the_payload_mapping() {
         let configs = legacy_configs(
             "8",
-            PARTIAL_UPDATE_PAYLOAD,
+            OVERWRITE_NON_DEFAULTS_PAYLOAD,
             &[
                 V8_PAYLOAD_MERGE[0],
                 V8_PAYLOAD_MERGE[1],
@@ -1261,10 +1253,11 @@ mod tests {
 
     /// The mapping is for these payloads on tables before version 9 only. Each
     /// of these is still a merger of the table's own and keeps the clear error:
-    /// a version 9 table that states CUSTOM, the Debezium payloads (not served
-    /// yet), any other payload class, a version 8 table whose strategy id names
-    /// a merger rather than deferring to the payload, and a table that records
-    /// no version, so the mapping cannot know it applies.
+    /// a version 9 table that states CUSTOM, `PartialUpdateAvroPayload` and the
+    /// Debezium payloads (not served yet), any other payload class, a version 8
+    /// table whose strategy id names a merger rather than deferring to the
+    /// payload, and a table that records no version, so the mapping cannot know
+    /// it applies.
     #[test]
     fn keeps_refusing_payloads_outside_the_mapping() {
         let mysql = "org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload";
@@ -1277,7 +1270,9 @@ mod tests {
             ),
         ];
         let refused = [
-            legacy_configs("9", PARTIAL_UPDATE_PAYLOAD, &V8_PAYLOAD_MERGE),
+            legacy_configs("9", OVERWRITE_NON_DEFAULTS_PAYLOAD, &V8_PAYLOAD_MERGE),
+            legacy_configs("6", PARTIAL_UPDATE_PAYLOAD, &[]),
+            legacy_configs("8", PARTIAL_UPDATE_PAYLOAD, &V8_PAYLOAD_MERGE),
             legacy_configs("6", mysql, &[]),
             legacy_configs("8", postgres, &V8_PAYLOAD_MERGE),
             legacy_configs("8", "com.example.MyPayload", &V8_PAYLOAD_MERGE),
@@ -1286,7 +1281,7 @@ mod tests {
                 let mut options = minimal_configs();
                 options.push((
                     "hoodie.compaction.payload.class".to_string(),
-                    PARTIAL_UPDATE_PAYLOAD.to_string(),
+                    OVERWRITE_NON_DEFAULTS_PAYLOAD.to_string(),
                 ));
                 HudiConfigs::new(options)
             },
@@ -1307,7 +1302,11 @@ mod tests {
     /// of another package that happens to share the name is not taken for it.
     #[test]
     fn matches_the_payload_class_by_its_full_name() {
-        let configs = legacy_configs("6", "com.example.PartialUpdateAvroPayload", &[]);
+        let configs = legacy_configs(
+            "6",
+            "com.example.OverwriteNonDefaultsWithLatestAvroPayload",
+            &[],
+        );
         assert_eq!(LegacyPayload::of_table(&configs.as_options()), None);
     }
 }

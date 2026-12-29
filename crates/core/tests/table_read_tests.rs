@@ -5068,9 +5068,6 @@ mod schema_on_write_evolution {
     }
 }
 
-/// Debezium sends a placeholder for a large (TOAST) column that an update did
-/// not change. Hudi Java names that placeholder in the table config, and the
-/// merge keeps the stored value.
 /// Issue #1461: version 6 and 8 tables whose payload class Hudi maps to a
 /// standard merge mode on version 9. The expected rows are what Spark returns
 /// for the same tables (`legacy_payloads/README.md`).
@@ -5126,12 +5123,26 @@ mod legacy_payload_tables {
         Ok(())
     }
 
-    /// The update's null keeps the stored `n`, and `b`'s update, older by
-    /// event time, loses to the stored row.
+    /// `PartialUpdateAvroPayload` is not served yet: before version 9 it
+    /// applies a delete in the order the records were written, whatever its
+    /// ordering value, which event time ordering does not. Both versions keep
+    /// the refusal that names the way back.
     #[tokio::test]
-    async fn test_partial_update_payload_keeps_stored_values_and_orders_by_event_time() -> Result<()>
-    {
-        check("partial_update", &[("a", 2, Some(1)), ("b", 1, Some(2))]).await
+    async fn test_partial_update_payload_is_still_refused() -> Result<()> {
+        for version in ["v6", "v8"] {
+            let table = format!("partial_update_{version}");
+            let err = Table::new(&extract(&table))
+                .await?
+                .read(&ReadOptions::new())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("hoodie.read.file.group.reader.version=1"),
+                "{table}: the error must name the way back, got: {err}"
+            );
+        }
+        Ok(())
     }
 
     /// Commit time: `a`'s update wins although its `ts` is older, and its null
@@ -5153,6 +5164,9 @@ mod legacy_payload_tables {
     }
 }
 
+/// Debezium sends a placeholder for a large (TOAST) column that an update did
+/// not change. Hudi Java names that placeholder in the table config, and the
+/// merge keeps the stored value.
 mod postgres_debezium_tables {
     use super::*;
     use arrow::compute::concat_batches;
