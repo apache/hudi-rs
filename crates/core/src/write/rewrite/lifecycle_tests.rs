@@ -1292,6 +1292,66 @@ async fn test_completed_write_count_moves_past_a_commit_put() {
     );
 }
 
+/// An update of `hoodie.properties` that ends between a write's read of the
+/// missing file and its read of the backup leaves neither to that reader. The
+/// write reads the file again and takes the index list it then finds: here
+/// the update dropped the record index.
+#[tokio::test]
+async fn test_write_follows_table_properties_completed_while_it_reads_them() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+
+    let file = dir.path().join(".hoodie/hoodie.properties");
+    let backup = dir.path().join(".hoodie/hoodie.properties.backup");
+    let record_index = dir.path().join(".hoodie/metadata/record_index");
+    let updated: String = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((key @ "hoodie.table.metadata.partitions", list)) => {
+                let kept: Vec<&str> = list.split(',').filter(|p| *p != "record_index").collect();
+                assert_eq!(kept.len() + 1, list.split(',').count(), "{list}");
+                format!("{key}={}\n", kept.join(","))
+            }
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    std::fs::rename(&file, &backup).unwrap();
+    let index_dir = record_index.clone();
+    let rest_of_update = Box::pin(async move {
+        std::fs::write(file, updated).unwrap();
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_dir_all(index_dir).unwrap();
+    });
+    let storage = table.file_system_view.storage.clone();
+    let store = BeforeRequestStore::before_get(
+        storage.object_store.clone(),
+        |path| path.as_ref().ends_with(".hoodie/hoodie.properties.backup"),
+        rest_of_update,
+    );
+    table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store.clone(),
+        storage.hudi_configs.clone(),
+    );
+    let result = table
+        .upsert([batch(&[("a", "sf", 2, 11), ("b", "sf", 2, 20)])])
+        .await
+        .unwrap();
+    assert!(!store.is_armed(), "the backup was not read");
+    assert_eq!((result.num_updates, result.num_inserts), (1, 1));
+    assert!(!record_index.exists(), "the write wrote the dropped index");
+}
+
 /// A write fences its metadata delta commit once its data instant is
 /// requested, the requested file before the inflight one, so a crash between
 /// the two leaves a lone metadata requested file beside the pending data
