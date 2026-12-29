@@ -57,6 +57,9 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
   engines read every write rs made
 - **N** — savepoints across engines: rs lists a Spark savepoint with its user
   and comments, and its archival stops at it
+- **O** — Spark drops, then enables, metadata table indexes while an rs handle
+  is open: the handle's next writes duplicate no key, lose no delete and keep
+  the enabled indexes up to date
 
 Spark snapshot reads always run twice — with and without
 `hoodie.metadata.enable` — and fail on mismatch, so MDT interop bugs surface

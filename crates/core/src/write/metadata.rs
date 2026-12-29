@@ -897,7 +897,7 @@ pub(crate) async fn ensure_supported_metadata_layout(table: &Table) -> Result<()
             supported.join(", ")
         )));
     }
-    let inflight_key = "hoodie.table.metadata.partitions.inflight";
+    let inflight_key = INFLIGHT_PARTITIONS_KEY;
     if let Some(inflight) = table
         .hudi_configs
         .as_options()
@@ -1082,6 +1082,9 @@ pub(crate) async fn column_stats_lookup_columns(
         )
     }))
 }
+
+/// Java `HoodieTableConfig.TABLE_METADATA_PARTITIONS_INFLIGHT`.
+pub(crate) const INFLIGHT_PARTITIONS_KEY: &str = "hoodie.table.metadata.partitions.inflight";
 
 /// Java `HoodieTableConfig.RELATIVE_INDEX_DEFINITION_PATH`.
 pub(crate) const INDEX_DEFINITION_PATH_KEY: &str = "hoodie.table.index.defs.path";

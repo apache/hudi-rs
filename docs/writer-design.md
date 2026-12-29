@@ -89,9 +89,13 @@ On an object store a commit's time is mostly its requests, so a write makes
 each one once and overlaps the ones that do not depend on each other:
 
 - It lists the data timeline once to find failed writes and to reload its
-  handle, and beside that listing opens the metadata table and lists the
+  handle, and beside that listing reads `hoodie.properties` (see
+  [Metadata table](#5-metadata-table)), opens the metadata table and lists the
   metadata partitions it reads, once each (again only when another commit
-  completed while the write began). The index definitions are read while
+  completed while the write began, or the table's metadata partitions
+  changed). A staged call, a compaction and a rollback read
+  `hoodie.properties` before they list the timeline, which is one more round
+  trip on a table without a record index. The index definitions are read while
   an upsert or a copy-on-write delete plans. A completed instant file is
   read once per table handle, kept once it reads as a whole Avro file, and
   the commit a write stores is not read back.
@@ -419,6 +423,17 @@ instant, since those partitions would go stale. Writes are likewise refused
 while `hoodie.table.metadata.partitions.inflight` is non-empty, e.g. while a
 Spark async index build is unfinished.
 
+Another engine can drop or enable a partition between two writes of one table
+handle: by default Spark drops the record index on a write that does not enable
+it. A handle that kept the partitions it opened with would write a record index
+of only its own keys and then find every other key missing, or leave a
+partition the other engine enabled stale. So every write to a table of version
+8 or 9 rereads `hoodie.table.metadata.partitions`, its `.inflight` list and
+`hoodie.table.index.defs.path` as it begins, and repeats the checks above when
+they changed. A `hoodie.properties` without a table name, which an interrupted
+update leaves, fails the write: it would read as a table without a metadata
+table.
+
 Reading merges base HFile records with log records using
 `MetadataPayloadMerger` (`metadata/payload_merger.rs`), the native equivalent
 of Java's `HoodieMetadataPayload`: files-partition maps merge with tombstone
@@ -576,6 +591,10 @@ The acceptance gate for interop lives in
   it, and after Spark runs the clustering both engines read every write rs
   made.
 - **N — savepoints**: rs lists a Spark savepoint and stops archival at it.
+- **O — Spark index changes under an open rs handle**: Spark drops the record
+  index, or enables it with column stats, between two writes of one rs handle;
+  the rs writes duplicate no key, lose no delete and maintain what Spark
+  enabled.
 
 ## 8. Module map
 

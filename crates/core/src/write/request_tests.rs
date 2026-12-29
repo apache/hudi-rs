@@ -358,6 +358,7 @@ async fn test_merge_on_read_upsert_requests() {
         expected(&[
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
@@ -394,6 +395,7 @@ async fn test_merge_on_read_delete_requests() {
         expected(&[
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
+            ("GET hoodie.properties", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
             ("GET metadata record_index", 35),
@@ -426,6 +428,7 @@ async fn test_copy_on_write_upsert_requests() {
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 3),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
@@ -460,6 +463,7 @@ async fn test_copy_on_write_delete_requests() {
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 3),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
@@ -1082,6 +1086,7 @@ async fn test_partitioned_append_requests() {
         expected(&[
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata column_stats", 4),
@@ -1149,6 +1154,7 @@ async fn test_partitioned_merge_on_read_upsert_requests() {
         expected(&[
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata column_stats", 6),
@@ -1198,6 +1204,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
             ("DELETE heartbeat", 1),
             ("DELETE markers", 2),
             ("GET data file", 6),
+            ("GET hoodie.properties", 1),
             ("GET index definitions", 1),
             ("GET metadata .hoodie", 1),
             ("GET metadata files", 4),
@@ -1383,7 +1390,7 @@ async fn test_staged_commit_round_trips_do_not_grow_with_partitions() {
         }
         assert_eq!(
             serial_round_trips(&ten),
-            if metadata { 16 } else { 10 },
+            if metadata { 17 } else { 11 },
             "{ctx}\n{}",
             report("ten partitions", &ten)
         );

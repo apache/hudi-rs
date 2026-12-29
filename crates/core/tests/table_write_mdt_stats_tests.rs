@@ -30,13 +30,14 @@ use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
 use hudi_core::file_group::log_file::scanner::{HFileRecordGroup, LogFileScanner, ScanResult};
 use hudi_core::hfile::HFileReader;
+use hudi_core::index::HoodieKey;
 use hudi_core::metadata::table::encode::{
     ColumnStatValue, ColumnStatsMetadata, decode_column_stats_entry,
 };
 use hudi_core::metadata::table::hash::{column_stats_index_key, partition_stats_index_key};
 use hudi_core::metadata::table::records::{FilesPartitionRecord, decode_files_partition_record};
 use hudi_core::storage::Storage;
-use hudi_core::table::Table;
+use hudi_core::table::{ReadOptions, Table, WriteResult};
 use hudi_core::timeline::InstantRange;
 use tempfile::tempdir;
 use url::Url;
@@ -755,21 +756,23 @@ async fn test_write_rejects_metadata_partitions_it_does_not_maintain() {
         set_table_props(dir.path(), &[(key, &value)]);
         let instants = timeline_file_count(dir.path());
 
-        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-        let err = table
-            .upsert([batch(vec![("a", "sf", 2)])])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, CoreError::Unsupported(msg) if msg.contains(named) && msg.contains(key)),
-            "{key}={value}: {err}"
-        );
-        let err = table.delete("value = 1").await;
-        assert!(
-            matches!(&err, Err(CoreError::Unsupported(_))),
-            "{key}={value}: {err:?}"
-        );
-        assert_eq!(timeline_file_count(dir.path()), instants, "{key}={value}");
+        let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        for mut table in [table, reopened] {
+            let err = table
+                .upsert([batch(vec![("a", "sf", 2)])])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Unsupported(msg) if msg.contains(named) && msg.contains(key)),
+                "{key}={value}: {err}"
+            );
+            let err = table.delete("value = 1").await;
+            assert!(
+                matches!(&err, Err(CoreError::Unsupported(_))),
+                "{key}={value}: {err:?}"
+            );
+            assert_eq!(timeline_file_count(dir.path()), instants, "{key}={value}");
+        }
     }
 }
 
@@ -806,4 +809,188 @@ async fn test_write_rejects_partitioned_record_index() {
         "{err}"
     );
     assert_eq!(timeline_file_count(dir.path()), instants);
+}
+
+fn counts(result: &WriteResult) -> (usize, usize, usize) {
+    (result.num_updates, result.num_inserts, result.num_deletes)
+}
+
+/// `(id, value)` of every row a newly opened handle reads.
+async fn stored_rows(dir: &Path) -> Vec<(String, i64)> {
+    let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+    let mut rows = Vec::new();
+    for batch in table.read(&ReadOptions::new()).await.unwrap() {
+        let ids = batch.column_by_name("id").unwrap();
+        let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
+        let values = batch.column_by_name("value").unwrap();
+        let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+        rows.extend((0..batch.num_rows()).map(|i| (ids.value(i).to_string(), values.value(i))));
+    }
+    rows.sort();
+    rows
+}
+
+/// Another engine may drop the record index while a handle is open. The
+/// handle's next writes must not trust an index holding only their own keys.
+#[tokio::test]
+async fn test_open_handle_follows_a_dropped_record_index() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let ctx = format!("{table_type:?}");
+        let dir = tempdir().unwrap();
+        let ids: Vec<String> = (0..300).map(|i| format!("k{i:03}")).collect();
+        let rows = |range: std::ops::Range<usize>, value: i64| {
+            batch(
+                ids[range]
+                    .iter()
+                    .map(|id| (id.as_str(), "sf", value))
+                    .collect(),
+            )
+        };
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            // Inserts open new file groups, so a key looked up as missing is stored twice.
+            .with_option("hoodie.parquet.small.file.limit", "0")
+            .create()
+            .await
+            .unwrap();
+        table.append([rows(0..200, 1)]).await.unwrap();
+
+        set_table_props(
+            dir.path(),
+            &[(
+                "hoodie.table.metadata.partitions",
+                "column_stats,files,partition_stats",
+            )],
+        );
+        let index_dir = dir.path().join(".hoodie/metadata/record_index");
+        std::fs::remove_dir_all(&index_dir).unwrap();
+
+        // Enough new keys to reach every shard of the index.
+        let inserted = table.upsert([rows(200..300, 2)]).await.unwrap();
+        assert_eq!(counts(&inserted), (0, 100, 0), "{ctx}");
+        let updated = table.upsert([rows(0..100, 3)]).await.unwrap();
+        assert_eq!(counts(&updated), (100, 0, 0), "{ctx}");
+        let keys = ids[100..200].iter().map(|id| HoodieKey {
+            record_key: id.clone(),
+            partition_path: "city=sf".to_string(),
+        });
+        let deleted = table.delete_keys(keys).await.unwrap();
+        assert_eq!(counts(&deleted), (0, 0, 100), "{ctx}");
+
+        assert!(!index_dir.exists(), "{ctx}");
+        let expected: Vec<(String, i64)> = (0..100)
+            .map(|i| (ids[i].clone(), 3))
+            .chain((200..300).map(|i| (ids[i].clone(), 2)))
+            .collect();
+        assert_eq!(stored_rows(dir.path()).await, expected, "{ctx}");
+    }
+}
+
+/// The other way around: a handle opened before another engine enabled the
+/// indexes keeps them up to date.
+#[tokio::test]
+async fn test_open_handle_maintains_indexes_enabled_after_it_opened() {
+    let partitions = "hoodie.table.metadata.partitions";
+    let definitions = "hoodie.table.index.defs.path";
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let ctx = format!("{table_type:?}");
+        let dir = tempdir().unwrap();
+        let mut table = create_partitioned(dir.path(), table_type).await;
+        table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+
+        set_table_props(dir.path(), &[(partitions, "files"), (definitions, "")]);
+        let mut open = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        set_table_props(
+            dir.path(),
+            &[
+                (
+                    partitions,
+                    "column_stats,files,partition_stats,record_index",
+                ),
+                (definitions, ".hoodie/.index_defs/index.json"),
+            ],
+        );
+        let definitions_file = dir.path().join(".hoodie/.index_defs/index.json");
+        std::fs::write(&definitions_file, "{}").unwrap();
+        let inserted = open.upsert([batch(vec![("b", "sf", 100)])]).await.unwrap();
+        assert_eq!(counts(&inserted), (0, 1, 0), "{ctx}");
+        let defined = std::fs::read_to_string(&definitions_file).unwrap();
+        assert!(defined.contains("\"column_stats\""), "{ctx}: {defined}");
+
+        let mut fresh = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let stats = read_stats_records(&fresh, dir.path(), "partition_stats").await;
+        let value = &stats[&partition_stats_index_key("city=sf", "value")];
+        assert_eq!(value.max_value, long_stat(100), "{ctx}");
+
+        let updated = fresh.upsert([batch(vec![("b", "sf", 101)])]).await.unwrap();
+        assert_eq!(counts(&updated), (1, 0, 0), "{ctx}");
+        assert_eq!(
+            stored_rows(dir.path()).await,
+            [("a".to_string(), 1), ("b".to_string(), 101)],
+            "{ctx}"
+        );
+    }
+}
+
+/// A handle opened before another engine removed or added the whole metadata
+/// table stops writing the removed one, and checks its settings for the added
+/// one before it starts an instant.
+#[tokio::test]
+async fn test_open_handle_follows_a_removed_or_added_metadata_table() {
+    let partitions = "hoodie.table.metadata.partitions";
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+    set_table_props(dir.path(), &[(partitions, "")]);
+    let metadata_dir = dir.path().join(".hoodie/metadata");
+    std::fs::remove_dir_all(&metadata_dir).unwrap();
+    let updated = table.upsert([batch(vec![("a", "sf", 2)])]).await.unwrap();
+    assert_eq!(counts(&updated), (1, 0, 0));
+    assert!(!metadata_dir.exists());
+    assert_eq!(stored_rows(dir.path()).await, [("a".to_string(), 2)]);
+
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+    set_table_props(dir.path(), &[(partitions, "")]);
+    let codec = "hoodie.hfile.compression.algorithm";
+    let mut open = Table::new_with_options(dir.path().to_str().unwrap(), [(codec, "unknown")])
+        .await
+        .unwrap();
+    set_table_props(dir.path(), &[(partitions, "files")]);
+    let instants = timeline_file_count(dir.path());
+    let err = open
+        .upsert([batch(vec![("a", "sf", 2)])])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(codec), "{err}");
+    assert_eq!(timeline_file_count(dir.path()), instants);
+}
+
+/// An update of `hoodie.properties` cut short leaves an empty file. Taken as
+/// it is, it would read as a table without a metadata table, which the write
+/// then leaves stale.
+#[tokio::test]
+async fn test_open_handle_refuses_to_write_on_empty_table_properties() {
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+    let properties = dir.path().join(".hoodie/hoodie.properties");
+    let stored = std::fs::read(&properties).unwrap();
+    let instants = timeline_file_count(dir.path());
+
+    std::fs::write(&properties, "").unwrap();
+    let err = table
+        .upsert([batch(vec![("a", "sf", 2)])])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("hoodie.table.name"), "{err}");
+    assert_eq!(timeline_file_count(dir.path()), instants);
+
+    std::fs::write(&properties, stored).unwrap();
+    let updated = table.upsert([batch(vec![("a", "sf", 2)])]).await.unwrap();
+    assert_eq!(counts(&updated), (1, 0, 0));
 }

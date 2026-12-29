@@ -863,16 +863,62 @@ impl Table {
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         self.validate_configs_for_write()?;
-        let (layout, beside) = futures::join!(
+        let (properties, layout, beside) = futures::join!(
+            builder::read_table_properties(&self.file_system_view.storage),
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
         );
-        layout?;
+        let (properties, _) = properties?;
+        if !properties.contains_key(HudiTableConfig::TableName.as_ref()) {
+            return Err(CoreError::Write(format!(
+                "cannot write to '{}': its .hoodie/hoodie.properties has no {}, as after an \
+                 interrupted update of the file",
+                self.base_url(),
+                HudiTableConfig::TableName.as_ref()
+            )));
+        }
+        if self.adopt_metadata_partitions(&properties) {
+            self.validate_configs_for_write()?;
+            crate::write::metadata::ensure_supported_metadata_layout(self).await?;
+        } else {
+            layout?;
+        }
         let beside = beside?;
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    /// Take which metadata partitions the table has from its stored
+    /// `properties`, and return whether they changed since this handle read them.
+    fn adopt_metadata_partitions(&mut self, properties: &HashMap<String, String>) -> bool {
+        let keys = [
+            HudiTableConfig::MetadataTablePartitions.as_ref(),
+            crate::write::metadata::INFLIGHT_PARTITIONS_KEY,
+            crate::write::metadata::INDEX_DEFINITION_PATH_KEY,
+        ];
+        if keys
+            .iter()
+            .all(|key| properties.get(*key).map(String::as_str) == self.hudi_configs.get_raw(key))
+        {
+            return false;
+        }
+        let mut configs = self.hudi_configs.as_options();
+        for key in keys {
+            match properties.get(key) {
+                Some(value) => configs.insert(key.to_string(), value.clone()),
+                None => configs.remove(key),
+            };
+        }
+        self.hudi_configs = Arc::new(HudiConfigs::new(configs));
+        self.file_system_view.hudi_configs = self.hudi_configs.clone();
+        if self.write_in_progress() {
+            self.clear_read_caches_for_write();
+        } else {
+            self.clear_read_caches();
+        }
+        true
     }
 
     /// The checks of [`Self::validate_for_write`] that read only the table's configs.
