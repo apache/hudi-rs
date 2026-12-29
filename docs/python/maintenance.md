@@ -147,9 +147,9 @@ table.cluster()
 ```
 
 A clustering that crashed is rolled back and run again from its plan once its heartbeat
-expires. A commit that wrote one of the planned file groups after the plan was made, such as a
-write that started before it, stops the clustering from completing: it is rolled back with its
-plan, and a later `cluster()` plans again. Only the default sort-and-size execution strategy is
+expires. A commit another process makes to one of the planned file groups after the plan was made,
+such as by a write that started before it, does not stop the clustering, which drops that commit's
+change, as Spark's does with a single writer. Only the default sort-and-size execution strategy is
 implemented, with linear sort order; a plan of another strategy is refused and stays pending
 for Spark. Each output group is written as one Parquet file, where Spark rolls over to a new
 file at `hoodie.clustering.plan.strategy.target.file.max.bytes`.
