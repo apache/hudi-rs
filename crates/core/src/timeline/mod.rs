@@ -697,7 +697,8 @@ impl Timeline {
     /// asking for [`Action::Clustering`] there lists each pending replace
     /// commit whose requested file plans a clustering, as Java's
     /// `filterPendingClusteringTimeline` does, under its replace commit action.
-    /// One rolled back before that file is read is left out.
+    /// One that is rolled back, or completed and archived, before that file is
+    /// read is left out.
     /// Timeline files of actions [`Action`] does not name, such as indexing,
     /// are not listed. To read the plan of a pending table service, see
     /// [`Self::get_instant_plan_in_json`].
@@ -753,8 +754,10 @@ impl Timeline {
         }
         // As Java's `ClusteringUtils.getClusteringPlan` does, tell an instant
         // another writer removed after the listing from a plan that is lost.
-        // One listing taken after every read settles them all. An instant that
-        // has completed since is no longer a pending clustering either.
+        // Unlike Java, one that only moved from requested to inflight is still
+        // pending, so its missing plan is an error. One listing taken after
+        // every read settles them all. An instant that has completed since is
+        // no longer a pending clustering either.
         if !missing_plans.is_empty() {
             let relisted = latest_state_of_each(self.load_instants_inner(&selector, desc).await?);
             for (instant, error) in missing_plans {
