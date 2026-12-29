@@ -199,7 +199,8 @@ const REFUSED: [Write; 9] = [
 async fn test_write_into_planned_group_is_refused_and_leaves_nothing() {
     for mor in [false, true] {
         for write in REFUSED {
-            let path = pending_clustering_table_fresh(mor);
+            let fresh = pending_clustering_table_fresh(mor);
+            let path = fresh.as_path().to_path_buf();
             let (planned, instant) = (group_of(&path, "p1"), clustering_instant(&path));
             let (before, rows_before) = (tree(&path), rows(&path).await);
 
@@ -230,7 +231,8 @@ async fn test_write_into_planned_group_is_refused_and_leaves_nothing() {
 #[tokio::test]
 async fn test_writes_outside_the_plan_go_ahead() {
     for mor in [false, true] {
-        let path = pending_clustering_table_fresh(mor);
+        let fresh = pending_clustering_table_fresh(mor);
+        let path = fresh.as_path().to_path_buf();
         let planned = group_of(&path, "p1");
         let mut table = open(&path).await;
         table
@@ -253,7 +255,8 @@ async fn test_writes_outside_the_plan_go_ahead() {
 
 #[tokio::test]
 async fn test_new_inserts_skip_the_planned_small_file_group() {
-    let path = pending_clustering_table_fresh(false);
+    let fresh = pending_clustering_table_fresh(false);
+    let path = fresh.as_path().to_path_buf();
     let (planned, control) = (group_of(&path, "p1"), group_of(&path, "p2"));
     let planned_files = |path: &Path| -> Vec<PathBuf> {
         tree(path)
@@ -278,7 +281,8 @@ async fn test_new_inserts_skip_the_planned_small_file_group() {
 
 #[tokio::test]
 async fn test_compaction_leaves_the_planned_group_out() {
-    let path = pending_clustering_table_fresh(true);
+    let fresh = pending_clustering_table_fresh(true);
+    let path = fresh.as_path().to_path_buf();
     let (planned, control) = (group_of(&path, "p1"), group_of(&path, "p2"));
     let result = open(&path).await.compact().await.unwrap();
     assert_eq!(result.num_file_groups, 1);
@@ -311,7 +315,8 @@ async fn test_compaction_leaves_the_planned_group_out() {
 #[tokio::test]
 async fn test_unreadable_plan_refuses_a_write() {
     for (case, bytes) in [("empty", Vec::new()), ("garbage", b"not avro".to_vec())] {
-        let path = pending_clustering_table_fresh(false);
+        let fresh = pending_clustering_table_fresh(false);
+        let path = fresh.as_path().to_path_buf();
         let instant = clustering_instant(&path);
         std::fs::write(
             path.join(format!(".hoodie/timeline/{instant}.clustering.requested")),
@@ -371,7 +376,8 @@ async fn test_filter_write_to_a_key_with_one_planned_copy() {
         for delete in [false, true] {
             for (value, refused) in [(50, false), (planned_value, true)] {
                 let label = format!("mor={mor} delete={delete} v={value}");
-                let path = pending_clustering_table_fresh(mor);
+                let fresh = pending_clustering_table_fresh(mor);
+                let path = fresh.as_path().to_path_buf();
                 let planned = group_of(&path, "p1");
                 // A second copy of `a`, in a new file group of `p2`.
                 open(&path)

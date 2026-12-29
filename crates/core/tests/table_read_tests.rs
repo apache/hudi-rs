@@ -1306,12 +1306,7 @@ mod v6_tables {
             .unwrap();
             for reader_version in ["1", "2"] {
                 assert_eq!(
-                    fares(
-                        table_dir.to_str().unwrap(),
-                        reader_version,
-                        ReadOptions::new()
-                    )
-                    .await?,
+                    fares(table_dir.as_str(), reader_version, ReadOptions::new()).await?,
                     rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
                     "reader version {reader_version}"
                 );
@@ -1332,7 +1327,7 @@ mod v6_tables {
             std::fs::remove_file(table_dir.join(format!(".hoodie/{UPDATE_B}.deltacommit")))
                 .unwrap();
             assert_eq!(
-                fares(table_dir.to_str().unwrap(), "2", ReadOptions::new()).await?,
+                fares(table_dir.as_str(), "2", ReadOptions::new()).await?,
                 rows(&[("a", 11.0), ("b", 20.0), ("c", 33.0), ("d", 40.0)])
             );
             Ok(())
@@ -5045,7 +5040,7 @@ mod schema_on_write_evolution {
         let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
         for metadata_enabled in ["true", "false"] {
             let table = Table::new_with_options(
-                path.to_str().unwrap(),
+                path.as_str(),
                 [("hoodie.metadata.enable", metadata_enabled)],
             )
             .await?;
@@ -5082,11 +5077,10 @@ mod postgres_debezium_tables {
     /// Completion time of the table's first commit, the insert of `a` and `b`.
     const INSERT_COMPLETED: &str = "20261225070937174";
 
-    fn extract(table: &str) -> String {
+    fn extract(table: &str) -> hudi_test::FreshTable {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../test/data/postgres_debezium/{table}.zip"));
-        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
-        path.to_str().unwrap().to_string()
+        hudi_test::extract_test_table_fresh(&zip).join(table)
     }
 
     async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
@@ -5110,7 +5104,8 @@ mod postgres_debezium_tables {
         a: (i32, &str),
         b: (i32, &str),
     ) -> Result<()> {
-        let uri = &extract(table);
+        let extracted = extract(table);
+        let uri = extracted.as_str();
         let expected = vec![
             ("a".to_string(), a.0, a.1.to_string()),
             ("b".to_string(), b.0, b.1.to_string()),
@@ -5152,8 +5147,9 @@ mod postgres_debezium_tables {
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(INSERT_COMPLETED)
             .with_projection(["id", "n", "big"]);
+        let extracted = extract("postgres_debezium_mor");
         assert_eq!(
-            rows(&extract("postgres_debezium_mor"), options).await?,
+            rows(extracted.as_str(), options).await?,
             vec![(
                 "b".to_string(),
                 20,
