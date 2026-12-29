@@ -59,7 +59,7 @@ use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
-use hudi::timeline::instant::Instant;
+use hudi::timeline::instant::{Action, Instant, State};
 use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
@@ -1236,9 +1236,9 @@ impl HudiInstant {
     /// The timeline action of the instant.
     ///
     /// Returns:
-    ///     str: ``"commit"``, ``"deltacommit"`` or ``"replacecommit"``; an archived instant can
-    ///         also be ``"rollback"``, ``"restore"``, ``"compaction"``, ``"clean"`` or
-    ///         ``"savepoint"``.
+    ///     str: ``"commit"``, ``"deltacommit"``, ``"replacecommit"``, ``"clean"``,
+    ///     ``"rollback"``, ``"restore"``, ``"compaction"``,
+    ///     ``"logcompaction"``, ``"clustering"`` or ``"savepoint"``.
     #[getter]
     pub fn action(&self) -> String {
         self.inner.action.as_ref().to_string()
@@ -1248,8 +1248,9 @@ impl HudiInstant {
     ///
     /// Returns:
     ///     str: ``"requested"``, ``"inflight"``, or an empty string for a completed instant.
-    ///         Instants returned by :class:`HudiTimeline` are all completed, except those from
-    ///         :meth:`HudiTimeline.get_archived_instants`.
+    ///         Only :meth:`HudiTimeline.get_instants` and
+    ///         :meth:`HudiTimeline.get_archived_instants` return instants that are not
+    ///         completed.
     #[getter]
     pub fn state(&self) -> String {
         self.inner.state.as_ref().to_string()
@@ -3041,9 +3042,9 @@ impl HudiTimeline {
     ///
     /// Before table version 8 they are in every state an archived entry records (requested,
     /// inflight and completed). From table version 8 they are the completed instants of the
-    /// LSM history, with their completion times. An archived instant whose action is not a
-    /// commit, delta commit, replace commit, rollback, restore, compaction, clean or savepoint
-    /// is skipped, as is one whose time cannot be read.
+    /// LSM history, with their completion times. An archived instant of an action
+    /// :attr:`HudiInstant.action` does not name, such as indexing, is skipped, as is one
+    /// whose time cannot be read.
     ///
     /// Needs ``hoodie.internal.timeline.archived.enabled`` set to ``"true"`` in the table's
     /// options; raises ``HudiCoreError`` otherwise, or when the archive cannot be read.
@@ -3063,18 +3064,81 @@ impl HudiTimeline {
         })
     }
 
-    /// Returns the metadata stored in the instant's timeline file, as JSON.
+    /// Returns the instants of the active timeline with the given actions and states.
     ///
-    /// An instant from :meth:`get_archived_instants` that is no longer on the active timeline is
-    /// read from the archive instead, rendered as JSON with sorted keys, or as an empty string
-    /// when its archived entry carries no metadata, as an empty instant file on the active
-    /// timeline reads before table version 8.
+    /// A compaction, log compaction or clustering is listed under its own action only
+    /// while pending; once complete, a compaction appears as ``commit``, a log
+    /// compaction as ``deltacommit`` and a clustering as ``replacecommit``. On table
+    /// version 6 a pending clustering is a pending ``replacecommit``. Timeline files of
+    /// other actions, such as indexing, are not listed.
+    ///
+    /// Parameters:
+    ///     actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
+    ///         names them; every action when omitted or empty.
+    ///     states (Optional[List[str]]): ``"requested"``, ``"inflight"`` or
+    ///         ``"completed"`` (or ``""``, as :attr:`HudiInstant.state` names it);
+    ///         every state when omitted or empty.
+    ///     desc (bool): Sort by instant time in descending order instead of ascending.
+    ///
+    /// Returns:
+    ///     List[HudiInstant]: Each instant once, in the latest state it reached, as
+    ///     Hudi's Java timeline lists it.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If an action or a state is not one of the names above.
+    #[pyo3(signature = (actions=None, states=None, desc=false))]
+    pub fn get_instants(
+        &self,
+        actions: Option<Vec<String>>,
+        states: Option<Vec<String>>,
+        desc: bool,
+        py: Python,
+    ) -> PyResult<Vec<HudiInstant>> {
+        let actions = actions
+            .unwrap_or_default()
+            .iter()
+            .map(|action| Action::from_str(action))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PythonError::from)?;
+        // `State` parses a timeline file's suffix, where a completed instant
+        // has none; callers name it.
+        let states = states
+            .unwrap_or_default()
+            .iter()
+            .map(|state| match state.as_str() {
+                "completed" => Ok(State::Completed),
+                suffix => State::from_str(suffix),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PythonError::from)?;
+        py.detach(|| {
+            let instants = rt()
+                .block_on(self.inner.get_instants(&actions, &states, desc))
+                .map_err(PythonError::from)?;
+            Ok(instants.iter().map(HudiInstant::from).collect())
+        })
+    }
+
+    /// Returns the contents of the instant's timeline file, as JSON.
+    ///
+    /// An inflight or completed ``commit``, ``deltacommit`` or ``replacecommit``
+    /// gives its commit metadata. Any other instant gives the record its file holds,
+    /// with every field:
+    /// the clean, rollback, restore or savepoint metadata of a completed instant, or
+    /// the plan of a requested compaction, clustering, clean or rollback.
+    ///
+    /// An instant from :meth:`get_archived_instants` that is no longer on the active
+    /// timeline is read from the archive instead, rendered as JSON with sorted keys, or
+    /// as an empty string when its archived entry carries no metadata.
     ///
     /// Parameters:
     ///     instant (HudiInstant): An instant from this timeline.
     ///
     /// Returns:
-    ///     str: The metadata as a JSON string.
+    ///     str: The contents as a JSON string, or an empty string when a requested or
+    ///     inflight file is empty: the requested file of a ``commit`` or ``deltacommit``,
+    ///     and the inflight file of a table service such as a compaction, clustering or
+    ///     clean. On table version 6 an empty completed file is also an empty string.
     pub fn get_instant_metadata_in_json(
         &self,
         instant: &HudiInstant,

@@ -36,7 +36,12 @@ pub(crate) const METADATA_BOOTSTRAP_INSTANT_TS: &str = "00000000000001";
 /// FULL_RECORD bootstrap's base files.
 pub(crate) const FULL_BOOTSTRAP_INSTANT_TS: &str = "00000000000002";
 
+/// The kind of operation an [Instant] records on the timeline.
+///
+/// Non-exhaustive because Hudi keeps adding timeline actions (indexing is not
+/// parsed yet), so a match outside this crate needs a wildcard arm.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Action {
     Commit,
     DeltaCommit,
@@ -62,11 +67,21 @@ pub enum Action {
     /// [`DEFAULT_LOADING_ACTIONS`]: crate::timeline::DEFAULT_LOADING_ACTIONS
     Compaction,
     /// A clean, which deletes file slices older than its earliest commit to
-    /// retain. Not a commit, so it is loaded only by a caller that names it.
+    /// retain. Not a commit, so it is loaded only by a caller that names it
+    /// or lists every action.
     Clean,
+    /// A clustering on timeline layout 2. Pending states carry this action;
+    /// the completed instant is a [`Action::ReplaceCommit`], as Java writes it.
+    /// Layout 1 has no such action: a pending clustering there is a pending
+    /// replace commit.
+    Clustering,
+    /// A log compaction of merge-on-read file groups. Pending states carry
+    /// this action; the completed instant is a [`Action::DeltaCommit`], as
+    /// Java writes it.
+    LogCompaction,
     /// A savepoint, which pins the file slices of the completed commit it
     /// shares its requested time with. Not a commit, so it is loaded only by a
-    /// caller that names it.
+    /// caller that names it or lists every action.
     Savepoint,
 }
 
@@ -82,6 +97,8 @@ impl FromStr for Action {
             "restore" => Ok(Action::Restore),
             "compaction" => Ok(Action::Compaction),
             "clean" => Ok(Action::Clean),
+            "clustering" => Ok(Action::Clustering),
+            "logcompaction" => Ok(Action::LogCompaction),
             "savepoint" => Ok(Action::Savepoint),
             _ => Err(CoreError::Timeline(format!("Invalid action: {s}"))),
         }
@@ -98,6 +115,8 @@ impl AsRef<str> for Action {
             Action::Restore => "restore",
             Action::Compaction => "compaction",
             Action::Clean => "clean",
+            Action::Clustering => "clustering",
+            Action::LogCompaction => "logcompaction",
             Action::Savepoint => "savepoint",
         }
     }
@@ -834,6 +853,8 @@ mod tests {
             Action::Restore,
             Action::Compaction,
             Action::Clean,
+            Action::Clustering,
+            Action::LogCompaction,
             Action::Savepoint,
         ] {
             let suffix = action.as_ref();
