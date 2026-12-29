@@ -104,12 +104,7 @@ impl<'a> VariantPathStatistics<'a> {
             std::str::from_utf8(stats.min_bytes_opt()?).ok()?;
             std::str::from_utf8(stats.max_bytes_opt()?).ok()?;
         }
-        let bounds = ColumnStatistics::from_parquet_statistics(
-            self.column,
-            &self.ty,
-            chunk.column_descr(),
-            stats,
-        );
+        let bounds = ColumnStatistics::from_parquet_statistics(self.column, &self.ty, stats);
         bounds.min_value.as_ref()?;
         bounds.max_value.as_ref()?;
         Some(bounds)

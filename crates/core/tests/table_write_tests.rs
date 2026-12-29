@@ -6997,3 +6997,142 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
         );
     }
 }
+
+/// Some older Hudi writers labelled UTC milliseconds as UTC microseconds
+/// (apache/hudi#18132). The reader keeps the stored numbers as milliseconds for a
+/// UTC-millisecond column, so a filtered read prunes with the footer bounds as
+/// stored and still returns the row.
+#[tokio::test]
+async fn test_filtered_read_of_a_file_labelling_utc_millis_as_micros() {
+    use arrow::array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterProperties;
+
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    let millis = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("at", millis, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(TimestampMillisecondArray::from(vec![1_704_110_400_123]).with_timezone("UTC")),
+        ],
+    )
+    .unwrap();
+    table.append([batch]).await.unwrap();
+
+    // Rewrite the base file as such a writer did: the same numbers, labelled micros.
+    let base_files: Vec<_> = walkdir_parquet(dir.path());
+    assert_eq!(base_files.len(), 1);
+    let path = &base_files[0];
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap()).unwrap();
+    let key_values: Vec<_> = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|kv| kv.key != "ARROW:schema")
+        .collect();
+    let batches: Vec<RecordBatch> = builder.build().unwrap().map(Result::unwrap).collect();
+    let relabel = |batch: &RecordBatch| {
+        let fields: Vec<Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "at" => Field::new(
+                    "at",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    true,
+                ),
+                _ => f.as_ref().clone(),
+            })
+            .collect();
+        let columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .map(|(f, column)| match f.name().as_str() {
+                "at" => {
+                    let values = column
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap();
+                    Arc::new(
+                        TimestampMicrosecondArray::from(values.values().to_vec())
+                            .with_timezone("UTC"),
+                    ) as arrow::array::ArrayRef
+                }
+                _ => column.clone(),
+            })
+            .collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let relabelled: Vec<RecordBatch> = batches.iter().map(relabel).collect();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(key_values))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        relabelled[0].schema(),
+        Some(props),
+    )
+    .unwrap();
+    for batch in &relabelled {
+        writer.write(batch).unwrap();
+    }
+    writer.close().unwrap();
+
+    let table = Table::new(base_uri).await.unwrap();
+    for (operator, value) in [
+        (">=", "2024-01-01T00:00:00Z"),
+        ("=", "2024-01-01T12:00:00.123Z"),
+    ] {
+        let rows = table
+            .read(
+                &ReadOptions::new()
+                    .with_filters([("at", operator, value)])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let count: usize = rows.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(count, 1, "at {operator} {value}");
+    }
+}
+
+/// Data files of a table, outside `.hoodie`.
+fn walkdir_parquet(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != ".hoodie") {
+                    pending.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "parquet") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}

@@ -51,6 +51,8 @@ use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::ColumnDescriptor;
 
+use crate::schema::batch_evolution::is_value_reinterpreting;
+
 /// Column statistics pruning granularity level.
 ///
 /// Controls how fine-grained the statistics-based pruning is.
@@ -134,11 +136,22 @@ impl ColumnStatistics {
     pub fn from_parquet_statistics(
         column_name: &str,
         data_type: &DataType,
-        descr: &ColumnDescriptor,
         stats: &ParquetStatistics,
     ) -> Self {
+        Self::from_parquet_column_statistics(column_name, data_type, None, stats)
+    }
+
+    /// [`Self::from_parquet_statistics`] for a column chunk described by `descr`, so a
+    /// timestamp stored in another unit than `data_type`'s is converted to it.
+    pub(crate) fn from_parquet_column_statistics(
+        column_name: &str,
+        data_type: &DataType,
+        descr: Option<&ColumnDescriptor>,
+        stats: &ParquetStatistics,
+    ) -> Self {
+        let file_type = descr.and_then(parquet_timestamp_type);
         let (min_value, max_value) =
-            parquet_stats_to_min_max_arrays(stats, data_type, parquet_time_unit(descr));
+            parquet_stats_to_min_max_arrays(stats, data_type, file_type.as_ref());
 
         Self {
             column_name: column_name.to_string(),
@@ -311,10 +324,10 @@ fn row_group_column_stats<'a>(
         let (col_stats, all_null) = match col_chunk.statistics() {
             Some(stats) => (
                 if stats_can_bound(col_chunk.column_descr(), data_type) {
-                    ColumnStatistics::from_parquet_statistics(
+                    ColumnStatistics::from_parquet_column_statistics(
                         col_name,
                         data_type,
-                        col_chunk.column_descr(),
+                        Some(col_chunk.column_descr()),
                         stats,
                     )
                 } else {
@@ -343,17 +356,30 @@ fn stats_can_bound(descr: &ColumnDescriptor, data_type: &DataType) -> bool {
             && !matches!(descr.logical_type_ref(), Some(LogicalType::Decimal { .. })))
 }
 
-/// The unit a Parquet column stores its timestamps in, from its logical or converted type.
-fn parquet_time_unit(descr: &ColumnDescriptor) -> Option<TimeUnit> {
+/// The Arrow timestamp type a Parquet column stores, from its logical or converted
+/// type. A column with only a converted type is adjusted to UTC, as Arrow reads it.
+fn parquet_timestamp_type(descr: &ColumnDescriptor) -> Option<DataType> {
+    let utc = || Some("UTC".into());
     match descr.logical_type_ref() {
-        Some(LogicalType::Timestamp(timestamp)) => Some(match timestamp.unit {
-            ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
-            ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
-            ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
-        }),
+        Some(LogicalType::Timestamp(timestamp)) => Some(DataType::Timestamp(
+            match timestamp.unit {
+                ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
+                ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
+                ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
+            },
+            if timestamp.is_adjusted_to_u_t_c {
+                utc()
+            } else {
+                None
+            },
+        )),
         _ => match descr.converted_type() {
-            ConvertedType::TIMESTAMP_MILLIS => Some(TimeUnit::Millisecond),
-            ConvertedType::TIMESTAMP_MICROS => Some(TimeUnit::Microsecond),
+            ConvertedType::TIMESTAMP_MILLIS => {
+                Some(DataType::Timestamp(TimeUnit::Millisecond, utc()))
+            }
+            ConvertedType::TIMESTAMP_MICROS => {
+                Some(DataType::Timestamp(TimeUnit::Microsecond, utc()))
+            }
             _ => None,
         },
     }
@@ -362,12 +388,12 @@ fn parquet_time_unit(descr: &ColumnDescriptor) -> Option<TimeUnit> {
 /// Convert Parquet statistics to Arrow single-element arrays.
 ///
 /// Uses the Arrow DataType to create appropriately typed arrays from Parquet
-/// physical type statistics. `file_unit` is the unit the file stores timestamps in,
-/// which can differ from the unit of `data_type` after the table's unit changed.
+/// physical type statistics. `file_type` is the timestamp type the file stores,
+/// which can differ from `data_type` after the table's unit changed.
 fn parquet_stats_to_min_max_arrays(
     stats: &ParquetStatistics,
     data_type: &DataType,
-    file_unit: Option<TimeUnit>,
+    file_type: Option<&DataType>,
 ) -> (Option<ArrayRef>, Option<ArrayRef>) {
     match stats {
         ParquetStatistics::Boolean(s) => {
@@ -388,10 +414,10 @@ fn parquet_stats_to_min_max_arrays(
         ParquetStatistics::Int64(s) => {
             let min = s
                 .min_opt()
-                .and_then(|v| int64_to_array(*v, data_type, file_unit.as_ref(), false));
+                .and_then(|v| int64_to_array(*v, data_type, file_type, false));
             let max = s
                 .max_opt()
-                .and_then(|v| int64_to_array(*v, data_type, file_unit.as_ref(), true));
+                .and_then(|v| int64_to_array(*v, data_type, file_type, true));
             (min, max)
         }
         ParquetStatistics::Int96(_) => {
@@ -454,22 +480,28 @@ fn int32_to_array(value: i32, data_type: &DataType) -> ArrayRef {
 
 /// Convert Parquet Int64 physical value to Arrow array based on logical type.
 ///
-/// A timestamp stored in `file_unit` is converted to the unit of `data_type`. A
-/// minimum is rounded down and a maximum (`is_max`) up, so the bound still holds
-/// when the conversion loses precision; `None` when the value does not fit.
+/// A timestamp stored as `file_type` is converted to the unit of `data_type`, as
+/// the reader converts the values. A minimum is rounded down and a maximum
+/// (`is_max`) up, so the bound still holds when the conversion loses precision;
+/// `None` when the value does not fit. Where the reader keeps the stored number
+/// and only relabels it (apache/hudi#18132), the bound is kept as stored too.
 fn int64_to_array(
     value: i64,
     data_type: &DataType,
-    file_unit: Option<&TimeUnit>,
+    file_type: Option<&DataType>,
     is_max: bool,
 ) -> Option<ArrayRef> {
     Some(match data_type {
         DataType::Int64 => Arc::new(Int64Array::from(vec![value])) as ArrayRef,
         DataType::UInt64 => Arc::new(UInt64Array::from(vec![value as u64])) as ArrayRef,
         DataType::Timestamp(time_unit, tz) => {
-            let value = match file_unit {
-                Some(file_unit) => convert_time_unit(value, file_unit, time_unit, is_max)?,
-                None => value,
+            let value = match file_type {
+                Some(file_type @ DataType::Timestamp(file_unit, _))
+                    if !is_value_reinterpreting(file_type, data_type) =>
+                {
+                    convert_time_unit(value, file_unit, time_unit, is_max)?
+                }
+                _ => value,
             };
             match time_unit {
                 TimeUnit::Second => {
@@ -766,16 +798,18 @@ pub(crate) mod tests {
     }
 
     /// File-level stats of a file whose one INT64 column `at` stores timestamps in
-    /// `file_unit`, read as a column of `table_type`.
+    /// `file_unit`, adjusted to UTC when `file_utc` is set, read as a column of
+    /// `table_type`.
     fn timestamp_file_stats(
         file_unit: ParquetTimeUnit,
+        file_utc: bool,
         table_type: DataType,
         min: i64,
         max: i64,
     ) -> ColumnStatistics {
         let at = Type::primitive_type_builder("at", PhysicalType::INT64)
             .with_repetition(Repetition::OPTIONAL)
-            .with_logical_type(Some(LogicalType::timestamp(true, file_unit)))
+            .with_logical_type(Some(LogicalType::timestamp(file_utc, file_unit)))
             .build()
             .unwrap();
         let schema = Type::group_type_builder("schema")
@@ -829,6 +863,7 @@ pub(crate) mod tests {
         let table_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         let stats = timestamp_file_stats(
             ParquetTimeUnit::MILLIS,
+            true,
             table_type,
             1_704_110_400_000,
             1_704_110_400_123,
@@ -846,19 +881,49 @@ pub(crate) mod tests {
     #[test]
     fn test_microsecond_file_stats_are_rounded_outward_for_a_millisecond_column() {
         let table_type = DataType::Timestamp(TimeUnit::Millisecond, None);
-        let stats = timestamp_file_stats(ParquetTimeUnit::MICROS, table_type.clone(), 1_500, 2_500);
+        let stats = timestamp_file_stats(
+            ParquetTimeUnit::MICROS,
+            false,
+            table_type.clone(),
+            1_500,
+            2_500,
+        );
         assert_eq!(get_timestamp_millis(stats.min_value.as_ref().unwrap()), 1);
         assert_eq!(get_timestamp_millis(stats.max_value.as_ref().unwrap()), 3);
 
-        let stats = timestamp_file_stats(ParquetTimeUnit::MICROS, table_type, -1_500, -1_000);
+        let stats =
+            timestamp_file_stats(ParquetTimeUnit::MICROS, false, table_type, -1_500, -1_000);
         assert_eq!(get_timestamp_millis(stats.min_value.as_ref().unwrap()), -2);
         assert_eq!(get_timestamp_millis(stats.max_value.as_ref().unwrap()), -1);
+    }
+
+    /// Some older Hudi writers labelled UTC milliseconds as UTC microseconds
+    /// (apache/hudi#18132). The reader keeps those stored numbers as milliseconds,
+    /// so the bounds stay as stored too.
+    #[test]
+    fn test_utc_microsecond_file_stats_for_a_utc_millisecond_column_are_kept() {
+        let table_type = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let stats = timestamp_file_stats(
+            ParquetTimeUnit::MICROS,
+            true,
+            table_type,
+            1_704_110_400_123,
+            1_704_110_400_123,
+        );
+        assert_eq!(
+            get_timestamp_millis(stats.min_value.as_ref().unwrap()),
+            1_704_110_400_123
+        );
+        assert_eq!(
+            get_timestamp_millis(stats.max_value.as_ref().unwrap()),
+            1_704_110_400_123
+        );
     }
 
     #[test]
     fn test_timestamp_stats_in_the_column_unit_are_unchanged() {
         let table_type = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let stats = timestamp_file_stats(ParquetTimeUnit::MICROS, table_type, 1_234, 5_678);
+        let stats = timestamp_file_stats(ParquetTimeUnit::MICROS, false, table_type, 1_234, 5_678);
         assert_eq!(
             get_timestamp_micros(stats.min_value.as_ref().unwrap()),
             1_234
@@ -872,7 +937,13 @@ pub(crate) mod tests {
     #[test]
     fn test_timestamp_stats_that_overflow_the_column_unit_do_not_bound() {
         let table_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
-        let stats = timestamp_file_stats(ParquetTimeUnit::MILLIS, table_type, 0, i64::MAX / 1_000);
+        let stats = timestamp_file_stats(
+            ParquetTimeUnit::MILLIS,
+            false,
+            table_type,
+            0,
+            i64::MAX / 1_000,
+        );
         assert!(stats.min_value.is_some());
         assert!(stats.max_value.is_none());
     }
