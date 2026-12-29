@@ -400,11 +400,13 @@ impl HoodieFileGroupReader {
         // somewhere (an incremental read): its caller narrows rows by the column
         // after the merge. The resolver always sets a range, and a snapshot
         // read's (an end bound at most) excludes nothing the slice holds, so
-        // reading the column for it decodes a string per row for nothing.
+        // reading the column for it decodes a string per row for nothing. A base
+        // file written after the end bound is the exception.
         let has_instant_range = reader_context
             .instant_range
             .as_ref()
-            .is_some_and(crate::timeline::selector::InstantRange::is_bounded_below);
+            .is_some_and(crate::timeline::selector::InstantRange::is_bounded_below)
+            || Self::base_row_range(&reader_context, &input_split).is_some();
 
         // Mirrors Java FileGroupReaderSchemaHandler constructor line 105:
         // this.requiredSchema = prepareRequiredSchema(this.deleteContext);
@@ -1268,10 +1270,10 @@ impl HoodieFileGroupReader {
             if !self.base_file_in_range()? {
                 return Ok(BaseSource::empty(schema));
             }
-            return Ok(BaseSource {
+            return Ok(self.keep_base_rows_in_range(BaseSource {
                 schema: schema.clone(),
                 batches: futures::stream::once(async move { Ok(batch) }).boxed(),
-            });
+            }));
         };
 
         let base_read_schema: SchemaRef = if use_position {
@@ -1523,19 +1525,57 @@ impl HoodieFileGroupReader {
                 .boxed()
         };
 
-        Ok(BaseSource {
+        Ok(self.keep_base_rows_in_range(BaseSource {
             schema: base_read_schema,
             batches,
-        })
+        }))
+    }
+
+    /// The range to test each base row against, when the base file was written
+    /// after the range ends (see [`InstantRange::ends_before`]). `None` when the
+    /// file's own commit decides for all of its rows, or when the table does not
+    /// store a commit time per row.
+    ///
+    /// [`InstantRange::ends_before`]: crate::timeline::selector::InstantRange::ends_before
+    fn base_row_range<'a>(
+        reader_context: &'a ReaderContext,
+        input_split: &InputSplit,
+    ) -> Option<&'a crate::timeline::selector::InstantRange> {
+        let range = reader_context.instant_range.as_ref()?;
+        if !reader_context.record_context.populate_meta_fields
+            || crate::util::path::is_metadata_table_path(&reader_context.table_path)
+        {
+            return None;
+        }
+        let commit_time = Self::base_file_commit_time(input_split)?;
+        range.ends_before(&commit_time).then_some(range)
+    }
+
+    /// Drop the base rows outside [`Self::base_row_range`], if there is one.
+    fn keep_base_rows_in_range(&self, source: BaseSource) -> BaseSource {
+        let Some(range) = Self::base_row_range(&self.reader_context, &self.input_split).cloned()
+        else {
+            return source;
+        };
+        BaseSource {
+            schema: source.schema,
+            batches: source
+                .batches
+                .map(move |batch| {
+                    crate::file_group::reader::keep_rows_in_range(Some(&range), batch?)
+                })
+                .boxed(),
+        }
     }
 
     /// Whether this slice's base file is inside the read's instant range.
     ///
-    /// A Hudi base file belongs to exactly one commit instant — encoded in its
+    /// A Hudi base file is written by exactly one commit instant — encoded in its
     /// file name (`<fileId>_<writeToken>_<commit>.<ext>`) and surfaced as
-    /// [`InputSplit::base_file_commit_time`]. So every row in the file shares
-    /// that one instant, and the range test is a single per-file decision: keep
-    /// the whole file or drop it.
+    /// [`InputSplit::base_file_commit_time`]. The range test is a single per-file
+    /// decision on that instant: keep the whole file or drop it. A file written
+    /// after the range ends is kept when its rows carry their own commit time,
+    /// and [`Self::keep_base_rows_in_range`] then decides per row.
     ///
     /// This mirrors the Java reader. `HoodieFileGroupReader` only applies
     /// `applyInstantRangeFilter` when `getInstantRange().isPresent()` (empty on a
@@ -1561,15 +1601,11 @@ impl HoodieFileGroupReader {
             return Ok(true);
         }
 
-        // Production: the FFI sets `base_file_commit_time`. Fall back to parsing it
-        // from the base file name when unset (robustness / tests) so the per-file
-        // decision still works.
-        let file_commit_time = self.input_split.base_file_commit_time.clone().or_else(|| {
-            self.input_split
-                .base_file_path
-                .as_deref()
-                .and_then(Self::base_commit_time_from_path)
-        });
+        if Self::base_row_range(&self.reader_context, &self.input_split).is_some() {
+            return Ok(true);
+        }
+
+        let file_commit_time = Self::base_file_commit_time(&self.input_split);
 
         let timezone = self.reader_context.timezone();
         let keep = Self::base_file_in_instant_range(
@@ -1590,6 +1626,18 @@ impl HoodieFileGroupReader {
     // it per emitted chunk in its `Iterator::next()`. The reader's
     // `output_converter` field only lives up to
     // `open()`, which takes ownership and hands it to the iterator.
+
+    /// Production: the FFI sets `base_file_commit_time`. Fall back to parsing it
+    /// from the base file name when unset (robustness / tests) so the per-file
+    /// decision still works.
+    fn base_file_commit_time(input_split: &InputSplit) -> Option<String> {
+        input_split.base_file_commit_time.clone().or_else(|| {
+            input_split
+                .base_file_path
+                .as_deref()
+                .and_then(Self::base_commit_time_from_path)
+        })
+    }
 
     /// Best-effort parse of a base file's commit instant from its path
     /// (`…/<fileId>_<writeToken>_<commit>.<ext>`). Fallback for when

@@ -517,7 +517,27 @@ impl FileGroupReader {
             .read_data(relative_path, BaseFileReadOptions::default())
             .map_err(|e| ReadFileSliceError(format!("Failed to read path {relative_path}: {e:?}")))
             .await?;
+        let records = keep_rows_in_range(self.base_row_range(relative_path)?.as_ref(), records)?;
         apply_commit_time_filter(&self.hudi_configs, records)
+    }
+
+    /// The range to test each row of this base file against, when the file was
+    /// written after the read ends (see [`InstantRange::ends_before`]). `None`
+    /// for any other file, so an ordinary read does not need the commit times.
+    fn base_row_range(&self, base_file_path: &str) -> Result<Option<InstantRange>> {
+        let populates_meta_fields: bool = self
+            .hudi_configs
+            .get_or_default(HudiTableConfig::PopulatesMetaFields)
+            .into();
+        if !populates_meta_fields || self.is_metadata_table() {
+            return Ok(None);
+        }
+        let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
+        let Ok(base_file) = file_name.parse::<BaseFile>() else {
+            return Ok(None);
+        };
+        let range = self.create_instant_range_for_log_file_scan()?;
+        Ok(range.ends_before(&base_file.commit_time).then_some(range))
     }
 
     pub(crate) fn create_instant_range_for_log_file_scan(&self) -> Result<InstantRange> {
@@ -1702,7 +1722,14 @@ impl FileGroupReader {
         }
 
         let final_projection = options.projection.clone();
-        let read_projection = self.read_projection(options)?;
+        let row_range = Arc::new(self.base_row_range(relative_path)?);
+        let mut read_projection = self.read_projection(options)?;
+        if let Some(columns) = &mut read_projection
+            && row_range.is_some()
+            && !columns.iter().any(|c| c == MetaField::CommitTime.as_ref())
+        {
+            columns.push(MetaField::CommitTime.as_ref().to_string());
+        }
         let hudi_configs = self.hudi_configs.clone();
         let path = relative_path.to_string();
         let filters = Arc::new(options.filters.clone());
@@ -1784,6 +1811,7 @@ impl FileGroupReader {
             let final_projection = final_projection.clone();
             let validated = validated.clone();
             let target_schema = target_schema.clone();
+            let row_range = row_range.clone();
             async move {
                 match result {
                     Err(e) => Some(Err(ReadFileSliceError(format!(
@@ -1809,7 +1837,9 @@ impl FileGroupReader {
                             }
                             validated.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let batch = match apply_commit_time_filter(&hudi_configs, batch) {
+                        let batch = match keep_rows_in_range(row_range.as_ref().as_ref(), batch)
+                            .and_then(|batch| apply_commit_time_filter(&hudi_configs, batch))
+                        {
                             Err(e) => return Some(Err(e)),
                             Ok(b) if b.num_rows() == 0 => return None,
                             Ok(b) => b,
@@ -1941,6 +1971,18 @@ pub(crate) fn commit_time_membership_mask(
             !commit_times.is_null(i) && admitted.is_in_range_lexicographic(commit_times.value(i))
         })
         .collect::<BooleanArray>())
+}
+
+/// Keep the rows whose own commit is in `range`, or every row without a range.
+pub(crate) fn keep_rows_in_range(
+    range: Option<&InstantRange>,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    let Some(range) = range else {
+        return Ok(batch);
+    };
+    let mask = commit_time_membership_mask(range, &batch)?;
+    Ok(filter_record_batch(&batch, &mask)?)
 }
 
 fn create_commit_time_filter_mask(
@@ -4633,6 +4675,51 @@ mod tests {
                 "row {i} has commit time {} outside ({start}, {end}]",
                 times.value(i)
             );
+        }
+        Ok(())
+    }
+
+    /// The read ends before the compaction that wrote the base file, so no log
+    /// record is in range, but the base still holds the rows of earlier commits.
+    #[tokio::test]
+    async fn end_bound_before_a_compaction_keeps_the_rows_it_carried_over() -> Result<()> {
+        use hudi_test::QuickstartTripsTable;
+        let table_path = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
+        let base_uri = Url::from_directory_path(&table_path).unwrap().to_string();
+        let base_path = "71682de1-30cf-46a9-ae33-f473d7b0960c-0_0-17-24_20260807223529164.parquet";
+        let log_path = ".71682de1-30cf-46a9-ae33-f473d7b0960c-0_20260807223530452.log.1_0-22-29";
+        let start = (HudiReadConfig::StartTimestamp.as_ref(), "20000101000000000");
+        let end = (HudiReadConfig::EndTimestamp.as_ref(), "20260807223525000");
+
+        for bounds in [vec![end], vec![start, end]] {
+            let reader = FileGroupReader::new_with_options(&base_uri, bounds.clone()).await?;
+            for options in [
+                ReadOptions::new(),
+                ReadOptions::new().with_projection(["uuid"]),
+            ] {
+                let case = format!("{bounds:?}, {:?}", options.projection);
+                let eager = reader
+                    .read_file_slice_from_paths(base_path, vec![log_path], &options)
+                    .await?;
+                let stream: Vec<RecordBatch> = reader
+                    .read_file_slice_from_paths_stream(base_path, vec![log_path], &options)
+                    .await?
+                    .try_collect()
+                    .await?;
+                for (form, batches) in [("eager", vec![eager]), ("stream", stream)] {
+                    let mut uuids = Vec::new();
+                    for batch in &batches {
+                        let column = batch.column_by_name("uuid").unwrap();
+                        let column = column
+                            .as_any()
+                            .downcast_ref::<arrow_array::StringArray>()
+                            .unwrap();
+                        uuids.extend(column.iter().flatten());
+                    }
+                    uuids.sort_unstable();
+                    assert_eq!(uuids, ["c", "d"], "{form}, {case}");
+                }
+            }
         }
         Ok(())
     }

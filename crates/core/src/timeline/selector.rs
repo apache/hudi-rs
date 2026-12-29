@@ -98,6 +98,24 @@ impl InstantRange {
         self.start_timestamp.is_some() || self.explicit_instants.is_some()
     }
 
+    /// Whether this range ends before `file_instant`, the commit that wrote a
+    /// base file.
+    ///
+    /// No row is newer than its file, so a file from before the start holds
+    /// nothing in range. A file from after the end still can: a commit that
+    /// rewrites a file copies the rows it does not change, and they keep the
+    /// commit time of the commit that wrote them.
+    pub(crate) fn ends_before(&self, file_instant: &str) -> bool {
+        if self.is_exact_match() {
+            return false;
+        }
+        let instant = instant_time_sort_key(file_instant);
+        self.end_timestamp
+            .as_deref()
+            .map(instant_time_sort_key)
+            .is_some_and(|end| instant > end || (instant == end && !self.end_inclusive))
+    }
+
     /// Create a new [InstantRange] with a closed end timestamp range.
     pub fn up_to(end_timestamp: &str, timezone: &str) -> Self {
         Self::new(
