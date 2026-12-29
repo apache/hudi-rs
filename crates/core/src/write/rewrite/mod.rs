@@ -785,6 +785,7 @@ pub async fn update_filter(
         &updates,
         crate::write::table_version(table),
         crate::write::sanitize::mask(&table.hudi_configs),
+        &[], // SET values are partial and do not determine row ordering.
     )?;
     if updates.num_rows() != 1 {
         return Err(CoreError::Write(

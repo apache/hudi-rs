@@ -884,6 +884,49 @@ def test_sanitize_rejects_renamed_ordering_field(tmp_path):
 
 
 @pytest.mark.parametrize("table_type", ["cow", "mor"])
+@pytest.mark.parametrize("ordering_field", ["meta.ts", "meta__ts"])
+def test_sanitize_ordering_field_across_batches(tmp_path, table_type, ordering_field):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields=ordering_field,
+        hudi_options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
+        },
+    )
+    rows = pa.record_batch({"id": ["a", "a"], "meta.ts": [5, 1]})
+    empty = rows.slice(0, 0).rename_columns(["id", "meta__ts"])
+    if ordering_field == "meta.ts":
+        with pytest.raises(
+            HudiCoreError, match=r"ordering field 'meta\.ts' is missing"
+        ):
+            table.upsert([empty, rows])
+        return
+    table.upsert([empty, rows])
+    assert pa.Table.from_batches(table.read())["meta__ts"].to_pylist() == [5]
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_upsert_read_batches_with_commit_time(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields="_hoodie_commit_time",
+        hudi_options={
+            "hoodie.record.merge.mode": "COMMIT_TIME_ORDERING",
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+        },
+    )
+    table.append(pa.table({"id": ["a"], "value": [1]}))
+    batches = table.read()
+    assert "_hoodie_commit_time" in batches[0].schema.names
+    table.upsert(batches)
+    assert pa.Table.from_batches(table.read())["value"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
 def test_sanitize_allows_absent_ordering_field_with_commit_time(tmp_path, table_type):
     table = HudiTable.create(
         str(tmp_path / "t"),

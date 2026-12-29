@@ -191,7 +191,8 @@ mod tests {
         ] {
             let source = Schema::new(vec![Field::new("frames", list, true)]);
             let batch = arrow_array::RecordBatch::new_empty(Arc::new(source));
-            let stored = crate::write::normalize_write_batch(&batch, 9, mask(&configs)).unwrap();
+            let stored =
+                crate::write::normalize_write_batch(&batch, 9, mask(&configs), &[]).unwrap();
             assert_eq!(stored.schema().field(0), &expected);
         }
     }

@@ -124,8 +124,9 @@ cannot end up with the same name, such as `a.b` and `a__b`.
 Reads return the stored names. Use those names for record keys, partition columns and
 ordering fields. For example, `meta__ts` is the stored name of a top-level column called
 `meta.ts`. As an ordering field, `meta.ts` still refers to the child `ts` of a struct named
-`meta`. If the input contains the ordering field, its configured path must still resolve
-after renaming. With `COMMIT_TIME_ORDERING`, the input can still omit the field.
+`meta`. For each batch of full records, Hudi first drops the metadata columns it manages.
+Any ordering field that resolves in the remaining data must still resolve after renaming.
+With `COMMIT_TIME_ORDERING`, the input can still omit the field.
 
 ## Overwrite the table
 
