@@ -106,6 +106,7 @@ impl FileGroupReader {
         split: &CdcFileSplit,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        self.refuse_dropped_partition_columns()?;
         options.refuse_connector_keys()?;
         let instant = parse_timeline_format(instant)?;
         let mut reader = self.clone();

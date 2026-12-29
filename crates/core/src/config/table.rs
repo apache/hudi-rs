@@ -72,6 +72,9 @@ pub enum HudiTableConfig {
     /// Should we url encode the partition path value, before creating the folder structure.
     IsPartitionPathUrlencoded,
 
+    /// Whether a `yyyy-MM-dd` partition value is written as a `yyyy/MM/dd` path. By default, false.
+    IsSlashSeparatedDatePartitioning,
+
     /// Key Generator class property for the hoodie table
     KeyGeneratorClass,
 
@@ -166,6 +169,9 @@ impl AsRef<str> for HudiTableConfig {
             Self::DropsPartitionFields => "hoodie.datasource.write.drop.partition.columns",
             Self::IsHiveStylePartitioning => "hoodie.datasource.write.hive_style_partitioning",
             Self::IsPartitionPathUrlencoded => "hoodie.datasource.write.partitionpath.urlencode",
+            Self::IsSlashSeparatedDatePartitioning => {
+                "hoodie.datasource.write.slash.separated.date.partitioning"
+            }
             Self::KeyGeneratorClass => "hoodie.table.keygenerator.class",
             Self::KeyGeneratorType => "hoodie.table.keygenerator.type",
             Self::PartitionFields => "hoodie.table.partition.fields",
@@ -215,6 +221,7 @@ impl ConfigParser for HudiTableConfig {
             Self::DropsPartitionFields => Some(HudiConfigValue::Boolean(false)),
             Self::IsHiveStylePartitioning => Some(HudiConfigValue::Boolean(false)),
             Self::IsPartitionPathUrlencoded => Some(HudiConfigValue::Boolean(false)),
+            Self::IsSlashSeparatedDatePartitioning => Some(HudiConfigValue::Boolean(false)),
             Self::PartitionFields => Some(HudiConfigValue::List(vec![])),
             Self::PopulatesMetaFields => Some(HudiConfigValue::Boolean(true)),
             // LOCAL, as Java's `HoodieTableConfig#TIMELINE_TIMEZONE` defaults it: Spark does not
@@ -272,6 +279,11 @@ impl ConfigParser for HudiTableConfig {
                 })
                 .map(HudiConfigValue::Boolean),
             Self::IsPartitionPathUrlencoded => get_result
+                .and_then(|v| {
+                    bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
+                })
+                .map(HudiConfigValue::Boolean),
+            Self::IsSlashSeparatedDatePartitioning => get_result
                 .and_then(|v| {
                     bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
                 })

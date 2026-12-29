@@ -107,6 +107,7 @@ impl FileGroupReader {
         slice: &FileSlicePaths,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        self.refuse_dropped_partition_columns()?;
         options.refuse_connector_keys()?;
         let mut reader = self.clone();
         let mut configs = reader.hudi_configs.as_options();
@@ -136,6 +137,17 @@ impl FileGroupReader {
             Ok(ChangelogBatch { rows, operations })
         });
         self.finish_changelog(changes.boxed(), options)
+    }
+
+    /// Changelog reads do not fill dropped partition columns yet.
+    fn refuse_dropped_partition_columns(&self) -> Result<()> {
+        if super::dropped_partition_fields(&self.hudi_configs)?.is_empty() {
+            return Ok(());
+        }
+        Err(CoreError::Unsupported(format!(
+            "changelog reads of a table with `{}` enabled are not supported",
+            super::HudiTableConfig::DropsPartitionFields.as_ref()
+        )))
     }
 
     async fn read_changelog_batches(

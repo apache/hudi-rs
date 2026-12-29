@@ -70,7 +70,9 @@ use cow::*;
 use mor::*;
 use rows::*;
 use validate::*;
-pub(crate) use validate::{ensure_parquet_base_file_format, ensure_writable_table_version};
+pub(crate) use validate::{
+    ensure_keeps_partition_columns, ensure_parquet_base_file_format, ensure_writable_table_version,
+};
 
 /// Options controlling an upsert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

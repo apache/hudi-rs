@@ -136,6 +136,16 @@ pub fn pending_clustering_table_fresh(mor: bool) -> PathBuf {
     extract_test_table_fresh(&zip_path).join(table)
 }
 
+/// A table of `data/dropped_partition_columns/generate.sql`, which Spark wrote
+/// with `hoodie.datasource.write.drop.partition.columns=true`.
+pub fn dropped_partition_columns_table(name: &str) -> PathBuf {
+    let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("data")
+        .join("dropped_partition_columns")
+        .join(format!("{name}.zip"));
+    extract_test_table(&zip_path).join(name)
+}
+
 /// A merge-on-read table Spark wrote at table version 6 with Hudi 0.15.0,
 /// upgraded by Hudi 1.1.1, then written nine more times. The upgrade left a
 /// history file named by its first and last rows, newer first. See
