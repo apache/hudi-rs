@@ -646,7 +646,8 @@ const RECORD_INDEX_UPDATE_PARTITION_PATH_KEY: &str = "hoodie.record.index.update
 ///
 /// In Java Hudi, `hoodie.record.index.update.partition.path` defaults to
 /// `false`, keeping updated records in their old partition. In `hudi-rs`,
-/// upserts always move updated records to their new partition.
+/// an upsert that changes a record's partition moves the record (unless an
+/// older event-time update loses the merge).
 pub(crate) fn warn_record_index_update_partition_path(table: &Table) {
     let active = table.is_metadata_table_enabled() && is_record_index_enabled(table);
     warn_record_index_update_partition_path_for_configs(&table.hudi_configs, active);
@@ -664,9 +665,9 @@ fn warn_record_index_update_partition_path_for_configs(
     };
     if raw.trim().eq_ignore_ascii_case("false") {
         log::warn!(
-            "{RECORD_INDEX_UPDATE_PARTITION_PATH_KEY}={raw} is not supported: \
-             hudi-rs always moves updated records to their new partition, whereas \
-             Java Hudi with this setting disabled retains the old partition location"
+            "{RECORD_INDEX_UPDATE_PARTITION_PATH_KEY}={raw} is ignored: \
+             an upsert that changes a record's partition moves the record, whereas \
+             Java Hudi keeps it in its old partition"
         );
     }
 }
@@ -2005,8 +2006,9 @@ mod tests {
                 "expected single warning for {explicit_false:?}, got {warnings:?}"
             );
             assert!(
-                matching[0].contains("moves updated records to their new partition")
-                    && matching[0].contains("retains the old partition"),
+                matching[0].contains("is ignored")
+                    && matching[0].contains("moves the record")
+                    && matching[0].contains("keeps it in its old partition"),
                 "unexpected warning message: {:?}",
                 matching[0]
             );

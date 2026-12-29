@@ -5717,6 +5717,26 @@ async fn test_upsert_warns_when_record_index_update_partition_path_is_false() {
         ),
         "expected active populated record index before upsert"
     );
+
+    // Non-upsert writes do not move partitions and must not warn.
+    collector.clear();
+    false_table
+        .append([partitioned_batch(vec![("id2", "sf", 10)])])
+        .await
+        .unwrap();
+    false_table
+        .delete_keys([HoodieKey {
+            record_key: "missing".to_string(),
+            partition_path: "city=sf".to_string(),
+        }])
+        .await
+        .unwrap();
+    let non_upsert_warnings = collector.snapshot();
+    assert!(
+        !non_upsert_warnings.iter().any(|w| w.contains(KEY)),
+        "did not expect warning on non-upsert writes, got {non_upsert_warnings:?}"
+    );
+
     collector.clear();
     false_table
         .upsert([partitioned_batch(vec![("id1", "la", 2)])])
@@ -5732,11 +5752,27 @@ async fn test_upsert_warns_when_record_index_update_partition_path_is_false() {
         1,
         "expected exactly one warning for {KEY}=false, got {false_warnings:?}"
     );
+    assert!(
+        false_warnings[0].contains("is ignored")
+            && false_warnings[0].contains("moves the record")
+            && false_warnings[0].contains("keeps it in its old partition"),
+        "unexpected warning message: {:?}",
+        false_warnings[0]
+    );
     let batches = false_table.read(&ReadOptions::new()).await.unwrap();
-    assert_eq!(rows_by_id(&batches), vec![("id1".to_string(), 2)]);
+    assert_eq!(
+        rows_by_id(&batches),
+        vec![("id1".to_string(), 2), ("id2".to_string(), 10)]
+    );
     let cities: Vec<String> = batches
         .iter()
         .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
             let col = batch
                 .column_by_name("city")
                 .unwrap()
@@ -5744,6 +5780,7 @@ async fn test_upsert_warns_when_record_index_update_partition_path_is_false() {
                 .downcast_ref::<StringArray>()
                 .unwrap();
             (0..batch.num_rows())
+                .filter(|&i| ids.value(i) == "id1")
                 .map(|i| col.value(i).to_string())
                 .collect::<Vec<_>>()
         })

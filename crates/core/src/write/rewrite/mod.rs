@@ -269,6 +269,7 @@ pub async fn upsert_batches(
 ) -> Result<WriteResult> {
     crate::write::ensure_supported_key_generator(&table.hudi_configs)?;
     table.reload_timeline_for_write().await?;
+    crate::index::warn_record_index_update_partition_path(table);
     let batches = &crate::write::normalize_for_write(table, batches)?;
     ensure_configured_record_key(table)?;
     if let Some(batch) = batches
