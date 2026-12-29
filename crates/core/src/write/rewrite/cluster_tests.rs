@@ -376,3 +376,32 @@ async fn test_schedule_clustering_goes_around_a_pending_compaction() {
     assert_eq!(partitions, ["city=ny"]);
     assert!(compaction.exists());
 }
+
+/// File group reader version 1 merges log files wrongly, so it refuses a
+/// clustering only where there are log files to merge.
+#[tokio::test]
+async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_read() {
+    let options = [("hoodie.read.file.group.reader.version", "1")];
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    assert_eq!(
+        requested_plan(dir.path(), &instant)
+            .file_group_ids()
+            .count(),
+        1
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let before = timeline_names(dir.path());
+    let error = table.schedule_clustering().await.unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(reason)
+            if reason.contains("clustering on a MERGE_ON_READ table")),
+        "{error}"
+    );
+    assert_eq!(timeline_names(dir.path()), before);
+}

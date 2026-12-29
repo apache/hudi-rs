@@ -1284,8 +1284,8 @@ impl Table {
     /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
     /// [`CoreError::Unsupported`] on a table version this crate does not
     /// write (version 6 included), on a table that does not populate meta
-    /// fields, while the table holds a bootstrap skeleton, and when
-    /// `hoodie.read.file.group.reader.version` is `1`, and
+    /// fields, while the table holds a bootstrap skeleton, and on a merge-on-read
+    /// table when `hoodie.read.file.group.reader.version` is `1`, and
     /// [`CoreError::WriteConflict`] when another writer took the instant time.
     pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
         let _scope = self.begin_write_scope();

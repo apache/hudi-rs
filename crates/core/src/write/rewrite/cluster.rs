@@ -30,8 +30,8 @@ use crate::write::clustering::{ClusteringPlanConfig, ClusteringSnapshot, build_c
 fn ensure_clusterable(table: &Table) -> Result<()> {
     if table.is_mor() {
         ensure_mor_merge_supported(table)?;
+        ensure_merging_reader_version(table, "clustering")?;
     }
-    ensure_merging_reader_version(table, "clustering")?;
     // The rewrite keeps each row's meta fields, as Java's plans ask
     // (`preserveHoodieMetadata`); a table that does not populate them has
     // none to keep and keys its rows another way.
