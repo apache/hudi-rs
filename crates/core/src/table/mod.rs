@@ -844,12 +844,31 @@ impl Table {
     /// a write of this process, whose pending instant is live rather than
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
-        self.clear_read_caches();
-        self.validate_for_write(async { Ok(()) }).await?;
-        self.completed_writes_before_listing = None;
+        self.validate_for_table_service().await?;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// [`Self::reload_timeline_for_write`] for a clustering, which rolls back
+    /// nothing here: like a compaction it may run alongside a write of this
+    /// process, and a pending compaction is another verb's, whose file groups
+    /// the clustering's plan leaves out.
+    pub(crate) async fn reload_timeline_for_clustering(&mut self) -> Result<()> {
+        self.validate_for_table_service().await?;
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// The checks of [`Self::validate_for_write`] for a table service, whose
+    /// completion is not checked against the counts a write takes as it lists.
+    async fn validate_for_table_service(&mut self) -> Result<()> {
+        self.clear_read_caches();
+        self.validate_for_write(async { Ok(()) }).await?;
+        self.completed_writes_before_listing = None;
+        self.scheduled_clusterings_before_listing = None;
         Ok(())
     }
 
@@ -1245,6 +1264,32 @@ impl Table {
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::compact_table(self)).await;
+        self.end_write(result).await
+    }
+
+    /// Schedule a clustering (experimental): plan it as
+    /// [`plan_clustering`](crate::write::clustering::plan_clustering) does,
+    /// with Java's default size-based strategy and the table's
+    /// `hoodie.clustering.*` options, under the table lock, and store the plan
+    /// in a `.clustering.requested` instant for any engine to run. Returns the
+    /// instant time, or `None` when nothing is to be clustered and no instant
+    /// is written (Java `scheduleClustering`).
+    ///
+    /// While the clustering is pending, a write that updates, deletes from or
+    /// replaces a file group its plan reads is refused, as in Java.
+    ///
+    /// # Errors
+    ///
+    /// The errors of
+    /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
+    /// [`CoreError::Unsupported`] on a table version this crate does not
+    /// write (version 6 included), on a table that does not populate meta
+    /// fields, while the table holds a bootstrap skeleton, and when
+    /// `hoodie.read.file.group.reader.version` is `1`, and
+    /// [`CoreError::WriteConflict`] when another writer took the instant time.
+    pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::schedule_clustering(self)).await;
         self.end_write(result).await
     }
 

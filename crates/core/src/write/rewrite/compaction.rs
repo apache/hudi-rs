@@ -472,9 +472,11 @@ async fn request_compaction(table: &mut Table) -> Result<Option<(String, Vec<Fil
             create_base_file_reader(&storage, &format)?;
         }
     }
-    let instant = schedule
+    let instant = schedule.new_instant_time(table).await;
+    schedule
         .request(
             table,
+            &instant,
             Action::Compaction,
             compaction_plan(&slices).to_avro_bytes()?,
         )

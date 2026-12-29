@@ -64,44 +64,69 @@ pub(crate) async fn lock_for_schedule(table: &mut Table) -> Result<ScheduleLock>
 }
 
 impl ScheduleLock {
-    /// Mint the service's instant, start its heartbeat and store its
-    /// requested file of `action` holding `plan`, then release the lock.
-    /// Returns the instant time.
+    /// Mint the service's instant time, for the caller to plan for before
+    /// [`Self::request`] stores the plan: a plan depends on its instant time,
+    /// as Java's planner reads which delta commits completed before it.
+    ///
+    /// The future borrows neither the lock nor the table, so a caller's future
+    /// holding it stays `Send`.
+    pub(crate) fn new_instant_time(
+        &self,
+        table: &Table,
+    ) -> impl Future<Output = String> + Send + use<> {
+        let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+        async move { crate::write::append::generate_instant_time(&timezone).await }
+    }
+
+    /// Start the heartbeat of `instant`, minted by [`Self::new_instant_time`],
+    /// and store its requested file of `action` holding `plan`, then release
+    /// the lock. Dropping the lock instead schedules nothing.
     ///
     /// A requested file already at the instant time is another writer's,
     /// and is refused with [`CoreError::WriteConflict`].
     pub(crate) async fn request(
         self,
         table: &Table,
+        instant: &str,
         action: Action,
         plan: Vec<u8>,
-    ) -> Result<String> {
-        let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
-        let instant = crate::write::append::generate_instant_time(&timezone).await;
+    ) -> Result<()> {
         let storage = table.file_system_view.storage.clone();
         let started = table
             .heartbeats
             .start(
                 storage.clone(),
-                &instant,
+                instant,
                 HeartbeatSettings::from_configs(&table.hudi_configs)?,
                 table.current_write_scope(),
             )
             .await?;
         let path =
-            requested_instant(&instant, &action)?.relative_path_with_base(&timeline_dir(table))?;
-        if let Err(error) = storage.put_file_if_absent(&path, plan).await {
+            requested_instant(instant, &action)?.relative_path_with_base(&timeline_dir(table))?;
+        // Moved before the put, which can land and still report a failure, and
+        // after it, so a write that read the count while the put was under way
+        // finds it moved on. Only a clustering plan refuses writes.
+        let scheduled = (action == Action::Clustering)
+            .then(|| crate::write::lock::scheduled_clustering_count(table));
+        if let Some(scheduled) = &scheduled {
+            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let put = storage.put_file_if_absent(&path, plan).await;
+        if let Some(scheduled) = &scheduled {
+            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Err(error) = put {
             if started {
                 match error {
                     // The heartbeat, named by the instant time alone, is the
                     // other writer's too when it holds the same instant time.
-                    StorageError::AlreadyExists(..) => table.heartbeats.release(&instant),
-                    _ => table.heartbeats.stop(&instant).await,
+                    StorageError::AlreadyExists(..) => table.heartbeats.release(instant),
+                    _ => table.heartbeats.stop(instant).await,
                 }
             }
             return Err(instant_conflict(error));
         }
-        Ok(instant)
+        Ok(())
     }
 }
 
@@ -266,14 +291,20 @@ mod tests {
         path.join(".hoodie/timeline")
     }
 
+    /// Mint an instant under `schedule` and request it with `plan`.
+    async fn request(schedule: ScheduleLock, table: &Table, plan: &[u8]) -> Result<String> {
+        let instant = schedule.new_instant_time(table).await;
+        schedule
+            .request(table, &instant, Action::Compaction, plan.to_vec())
+            .await
+            .map(|()| instant)
+    }
+
     /// Request then start an instant, returning its time, with a data file
     /// standing in for what the service wrote.
     async fn started(table: &mut Table, path: &Path) -> (String, String) {
         let schedule = lock_for_schedule(table).await.unwrap();
-        let instant = schedule
-            .request(table, Action::Compaction, b"plan".to_vec())
-            .await
-            .unwrap();
+        let instant = request(schedule, table, b"plan").await.unwrap();
         start(table, &instant, Action::Compaction).await.unwrap();
         let written = format!("{instant}.parquet");
         std::fs::write(path.join(&written), b"data").unwrap();
@@ -297,10 +328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path()).await;
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        let instant = schedule
-            .request(&table, Action::Compaction, b"plan".to_vec())
-            .await
-            .unwrap();
+        let instant = request(schedule, &table, b"plan").await.unwrap();
         let requested = timeline(dir.path()).join(format!("{instant}.compaction.requested"));
         let inflight = timeline(dir.path()).join(format!("{instant}.compaction.inflight"));
         assert_eq!(std::fs::read(&requested).unwrap(), b"plan");
@@ -344,10 +372,7 @@ mod tests {
         );
         set_store(&mut table, store);
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        schedule
-            .request(&table, Action::Compaction, b"plan".to_vec())
-            .await
-            .unwrap_err()
+        request(schedule, &table, b"plan").await.unwrap_err()
     }
 
     /// A requested file already at the instant time is another writer's:
@@ -426,20 +451,14 @@ mod tests {
         let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let waiting = tokio::spawn(async move {
             let schedule = lock_for_schedule(&mut other).await.unwrap();
-            schedule
-                .request(&other, Action::Compaction, b"second".to_vec())
-                .await
-                .unwrap()
+            request(schedule, &other, b"second").await.unwrap()
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
             !waiting.is_finished(),
             "the second schedule waits for the lock"
         );
-        let first = schedule
-            .request(&table, Action::Compaction, b"first".to_vec())
-            .await
-            .unwrap();
+        let first = request(schedule, &table, b"first").await.unwrap();
         let second = waiting.await.unwrap();
         assert!(first < second);
     }
@@ -451,10 +470,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path()).await;
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        let instant = schedule
-            .request(&table, Action::Compaction, b"plan".to_vec())
-            .await
-            .unwrap();
+        let instant = request(schedule, &table, b"plan").await.unwrap();
         std::fs::remove_file(timeline(dir.path()).join(format!("{instant}.compaction.requested")))
             .unwrap();
 

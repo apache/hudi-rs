@@ -47,7 +47,7 @@ fn ensure_clusterable(table: &Table) -> Result<()> {
 /// [`Table::schedule_clustering`].
 pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<String>> {
     ensure_clusterable(table)?;
-    table.reload_timeline_for_compaction().await?;
+    table.reload_timeline_for_clustering().await?;
     let scheduled = schedule(table).await?;
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
     // that takes it up; Java keeps none for a requested clustering.

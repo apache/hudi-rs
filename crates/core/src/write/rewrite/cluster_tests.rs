@@ -349,3 +349,30 @@ async fn test_replace_of_groups_outside_a_pending_plan_commits() {
             .any(|name| name.contains('_') && name.ends_with(".replacecommit"))
     );
 }
+
+/// A pending compaction belongs to the engine that scheduled it: scheduling a
+/// clustering neither refuses nor rolls it back, and leaves its file group out.
+#[tokio::test]
+async fn test_schedule_clustering_goes_around_a_pending_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = [("hoodie.compact.inline.max.delta.commits", "1")];
+    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
+    table
+        .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
+        .await
+        .unwrap();
+    table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
+    let plan = table.plan_compaction(None).await.unwrap().unwrap();
+    let compaction = dir
+        .path()
+        .join(".hoodie/timeline/20260101000000001.compaction.requested");
+    std::fs::write(&compaction, plan.to_avro_bytes().unwrap()).unwrap();
+
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let partitions: Vec<String> = requested_plan(dir.path(), &instant)
+        .file_group_ids()
+        .map(|(partition, _)| partition)
+        .collect();
+    assert_eq!(partitions, ["city=ny"]);
+    assert!(compaction.exists());
+}

@@ -68,8 +68,8 @@ pub use rewrite::handles::{
 pub use rewrite::{CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
     await_async_compaction, compact_table, delete_filter, delete_keys, delete_records,
-    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches, update_filter,
-    upsert_batches,
+    dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
+    schedule_clustering, update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;
