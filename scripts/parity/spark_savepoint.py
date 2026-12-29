@@ -50,6 +50,8 @@ def main() -> int:
             "spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.hudi.catalog.HoodieCatalog",
         )
+        # rollback_to_savepoint would otherwise upgrade a version 8 table.
+        .config("hoodie.write.auto.upgrade", "false")
         .getOrCreate()
     )
     path = args.path
