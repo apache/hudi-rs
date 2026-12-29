@@ -37,6 +37,11 @@ def main() -> int:
     parser.add_argument("--user", default="")
     parser.add_argument("--comments", default="")
     parser.add_argument("--out")
+    parser.add_argument(
+        "--auto-upgrade",
+        action="store_true",
+        help="let rollback_to_savepoint upgrade a version 8 table, as it does by default",
+    )
     args = parser.parse_args()
 
     spark = (
@@ -50,8 +55,7 @@ def main() -> int:
             "spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.hudi.catalog.HoodieCatalog",
         )
-        # rollback_to_savepoint would otherwise upgrade a version 8 table.
-        .config("hoodie.write.auto.upgrade", "false")
+        .config("hoodie.write.auto.upgrade", str(args.auto_upgrade).lower())
         .getOrCreate()
     )
     path = args.path
