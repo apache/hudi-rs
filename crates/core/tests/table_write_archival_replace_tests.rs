@@ -16,31 +16,10 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use hudi_core::table::{ReadOptions, Table};
-use std::sync::Arc;
+use hudi_test::batch::id_v_batch as batch;
 use tempfile::tempdir;
-
-fn b(rows: &[(&str, i64)]) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("v", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 /// Overwrite exclusions must survive archival: with no cleaner, replaced file
 /// groups stay on disk, so archiving their replacecommit would resurrect them.
@@ -57,13 +36,13 @@ async fn test_archival_never_passes_replacecommit() {
         .await
         .unwrap();
     table
-        .append([b(&[("a", 1), ("b", 2), ("c", 3)])])
+        .append([batch(&[("a", 1), ("b", 2), ("c", 3)])])
         .await
         .unwrap();
-    table.overwrite([b(&[("z", 0)])]).await.unwrap();
+    table.overwrite([batch(&[("z", 0)])]).await.unwrap();
     for i in 0..12 {
         table
-            .append([b(&[(format!("n{i}").as_str(), i)])])
+            .append([batch(&[(format!("n{i}").as_str(), i)])])
             .await
             .unwrap();
     }

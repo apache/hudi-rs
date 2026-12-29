@@ -20,49 +20,13 @@
 //! A table without `hoodie.table.timeline.timezone` has local-time instants. The test has a
 //! binary of its own because it fixes the process timezone through `TZ`.
 
-use std::sync::Arc;
-
-use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use hudi_core::timeline::InstantRange;
 use hudi_core::timeline::instant::Instant;
+use hudi_test::batch::{batch, rows_by_id};
 use tempfile::tempdir;
-
-fn batch(id: &str, value: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(vec![id])),
-            Arc::new(Int64Array::from(vec![value])),
-        ],
-    )
-    .unwrap()
-}
-
-fn rows(batches: &[RecordBatch]) -> Vec<(String, i64)> {
-    let mut rows: Vec<(String, i64)> = batches
-        .iter()
-        .flat_map(|batch| {
-            let ids = batch.column_by_name("id").unwrap();
-            let ids = ids.as_any().downcast_ref::<StringArray>().unwrap();
-            let values = batch.column_by_name("value").unwrap();
-            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
-            (0..batch.num_rows())
-                .map(|i| (ids.value(i).to_string(), values.value(i)))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    rows.sort();
-    rows
-}
 
 /// Drops `hoodie.table.timeline.timezone` from the table's properties, as Spark leaves it.
 fn unset_timezone(dir: &std::path::Path) {
@@ -99,8 +63,8 @@ async fn assert_as_of_reads_local(table_type: TableTypeValue) {
         .create()
         .await
         .unwrap();
-    let first = table.upsert([batch("a", 1)]).await.unwrap();
-    table.upsert([batch("a", 2)]).await.unwrap();
+    let first = table.upsert([batch(vec![("a", 1)])]).await.unwrap();
+    table.upsert([batch(vec![("a", 2)])]).await.unwrap();
     unset_timezone(dir.path());
 
     let table = Table::new(path).await.unwrap();
@@ -111,7 +75,7 @@ async fn assert_as_of_reads_local(table_type: TableTypeValue) {
         .await
         .unwrap();
     assert_eq!(
-        rows(&batches),
+        rows_by_id(&batches),
         vec![("a".to_string(), 1)],
         "{table_type:?} as of {as_of} ({completion} local)"
     );
@@ -128,7 +92,7 @@ async fn assert_as_of_reads_local(table_type: TableTypeValue) {
         .await
         .unwrap();
     assert_eq!(
-        rows(&batches),
+        rows_by_id(&batches),
         vec![("a".to_string(), 1)],
         "{table_type:?} incremental through {completion}"
     );

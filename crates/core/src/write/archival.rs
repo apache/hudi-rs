@@ -552,24 +552,8 @@ fn write_lsm_parquet(
 #[cfg(test)]
 mod lifecycle_tests {
     use crate::table::Table;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
-    use std::sync::Arc;
-
-    fn batch(id: &str, v: i64) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec![id])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![v])),
-            ],
-        )
-        .unwrap()
-    }
+    use arrow_array::RecordBatch;
+    use hudi_test::batch::id_v_batch as batch;
 
     /// A savepoint pins its commit: archival must not cross it, and must not
     /// sweep the `.savepoint` instant off the active timeline.
@@ -586,7 +570,10 @@ mod lifecycle_tests {
             .await
             .unwrap();
         for i in 0..3 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
         let timeline = dir.path().join(".hoodie/timeline");
         // Savepoint the OLDEST commit, the one archival would take first.
@@ -606,7 +593,10 @@ mod lifecycle_tests {
         .unwrap();
 
         for i in 3..10 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
 
         let names: Vec<String> = std::fs::read_dir(&timeline)
@@ -666,7 +656,10 @@ mod lifecycle_tests {
         // those exact `.commit`/`.deltacommit` files survive, not merely
         // that no archived history file was written.
         for i in 0..2 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
         let oldest_instants: Vec<String> = std::fs::read_dir(&timeline)
             .unwrap()
@@ -676,7 +669,10 @@ mod lifecycle_tests {
             .collect();
         assert_eq!(oldest_instants.len(), 2);
         for i in 2..8 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
         assert_eq!(completed_commit_count(&timeline), 8);
         for instant in &oldest_instants {
@@ -705,7 +701,10 @@ mod lifecycle_tests {
             .await
             .unwrap();
         for i in 0..8 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
         let timeline = dir.path().join(".hoodie/timeline");
         assert!(
@@ -730,7 +729,10 @@ mod lifecycle_tests {
             .await
             .unwrap();
         for i in 0..12 {
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
         }
         let history = dir.path().join(".hoodie/timeline/history");
         let names: Vec<String> = std::fs::read_dir(&history)
@@ -785,7 +787,10 @@ mod lifecycle_tests {
         let mut i = 0;
         while version().is_none_or(|v| v < 2) {
             assert!(i < 20, "archival must publish twice");
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
             i += 1;
         }
         let published = version().unwrap();
@@ -794,7 +799,10 @@ mod lifecycle_tests {
 
         while version().is_none() {
             assert!(i < 40, "archival must publish again");
-            table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            table
+                .append([batch(&[(&format!("k{i}"), i)])])
+                .await
+                .unwrap();
             i += 1;
         }
         assert_eq!(version(), Some(published + 1));

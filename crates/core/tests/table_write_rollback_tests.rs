@@ -19,12 +19,11 @@
 //! Marker files + eager marker-based rollback (Java EAGER policy, tv8
 //! deletion-only): crashed writes are rolled back at the next write's start.
 
+use hudi_test::batch::partitioned_batch as batch;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::RecordBatch;
 use hudi_core::config::error::ConfigError;
 use hudi_core::config::internal::HudiInternalConfig::SkipConfigValidation;
 use hudi_core::config::table::TableTypeValue;
@@ -35,29 +34,6 @@ use hudi_core::metadata::rollback::{
 };
 use hudi_core::table::Table;
 use tempfile::tempdir;
-
-fn batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 async fn create_partitioned(dir: &Path) -> Table {
     Table::create(dir.to_str().unwrap())

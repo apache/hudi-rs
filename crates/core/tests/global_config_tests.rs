@@ -21,47 +21,19 @@
 //! The test has a binary of its own because every table opened in the process reads that file.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
-use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::table::{ReadOptions, Table};
+use hudi_test::batch::{batch, rows_by_id};
 use tempfile::tempdir;
-
-fn batch(id: &str, value: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(vec![id])),
-            Arc::new(Int64Array::from(vec![value])),
-        ],
-    )
-    .unwrap()
-}
 
 async fn open(path: &Path) -> Table {
     Table::new(path.to_str().unwrap()).await.unwrap()
 }
 
 async fn rows(path: &Path) -> Vec<(String, i64)> {
-    let mut rows = Vec::new();
-    for batch in open(path).await.read(&ReadOptions::new()).await.unwrap() {
-        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
-        let values = batch
-            .column_by_name("value")
-            .unwrap()
-            .as_primitive::<Int64Type>();
-        rows.extend((0..batch.num_rows()).map(|i| (ids.value(i).to_string(), values.value(i))));
-    }
-    rows.sort();
-    rows
+    rows_by_id(&open(path).await.read(&ReadOptions::new()).await.unwrap())
 }
 
 /// The keys of the metadata table's `files` records, read without the fallback to listing storage
@@ -115,7 +87,11 @@ async fn test_metadata_table_reads_ignore_global_read_settings() {
             // when they are merged. No data file group has a log file yet.
             std::fs::write(&defaults, setting).unwrap();
             for id in ["a", "b", "c"] {
-                open(path).await.append([batch(id, 1)]).await.unwrap();
+                open(path)
+                    .await
+                    .append([batch(vec![(id, 1)])])
+                    .await
+                    .unwrap();
             }
             let keys = metadata_keys(path).await;
             if keys != [".", "__all_partitions__"] {
@@ -127,7 +103,11 @@ async fn test_metadata_table_reads_ignore_global_read_settings() {
             }
 
             // The upsert finds the key's file group through the metadata table.
-            open(path).await.upsert([batch("a", 2)]).await.unwrap();
+            open(path)
+                .await
+                .upsert([batch(vec![("a", 2)])])
+                .await
+                .unwrap();
             if table_type == TableTypeValue::MergeOnRead && setting.ends_with("skip_merge") {
                 // The user table itself still follows the setting.
                 let mut unmerged = expected(1);

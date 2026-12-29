@@ -20,43 +20,16 @@
 //! completion times minted at completion, instant state contents, one MDT
 //! deltacommit per data instant, and MDT reads fenced by the data timeline.
 
+use hudi_test::batch::partitioned_batch as batch;
 use std::path::Path;
-use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use tempfile::tempdir;
-
-fn trips_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("city", DataType::Utf8, false),
-        Field::new("value", DataType::Int64, false),
-    ]))
-}
-
-fn batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
-    RecordBatch::try_new(
-        trips_schema(),
-        vec![
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, city, _)| *city).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(_, _, value)| *value).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .unwrap()
-}
 
 async fn create_partitioned(dir: &Path, table_type: TableTypeValue) -> Table {
     Table::create(dir.to_str().unwrap())

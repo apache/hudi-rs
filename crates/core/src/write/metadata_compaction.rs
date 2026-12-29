@@ -867,9 +867,9 @@ mod tests {
     use crate::storage::fault::BeforeRequestStore;
     use crate::table::ReadOptions;
     use crate::write::metadata::{DEFAULT_METADATA_HFILE_CODEC, HFILE_COMPRESSION_ALGORITHM};
-    use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow::array::{Array, Int64Array, StringArray};
     use futures::FutureExt;
+    use hudi_test::batch::compaction_batch as batch;
     use std::path::Path;
     use tokio::sync::oneshot;
 
@@ -1103,33 +1103,6 @@ mod tests {
             decoded["__all_partitions__"],
             vec![(".".to_string(), 0, false)]
         );
-    }
-
-    fn batch(rows: &[(&str, &str, i64, i64)]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("city", DataType::Utf8, false),
-            Field::new("ts", DataType::Int64, false),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(
-                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-                )) as ArrayRef,
-                Arc::new(StringArray::from(
-                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .unwrap()
     }
 
     /// A table handle whose writes compact the metadata table at `threshold`
