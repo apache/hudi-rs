@@ -60,7 +60,9 @@ Cross-checks hudi-rs against the Apache Hudi Spark writer/reader:
   `rollback_to_savepoint` restores to it, with and without the metadata table
   rs wrote (COW and MOR); rs lists a Spark
   savepoint with its user and comments, its archival stops at it, and Spark
-  sees an rs delete; on table versions 8 and 9
+  sees an rs delete; on table versions 8 and 9. Spark's restore of a version 8
+  table that upgrades it to 9, the default, and rs reads, writes and savepoints
+  on that table
 
 Spark snapshot reads always run twice — with and without
 `hoodie.metadata.enable` — and fail on mismatch, so MDT interop bugs surface
