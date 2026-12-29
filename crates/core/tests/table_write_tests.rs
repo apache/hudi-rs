@@ -4413,6 +4413,255 @@ fn flagged_batch(rows: Vec<(&str, &str, i64, bool)>) -> RecordBatch {
     .unwrap()
 }
 
+/// Stage two real file groups with an identical file id, as a partition-local
+/// bucket index can do. Committing the handles also builds the record index.
+async fn mor_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
+    use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType, new_file_id};
+
+    let mut table = Table::create(dir.to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_record_index_enabled(true)
+        .create()
+        .await
+        .unwrap();
+    let shared_id = new_file_id();
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut statuses = Vec::new();
+    let mut data_schema = None;
+    for (city, rows) in [
+        ("sf", vec![("a", "sf", 10, false), ("c", "sf", 30, false)]),
+        (
+            "nyc",
+            vec![("b", "nyc", 20, false), ("d", "nyc", 40, false)],
+        ),
+    ] {
+        let batch = flagged_batch(rows);
+        let schema = batch.schema();
+        data_schema = Some(schema.clone());
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            "_hoodie_record_key",
+            DataType::Utf8,
+            false,
+        )));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(
+            hudi_core::keygen::record_key_column(&table.hudi_configs, &batch).unwrap(),
+        ));
+        let prepared = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema)
+            .with_instant_time(&instant)
+            .with_partition_path(format!("city={city}"))
+            .with_file_id(&shared_id)
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        handle.create_marker().await.unwrap();
+        handle.write(&prepared).await.unwrap();
+        statuses.push(handle.close().await.unwrap());
+    }
+    table
+        .commit(
+            &instant,
+            statuses,
+            &data_schema.unwrap(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    // Staged MOR commits do not yet maintain the record index. A MOR
+    // compacted snapshot uses the same committed base-file layout as COW,
+    // so initialise that snapshot and its index through the COW handles.
+    let properties_path = dir.join(".hoodie/hoodie.properties");
+    let properties = std::fs::read_to_string(&properties_path).unwrap();
+    assert!(properties.contains("hoodie.table.type=COPY_ON_WRITE"));
+    std::fs::write(
+        properties_path,
+        properties.replace(
+            "hoodie.table.type=COPY_ON_WRITE",
+            "hoodie.table.type=MERGE_ON_READ",
+        ),
+    )
+    .unwrap();
+    let table = Table::new(dir.to_str().unwrap()).await.unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
+    (table, shared_id)
+}
+
+async fn mor_index_locations(table: &Table, record_keys: &[&str]) -> Vec<Option<(String, String)>> {
+    let keys: Vec<HoodieKey> = record_keys
+        .iter()
+        .map(|key| HoodieKey {
+            record_key: key.to_string(),
+            partition_path: String::new(),
+        })
+        .collect();
+    let locations = hudi_core::index::RecordIndex
+        .tag_location(table, &keys)
+        .await
+        .unwrap();
+    keys.iter()
+        .map(|key| {
+            locations[key]
+                .as_ref()
+                .map(|location| (location.partition_path.clone(), location.file_id.clone()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_mor_upsert_routes_shared_file_ids_by_partition() {
+    async fn city_rows(table: &Table, city: &str) -> Vec<(String, i64)> {
+        rows_by_id(
+            &table
+                .read(
+                    &ReadOptions::new()
+                        .with_filters([("city", "=", city)])
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+    }
+    let dir = tempdir().unwrap();
+    let (mut table, shared_id) = mor_table_with_shared_file_id(dir.path()).await;
+    let sf = Some(("city=sf".to_string(), shared_id.clone()));
+    let nyc = Some(("city=nyc".to_string(), shared_id.clone()));
+    assert_eq!(
+        mor_index_locations(&table, &["a", "b"]).await,
+        vec![sf.clone(), nyc.clone()]
+    );
+
+    let result = table
+        .upsert([flagged_batch(vec![
+            ("a", "sf", 11, false),
+            ("b", "nyc", 21, false),
+            ("e", "sf", 50, false),
+            ("f", "nyc", 60, false),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (2, 2));
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![
+            ("a".to_string(), 11),
+            ("c".to_string(), 30),
+            ("e".to_string(), 50)
+        ]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![
+            ("b".to_string(), 21),
+            ("d".to_string(), 40),
+            ("f".to_string(), 60)
+        ]
+    );
+
+    // Both stale moves must lose to the rows in their own groups.
+    table
+        .upsert([flagged_batch(vec![
+            ("a", "nyc", 9, false),
+            ("b", "sf", 19, false),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![
+            ("a".to_string(), 11),
+            ("c".to_string(), 30),
+            ("e".to_string(), 50)
+        ]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![
+            ("b".to_string(), 21),
+            ("d".to_string(), 40),
+            ("f".to_string(), 60)
+        ]
+    );
+    assert_eq!(
+        mor_index_locations(&table, &["a", "b"]).await,
+        vec![sf.clone(), nyc.clone()]
+    );
+
+    // Winning moves must evict each source row and update the record index.
+    table
+        .upsert([flagged_batch(vec![
+            ("a", "nyc", 70, false),
+            ("b", "sf", 80, false),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![
+            ("b".to_string(), 80),
+            ("c".to_string(), 30),
+            ("e".to_string(), 50)
+        ]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![
+            ("a".to_string(), 70),
+            ("d".to_string(), 40),
+            ("f".to_string(), 60)
+        ]
+    );
+    let locations = mor_index_locations(&table, &["a", "b", "c", "d", "e", "f"]).await;
+    assert_eq!(locations[0].as_ref().unwrap().0, "city=nyc");
+    assert_eq!(locations[1].as_ref().unwrap().0, "city=sf");
+    assert_eq!(locations[2], sf);
+    assert_eq!(locations[3], nyc);
+    assert_eq!(locations[4].as_ref().unwrap().0, "city=sf");
+    assert_eq!(locations[5].as_ref().unwrap().0, "city=nyc");
+}
+
+#[tokio::test]
+async fn test_mor_stale_delete_markers_keep_index_entries_for_shared_file_ids() {
+    let dir = tempdir().unwrap();
+    let (mut table, shared_id) = mor_table_with_shared_file_id(dir.path()).await;
+    table
+        .upsert([flagged_batch(vec![
+            ("a", "sf", 9, true),
+            ("b", "nyc", 19, true),
+            ("c", "sf", 31, true),
+            ("d", "nyc", 41, true),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 10), ("b".to_string(), 20)]
+    );
+    assert_eq!(
+        mor_index_locations(&table, &["a", "b", "c", "d"]).await,
+        vec![
+            Some(("city=sf".to_string(), shared_id.clone())),
+            Some(("city=nyc".to_string(), shared_id)),
+            None,
+            None
+        ]
+    );
+}
+
 /// A delete marker deletes the stored row even in a partial upsert that does
 /// not select it, whether or not the input names the stored partition.
 #[tokio::test]
