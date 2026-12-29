@@ -2231,7 +2231,8 @@ impl HudiTable {
     ///     HudiWriteResult: The completed commit and its counts.
     ///
     /// Raises:
-    ///     HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+    ///     HudiCoreError: If a status's file does not exist, if ``instant`` already
+    ///         completed without it, or as :meth:`commit`.
     #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
     fn recommit(
         &mut self,

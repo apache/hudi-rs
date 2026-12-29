@@ -364,9 +364,10 @@ following Java's write client:
    instant's heartbeat, as the coordinator does (`restartHeartbeat`), so no
    writer that reads the heartbeat after that rolls the instant back. It fails
    if a status's file is missing, before it touches the metadata table. On a
-   completed instant, it only deletes the markers and the heartbeat. The table
-   lock is in-process, so `recommit` requires the writer that started the
-   instant to have stopped.
+   completed instant, it only deletes the markers and the heartbeat, and it
+   fails with `InstantLost` if the commit does not hold every file of the
+   statuses. The table lock is in-process, so `recommit` requires the writer
+   that started the instant to have stopped.
 7. `rollback(instant)` rolls back one pending write instant
    (`BaseHoodieWriteClient#rollback`): it deletes the files its markers name
    and its metadata table writes, removes the instant, and completes a
