@@ -1926,6 +1926,60 @@ async fn test_handle_refuses_shredded_variant_before_cast() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_handle_accepts_variant_data_matching_declared_type_without_extension() -> Result<()> {
+    use arrow_array::StructArray;
+
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let variant_schema = Field::new(
+        "v",
+        DataType::Struct(
+            vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("metadata", DataType::Binary, true),
+            ]
+            .into(),
+        ),
+        false,
+    )
+    .with_extension_type(parquet::variant::VariantType);
+    let array: ArrayRef = Arc::new(StructArray::try_new(
+        match variant_schema.data_type() {
+            DataType::Struct(fields) => fields.clone(),
+            _ => unreachable!(),
+        },
+        vec![
+            arrow::compute::cast(logical.value_column(), &DataType::Binary)?,
+            arrow::compute::cast(logical.metadata_column(), &DataType::Binary)?,
+        ],
+        None,
+    )?);
+    let schema = schema_with(variant_schema.clone());
+    let mut handle = create(&Arc::new(InMemory::new()), FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(Field::new(
+        "v",
+        variant_schema.data_type().clone(),
+        false,
+    )));
+    let mut columns = base.columns().to_vec();
+    columns.push(array);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    handle.write(&rows).await?;
+    handle.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_append_handle_logs_map_columns_as_append_stores_them() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut table = Table::create(dir.path().to_str().unwrap())
