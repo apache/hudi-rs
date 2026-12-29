@@ -3138,7 +3138,8 @@ impl HudiTimeline {
     ///
     /// Returns:
     ///     str: The plan as a JSON string, with every field its file holds, or an empty
-    ///     string when the requested file is empty.
+    ///     string when the requested file is empty. An older plan version is returned as
+    ///     stored, not upgraded to the latest one as Java's readers upgrade it.
     ///
     /// Raises:
     ///     HudiCoreError: If the instant has no requested file that holds a plan, such as a

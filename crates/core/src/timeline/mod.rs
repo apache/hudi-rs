@@ -812,8 +812,10 @@ impl Timeline {
     /// A completed instant is read from the requested file of the action it
     /// was requested with: a commit's is a compaction's, a delta commit's a log
     /// compaction's, and on layout 2 a replace commit's a clustering's when
-    /// there is one. The plan is decoded through the schema its file carries,
-    /// with every field it holds. An empty requested file gives an empty
+    /// there is one, else its own. The plan is decoded through the schema its
+    /// file carries, with every field it holds, and returned as stored: Java's
+    /// readers upgrade an older plan version to the latest, which this does
+    /// not. An empty requested file gives an empty
     /// string. An instant with no such file, such as a savepoint, or a commit
     /// that was not a compaction, is an error.
     pub async fn get_instant_plan_in_json(&self, instant: &Instant) -> Result<String> {
@@ -2345,6 +2347,31 @@ mod tests {
             let times: Vec<&str> = plans.keys().map(String::as_str).collect();
             let (base, dir) = fresh_table_services_copy(&table);
             delete_completed_files(&dir, &times);
+            // Neither fixture holds a log compaction, which keeps the same
+            // plan schema as a compaction: an inflight one is made from the
+            // pending compaction's requested file, as Java's reading of it.
+            let mut plans = plans.clone();
+            let (compaction_file, compaction_plan) = plans
+                .values()
+                .filter(|(file, _)| file.ends_with(".compaction.requested"))
+                .max_by_key(|(file, _)| file.clone())
+                .cloned()
+                .unwrap();
+            let log_compaction = "20261221170000300";
+            std::fs::copy(
+                dir.join(&compaction_file),
+                dir.join(format!("{log_compaction}.logcompaction.requested")),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("{log_compaction}.logcompaction.inflight")),
+                "",
+            )
+            .unwrap();
+            plans.insert(
+                log_compaction.to_string(),
+                (compaction_file, compaction_plan),
+            );
             let completed = create_test_timeline(table.url(hudi_test::TableFormat::MorAvro)).await;
             let inflight = create_test_timeline(Url::from_file_path(&base).unwrap()).await;
             let mut read = Vec::new();
@@ -2380,6 +2407,7 @@ mod tests {
                 "commit.completed".to_string(),
                 "compaction.inflight".to_string(),
                 "compaction.requested".to_string(),
+                "logcompaction.inflight".to_string(),
                 format!("{clustering}.inflight"),
                 format!("{clustering}.requested"),
                 "replacecommit.completed".to_string(),
@@ -2518,9 +2546,16 @@ mod tests {
                 ]
             };
             assert_eq!(listed, expected, "{table:?}");
+            let descending = times(
+                timeline
+                    .get_instants(&[Action::Clustering], &pending, true)
+                    .await
+                    .unwrap(),
+            );
+            assert!(descending.iter().rev().eq(listed.iter()), "{table:?}");
 
             // Replace commits are listed under their own action as before, and
-            // asking for both actions lists each instant once.
+            // asking for both actions lists each instant once, in time order.
             let replace_commits = times(
                 timeline
                     .get_instants(&[Action::ReplaceCommit], &pending, false)
@@ -2538,18 +2573,22 @@ mod tests {
                 synthetic.to_vec()
             };
             assert_eq!(replace_commits, expected, "{table:?}");
-            let both = timeline
-                .get_instants(
-                    &[Action::Clustering, Action::ReplaceCommit],
-                    &pending,
-                    false,
-                )
-                .await
-                .unwrap();
-            let mut both_times: Vec<String> =
-                both.iter().map(|i| i.requested_time.clone()).collect();
-            both_times.dedup();
-            assert_eq!(both_times.len(), both.len(), "{table:?}: {both:?}");
+            let both = times(
+                timeline
+                    .get_instants(
+                        &[Action::Clustering, Action::ReplaceCommit],
+                        &pending,
+                        false,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let expected_both = if layout_one {
+                expected
+            } else {
+                listed.iter().cloned().chain(expected).collect()
+            };
+            assert_eq!(both, expected_both, "{table:?}");
         }
     }
 
