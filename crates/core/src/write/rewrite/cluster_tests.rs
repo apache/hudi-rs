@@ -30,8 +30,8 @@ use super::*;
 use crate::config::table::TableTypeValue;
 use crate::index::HoodieIndex;
 use crate::metadata::clustering::ClusteringPlan;
-use crate::write::ClusteringResult;
 use crate::write::clustering::SORT_COLUMNS;
+use crate::write::{ClusteringResult, CommitOptions, CreateHandle, WriteOperationType};
 
 fn batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
@@ -2205,4 +2205,87 @@ async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_re
         "{error}"
     );
     assert_eq!(timeline_names(dir.path()), before);
+}
+
+/// A copy-on-write table clusters with either file group reader version, over
+/// files written before and after a column was added.
+#[tokio::test]
+async fn test_cluster_copy_on_write_with_reader_version_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = [
+        ("hoodie.read.file.group.reader.version", "1"),
+        NO_SMALL_FILES,
+    ];
+    let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let mut fields: Vec<Field> = batch(&[])
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(Field::new("note", DataType::Utf8, true));
+    let schema = Arc::new(Schema::new(fields));
+    let text = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
+    let evolved = RecordBatch::try_from_iter([
+        ("_hoodie_record_key", text("b")),
+        ("id", text("b")),
+        ("city", text("sf")),
+        ("ts", Arc::new(Int64Array::from(vec![2]))),
+        ("note", text("added")),
+    ])
+    .unwrap();
+    let instant = table
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let mut handle = CreateHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(schema.clone())
+        .with_instant_time(&instant)
+        .with_partition_path("city=sf")
+        .with_file_id("evolved")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .build()
+        .unwrap();
+    handle.write(&evolved).await.unwrap();
+    let status = handle.close().await.unwrap();
+    table
+        .commit(&instant, vec![status], &schema, &CommitOptions::default())
+        .await
+        .unwrap();
+
+    let result = table.cluster().await.unwrap();
+    assert_eq!(result.num_replaced_file_groups, 2);
+    assert_eq!(result.num_writes, 2);
+    let rows = table.read(&ReadOptions::new()).await.unwrap();
+    let mut notes: Vec<(String, Option<String>)> = rows
+        .iter()
+        .flat_map(|rows| {
+            let column = |name: &str| {
+                rows.column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .clone()
+            };
+            let (ids, notes) = (column("id"), column("note"));
+            (0..rows.num_rows())
+                .map(|row| {
+                    let note = notes.is_valid(row).then(|| notes.value(row).to_string());
+                    (ids.value(row).to_string(), note)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    notes.sort();
+    assert_eq!(
+        notes,
+        [
+            ("a".to_string(), None),
+            ("b".to_string(), Some("added".to_string()))
+        ]
+    );
 }

@@ -2633,14 +2633,18 @@ impl Table {
     /// a read skip log files or return them unmerged must not decide which rows a
     /// write keeps.
     pub(crate) async fn create_file_group_reader_for_write(&self) -> Result<FileGroupReader> {
-        let options = ReadOptions::new()
-            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
-            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
         self.create_file_group_reader_with_options(
-            Some(&options),
+            Some(&Self::read_options_for_write()),
             std::iter::empty::<(&str, String)>(),
         )
         .await
+    }
+
+    /// The options of [`Self::create_file_group_reader_for_write`].
+    pub(crate) fn read_options_for_write() -> ReadOptions {
+        ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine")
     }
 
     /// Carry this table's per-read state onto a freshly built reader.

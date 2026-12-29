@@ -524,9 +524,19 @@ async fn execute_clustering(
     } = runnable;
     crate::write::table_service::start(table, instant, Action::Clustering).await?;
     let storage = table.file_system_view.storage.clone();
+    // Reader version 1, which a copy-on-write table may set, returns each base
+    // file's own columns, so files of different schemas would not concatenate.
+    // Version 2 returns the table's.
+    let options = Table::read_options_for_write().with_hudi_option(
+        crate::config::read::HudiReadConfig::FileGroupReaderVersion.as_ref(),
+        "2",
+    );
+    let reader = table
+        .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
+        .await?;
     let ctx = RewriteCtx {
         storage: storage.clone(),
-        reader: std::sync::Arc::new(table.create_file_group_reader_for_write().await?),
+        reader: std::sync::Arc::new(reader),
         props: crate::write::file::parquet_writer_props(&table.hudi_configs),
         bloom: crate::write::file::base_file_bloom_filter_config(&table.hudi_configs),
         collect_ranges: is_column_stats_enabled(table),
