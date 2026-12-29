@@ -565,7 +565,7 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
 }
 
 #[tokio::test]
-async fn test_key_filter_with_spark_timestamp_partition_uses_record_index() {
+async fn test_repeated_key_with_spark_timestamp_partition_filter() {
     use arrow_array::{ArrayRef, TimestampMicrosecondArray};
     use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
 
@@ -588,8 +588,8 @@ async fn test_key_filter_with_spark_timestamp_partition_uses_record_index() {
             false,
         ),
     ]));
-    // Both files' key ranges contain "a", so only the index can rule one out.
-    for (hour, ids) in [(10, ["a", "b"]), (11, ["0", "z"])] {
+    // Both files contain "k1" and their key ranges overlap at "a".
+    for (hour, ids) in [(12, ["a", "k1"]), (2, ["0", "k1"])] {
         let instant = table
             .start_commit(WriteOperationType::Insert)
             .await
@@ -598,17 +598,14 @@ async fn test_key_filter_with_spark_timestamp_partition_uses_record_index() {
             .with_resolved_options(table.hudi_options())
             .with_data_schema(schema.clone())
             .with_instant_time(&instant)
-            .with_partition_path(format!("ts=2024-01-01 {hour}%3A00%3A00"))
+            .with_partition_path(format!("ts=1970-01-01 {hour:02}%3A00%3A00"))
             .with_file_id(format!("group-{hour}"))
             .with_write_token("0-1-0")
             .with_task_partition_id(0)
             .build()
             .unwrap();
         let keys = Arc::new(StringArray::from_iter_values(ids)) as ArrayRef;
-        let micros = chrono::DateTime::parse_from_rfc3339(&format!("2024-01-01T{hour}:00:00.500Z"))
-            .unwrap()
-            .timestamp_micros();
-        let ts = TimestampMicrosecondArray::from(vec![micros; 2]);
+        let ts = TimestampMicrosecondArray::from(vec![hour * 3_600_000_000 + 500_000; 2]);
         let batch = RecordBatch::try_from_iter([
             ("_hoodie_record_key", keys.clone()),
             ("id", keys),
@@ -624,18 +621,23 @@ async fn test_key_filter_with_spark_timestamp_partition_uses_record_index() {
             .unwrap();
     }
     let table = Table::new(path).await.unwrap();
-    let key = ("id", "=", "a");
-    let after = ("ts", ">", "2024-01-01T10:00:00Z");
-    let by_time = table.get_file_slices(&filters(&[after])).await.unwrap();
-    assert_eq!(by_time.len(), 2);
+    // The record index keeps only the last location of "k1".
+    let key = ("id", "=", "k1");
     let indexed = table.get_file_slices(&filters(&[key])).await.unwrap();
     assert_eq!(indexed.len(), 1);
-    let query = filters(&[key, after]);
+    assert_eq!(indexed[0].partition_path, "ts=1970-01-01 02%3A00%3A00");
+
+    let after = ("ts", ">", "1970-01-01T10:00:00");
+    let by_time = table.get_file_slices(&filters(&[after])).await.unwrap();
+    assert_eq!(by_time.len(), 2);
+    let (slices, ids) = slices_and_ids(&table, &filters(&[key, after])).await;
+    assert_eq!(ids, ["k1"]);
+    assert_eq!(slices, 2);
+
+    let unique = ("id", "=", "a");
+    let query = filters(&[unique, ("ts", ">", "1970-01-01T12:00:00Z")]);
     assert_eq!(strings(&table.read(&query).await.unwrap(), "id"), ["a"]);
-    let slices = table.get_file_slices(&query).await.unwrap();
-    assert_eq!(slices.len(), 1);
-    assert_eq!(slices, indexed);
-    let excluded = filters(&[key, ("ts", ">", "2024-01-01T10:00:00.500Z")]);
+    let excluded = filters(&[unique, ("ts", ">", "1970-01-01T12:00:00.500Z")]);
     assert!(strings(&table.read(&excluded).await.unwrap(), "id").is_empty());
 }
 

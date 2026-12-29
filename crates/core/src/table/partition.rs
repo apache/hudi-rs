@@ -245,6 +245,18 @@ impl PartitionPruner {
         self.is_partitioned
     }
 
+    /// Whether a timestamp predicate on this partition needs the actual row value.
+    pub(super) fn needs_timestamp_recheck(&self, partition_path: &str) -> bool {
+        let filters = self.and_filters.iter().filter(|filter| {
+            matches!(filter.field.data_type(), DataType::Timestamp(..)) && !filter.values.is_empty()
+        });
+        let mut filters = filters.peekable();
+        filters.peek().is_some()
+            && self.parse_segments(partition_path).is_ok_and(|segments| {
+                filters.any(|filter| !segments.contains_key(filter.field.name()))
+            })
+    }
+
     /// Returns `true` if the partition path should be included based on the filters.
     pub fn should_include(&self, partition_path: &str) -> bool {
         let segments = match self.parse_segments(partition_path) {
@@ -416,11 +428,11 @@ impl PartitionPruner {
                     return Ok(Some((field.name().to_string(), empty)));
                 }
                 let value = decode(value)?;
-                // Spark SQL writes whole seconds in the writer JVM's local time. Only the
-                // row has the exact timestamp, unless the partition column was dropped.
+                // Spark writes local timestamps and can omit fractional seconds.
+                // Only the row has the exact timestamp unless the column was dropped.
                 if !self.drops_partition_fields
                     && matches!(field.data_type(), DataType::Timestamp(..))
-                    && chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S").is_ok()
+                    && chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f").is_ok()
                 {
                     return Ok(None);
                 }
@@ -729,7 +741,8 @@ mod tests {
         assert!(!pruner.should_include("ts=2024-01-01 02%3A00%3A00/region=eu"));
         assert!(!pruner.should_include("ts=__HIVE_DEFAULT_PARTITION__/region=us"));
 
-        // Both folders can hold 10:00:00.500Z, depending on the writer's time zone.
+        // The writer's local time can be 02:00:00.5 for a row at 10:00:00.500Z.
+        assert!(pruner.should_include("ts=2024-01-01 02%3A00%3A00.5/region=us"));
         assert!(pruner.should_include(local));
         assert!(pruner.should_include("ts=2024-01-01 10%3A00%3A00/region=us"));
     }
