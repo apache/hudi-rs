@@ -6048,6 +6048,42 @@ async fn test_mor_create_refuses_ordering_fields_without_meta_fields() {
 }
 
 #[tokio::test]
+async fn test_cow_upsert_without_meta_fields_refuses_custom_delete_marker() {
+    for version in [8, 9] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("trips")
+            .with_table_version(version)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["event_time"])
+            .with_populates_meta_fields(false)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([ordered_op_batch(vec![("a", 1, 2, "I")])])
+            .await
+            .unwrap();
+        let rows = table.read(&ReadOptions::new()).await.unwrap();
+        let before = timelines_and_markers(dir.path());
+
+        let result = table
+            .upsert([ordered_op_batch(vec![("a", 2, 3, "D")])])
+            .await;
+        let reopened = Table::new(path).await.unwrap();
+        assert!(
+            matches!(&result, Err(CoreError::Unsupported(msg)) if msg.contains("custom delete marker")),
+            "v{version}: {result:?}"
+        );
+        assert_eq!(timelines_and_markers(dir.path()), before);
+        assert_eq!(reopened.read(&ReadOptions::new()).await.unwrap(), rows);
+    }
+}
+
+#[tokio::test]
 async fn test_cow_upsert_without_meta_fields_refuses_partial_update_mode() {
     let dir = tempdir().unwrap();
     let path = dir.path().to_str().unwrap();

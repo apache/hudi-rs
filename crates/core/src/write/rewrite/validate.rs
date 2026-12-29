@@ -201,9 +201,10 @@ pub(super) fn ensure_merging_reader_version(table: &Table, operation: &str) -> R
     }
 }
 
-/// Reject unsupported partial updates and unresolved merge modes before
-/// requesting an instant. A full-row rewrite would discard stored values.
+/// Check merge semantics before requesting an instant. A full-row rewrite
+/// could discard stored values or persist a custom delete marker as a live row.
 pub(super) fn ensure_cow_upsert_supported(table: &Table, options: &UpsertOptions) -> Result<()> {
+    use crate::file_group::reader_v2::delete_context::DeleteContext;
     use crate::file_group::reader_v2::reader_context::MergeMode;
     let configs = &table.hudi_configs;
     if populates_meta_fields(configs) {
@@ -218,6 +219,13 @@ pub(super) fn ensure_cow_upsert_supported(table: &Table, options: &UpsertOptions
         MergeMode::EventTimeOrdering if configs.contains("hoodie.table.partial.update.mode") => {
             Err(CoreError::Unsupported(
                 "event-time upsert without meta fields does not support hoodie.table.partial.update.mode".into(),
+            ))
+        }
+        MergeMode::EventTimeOrdering
+            if DeleteContext::get_custom_delete_marker(configs.raw_options())?.is_some() =>
+        {
+            Err(CoreError::Unsupported(
+                "event-time upsert without meta fields does not support custom delete markers".into(),
             ))
         }
         MergeMode::Custom => Err(CoreError::Unsupported(
