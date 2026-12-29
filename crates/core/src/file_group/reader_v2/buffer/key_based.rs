@@ -63,7 +63,6 @@ use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::file_group::reader_v2::record_merger::{
     BufferedRecordMergerFactory, should_keep_newer_record,
 };
-use crate::file_group::reader_v2::resolver::LegacyPayload;
 use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_processor};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeBinaryArray,
@@ -231,14 +230,8 @@ impl ReaderContext {
         let unavailable = config(PARTIAL_UPDATE_UNAVAILABLE_VALUE)
             .filter(|v| !v.is_empty())
             .map(String::as_str);
-        let ignore_defaults = match config(PARTIAL_UPDATE_MODE) {
-            Some(mode) => mode.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS),
-            // A table before version 9 names its payload instead of the mode.
-            // Hudi maps these payloads to IGNORE_DEFAULTS when it upgrades the
-            // table, so the same rule applies to reading it as it stands.
-            None => LegacyPayload::of_table(&self.table_config)
-                .is_some_and(LegacyPayload::ignores_defaults),
-        };
+        let ignore_defaults = config(PARTIAL_UPDATE_MODE)
+            .is_some_and(|v| v.eq_ignore_ascii_case(PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS));
         (unavailable, ignore_defaults)
     }
 }

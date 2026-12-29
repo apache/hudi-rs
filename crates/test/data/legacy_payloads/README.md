@@ -35,6 +35,10 @@ to `I`, and orders by `ts`. Each upsert below is one commit, so the table has tw
 A null in a partial update keeps the stored value. `PartialUpdateAvroPayload` orders by event time,
 so `b`'s older update loses; the other two order by commit time, so `a`'s older update wins.
 
-Reader version 2 does not serve `PartialUpdateAvroPayload` on these versions yet, because before
-version 9 it applies a delete in the order the records were written, whatever its ordering value.
-Its two tables check that the read is still refused.
+Reader version 2 does not serve two of the payloads on these versions yet, and their tables check
+that the read is still refused:
+
+- `PartialUpdateAvroPayload`: before version 9 it applies a delete in the order the records were
+  written, whatever its ordering value.
+- `OverwriteNonDefaultsWithLatestAvroPayload`: a null does not yet keep the stored value when log
+  records have fewer columns than the table (#1577).

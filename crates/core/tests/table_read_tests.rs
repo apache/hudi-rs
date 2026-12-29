@@ -5123,15 +5123,21 @@ mod legacy_payload_tables {
         Ok(())
     }
 
-    /// `PartialUpdateAvroPayload` is not served yet: before version 9 it
-    /// applies a delete in the order the records were written, whatever its
-    /// ordering value, which event time ordering does not. Both versions keep
-    /// the refusal that names the way back.
+    /// Two payloads are not served yet, and both versions keep the refusal that
+    /// names the way back. `PartialUpdateAvroPayload` applies a delete before
+    /// version 9 in the order the records were written, whatever its ordering
+    /// value, which event time ordering does not.
+    /// `OverwriteNonDefaultsWithLatestAvroPayload` needs `IGNORE_DEFAULTS` to
+    /// hold for log records with fewer columns than the table (#1577).
     #[tokio::test]
-    async fn test_partial_update_payload_is_still_refused() -> Result<()> {
-        for version in ["v6", "v8"] {
-            let table = format!("partial_update_{version}");
-            let err = Table::new(&extract(&table))
+    async fn test_payloads_not_served_yet_are_still_refused() -> Result<()> {
+        for table in [
+            "partial_update_v6",
+            "partial_update_v8",
+            "overwrite_non_defaults_v6",
+            "overwrite_non_defaults_v8",
+        ] {
+            let err = Table::new(&extract(table))
                 .await?
                 .read(&ReadOptions::new())
                 .await
@@ -5143,18 +5149,6 @@ mod legacy_payload_tables {
             );
         }
         Ok(())
-    }
-
-    /// Commit time: `a`'s update wins although its `ts` is older, and its null
-    /// keeps the stored `n`.
-    #[tokio::test]
-    async fn test_overwrite_non_defaults_payload_keeps_stored_values_and_orders_by_commit_time()
-    -> Result<()> {
-        check(
-            "overwrite_non_defaults",
-            &[("a", 0, Some(1)), ("b", 2, Some(20))],
-        )
-        .await
     }
 
     /// `Op = D` deletes `b`; `a`'s update wins by commit time.

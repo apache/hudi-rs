@@ -4879,8 +4879,8 @@ mod file_group_reader_version_tests {
     /// Issue #1461: the CUSTOM gate admits a version 6 or 8 table whose payload
     /// Hudi maps to a standard merge mode, and the reader behind it resolves
     /// that mode, so the two still admit or refuse together. A payload outside
-    /// the mapping on the same table, such as `PartialUpdateAvroPayload`, is
-    /// still refused.
+    /// the mapping on the same table, such as `PartialUpdateAvroPayload` or
+    /// `OverwriteNonDefaultsWithLatestAvroPayload`, is still refused.
     ///
     /// The fixture's own properties are kept and only the payload is swapped,
     /// the way a table written with that payload records it; going through the
@@ -4907,25 +4907,21 @@ mod file_group_reader_version_tests {
             )
         };
 
-        for payload in [
-            "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
-            "org.apache.hudi.common.model.AWSDmsAvroPayload",
-        ] {
-            let reader = with_payload(payload)?;
-            assert_eq!(
-                reader.version_two_unsupported_reason(false)?,
-                None,
-                "{payload} must be served by version 2"
-            );
-            assert!(
-                crate::file_group::reader_v2::resolver::resolve_merge_mode(&reader.hudi_configs)
-                    .is_ok(),
-                "the reader must resolve the mode the gate admits for {payload}"
-            );
-        }
+        let reader = with_payload("org.apache.hudi.common.model.AWSDmsAvroPayload")?;
+        assert_eq!(
+            reader.version_two_unsupported_reason(false)?,
+            None,
+            "AWSDmsAvroPayload must be served by version 2"
+        );
+        assert!(
+            crate::file_group::reader_v2::resolver::resolve_merge_mode(&reader.hudi_configs)
+                .is_ok(),
+            "the reader must resolve the mode the gate admits"
+        );
 
         for payload in [
             "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+            "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
             "org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload",
         ] {
             let reader = with_payload(payload)?;
