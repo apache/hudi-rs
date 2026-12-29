@@ -98,7 +98,8 @@ fn tree(path: &Path) -> BTreeMap<PathBuf, u64> {
             if path.is_dir() {
                 walk(root, &path, out);
             } else {
-                let length = entry.metadata().unwrap().len();
+                // On Windows, the length in the directory entry can be out of date.
+                let length = std::fs::metadata(&path).unwrap().len();
                 out.insert(path.strip_prefix(root).unwrap().to_path_buf(), length);
             }
         }

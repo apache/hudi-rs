@@ -322,7 +322,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
     let projection = ["rider", "fare"];
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_batches = table
         .read(&ReadOptions::new().with_projection(projection))
         .await
@@ -367,7 +367,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
 async fn test_lance_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V9TripsLance.url_to_mor_avro();
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_batches = table
         .read(&ReadOptions::new().with_projection(["uuid", "rider", "fare"]))
         .await
@@ -417,7 +417,7 @@ async fn test_partitioned_parquet_mor_snapshot_query_matches_core_after_partitio
     let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_mor_parquet();
     let projection = ["id", "name", "isActive"];
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_all_batches = table
         .read(&ReadOptions::new().with_projection(projection))
         .await

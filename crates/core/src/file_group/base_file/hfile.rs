@@ -1127,7 +1127,10 @@ mod tests {
         // The file's own size, so the below-threshold read can be asked for
         // without a size lookup.
         let file_size = std::fs::metadata(
-            PathBuf::from(Url::parse(&metadata_table_uri()).unwrap().path())
+            Url::parse(&metadata_table_uri())
+                .unwrap()
+                .to_file_path()
+                .unwrap()
                 .join(MDT_FILES_COMPACTED_BASE_FILE),
         )
         .expect("the fixture base file")
