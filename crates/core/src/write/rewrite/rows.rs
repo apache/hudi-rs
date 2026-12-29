@@ -541,15 +541,15 @@ pub(super) async fn resolve_partial_moves(
     table: &Table,
     incoming: &RecordBatch,
     tagged_keys: &[HoodieKey],
-    moved: &HashMap<String, Vec<String>>,
-    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    moved: &HashMap<FileGroupKey, Vec<HoodieKey>>,
+    slices: &HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice>,
     rejected: &HashSet<String>,
     update_columns: &[String],
 ) -> Result<(RecordBatch, Vec<HoodieKey>)> {
     let wanted: HashSet<&str> = moved
         .values()
         .flatten()
-        .map(String::as_str)
+        .map(|key| key.record_key.as_str())
         .filter(|key| !rejected.contains(*key))
         .collect();
     let mut route_keys = tagged_keys.to_vec();
@@ -558,8 +558,8 @@ pub(super) async fn resolve_partial_moves(
     }
     let reader = table.create_file_group_reader_for_write().await?;
     let mut stored = Vec::new();
-    for file_id in moved.keys() {
-        let Some(slice) = slices.get(file_id) else {
+    for group in moved.keys() {
+        let Some(slice) = slices.get(group) else {
             continue;
         };
         let old = reader.read_file_slice(slice, &ReadOptions::new()).await?;

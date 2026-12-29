@@ -385,19 +385,29 @@ async fn latest_metadata_compaction(
         )) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    Ok(latest_completed_compaction(
+        listed.iter().map(|file| file.name.as_str()),
+    ))
+}
+
+/// The requested time of the latest completed compaction among the metadata
+/// table's timeline file names.
+pub(crate) fn latest_completed_compaction<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     let is_instant_time =
         |time: &str| matches!(time.len(), 14 | 17) && time.bytes().all(|b| b.is_ascii_digit());
-    Ok(listed
-        .iter()
-        .filter_map(|file| {
-            let (stem, action) = file.name.rsplit_once('.')?;
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let (stem, action) = name.rsplit_once('.')?;
             let (requested, completed) = stem.split_once('_')?;
             (matches!(action, "commit" | "replacecommit")
                 && is_instant_time(requested)
                 && is_instant_time(completed))
             .then(|| requested.to_string())
         })
-        .max())
+        .max()
 }
 
 // The plan belongs to the action the instant was requested as. Replace and

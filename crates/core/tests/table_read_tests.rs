@@ -363,6 +363,33 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     Ok(())
 }
 
+/// A version-6 window bounds requested times and its start is exclusive, so a
+/// window starting at the earliest active instant would leave that commit out.
+/// The refusal of a window reaching archived commits names only the snapshot
+/// route there.
+#[tokio::test]
+async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let err = table
+        .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        matches!(err, CoreError::Unsupported(_))
+            && message.contains("has no start")
+            && message.contains("snapshot read")
+            && !message.contains("start the window at"),
+        "{message}"
+    );
+    Ok(())
+}
+
 /// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
 /// and an object store can list the folder's marker object as a file named
 /// `history`. Only LSM timeline files mean commits were archived, so versions
@@ -4370,6 +4397,8 @@ mod incremental_over_append_only_delta_commits {
 /// than against its own incumbent reader.
 mod incremental_windows_match_hudi {
     use super::*;
+    use hudi_core::cdc::CdcFileSplit;
+    use hudi_core::file_group::file_slice::FileSlicePaths;
 
     /// Both reader versions, so the comparison covers the reader being shipped
     /// as well as the one it replaces.
@@ -4419,6 +4448,50 @@ mod incremental_windows_match_hudi {
                     "window '{window}', reader version '{reader_version}': {e}"
                 ))
             })?;
+        }
+        Ok(())
+    }
+
+    /// These used to be ignored, so the read returned the whole table.
+    #[tokio::test]
+    async fn a_window_given_with_the_keys_spark_uses_is_refused() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.path()).await?;
+        let slice = &table.get_file_slices(&ReadOptions::new()).await?[0];
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?;
+        let paths = FileSlicePaths {
+            base_file: slice.base_file_relative_path()?,
+            log_files: vec![],
+        };
+        let split = CdcFileSplit::ReplaceCommit(paths.clone());
+        for (key, value) in [
+            ("hoodie.datasource.query.type", "incremental"),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "20260807223524868",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "20260807223530767",
+            ),
+        ] {
+            let options = ReadOptions::new().with_hudi_option(key, value);
+            for error in [
+                table.read(&options).await.err(),
+                table.read_stream(&options).await.err(),
+                reader.read_file_slice(slice, &options).await.err(),
+                reader.read_file_slice_stream(slice, &options).await.err(),
+                reader.read_changelog_stream(&paths, &options).await.err(),
+                reader
+                    .read_cdc_file_split_stream("20260807223524868", &split, &options)
+                    .await
+                    .err(),
+            ] {
+                let error = error.unwrap().to_string();
+                assert!(error.contains(key), "{error}");
+            }
         }
         Ok(())
     }

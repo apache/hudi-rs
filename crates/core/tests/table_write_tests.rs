@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -28,6 +28,7 @@ use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
+use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
 use tempfile::tempdir;
@@ -2681,6 +2682,288 @@ async fn test_cow_write_stats_count_per_file() {
     );
 }
 
+/// Prepare two valid COW file groups with the same file id in different
+/// partitions. The writer generates unique UUIDs, so adjust one base file
+/// and its commit metadata to represent a table produced by another writer.
+async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
+    use hudi_core::metadata::commit::HoodieCommitMetadata;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let path = dir.to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_table_version(8)
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    let commit = table
+        .append([city_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    let sf = slices
+        .iter()
+        .find(|s| s.partition_path == "city=sf")
+        .unwrap();
+    let nyc = slices
+        .iter()
+        .find(|s| s.partition_path == "city=nyc")
+        .unwrap();
+    let shared_id = sf.file_id().to_string();
+    assert_ne!(nyc.file_id(), shared_id);
+    let old_path = nyc.base_file_relative_path().unwrap().unwrap();
+    let new_path = old_path.replacen(nyc.file_id(), &shared_id, 1);
+    let new_name = std::path::Path::new(&new_path)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(dir.join(&old_path)).unwrap())
+            .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(dir.join(&new_path)).unwrap(),
+        reader.schema().clone(),
+        None,
+    )
+    .unwrap();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let schema = batch.schema();
+        let (index, _) = schema.column_with_name("_hoodie_file_name").unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(StringArray::from(vec![new_name; batch.num_rows()]));
+        writer
+            .write(&RecordBatch::try_new(schema, columns).unwrap())
+            .unwrap();
+    }
+    writer.close().unwrap();
+    std::fs::remove_file(dir.join(&old_path)).unwrap();
+
+    let commit_path = dir.join(".hoodie/timeline").join(format!(
+        "{}_{}.commit",
+        commit.requested_time.unwrap(),
+        commit.completion_time.unwrap(),
+    ));
+    let mut metadata =
+        HoodieCommitMetadata::from_avro_bytes(&std::fs::read(&commit_path).unwrap()).unwrap();
+    let stats = metadata
+        .partition_to_write_stats
+        .as_mut()
+        .unwrap()
+        .get_mut("city=nyc")
+        .unwrap();
+    assert_eq!(stats.len(), 1);
+    let stat = &mut stats[0];
+    assert_eq!(stat.file_id.as_deref(), Some(nyc.file_id()));
+    assert_eq!(stat.path.as_deref(), Some(old_path.as_str()));
+    stat.file_id = Some(shared_id.clone());
+    stat.path = Some(new_path.clone());
+    if let Some(base_file) = &mut stat.base_file {
+        *base_file = base_file.replacen(nyc.file_id(), &shared_id, 1);
+    }
+    let bytes = std::fs::metadata(dir.join(&new_path)).unwrap().len() as i64;
+    stat.file_size_in_bytes = Some(bytes);
+    stat.total_write_bytes = Some(bytes);
+    std::fs::write(commit_path, metadata.to_avro_bytes().unwrap()).unwrap();
+
+    let table = Table::new(path).await.unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
+    (table, shared_id)
+}
+
+/// A pending clustering plan protects only its partition's copy of a file id.
+#[tokio::test]
+async fn test_cow_shared_file_id_pending_clustering_is_partition_scoped() {
+    use hudi_core::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+    use hudi_core::schema::avsc::encode_with_schema;
+
+    let dir = tempdir().unwrap();
+    let (table, shared_id) = cow_table_with_shared_file_id(dir.path()).await;
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    let planned = slices
+        .iter()
+        .find(|s| s.partition_path == "city=sf")
+        .unwrap();
+
+    // Reuse the Java writer schema from the real Spark clustering fixture.
+    let fixture = hudi_test::pending_clustering_table_fresh(false);
+    let plan_path = std::fs::read_dir(fixture.join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".clustering.requested"))
+        .unwrap();
+    let bytes = std::fs::read(plan_path).unwrap();
+    let reader = apache_avro::Reader::new(bytes.as_slice()).unwrap();
+    let mut metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).unwrap();
+    let plan = metadata.clustering_plan.as_mut().unwrap();
+    let slice = &mut plan["inputGroups"][0]["slices"][0];
+    slice["fileId"] = serde_json::json!(shared_id);
+    slice["partitionPath"] = serde_json::json!(planned.partition_path);
+    slice["dataFilePath"] = serde_json::json!(
+        dir.path()
+            .join(planned.base_file_relative_path().unwrap().unwrap())
+    );
+    assert_eq!(
+        metadata.clustering_file_groups().unwrap(),
+        vec![("city=sf".to_string(), shared_id.clone())]
+    );
+    let latest = table.timeline.get_latest_completion_time().unwrap();
+    let instant = (chrono::NaiveDateTime::parse_from_str(&latest, "%Y%m%d%H%M%S%3f").unwrap()
+        + chrono::Duration::milliseconds(1))
+    .format("%Y%m%d%H%M%S%3f")
+    .to_string();
+    std::fs::write(
+        dir.path()
+            .join(format!(".hoodie/timeline/{instant}.clustering.requested")),
+        encode_with_schema(&metadata, reader.writer_schema()).unwrap(),
+    )
+    .unwrap();
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let timeline_before = files_under(dir.path(), ".hoodie/timeline");
+    let planned_before = files_under(dir.path(), "city=sf");
+    let error = table
+        .upsert([city_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&shared_id) && error.contains("partition 'city=sf'"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("pending clustering {instant}")),
+        "{error}"
+    );
+    assert_eq!(files_under(dir.path(), ".hoodie/timeline"), timeline_before);
+    assert_eq!(files_under(dir.path(), "city=sf"), planned_before);
+
+    // Same id, different partition: the other group is writable.
+    let result = table
+        .upsert([city_batch(vec![("b", "nyc", 20)])])
+        .await
+        .unwrap();
+    assert_eq!(result.num_updates, 1);
+    assert_eq!(files_under(dir.path(), "city=sf"), planned_before);
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 1), ("b".to_string(), 20)]
+    );
+}
+
+#[tokio::test]
+async fn test_cow_upsert_routes_shared_file_ids_by_partition() {
+    async fn city_rows(table: &Table, city: &str) -> Vec<(String, i64)> {
+        rows_by_id(
+            &table
+                .read(
+                    &ReadOptions::new()
+                        .with_filters([("city", "=", city)])
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+    }
+
+    let dir = tempdir().unwrap();
+    let (mut table, shared_id) = cow_table_with_shared_file_id(dir.path()).await;
+    let result = table
+        .upsert([city_batch(vec![
+            ("a", "sf", 10),
+            ("b", "nyc", 20),
+            ("c", "sf", 30),
+            ("d", "nyc", 40),
+        ])])
+        .await
+        .unwrap();
+    assert_eq!((result.num_updates, result.num_inserts), (2, 2));
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 10), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 20), ("d".to_string(), 40)]
+    );
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        slices.len(),
+        2,
+        "inserts must pack into their own small files"
+    );
+    assert!(slices.iter().all(|slice| slice.file_id() == shared_id));
+
+    // Stale cross-partition updates must compare against their own old slice.
+    table
+        .upsert([city_batch(vec![("a", "nyc", 9), ("b", "sf", 19)])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 10), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 20), ("d".to_string(), 40)]
+    );
+
+    // A partial update resolves against the stored row of the correct group:
+    // the unselected partition column stays at its old value.
+    table
+        .upsert_with(
+            [city_batch(vec![("a", "nyc", 11), ("b", "sf", 21)])],
+            UpsertOptions {
+                update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("a".to_string(), 11), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("b".to_string(), 21), ("d".to_string(), 40)]
+    );
+
+    // Winning moves evict the old rows from both groups, even though their
+    // file ids match, and preserve the other records in each partition.
+    table
+        .upsert([city_batch(vec![("a", "nyc", 50), ("b", "sf", 60)])])
+        .await
+        .unwrap();
+    assert_eq!(
+        city_rows(&table, "sf").await,
+        vec![("b".to_string(), 60), ("c".to_string(), 30)]
+    );
+    assert_eq!(
+        city_rows(&table, "nyc").await,
+        vec![("a".to_string(), 50), ("d".to_string(), 40)]
+    );
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![
+            ("a".to_string(), 50),
+            ("b".to_string(), 60),
+            ("c".to_string(), 30),
+            ("d".to_string(), 40),
+        ]
+    );
+}
+
 /// A key stored in several partitions (as a non-global Java index allows)
 /// resolves to the copy in the incoming record's partition.
 #[tokio::test]
@@ -4070,6 +4353,42 @@ async fn test_upsert_partition_change_moves_row() {
             .unwrap();
         assert_eq!(result.num_updates, 1, "{table_type:?}");
 
+        let instant = table.timeline.completed_commits.last().unwrap().clone();
+        let json = table
+            .timeline
+            .get_instant_metadata_in_json(&instant)
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let sf_stats: Vec<_> = metadata["partitionToWriteStats"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|stats| stats.as_array().unwrap())
+            .filter(|stat| stat["partitionPath"] == "city=sf")
+            .collect();
+        assert_eq!(sf_stats.len(), 1, "{table_type:?}");
+        assert_eq!(
+            sf_stats[0]["numDeletes"].as_i64(),
+            Some(1),
+            "{table_type:?}"
+        );
+        if table_type == TableTypeValue::CopyOnWrite {
+            assert_eq!(
+                sf_stats[0]["numUpdateWrites"].as_i64(),
+                Some(0),
+                "{table_type:?}"
+            );
+        } else {
+            assert!(
+                sf_stats[0]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains(".log.1_")),
+                "{table_type:?}: {:?}",
+                sf_stats[0]
+            );
+        }
+
         // Whole-table read: exactly one copy of `a`, with the new value.
         let rows = rows_by_id(&table.read(&ReadOptions::new()).await.unwrap());
         assert_eq!(
@@ -4121,6 +4440,33 @@ fn flagged_batch(rows: Vec<(&str, &str, i64, bool)>) -> RecordBatch {
                 rows.iter().map(|row| row.1).collect::<Vec<_>>(),
             )),
             Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+fn flagged_int32_batch(rows: Vec<(&str, &str, Option<i32>, bool)>) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("value", DataType::Int32, true),
+        Field::new("_hoodie_is_deleted", DataType::Boolean, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
                 rows.iter().map(|row| row.2).collect::<Vec<_>>(),
             )),
             Arc::new(BooleanArray::from(
@@ -4260,10 +4606,61 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
             ])])
             .await
             .unwrap();
+        // `a` is deleted in place and `c` is deleted when it moves partitions.
+        assert_eq!(result.num_deletes, 2, "{table_type:?}");
+        assert_eq!(result.num_updates, 0, "{table_type:?}");
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(result.num_writes, 1, "{table_type:?}");
+        }
+        let instant = table.timeline.completed_commits.last().unwrap().clone();
+        let json = table
+            .timeline
+            .get_instant_metadata_in_json(&instant)
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let sf_stats: Vec<_> = metadata["partitionToWriteStats"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|stats| stats.as_array().unwrap())
+            .filter(|stat| stat["partitionPath"] == "city=sf")
+            .collect();
         if table_type == TableTypeValue::CopyOnWrite {
-            // `a`'s winning marker counts as a delete, as Java's merge handle
-            // counts it.
-            assert_eq!(result.num_deletes, 1);
+            assert_eq!(sf_stats.len(), 1, "{table_type:?}");
+            assert_eq!(
+                sf_stats[0]["numDeletes"].as_i64(),
+                Some(2),
+                "{table_type:?}"
+            );
+            assert_eq!(
+                sf_stats[0]["numUpdateWrites"].as_i64(),
+                Some(0),
+                "{table_type:?}"
+            );
+        } else {
+            for version in [1, 2] {
+                let stat = sf_stats
+                    .iter()
+                    .find(|stat| {
+                        stat["path"]
+                            .as_str()
+                            .is_some_and(|path| path.contains(&format!(".log.{version}_")))
+                    })
+                    .unwrap_or_else(|| panic!("missing MOR log {version}: {sf_stats:?}"));
+                assert_eq!(
+                    stat["numDeletes"].as_i64(),
+                    Some(if version == 2 { 2 } else { 1 }),
+                    "{table_type:?}, log {version}"
+                );
+                if version == 2 {
+                    assert_eq!(
+                        stat["numUpdateWrites"].as_i64(),
+                        Some(0),
+                        "{table_type:?}, log {version}"
+                    );
+                }
+            }
         }
 
         let batches = table.read(&ReadOptions::new()).await.unwrap();
@@ -4300,6 +4697,184 @@ async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
     }
 }
 
+#[tokio::test]
+async fn test_upsert_moved_delete_marker_counts_old_group_delete_stat() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([flagged_batch(vec![("a", "sf", 1, false)])])
+            .await
+            .unwrap();
+
+        let result = table
+            .upsert([flagged_batch(vec![
+                ("a", "nyc", 2, true),
+                ("missing", "nyc", 2, true),
+            ])])
+            .await
+            .unwrap();
+        assert_eq!(result.num_updates, 0, "{table_type:?}");
+        assert_eq!(result.num_deletes, 1, "{table_type:?}");
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(result.num_writes, 0, "{table_type:?}");
+        }
+
+        let instant = table.timeline.completed_commits.last().unwrap().clone();
+        let json = table
+            .timeline
+            .get_instant_metadata_in_json(&instant)
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let sf_stats: Vec<_> = metadata["partitionToWriteStats"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|stats| stats.as_array().unwrap())
+            .filter(|stat| stat["partitionPath"] == "city=sf")
+            .collect();
+        assert_eq!(sf_stats.len(), 1, "{table_type:?}");
+        assert_eq!(
+            sf_stats[0]["numDeletes"].as_i64(),
+            Some(1),
+            "{table_type:?}"
+        );
+        if table_type == TableTypeValue::CopyOnWrite {
+            assert_eq!(
+                sf_stats[0]["numUpdateWrites"].as_i64(),
+                Some(0),
+                "{table_type:?}"
+            );
+        } else {
+            assert!(
+                sf_stats[0]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains(".log.1_")),
+                "{table_type:?}: {:?}",
+                sf_stats[0]
+            );
+            assert_eq!(sf_stats[0]["numWrites"].as_i64(), Some(0), "{table_type:?}");
+        }
+        assert!(rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_mor_moved_delete_marker_uses_reader_ordering_defaults() {
+    for value in [Some(0), None] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["value"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([flagged_int32_batch(vec![("a", "sf", Some(10), false)])])
+            .await
+            .unwrap();
+
+        let result = table
+            .upsert([flagged_int32_batch(vec![("a", "nyc", value, true)])])
+            .await
+            .unwrap();
+
+        assert_eq!(result.num_deletes, 1, "ordering value: {value:?}");
+        assert_eq!(result.num_writes, 0, "ordering value: {value:?}");
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            0,
+            "ordering value: {value:?}"
+        );
+        let located = hudi_core::index::for_table_checked(&table)
+            .await
+            .tag_location(
+                &table,
+                &[HoodieKey {
+                    record_key: "a".to_string(),
+                    partition_path: "city=sf".to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            located[&HoodieKey {
+                record_key: "a".to_string(),
+                partition_path: "city=sf".to_string(),
+            }]
+                .is_none(),
+            "ordering value: {value:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_upsert_in_place_delete_marker_counts_only_as_delete_in_write_stats() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([flagged_batch(vec![("a", "sf", 1, false)])])
+            .await
+            .unwrap();
+
+        let result = table
+            .upsert([flagged_batch(vec![("a", "sf", 2, true)])])
+            .await
+            .unwrap();
+        assert_eq!(result.num_updates, 0, "{table_type:?}");
+        assert_eq!(result.num_deletes, 1, "{table_type:?}");
+
+        let instant = table.timeline.completed_commits.last().unwrap().clone();
+        let json = table
+            .timeline
+            .get_instant_metadata_in_json(&instant)
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let sf_stats: Vec<_> = metadata["partitionToWriteStats"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|stats| stats.as_array().unwrap())
+            .filter(|stat| stat["partitionPath"] == "city=sf")
+            .collect();
+        assert_eq!(sf_stats.len(), 1, "{table_type:?}");
+        assert_eq!(
+            sf_stats[0]["numDeletes"].as_i64(),
+            Some(1),
+            "{table_type:?}"
+        );
+        assert_eq!(
+            sf_stats[0]["numUpdateWrites"].as_i64(),
+            Some(0),
+            "{table_type:?}"
+        );
+        if table_type == TableTypeValue::MergeOnRead {
+            assert_eq!(sf_stats[0]["numWrites"].as_i64(), Some(0), "{table_type:?}");
+        }
+    }
+}
+
 /// An update that sets `_hoodie_is_deleted = true` deletes the matched rows
 /// on either table type, as Java's merge handle does.
 #[tokio::test]
@@ -4330,7 +4905,25 @@ async fn test_update_setting_hoodie_is_deleted_removes_row_and_index_entry() {
             vec![Arc::new(BooleanArray::from(vec![true]))],
         )
         .unwrap();
-        table.update("id = 'a'", set_deleted).await.unwrap();
+        let result = table.update("id = 'a'", set_deleted).await.unwrap();
+        assert_eq!(result.num_deletes, 1, "{table_type:?}");
+        assert_eq!(result.num_updates, 0, "{table_type:?}");
+
+        if table_type == TableTypeValue::CopyOnWrite {
+            let instant = table.timeline.completed_commits.last().unwrap().clone();
+            let json = table
+                .timeline
+                .get_instant_metadata_in_json(&instant)
+                .await
+                .unwrap();
+            let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let stats = metadata["partitionToWriteStats"]["city=sf"]
+                .as_array()
+                .unwrap();
+            assert_eq!(stats.len(), 1);
+            assert_eq!(stats[0]["numDeletes"].as_i64(), Some(1));
+            assert_eq!(stats[0]["numUpdateWrites"].as_i64(), Some(0));
+        }
 
         let batches = table.read(&ReadOptions::new()).await.unwrap();
         assert_eq!(
@@ -5556,6 +6149,51 @@ async fn test_delete_keys_in_wrong_partition_is_noop() {
         assert!(result.requested_time.is_none(), "{table_type:?}");
         assert_eq!(timelines_and_markers(dir.path()), before, "{table_type:?}");
     }
+}
+
+#[tokio::test]
+async fn test_mor_delete_keys_write_stats_count_deletes_not_writes() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .upsert([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+
+    let deleted = table
+        .delete_keys([HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: String::new(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!((deleted.num_writes, deleted.num_deletes), (0, 1));
+
+    let instant = deleted.requested_time.as_deref().unwrap();
+    let completion = deleted.completion_time.as_deref().unwrap();
+    let commit = dir.path().join(format!(
+        ".hoodie/timeline/{instant}_{completion}.deltacommit"
+    ));
+    let bytes = std::fs::read(commit).unwrap();
+    let metadata = if bytes.starts_with(b"Obj\x01") {
+        HoodieCommitMetadata::from_avro_bytes(&bytes).unwrap()
+    } else {
+        HoodieCommitMetadata::from_json_bytes(&bytes).unwrap()
+    };
+    let (num_writes, num_deletes) = metadata
+        .iter_write_stats()
+        .map(|(_, stat)| (stat.num_writes.unwrap_or(0), stat.num_deletes.unwrap_or(0)))
+        .fold((0, 0), |(writes, deletes), (write, delete)| {
+            (writes + write, deletes + delete)
+        });
+    assert_eq!((num_writes, num_deletes), (0, 1));
 }
 
 /// A key a non-global index stored in two partitions is deleted from each
