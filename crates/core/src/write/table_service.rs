@@ -34,6 +34,7 @@
 
 use crate::Result;
 use crate::error::CoreError;
+use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::table::Table;
 use crate::timeline::instant::Action;
@@ -140,9 +141,11 @@ pub(crate) async fn start(table: &Table, instant: &str, action: Action) -> Resul
 /// `completed_action` instant holding `commit_bytes`, as
 /// [`crate::write::complete_write`] completes a write. Under the lock, before
 /// the completed file is stored, the instant must still be inflight with no
-/// pending rollback targeting it and its heartbeat unexpired; otherwise
-/// `written_paths` and its metadata table writes are removed and the call
-/// fails with [`CoreError::WriteConflict`].
+/// pending rollback targeting it and its heartbeat unexpired; otherwise the
+/// call fails with [`CoreError::WriteConflict`], and `written_paths` and its
+/// metadata table writes are removed unless they may be another runner's (see
+/// [`ensure_still_inflight`]). A heartbeat that expired before the lock is
+/// taken is refused the same way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn complete(
     table: &mut Table,
@@ -169,10 +172,11 @@ pub(crate) async fn complete(
 
 /// The check [`complete`] runs under the lock: `instant` is still an inflight
 /// `pending_action` instant, no pending rollback targets it, and its
-/// heartbeat has not expired. On a refusal of an instant nobody completed,
-/// `written_paths` and what it wrote to the metadata table are removed and
-/// its heartbeat stopped; an instant another writer completed keeps its
-/// files, which are that writer's too.
+/// heartbeat has not expired. On a refusal, `written_paths` and what it wrote
+/// to the metadata table are removed and its heartbeat stopped, unless another
+/// runner completed the instant or holds it now: the files are named by the
+/// instant and not by the runner, so they may be that runner's. What is kept
+/// under an instant that never completes goes with its next rollback.
 pub(crate) async fn ensure_still_inflight(
     table: &Table,
     instant: &str,
@@ -206,6 +210,16 @@ pub(crate) async fn ensure_still_inflight(
     } else {
         return Ok(());
     };
+    let refused = || {
+        CoreError::instant_lost(format!(
+            "{} {instant} was not completed because {refusal}",
+            pending_action.as_ref()
+        ))
+    };
+    if held_by_another_runner(table, storage.as_ref(), instant).await? {
+        table.heartbeats.release(instant);
+        return Err(refused());
+    }
     table.heartbeats.stop(instant).await;
     for path in written_paths {
         let _ = storage.delete_file(path).await;
@@ -213,10 +227,20 @@ pub(crate) async fn ensure_still_inflight(
     if table.is_metadata_table_enabled() {
         crate::write::rollback::rollback_orphan_mdt_writes(storage.as_ref(), instant).await?;
     }
-    Err(CoreError::instant_lost(format!(
-        "{} {instant} was not completed because {refusal}",
-        pending_action.as_ref()
-    )))
+    Err(refused())
+}
+
+/// Whether a runner other than this handle holds `instant`: a live
+/// heartbeat file this handle's own heartbeat cannot account for was stored by
+/// a runner that claimed the instant after this one expired.
+async fn held_by_another_runner(table: &Table, storage: &Storage, instant: &str) -> Result<bool> {
+    if table.heartbeats.is_live_here(instant) == Some(true) {
+        return Ok(false);
+    }
+    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
+    Ok(crate::write::heartbeat::heartbeat_age(storage, instant)
+        .await?
+        .is_some_and(|age| age <= expiry))
 }
 
 #[cfg(test)]
@@ -354,7 +378,8 @@ mod tests {
     /// The instant's own heartbeat expired, as when the service stalled past
     /// it: another writer may roll it back, so completion is refused and what
     /// it wrote goes. Tokio's clock is paused, so time moves only when the
-    /// test moves it.
+    /// test moves it, and the heartbeat file, which has the host's time, is
+    /// removed.
     #[tokio::test(start_paused = true)]
     async fn test_ensure_still_inflight_refuses_an_instant_whose_heartbeat_expired() {
         let dir = tempfile::tempdir().unwrap();
@@ -370,6 +395,11 @@ mod tests {
         .unwrap();
         let (instant, written) = started(&mut table, dir.path()).await;
         tokio::time::advance(std::time::Duration::from_secs(180)).await;
+        std::fs::remove_file(
+            dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&instant)),
+        )
+        .unwrap();
 
         let error = ensure_still_inflight(
             &table,
