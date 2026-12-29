@@ -73,7 +73,8 @@ pub enum Action {
     /// A clustering on timeline layout 2. Pending states carry this action;
     /// the completed instant is a [`Action::ReplaceCommit`], as Java writes it.
     /// Layout 1 has no such action: a pending clustering there is a pending
-    /// replace commit.
+    /// replace commit, which `Timeline::get_instants` lists when asked for
+    /// this action.
     Clustering,
     /// A log compaction of merge-on-read file groups. Pending states carry
     /// this action; the completed instant is a [`Action::DeltaCommit`], as

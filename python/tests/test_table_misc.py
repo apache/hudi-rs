@@ -18,6 +18,9 @@
 """Tests for HudiTable accessor and stats APIs."""
 
 import json
+import re
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -265,3 +268,67 @@ def test_timeline_get_instants_rejects_unknown_names():
         timeline.get_instants(actions=["indexing"])
     with pytest.raises(HudiCoreError, match="Invalid state suffix: pending"):
         timeline.get_instants(states=["pending"])
+
+
+def _without_nulls(value):
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "table_name, pending_clustering_action",
+    [("v6_table_services", "replacecommit"), ("v9_table_services", "clustering")],
+)
+def test_timeline_reads_the_plan_of_an_inflight_table_service(
+    tmp_path, table_name, pending_clustering_action
+):
+    source = Path(get_test_table_path(table_name, "mor_avro"))
+    gold = source.parent / "gold_timeline" / "files.jsonl"
+    java_plans = {}
+    for line in gold.read_text().splitlines():
+        record = json.loads(line)
+        if record["file"].endswith(".requested") and record["kind"] == "avro":
+            java_plans[record["file"].split(".")[0]] = json.loads(record["body"])
+    # Deleting the completed files leaves each table service inflight.
+    copy = tmp_path / table_name
+    shutil.copytree(source, copy)
+    timeline_dir = copy / ".hoodie"
+    if table_name.startswith("v9"):
+        timeline_dir = timeline_dir / "timeline"
+    for path in timeline_dir.iterdir():
+        time = re.split(r"[._]", path.name)[0]
+        pending = path.name.endswith((".requested", ".inflight"))
+        if path.is_file() and time in java_plans and not pending:
+            path.unlink()
+    timeline = HudiTable(str(copy)).get_timeline()
+
+    inflight = timeline.get_instants(states=["inflight"])
+    assert sorted(i.action for i in inflight) == sorted(
+        ["clean", "compaction", pending_clustering_action, "restore", "rollback"]
+    )
+    for instant in inflight:
+        assert timeline.get_instant_metadata_in_json(instant) == ""
+        plan = json.loads(timeline.get_instant_plan_in_json(instant))
+        assert _without_nulls(plan) == _without_nulls(
+            java_plans[instant.requested_time]
+        )
+
+    # Asked for clustering, table version 6 lists the pending replace commits
+    # that plan one, as table version 9 lists its clustering instants.
+    def rows(instants):
+        return [(i.requested_time, i.action, i.state) for i in instants]
+
+    clusterings = rows(timeline.get_instants(actions=["clustering"]))
+    assert len(clusterings) == 2
+    assert clusterings == rows(
+        timeline.get_instants(
+            actions=[pending_clustering_action], states=["requested", "inflight"]
+        )
+    )
+
+    (savepoint,) = timeline.get_instants(actions=["savepoint"])
+    with pytest.raises(HudiCoreError, match="has no plan"):
+        timeline.get_instant_plan_in_json(savepoint)

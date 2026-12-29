@@ -24,7 +24,9 @@ use crate::config::table::HudiTableConfig::{ArchiveLogFolder, TimelinePath};
 use crate::error::CoreError;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::HoodieCommitMetadata;
-use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
+use crate::metadata::replace_commit::{
+    HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
+};
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::timeline::instant::{Action, Instant, State};
@@ -684,6 +686,88 @@ impl TimelineLoader {
         }
     }
 
+    /// The plan `instant`'s table service was requested with, as a JSON
+    /// string: the contents of the requested file of its action and requested
+    /// time. Java writes the plan there and reads it from there in every
+    /// state (`CompactionUtils.getCompactionPlan`,
+    /// `ClusteringUtils.getClusteringPlan`, `CleanerUtils.getCleanerPlan`,
+    /// `RollbackUtils.getRollbackPlan`, `RestoreUtils.getRestorePlan`), since
+    /// the inflight file of a table service is empty.
+    ///
+    /// A completed instant may have completed under another action than the
+    /// one it was requested with: a commit's plan is that of the compaction it
+    /// completed, a delta commit's that of a log compaction, and on layout 2 a
+    /// replace commit's that of the clustering it completed, else its own
+    /// requested file, as `ClusteringUtils` falls back. An empty requested file
+    /// gives an empty string. An instant with no requested file that holds a
+    /// plan, such as a savepoint or a commit that was not a compaction, is an
+    /// error.
+    pub(crate) async fn load_instant_plan_as_json(&self, instant: &Instant) -> Result<String> {
+        let requested = self.plan_instant_of(instant).await?;
+        self.load_instant_metadata_as_json(&requested).await
+    }
+
+    /// The requested instant whose file holds `instant`'s plan; see
+    /// [`Self::load_instant_plan_as_json`].
+    async fn plan_instant_of(&self, instant: &Instant) -> Result<Instant> {
+        let completed = instant.state == State::Completed;
+        let candidates: &[Action] = match instant.action {
+            Action::Compaction => &[Action::Compaction],
+            Action::LogCompaction => &[Action::LogCompaction],
+            Action::Clustering => &[Action::Clustering],
+            Action::Clean => &[Action::Clean],
+            Action::Rollback => &[Action::Rollback],
+            Action::Restore => &[Action::Restore],
+            Action::ReplaceCommit if completed && self.is_layout_two() => {
+                &[Action::Clustering, Action::ReplaceCommit]
+            }
+            Action::ReplaceCommit => &[Action::ReplaceCommit],
+            Action::Commit if completed => &[Action::Compaction],
+            Action::DeltaCommit if completed => &[Action::LogCompaction],
+            _ => &[],
+        };
+        for action in candidates {
+            let requested = requested_instant_of(instant, action.clone());
+            // A pending instant's plan is under its own action, so a missing
+            // file is an error reading it; a completed one's is looked for.
+            if !completed {
+                return Ok(requested);
+            }
+            let path = requested.relative_path_with_base(&self.get_timeline_dir())?;
+            if self.storage.exists(&path).await? {
+                return Ok(requested);
+            }
+        }
+        let looked_for: Vec<String> = candidates
+            .iter()
+            .map(|action| requested_instant_of(instant, action.clone()).file_name())
+            .collect();
+        Err(CoreError::Timeline(format!(
+            "Instant {} has no plan: no requested file of a table service holds one{}",
+            instant.file_name(),
+            if looked_for.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} not found)", looked_for.join(", "))
+            }
+        )))
+    }
+
+    /// Whether the pending replace commit `instant` is a clustering, as Java's
+    /// `ClusteringUtils.isClusteringInstant` tells on timeline layout 1: its
+    /// requested file holds a requested-replace plan whose operation type is
+    /// `CLUSTER`, Java's `WriteOperationType` name. An insert overwrite's
+    /// plan, or an empty requested file, is not one.
+    pub(crate) async fn is_clustering_replace_commit(&self, instant: &Instant) -> Result<bool> {
+        let requested = requested_instant_of(instant, Action::ReplaceCommit);
+        let bytes = self.read_instant_file(&requested).await?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let plan = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes)?;
+        Ok(plan.operation_type.as_deref() == Some("CLUSTER"))
+    }
+
     /// Load the contents of `instant`'s timeline file as a JSON string.
     ///
     /// An inflight or completed commit, delta commit or replace commit is
@@ -739,6 +823,17 @@ impl TimelineLoader {
                 }
             }
         }
+    }
+}
+
+/// The requested state of `instant`'s requested time, under `action`.
+fn requested_instant_of(instant: &Instant, action: Action) -> Instant {
+    Instant {
+        requested_time: instant.requested_time.clone(),
+        completion_time: None,
+        action,
+        state: State::Requested,
+        epoch_millis: instant.epoch_millis,
     }
 }
 

@@ -3041,8 +3041,10 @@ impl HudiTimeline {
     /// A compaction, log compaction or clustering is listed under its own action only
     /// while pending; once complete, a compaction appears as ``commit``, a log
     /// compaction as ``deltacommit`` and a clustering as ``replacecommit``. On table
-    /// version 6 a pending clustering is a pending ``replacecommit``. Timeline files of
-    /// other actions, such as indexing, are not listed.
+    /// version 6 a pending clustering is a pending ``replacecommit``; asking for
+    /// ``clustering`` there lists each pending ``replacecommit`` that plans one, under
+    /// ``replacecommit``. Timeline files of other actions, such as indexing, are not listed.
+    /// To read the plan of a pending table service, use :meth:`get_instant_plan_in_json`.
     ///
     /// Parameters:
     ///     actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
@@ -3097,7 +3099,8 @@ impl HudiTimeline {
     /// gives its commit metadata. Any other instant gives the record its file holds,
     /// with every field:
     /// the clean, rollback, restore or savepoint metadata of a completed instant, or
-    /// the plan of a requested compaction, clustering, clean or rollback.
+    /// the plan of a requested compaction, clustering, clean or rollback. For the plan
+    /// of a table service that has gone inflight, use :meth:`get_instant_plan_in_json`.
     ///
     /// Parameters:
     ///     instant (HudiInstant): An instant from this timeline.
@@ -3117,6 +3120,35 @@ impl HudiTimeline {
                 .block_on(self.inner.get_instant_metadata_in_json(&instant.inner))
                 .map_err(PythonError::from)?;
             Ok(commit_metadata)
+        })
+    }
+
+    /// Returns the plan a table service instant was requested with, as JSON, in any state.
+    ///
+    /// A compaction, log compaction, clustering, clean, rollback or restore keeps its plan
+    /// in its requested file and leaves its inflight file empty, so this reads the requested
+    /// file of the instant's requested time, as Hudi's Java plan readers do. On table
+    /// version 6 a pending clustering is a ``replacecommit`` whose requested file holds the
+    /// plan. A completed ``commit`` or ``deltacommit`` gives the plan of the compaction or
+    /// log compaction it completed, and a completed ``replacecommit`` that of the
+    /// clustering it completed, else its own requested file.
+    ///
+    /// Parameters:
+    ///     instant (HudiInstant): An instant from this timeline.
+    ///
+    /// Returns:
+    ///     str: The plan as a JSON string, with every field its file holds, or an empty
+    ///     string when the requested file is empty.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the instant has no requested file that holds a plan, such as a
+    ///         savepoint, or a commit that was not a compaction.
+    pub fn get_instant_plan_in_json(&self, instant: &HudiInstant, py: Python) -> PyResult<String> {
+        py.detach(|| {
+            let plan = rt()
+                .block_on(self.inner.get_instant_plan_in_json(&instant.inner))
+                .map_err(PythonError::from)?;
+            Ok(plan)
         })
     }
 
