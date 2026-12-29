@@ -69,8 +69,8 @@ const LAYOUT_OPTIMIZE_STRATEGY: &str = "hoodie.layout.optimize.strategy";
 fn ensure_clusterable(table: &Table) -> Result<()> {
     if table.is_mor() {
         ensure_mor_merge_supported(table)?;
+        ensure_merging_reader_version(table, "clustering")?;
     }
-    ensure_merging_reader_version(table, "clustering")?;
     // The rewrite keeps each row's meta fields, as Java's plans ask
     // (`preserveHoodieMetadata`); a table that does not populate them has
     // none to keep and keys its rows another way.
@@ -86,10 +86,7 @@ fn ensure_clusterable(table: &Table) -> Result<()> {
 /// [`Table::schedule_clustering`].
 pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<String>> {
     ensure_clusterable(table)?;
-    // A plan stored with settings its run cannot read would be skipped by
-    // every run, so they are refused before anything is stored.
-    group_admission(table, 1)?;
-    table.reload_timeline_for_compaction().await?;
+    table.reload_timeline_for_clustering().await?;
     let scheduled = schedule(table).await?;
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
     // that takes it up; Java keeps none for a requested clustering.

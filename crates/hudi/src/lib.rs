@@ -146,8 +146,6 @@
 //!     .with_record_key_fields(["id"])
 //!     .with_partition_fields(["city"])
 //!     .with_ordering_fields(["ts"])
-//!     // Compaction is due after every delta commit (Java's default is five).
-//!     .with_option("hoodie.compact.inline.max.delta.commits", "1")
 //!     .create()
 //!     .await?;
 //! table.append([trips(&[("a", "sf", 1), ("b", "nyc", 1)])]).await?;

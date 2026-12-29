@@ -1637,413 +1637,58 @@ async fn test_replace_of_groups_outside_a_pending_plan_commits() {
     );
 }
 
-/// A direct write into a file group that another handle clustered, scheduling
-/// and completing the clustering while the write ran, is refused under its
-/// completion lock: the replacecommit retired the group, so the write's
-/// update would be lost. It leaves no data file, and the rows read as the
-/// clustering left them.
+/// A pending compaction belongs to the engine that scheduled it: scheduling a
+/// clustering neither refuses nor rolls it back, and leaves its file group out.
 #[tokio::test]
-async fn test_write_into_a_group_clustered_meanwhile_is_refused_at_completion() {
+async fn test_schedule_clustering_goes_around_a_pending_compaction() {
     let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let before = without_files(&snapshot(&table).await);
-    let clustered = Arc::new(std::sync::Mutex::new(None));
-    let store = crate::storage::fault::BeforeRequestStore::before_put(
-        Arc::new(object_store::local::LocalFileSystem::new()),
-        |location| {
-            let location = location.as_ref();
-            location.contains("/city=sf/") && location.ends_with(".parquet")
-        },
-        Box::pin({
-            let (uri, clustered) = (uri.clone(), clustered.clone());
-            async move {
-                let mut other = Table::new(&uri).await.unwrap();
-                let instant = other.schedule_clustering().await.unwrap().unwrap();
-                other.run_clustering(&instant).await.unwrap();
-                *clustered.lock().unwrap() = Some(instant);
-            }
-        }),
-    );
-    let mut writer = crate::table::builder::TableBuilder::from_base_uri(&uri)
-        .with_object_store(store.clone())
-        .build()
-        .await
-        .unwrap();
-    let error = writer.upsert([batch(&[("a", "sf", 9)])]).await.unwrap_err();
-    assert!(!store.is_armed());
-    let clustering = clustered.lock().unwrap().clone().unwrap();
-    assert!(
-        matches!(
-            &error,
-            CoreError::WriteConflict {
-                reason: crate::error::WriteConflictReason::ConflictingWrite,
-                message,
-            } if message.contains("a replacecommit retired file group")
-        ),
-        "{error}"
-    );
-    let upsert = timeline_names(dir.path())
-        .into_iter()
-        .filter_map(|name| name.strip_suffix(".commit.requested").map(str::to_string))
-        .max()
-        .unwrap();
-    assert!(upsert < clustering, "the write started first");
-    assert!(data_files_of(dir.path(), &upsert).is_empty());
-    let table = Table::new(&uri).await.unwrap();
-    assert_eq!(without_files(&snapshot(&table).await), before);
-}
-
-/// A sort column whose name matches two columns but for case is ambiguous,
-/// as Spark finds it, and refused; one matching a single column in another
-/// case resolves to it.
-#[test]
-fn test_sort_column_matching_two_columns_but_for_case_is_ambiguous() {
-    let schema = Schema::new(vec![
-        Field::new("ts", DataType::Int64, true),
-        Field::new("TS", DataType::Int64, true),
-        Field::new("city", DataType::Utf8, true),
-    ]);
-    let error = super::cluster::resolve_sort_column(&schema, "Ts").unwrap_err();
-    assert!(
-        error.contains("is ambiguous between columns 'ts' and 'TS'"),
-        "{error}"
-    );
-    assert_eq!(
-        super::cluster::resolve_sort_column(&schema, "CITY").unwrap(),
-        "city"
-    );
-}
-
-/// A clustering parallelism or group size that does not parse refuses a
-/// pending plan, as one Spark stored, before the instant moves to inflight,
-/// rather than failing every run after a rollback; `cluster` and
-/// `schedule_clustering` refuse it before they store anything.
-#[tokio::test]
-async fn test_run_clustering_refuses_an_invalid_admission_setting_before_inflight() {
-    for (key, value) in [
-        ("hoodie.clustering.max.parallelism", "-1"),
-        ("hoodie.clustering.plan.strategy.max.bytes.per.group", "-5"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().to_str().unwrap().to_string();
-        let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-        let instant = table.schedule_clustering().await.unwrap().unwrap();
-        let timeline = timeline_names(dir.path());
-        let mut running = crate::table::builder::TableBuilder::from_base_uri(&uri)
-            .with_option(key, value)
-            .build()
-            .await
-            .unwrap();
-        let error = running.run_clustering(&instant).await.unwrap_err();
-        assert!(
-            matches!(&error, CoreError::InvalidValue(message) if message.contains(key)),
-            "{key}: {error}"
-        );
-        assert_eq!(timeline_names(dir.path()), timeline, "{key}");
-        // `cluster` and `schedule_clustering` refuse the setting before they
-        // store a plan its run could not read.
-        for error in [
-            running.cluster().await.unwrap_err(),
-            running.schedule_clustering().await.unwrap_err(),
-        ] {
-            assert!(
-                matches!(&error, CoreError::InvalidValue(message) if message.contains(key)),
-                "{key}: {error}"
-            );
-        }
-        assert_eq!(timeline_names(dir.path()), timeline, "{key}");
-        let names = timeline_names(dir.path());
-        assert!(
-            names.contains(&format!("{instant}.clustering.requested"))
-                && !names.contains(&format!("{instant}.clustering.inflight")),
-            "{key}: {names:?}"
-        );
-    }
-}
-
-/// A direct write into a file group of a clustering plan another process
-/// stored after the write listed the timeline is refused at its completion
-/// while a handle of this process is running that plan: starting the run
-/// moves this process's count, so the write finds the inflight plan. The run
-/// then completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_write_into_a_group_of_another_processes_plan_running_here_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let before = without_files(&snapshot(&table).await);
-    let elsewhere = tempfile::tempdir().unwrap();
-    copy_dir(dir.path(), elsewhere.path());
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let released = Arc::new(std::sync::Mutex::new(Some(released)));
-    let running = Arc::new(std::sync::Mutex::new(None));
-    let store = crate::storage::fault::BeforeRequestStore::before_put(
-        Arc::new(object_store::local::LocalFileSystem::new()),
-        |location| {
-            let location = location.as_ref();
-            location.contains("/city=sf/") && location.ends_with(".parquet")
-        },
-        Box::pin({
-            let (path, uri, elsewhere, released, running) = (
-                dir.path().to_path_buf(),
-                uri.clone(),
-                elsewhere.path().to_path_buf(),
-                released.clone(),
-                running.clone(),
-            );
-            async move {
-                let mut planner = Table::new(elsewhere.to_str().unwrap()).await.unwrap();
-                let instant = planner.schedule_clustering().await.unwrap().unwrap();
-                let name = format!("{instant}.clustering.requested");
-                std::fs::copy(
-                    elsewhere.join(".hoodie/timeline").join(&name),
-                    path.join(".hoodie/timeline").join(&name),
-                )
-                .unwrap();
-                // The run is held at its first data file, after its inflight
-                // file and before its completion.
-                let (started, held) = tokio::sync::oneshot::channel::<()>();
-                let released = released.lock().unwrap().take().unwrap();
-                let runner_store = crate::storage::fault::BeforeRequestStore::before_put(
-                    Arc::new(object_store::local::LocalFileSystem::new()),
-                    {
-                        let instant = instant.clone();
-                        move |location| {
-                            let location = location.as_ref();
-                            location.ends_with(".parquet") && location.contains(&instant)
-                        }
-                    },
-                    Box::pin(async move {
-                        started.send(()).unwrap();
-                        released.await.unwrap();
-                    }),
-                );
-                let mut runner = crate::table::builder::TableBuilder::from_base_uri(&uri)
-                    .with_object_store(runner_store)
-                    .build()
-                    .await
-                    .unwrap();
-                let run = tokio::spawn({
-                    let instant = instant.clone();
-                    async move { runner.run_clustering(&instant).await.map(|_| ()) }
-                });
-                held.await.unwrap();
-                assert!(
-                    path.join(format!(".hoodie/timeline/{instant}.clustering.inflight"))
-                        .exists()
-                );
-                *running.lock().unwrap() = Some((instant, run));
-            }
-        }),
-    );
-    let mut writer = crate::table::builder::TableBuilder::from_base_uri(&uri)
-        .with_object_store(store.clone())
-        .build()
-        .await
-        .unwrap();
-    let error = writer.upsert([batch(&[("a", "sf", 9)])]).await.unwrap_err();
-    assert!(!store.is_armed());
-    assert!(
-        matches!(
-            &error,
-            CoreError::WriteConflict {
-                reason: crate::error::WriteConflictReason::ConflictingWrite,
-                message,
-            } if message.contains("pending clustering")
-        ),
-        "{error}"
-    );
-    let upsert = timeline_names(dir.path())
-        .into_iter()
-        .filter_map(|name| name.strip_suffix(".commit.requested").map(str::to_string))
-        .max()
-        .unwrap();
-    assert!(data_files_of(dir.path(), &upsert).is_empty());
-    release.send(()).unwrap();
-    let (instant, run) = running.lock().unwrap().take().unwrap();
-    run.await.unwrap().unwrap();
-    assert!(
-        timeline_names(dir.path()).iter().any(
-            |name| name.starts_with(&format!("{instant}_")) && name.ends_with(".replacecommit")
-        ),
-        "{:?}",
-        timeline_names(dir.path())
-    );
-    let table = Table::new(&uri).await.unwrap();
-    assert_eq!(without_files(&snapshot(&table).await), before);
-}
-
-/// A direct write into a file group of a clustering plan another process
-/// stored after the write listed the timeline, which a handle of this process
-/// then ran and completed while the write was in flight, is refused at its
-/// completion: the run moves this process's count, so the write re-checks
-/// the groups the replacecommit retired, and its update is not lost.
-#[tokio::test]
-async fn test_write_into_a_group_another_processes_plan_retired_meanwhile_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let before = without_files(&snapshot(&table).await);
-    // The plan is made on a copy of the table, as another process would make
-    // it, so scheduling it moves no count of this table.
-    let elsewhere = tempfile::tempdir().unwrap();
-    copy_dir(dir.path(), elsewhere.path());
-    let clustered = Arc::new(std::sync::Mutex::new(None));
-    let store = crate::storage::fault::BeforeRequestStore::before_put(
-        Arc::new(object_store::local::LocalFileSystem::new()),
-        |location| {
-            let location = location.as_ref();
-            location.contains("/city=sf/") && location.ends_with(".parquet")
-        },
-        Box::pin({
-            let (path, uri, elsewhere, clustered) = (
-                dir.path().to_path_buf(),
-                uri.clone(),
-                elsewhere.path().to_path_buf(),
-                clustered.clone(),
-            );
-            async move {
-                let mut planner = Table::new(elsewhere.to_str().unwrap()).await.unwrap();
-                let instant = planner.schedule_clustering().await.unwrap().unwrap();
-                let name = format!("{instant}.clustering.requested");
-                std::fs::copy(
-                    elsewhere.join(".hoodie/timeline").join(&name),
-                    path.join(".hoodie/timeline").join(&name),
-                )
-                .unwrap();
-                let mut runner = Table::new(&uri).await.unwrap();
-                runner.run_clustering(&instant).await.unwrap();
-                *clustered.lock().unwrap() = Some(instant);
-            }
-        }),
-    );
-    let mut writer = crate::table::builder::TableBuilder::from_base_uri(&uri)
-        .with_object_store(store.clone())
-        .build()
-        .await
-        .unwrap();
-    let error = writer.upsert([batch(&[("a", "sf", 9)])]).await.unwrap_err();
-    assert!(!store.is_armed());
-    assert!(clustered.lock().unwrap().is_some());
-    assert!(
-        matches!(
-            &error,
-            CoreError::WriteConflict {
-                reason: crate::error::WriteConflictReason::ConflictingWrite,
-                message,
-            } if message.contains("a replacecommit retired file group")
-        ),
-        "{error}"
-    );
-    let upsert = timeline_names(dir.path())
-        .into_iter()
-        .filter_map(|name| name.strip_suffix(".commit.requested").map(str::to_string))
-        .max()
-        .unwrap();
-    assert!(data_files_of(dir.path(), &upsert).is_empty());
-    let table = Table::new(&uri).await.unwrap();
-    assert_eq!(without_files(&snapshot(&table).await), before);
-}
-
-/// `from` copied whole into `to`.
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
-/// A clustering plan another process stores while a direct write runs, as
-/// Spark stores `{t}.clustering.requested`, is not looked for at the write's
-/// completion, so the write commits: Java parity for single-writer mode, whose
-/// commit runs no conflict check and whose `SparkRejectUpdateStrategy` reads
-/// the pending plans only when the write starts. Catching it takes a
-/// multi-writer concurrency mode, not yet implemented.
-#[tokio::test]
-async fn test_write_commits_past_a_plan_another_process_stored_meanwhile_as_java_single_writer() {
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let options = [("hoodie.compact.inline.max.delta.commits", "1")];
+    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
     table
         .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
         .await
         .unwrap();
-    // The plan is made on a copy of the table, so this process's count of the
-    // clusterings it scheduled on this table does not move.
-    let elsewhere = tempfile::tempdir().unwrap();
-    copy_dir(dir.path(), elsewhere.path());
-    let stored = Arc::new(std::sync::Mutex::new(None));
-    let store = crate::storage::fault::BeforeRequestStore::before_put(
-        Arc::new(object_store::local::LocalFileSystem::new()),
-        |location| {
-            let location = location.as_ref();
-            location.contains("/city=sf/") && location.ends_with(".parquet")
-        },
-        Box::pin({
-            let (path, elsewhere, stored) = (
-                dir.path().to_path_buf(),
-                elsewhere.path().to_path_buf(),
-                stored.clone(),
-            );
-            async move {
-                let mut other = Table::new(elsewhere.to_str().unwrap()).await.unwrap();
-                let instant = other.schedule_clustering().await.unwrap().unwrap();
-                let name = format!("{instant}.clustering.requested");
-                std::fs::copy(
-                    elsewhere.join(".hoodie/timeline").join(&name),
-                    path.join(".hoodie/timeline").join(&name),
-                )
-                .unwrap();
-                *stored.lock().unwrap() = Some(instant);
-            }
-        }),
-    );
-    let mut writer = crate::table::builder::TableBuilder::from_base_uri(&uri)
-        .with_object_store(store.clone())
-        .build()
-        .await
-        .unwrap();
-    writer.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
-    assert!(!store.is_armed());
-    let clustering = stored.lock().unwrap().clone().unwrap();
-    let table = Table::new(&uri).await.unwrap();
-    let pending = crate::write::clustering::PendingClustering::of_listed(&table)
-        .await
-        .unwrap();
-    let sf = table
-        .get_file_slices(&ReadOptions::new())
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|slice| slice.partition_path == "city=sf")
-        .unwrap();
-    assert_eq!(
-        pending.instant_of("city=sf", sf.file_id()),
-        Some(clustering.as_str())
-    );
-    let mut ts: Vec<i64> = table
-        .read(&ReadOptions::new())
-        .await
-        .unwrap()
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column_by_name("ts")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .values()
-                .to_vec()
-        })
+    table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
+    let plan = table.plan_compaction(None).await.unwrap().unwrap();
+    let compaction = dir
+        .path()
+        .join(".hoodie/timeline/20260101000000001.compaction.requested");
+    std::fs::write(&compaction, plan.to_avro_bytes().unwrap()).unwrap();
+
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let partitions: Vec<String> = requested_plan(dir.path(), &instant)
+        .file_group_ids()
+        .map(|(partition, _)| partition)
         .collect();
-    ts.sort();
-    assert_eq!(ts, [1, 2]);
+    assert_eq!(partitions, ["city=ny"]);
+    assert!(compaction.exists());
+}
+
+/// File group reader version 1 merges log files wrongly, so it refuses a
+/// clustering only where there are log files to merge.
+#[tokio::test]
+async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_read() {
+    let options = [("hoodie.read.file.group.reader.version", "1")];
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    assert_eq!(
+        requested_plan(dir.path(), &instant)
+            .file_group_ids()
+            .count(),
+        1
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
+    table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
+    let before = timeline_names(dir.path());
+    let error = table.schedule_clustering().await.unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(reason)
+            if reason.contains("clustering on a MERGE_ON_READ table")),
+        "{error}"
+    );
+    assert_eq!(timeline_names(dir.path()), before);
 }

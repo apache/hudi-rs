@@ -70,10 +70,7 @@ mod validate;
 pub use cluster::ClusteringResult;
 pub(crate) use cluster::{cluster_table, run_clustering, schedule_clustering};
 pub use compaction::CompactionResult;
-pub(crate) use compaction::{
-    await_async_compaction, compact_table, maybe_compact_inline, run_compaction,
-    schedule_compaction,
-};
+pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact_inline};
 use cow::*;
 use mor::*;
 use rows::*;
@@ -451,10 +448,11 @@ pub async fn upsert_batches(
     // partition value MOVES — evicted from the group in its old partition and
     // inserted where its values say. Anything else leaves rows whose stored
     // partition columns disagree with the path they physically live in.
-    let mut evictions_by_group: HashMap<FileGroupKey, HashSet<String>> = HashMap::new();
+    let mut evictions_by_group: HashMap<FileGroupKey, HashMap<String, EvictionKind>> =
+        HashMap::new();
     // Merge-before-move (Java parity): find the cross-partition updates whose
     // incoming row loses the event-time merge; they stay in their old group.
-    let mut moved_candidates: HashMap<FileGroupKey, Vec<String>> = HashMap::new();
+    let mut moved_candidates: HashMap<FileGroupKey, Vec<HoodieKey>> = HashMap::new();
     for hoodie_key in &incoming_hoodie_keys {
         if let Some(location) = locations.get(hoodie_key).and_then(Option::as_ref)
             && location.partition_path != hoodie_key.partition_path
@@ -464,7 +462,7 @@ pub async fn upsert_batches(
                 moved_candidates
                     .entry(group)
                     .or_default()
-                    .push(hoodie_key.record_key.clone());
+                    .push(hoodie_key.clone());
             }
         }
     }
@@ -518,7 +516,7 @@ pub async fn upsert_batches(
                 evictions_by_group
                     .entry(file_group_key(location))
                     .or_default()
-                    .insert(hoodie_key.record_key.clone());
+                    .insert(hoodie_key.record_key.clone(), EvictionKind::DeleteMarker);
                 moved_deletes.push((
                     hoodie_key.record_key.clone(),
                     location.partition_path.clone(),
@@ -529,13 +527,17 @@ pub async fn upsert_batches(
         }
         let target = match located {
             Some(location) if location.partition_path == route_key.partition_path => {
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 Some(file_group_key(location))
             }
             // Losing cross-partition update: route to the OLD group as a
             // plain update; the event-time merge keeps the old row.
             Some(location) if rejected_moves.contains(&hoodie_key.record_key) => {
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 Some(file_group_key(location))
             }
             Some(location) => {
@@ -543,7 +545,7 @@ pub async fn upsert_batches(
                 evictions_by_group
                     .entry(file_group_key(location))
                     .or_default()
-                    .insert(hoodie_key.record_key.clone());
+                    .insert(hoodie_key.record_key.clone(), EvictionKind::PartitionMove);
                 insert_target_by_row.get(&index).cloned().flatten()
             }
             None => {
@@ -577,7 +579,7 @@ pub async fn upsert_batches(
             ))
         })?;
         let out_name = format!("{file_id}_0-0-0_{instant}.parquet");
-        let evict_keys = std::sync::Arc::new(evictions_by_group.remove(&group).unwrap_or_default());
+        let evictions = std::sync::Arc::new(evictions_by_group.remove(&group).unwrap_or_default());
         let (partition, file_id) = group;
         plans.push(MergePlan {
             partition,
@@ -588,7 +590,7 @@ pub async fn upsert_batches(
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
                 partial_columns: options.update_columns.clone(),
-                evict_keys,
+                evictions,
                 by_event_time: !ordering_fields.is_empty(),
             },
         });
@@ -613,7 +615,8 @@ pub async fn upsert_batches(
             slice,
             op: GroupOp::DeleteKeys {
                 exact: std::sync::Arc::new(HashMap::new()),
-                keys_only: std::sync::Arc::new(evicted),
+                keys_only: std::sync::Arc::new(HashSet::new()),
+                evictions: std::sync::Arc::new(evicted),
             },
         });
     }
@@ -965,6 +968,7 @@ pub async fn delete_keys(table: &mut Table, delete_keys: &[HoodieKey]) -> Result
         |_| GroupOp::DeleteKeys {
             exact: requested_exact.clone(),
             keys_only: requested_keys_only.clone(),
+            evictions: std::sync::Arc::new(HashMap::new()),
         },
     )
     .await?;

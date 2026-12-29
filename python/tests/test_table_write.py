@@ -62,14 +62,13 @@ def snapshot(table):
     }
 
 
-def new_table(tmp_path, table_type="cow", hudi_options=None):
+def new_table(tmp_path, table_type="cow"):
     table = HudiTable.create(
         str(tmp_path / "trips"),
         record_key="id",
         partition_by="city",
         ordering_fields="ts",
         table_type=table_type,
-        hudi_options=hudi_options,
     )
     table.append(
         trips(("t1", "sf", 1, 30.0), ("t2", "sf", 1, 45.0), ("t3", "nyc", 1, 20.0))
@@ -963,12 +962,8 @@ def test_unsupported_data_type_raises(tmp_path):
         table.append([{"id": "t1"}])
 
 
-# Java's compaction trigger, met by any delta commit.
-COMPACT_EVERY_COMMIT = {"hoodie.compact.inline.max.delta.commits": "1"}
-
-
 def test_compact_folds_logs_and_keeps_rows(tmp_path):
-    table = new_table(tmp_path, "mor", COMPACT_EVERY_COMMIT)
+    table = new_table(tmp_path, "mor")
     table.upsert(trips(("t1", "sf", 2, 31.0), ("t4", "nyc", 2, 10.0)))
     before = snapshot(table)
     result = table.compact()
@@ -980,30 +975,6 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     nothing = table.compact()
     assert nothing.requested_time is None and nothing.num_file_groups == 0
     assert table.await_compaction() is None
-
-
-def test_compact_waits_for_the_trigger(tmp_path):
-    table = new_table(tmp_path, "mor")
-    table.upsert(trips(("t1", "sf", 2, 31.0)))
-    assert table.compact().requested_time is None
-    assert table.schedule_compaction() is None
-
-
-def test_schedule_then_run_compaction(tmp_path):
-    table = new_table(tmp_path, "mor", COMPACT_EVERY_COMMIT)
-    table.upsert(trips(("t1", "sf", 2, 31.0), ("t3", "nyc", 2, 21.0)))
-    before = snapshot(table)
-    instant = table.schedule_compaction()
-    assert instant is not None
-    timeline = tmp_path / "trips" / ".hoodie" / "timeline"
-    assert (timeline / f"{instant}.compaction.requested").exists()
-    assert not (timeline / f"{instant}.compaction.inflight").exists()
-    result = table.run_compaction(instant)
-    assert result.requested_time == instant
-    assert (result.num_file_groups, result.num_log_files) == (2, 2)
-    assert snapshot(table) == before
-    with pytest.raises(HudiCoreError, match=instant):
-        table.run_compaction(instant)
 
 
 def test_plan_compaction_returns_the_plan_java_would_schedule():
@@ -1072,11 +1043,7 @@ def test_metadata_hfile_compression_survives_reopen_and_compaction(tmp_path, cod
         partition_by="city",
         ordering_fields="ts",
         table_type="mor",
-        hudi_options={
-            "hoodie.metadata.compact.max.delta.commits": "2",
-            **COMPACT_EVERY_COMMIT,
-            **options,
-        },
+        hudi_options={"hoodie.metadata.compact.max.delta.commits": "2", **options},
     )
     table.append(trips(("t1", "sf", 1, 30.0), ("t2", "nyc", 1, 10.0)))
     with pytest.raises(HudiCoreError, match="only NONE and GZ"):

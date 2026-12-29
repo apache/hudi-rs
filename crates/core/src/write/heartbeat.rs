@@ -139,32 +139,16 @@ pub(crate) async fn heartbeat_age(storage: &Storage, instant: &str) -> Result<Op
 /// next write roll the instant back at once.
 #[derive(Debug, Default)]
 pub(crate) struct HeartbeatClient {
-    state: Arc<Mutex<ClientState>>,
+    state: Mutex<ClientState>,
 }
 
-/// The background stop of a dropped write's heartbeat, for whoever must see
-/// what it decided.
-type PendingStop = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
-
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ClientState {
     running: HashMap<String, Heartbeat>,
-    /// Instants whose write was dropped before it ended and whose heartbeat
-    /// files this handle deleted, which it reads as expired.
+    /// Instants whose write was dropped before it ended. Their heartbeat files
+    /// are deleted in the background; until then this handle reads them as
+    /// expired.
     abandoned: HashSet<String>,
-    /// Instants whose write was dropped and whose heartbeat is being stopped
-    /// in the background; [`HeartbeatClient::settle`] waits for it.
-    stopping: HashMap<String, PendingStop>,
-}
-
-impl std::fmt::Debug for ClientState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientState")
-            .field("running", &self.running)
-            .field("abandoned", &self.abandoned)
-            .field("stopping", &self.stopping.keys().collect::<Vec<_>>())
-            .finish()
-    }
 }
 
 /// When a heartbeat was last stored.
@@ -195,7 +179,6 @@ impl Beat {
 struct Heartbeat {
     storage: Arc<Storage>,
     expiry: Duration,
-    refresh_period: Duration,
     last_beat: Arc<Mutex<Beat>>,
     stop: tokio::sync::watch::Sender<bool>,
     refresher: AbortOnDrop<()>,
@@ -233,16 +216,8 @@ impl HeartbeatClient {
         settings: HeartbeatSettings,
         scope: Option<Weak<()>>,
     ) -> Result<bool> {
-        // A dropped write's background stop of the same instant could
-        // otherwise delete the file stored here.
-        self.settle(instant).await;
-        {
-            let mut state = locked(&self.state);
-            if state.running.contains_key(instant) {
-                return Ok(false);
-            }
-            // Started again, the instant is no longer the dropped write's.
-            state.abandoned.remove(instant);
+        if locked(&self.state).running.contains_key(instant) {
+            return Ok(false);
         }
         let path = heartbeat_path(instant);
         let started = Beat::now();
@@ -265,7 +240,6 @@ impl HeartbeatClient {
             Heartbeat {
                 storage,
                 expiry: settings.expiry(),
-                refresh_period: settings.refresh_period(),
                 last_beat,
                 stop,
                 refresher,
@@ -310,9 +284,8 @@ impl HeartbeatClient {
     /// Whether the heartbeat of `instant` is live by this handle's own
     /// record, as Java's `isHeartbeatExpired` reads its in-memory map first:
     /// for one it runs, whether its last refresh is within the expiry, and
-    /// `false` for one it abandoned and deleted the file of. `None` for any
-    /// other, which only its file tells. Call [`Self::settle`] first, so a
-    /// background stop under way has decided.
+    /// `false` for one it abandoned, as its next write reads it while the
+    /// file is deleted. `None` for any other, which only its file tells.
     pub(crate) fn is_live_here(&self, instant: &str) -> Option<bool> {
         let state = locked(&self.state);
         if state.abandoned.contains(instant) {
@@ -357,22 +330,9 @@ impl HeartbeatClient {
     /// expires on its own. The stop runs as its own task, so it finishes
     /// even if the caller is dropped while it waits.
     pub(crate) async fn stop(&self, instant: &str) {
-        self.stop_deleting(instant, Delete::Always).await;
-    }
-
-    /// [`Self::stop`] for a table service instant, which another runner claims
-    /// again once it finds the heartbeat expired, storing the same file, since
-    /// it is named by the instant alone. An expired heartbeat's file may then
-    /// be that runner's, so it is left; within the expiry no one can have
-    /// claimed over it, so it is this handle's to delete.
-    pub(crate) async fn stop_if_unexpired(&self, instant: &str) {
-        self.stop_deleting(instant, Delete::UnlessExpired).await;
-    }
-
-    async fn stop_deleting(&self, instant: &str, delete: Delete) {
         let heartbeat = locked(&self.state).running.remove(instant);
         if let Some(heartbeat) = heartbeat {
-            let _ = tokio::spawn(heartbeat.stop_and_delete(instant.to_string(), delete)).await;
+            let _ = tokio::spawn(heartbeat.stop_and_delete(instant.to_string())).await;
         }
     }
 
@@ -381,9 +341,7 @@ impl HeartbeatClient {
         let stops: Vec<_> = self
             .take_started_in(scope, false)
             .into_iter()
-            .map(|(instant, heartbeat)| {
-                tokio::spawn(heartbeat.stop_and_delete(instant, Delete::Always))
-            })
+            .map(|(instant, heartbeat)| tokio::spawn(heartbeat.stop_and_delete(instant)))
             .collect();
         for stop in stops {
             let _ = stop.await;
@@ -410,61 +368,13 @@ impl HeartbeatClient {
             return;
         }
         let runtime = tokio::runtime::Handle::try_current().ok();
-        // Held while the stops are registered, so none records its outcome
-        // before it is registered.
         let mut state = locked(&self.state);
         for (instant, heartbeat) in abandoned {
-            // A write dropped after its heartbeat expired may be a table
-            // service another runner has claimed again: its file is left, and
-            // the instant is forgotten rather than read as expired here, so
-            // this handle judges it by that file as any other would. Whether
-            // it expired is decided once its refresher has stopped, since a
-            // refresh under way can outlast the expiry.
-            let Some(runtime) = &runtime else {
-                // Nothing deletes the file; the refresher stops as the
-                // heartbeat is dropped.
-                if heartbeat.owns_file() {
-                    state.abandoned.insert(instant);
-                }
-                continue;
-            };
-            let shared = Arc::downgrade(&self.state);
-            let stopped = instant.clone();
-            let stop = runtime.spawn(async move {
-                let deleted = heartbeat
-                    .stop_and_delete(stopped.clone(), Delete::UnlessExpired)
-                    .await;
-                if let Some(shared) = shared.upgrade() {
-                    let mut state = locked(&shared);
-                    state.stopping.remove(&stopped);
-                    if deleted {
-                        state.abandoned.insert(stopped);
-                    }
-                }
-            });
-            let pending = futures::FutureExt::shared(futures::FutureExt::boxed(async move {
-                let _ = stop.await;
-            }));
-            state.stopping.insert(instant, pending);
+            state.abandoned.insert(instant.clone());
+            if let Some(runtime) = &runtime {
+                runtime.spawn(heartbeat.stop_and_delete(instant));
+            }
         }
-    }
-
-    /// Wait for the background stop of a dropped write's heartbeat of
-    /// `instant`, if one is under way, so this handle's record of it holds
-    /// what that stop decided.
-    pub(crate) async fn settle(&self, instant: &str) {
-        let pending = locked(&self.state).stopping.get(instant).cloned();
-        if let Some(pending) = pending {
-            pending.await;
-        }
-    }
-
-    /// [`Self::settle`] for every instant, for a caller about to take the
-    /// table lock: a stop can wait on a slow refresh, which would hold up
-    /// every writer waiting on the lock.
-    pub(crate) async fn settle_all(&self) {
-        let pending: Vec<PendingStop> = locked(&self.state).stopping.values().cloned().collect();
-        futures::future::join_all(pending).await;
     }
 
     /// Make this handle's record of the heartbeat of `instant` older than its
@@ -474,15 +384,10 @@ impl HeartbeatClient {
     pub(crate) fn expire_for_test(&self, instant: &str) {
         let state = locked(&self.state);
         if let Some(heartbeat) = state.running.get(instant) {
-            heartbeat.age_for_test(heartbeat.expiry * 2 + Duration::from_secs(1));
-        }
-    }
-
-    /// [`Self::expire_for_test`] for every heartbeat this handle runs.
-    #[cfg(test)]
-    pub(crate) fn expire_all_for_test(&self) {
-        for heartbeat in locked(&self.state).running.values() {
-            heartbeat.age_for_test(heartbeat.expiry * 2 + Duration::from_secs(1));
+            let by = heartbeat.expiry * 2 + Duration::from_secs(1);
+            let mut beat = locked(&heartbeat.last_beat);
+            beat.monotonic = beat.monotonic.checked_sub(by).unwrap_or(beat.monotonic);
+            beat.wall -= by;
         }
     }
 
@@ -510,79 +415,18 @@ impl HeartbeatClient {
     }
 }
 
-fn owns_file(last_beat: &Mutex<Beat>, expiry: Duration, refresh_period: Duration) -> bool {
-    locked(last_beat).elapsed() + refresh_period / 2 < expiry
-}
-
-/// Whether stopping a heartbeat deletes its file when the heartbeat expired.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Delete {
-    Always,
-    UnlessExpired,
-}
-
 impl Heartbeat {
     /// How long ago this heartbeat was last stored.
     fn since_last_beat(&self) -> Duration {
         locked(&self.last_beat).elapsed()
     }
 
-    /// Whether the heartbeat file is still this writer's to delete, judged
-    /// once its refresher has stopped. Another
-    /// writer claims the instant only once the file is older than the expiry,
-    /// so it is while the last beat is within the expiry; half a refresh
-    /// period short of it leaves the delete that follows time to land before
-    /// a claim could store the file again, while a heartbeat refreshed on
-    /// time, at most a refresh period old, still qualifies.
-    fn owns_file(&self) -> bool {
-        owns_file(&self.last_beat, self.expiry, self.refresh_period)
-    }
-
-    #[cfg(test)]
-    fn age_for_test(&self, by: Duration) {
-        let mut beat = locked(&self.last_beat);
-        beat.monotonic = beat.monotonic.checked_sub(by).unwrap_or(beat.monotonic);
-        beat.wall -= by;
-    }
-
-    /// Stop refreshing, then delete the file as `delete` says, returning
-    /// whether it was deleted or tried to be.
-    async fn stop_and_delete(self, instant: String, delete: Delete) -> bool {
+    async fn stop_and_delete(self, instant: String) {
         let _ = self.stop.send(true);
         let _ = self.refresher.await;
-        if delete == Delete::UnlessExpired
-            && !owns_file(&self.last_beat, self.expiry, self.refresh_period)
-        {
-            log::warn!(
-                "Heartbeat for instant {instant} expired before it was stopped; leaving its file"
-            );
-            return false;
-        }
-        let path = heartbeat_path(&instant);
-        let deleting = self.storage.delete_file(&path);
-        if delete == Delete::UnlessExpired {
-            // Owned means more than half a refresh period remains before the
-            // expiry; a delete still under way after that, as one the store
-            // retries, could remove the file of a runner that has claimed the
-            // instant since, so it is given up and the file left to expire.
-            match tokio::time::timeout(self.refresh_period / 2, deleting).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    log::warn!("Unable to delete heartbeat for instant {instant}: {error}")
-                }
-                Err(_) => {
-                    log::warn!(
-                        "Deleting heartbeat for instant {instant} took longer than {} ms; \
-                         leaving its file to expire",
-                        (self.refresh_period / 2).as_millis()
-                    );
-                    return false;
-                }
-            }
-        } else if let Err(error) = deleting.await {
+        if let Err(error) = self.storage.delete_file(&heartbeat_path(&instant)).await {
             log::warn!("Unable to delete heartbeat for instant {instant}: {error}");
         }
-        true
     }
 }
 
@@ -603,17 +447,9 @@ async fn refresh(
     let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        {
-            let tick = std::pin::pin!(ticks.tick());
-            let stop = std::pin::pin!(stopped.changed());
-            if let Either::Right(_) = futures::future::select(tick, stop).await {
-                return;
-            }
-        }
-        // A tick missed during a slow store is ready at once and wins the
-        // select even once stopped; storing then would refresh a heartbeat
-        // whose stop is about to judge it.
-        if *stopped.borrow() {
+        let tick = std::pin::pin!(ticks.tick());
+        let stop = std::pin::pin!(stopped.changed());
+        if let Either::Right(_) = futures::future::select(tick, stop).await {
             return;
         }
         let now = Beat::now();
@@ -652,8 +488,6 @@ async fn refresh(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use object_store::local::LocalFileSystem;
 
     use super::*;
@@ -688,155 +522,6 @@ mod tests {
             tokio::time::sleep(settings.refresh_period() * 3 / 2).await;
             assert_eq!(file.exists(), !expired);
         }
-    }
-
-    /// Two misses: a 120 s expiry, refreshed every 60 s, so a heartbeat
-    /// stopped within 90 s of its last beat deletes its file.
-    const TWO_MISSES: HeartbeatSettings = HeartbeatSettings {
-        interval: Duration::from_secs(60),
-        tolerable_misses: 2,
-    };
-
-    async fn started_aged(client: &HeartbeatClient, dir: &Path, instant: &str, age: u64) {
-        let storage =
-            Storage::new_with_base_url(url::Url::from_directory_path(dir).unwrap()).unwrap();
-        client
-            .start(storage, instant, TWO_MISSES, None)
-            .await
-            .unwrap();
-        locked(&client.state).running[instant].age_for_test(Duration::from_secs(age));
-    }
-
-    /// A table service heartbeat stopped too close to its expiry for the
-    /// delete to land before another runner could claim the instant leaves
-    /// its file, as one past the expiry does; one refreshed on time deletes
-    /// it.
-    #[tokio::test]
-    async fn test_stop_if_unexpired_deletes_only_well_within_the_expiry() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = HeartbeatClient::default();
-        for (age, deleted) in [(55, true), (100, false), (150, false)] {
-            let instant = format!("20260101000000{age}");
-            started_aged(&client, dir.path(), &instant, age).await;
-            client.stop_if_unexpired(&instant).await;
-            assert_eq!(
-                dir.path().join(heartbeat_path(&instant)).exists(),
-                !deleted,
-                "{age}"
-            );
-            assert_eq!(client.is_live_here(&instant), None);
-        }
-    }
-
-    /// A write dropped while its heartbeat is its own reads as expired here
-    /// while its file is deleted; one dropped once the file may be another
-    /// runner's leaves the file and forgets the instant, so the file decides.
-    #[tokio::test]
-    async fn test_abandon_after_the_expiry_leaves_the_file_and_forgets_the_instant() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = HeartbeatClient::default();
-        for (age, owned) in [(0, true), (100, false)] {
-            let instant = format!("20260101000000{age}");
-            started_aged(&client, dir.path(), &instant, age).await;
-            client.abandon(&instant);
-            client.settle(&instant).await;
-            assert_eq!(client.is_live_here(&instant), owned.then_some(false));
-            assert_eq!(dir.path().join(heartbeat_path(&instant)).exists(), !owned);
-            assert_eq!(client.take_abandoned(&instant), owned);
-        }
-    }
-
-    /// A write dropped while its heartbeat looks its own, with a refresh hung
-    /// until past the expiry, decides once that refresh has given up: by then
-    /// the file may be another runner's, so it is left and the instant
-    /// forgotten. Tokio's clock is paused, so time moves only as the test
-    /// waits.
-    #[tokio::test(start_paused = true)]
-    async fn test_abandon_decides_after_a_hung_refresh_gives_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // The first refresh, after the put that starts the heartbeat, hangs.
-        let store = BeforeRequestStore::before_put(
-            Arc::new(LocalFileSystem::new()),
-            move |_| puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1,
-            Box::pin(std::future::pending()),
-        );
-        let storage = Storage::new_with_object_store(
-            url::Url::from_directory_path(dir.path()).unwrap(),
-            store.clone(),
-            Arc::new(HudiConfigs::empty()),
-        );
-        let client = HeartbeatClient::default();
-        let instant = "20260101000000000";
-        client
-            .start(storage, instant, TWO_MISSES, None)
-            .await
-            .unwrap();
-        // The refresh at 60 s hangs until its 60 s bound; at 85 s the last
-        // beat still looks owned.
-        tokio::time::sleep(Duration::from_secs(85)).await;
-        assert!(!store.is_armed());
-        client.abandon(instant);
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        // Another runner stores the file before the hung refresh gives up.
-        let file = dir.path().join(heartbeat_path(instant));
-        std::fs::write(&file, b"theirs").unwrap();
-
-        client.settle(instant).await;
-        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
-        assert_eq!(client.is_live_here(instant), None);
-        assert!(!client.take_abandoned(instant));
-    }
-
-    /// A delete of a dropped write's heartbeat still under way half a refresh
-    /// period on, past which another runner could claim the instant, is
-    /// given up: the file is left and the instant forgotten. Tokio's clock is
-    /// paused, so time moves only as the test waits.
-    #[tokio::test(start_paused = true)]
-    async fn test_abandon_gives_up_a_delete_that_outlasts_the_margin() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = BeforeRequestStore::before_delete(
-            Arc::new(LocalFileSystem::new()),
-            |_| true,
-            Box::pin(std::future::pending()),
-        );
-        let storage = Storage::new_with_object_store(
-            url::Url::from_directory_path(dir.path()).unwrap(),
-            store.clone(),
-            Arc::new(HudiConfigs::empty()),
-        );
-        let client = HeartbeatClient::default();
-        let instant = "20260101000000000";
-        client
-            .start(storage, instant, TWO_MISSES, None)
-            .await
-            .unwrap();
-        client.abandon(instant);
-        tokio::time::timeout(TWO_MISSES.expiry(), client.settle(instant))
-            .await
-            .expect("the delete is bounded");
-        assert!(!store.is_armed());
-        assert!(dir.path().join(heartbeat_path(instant)).exists());
-        assert_eq!(client.is_live_here(instant), None);
-        assert!(!client.take_abandoned(instant));
-    }
-
-    /// Starting the heartbeat of an instant again on the handle that dropped
-    /// its write waits for that write's background stop, so the stop cannot
-    /// delete the file the new start stores.
-    #[tokio::test]
-    async fn test_start_after_abandon_keeps_the_new_heartbeat() {
-        let dir = tempfile::tempdir().unwrap();
-        let client = HeartbeatClient::default();
-        let instant = "20260101000000000";
-        started_aged(&client, dir.path(), instant, 0).await;
-        client.abandon(instant);
-        started_aged(&client, dir.path(), instant, 0).await;
-        assert_eq!(client.is_live_here(instant), Some(true));
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert!(dir.path().join(heartbeat_path(instant)).exists());
     }
 
     /// The host is suspended while a refresh is being stored, so the last beat

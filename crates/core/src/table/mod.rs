@@ -842,16 +842,35 @@ impl Table {
     }
 
     /// [`Self::reload_timeline_for_write`] for a compaction, which rolls back
-    /// no failed write: a compaction may run alongside a write of this
-    /// process, whose pending instant is live rather than crashed. A
-    /// compaction a crash left inflight is reverted when it is next run.
+    /// only a compaction a crash left pending. A compaction may run alongside
+    /// a write of this process, whose pending instant is live rather than
+    /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
+        self.validate_for_table_service().await?;
+        crate::write::rollback::rollback_pending_compactions(self).await?;
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// [`Self::reload_timeline_for_write`] for a clustering, which rolls back
+    /// nothing here: like a compaction it may run alongside a write of this
+    /// process, and a pending compaction is another verb's, whose file groups
+    /// the clustering's plan leaves out.
+    pub(crate) async fn reload_timeline_for_clustering(&mut self) -> Result<()> {
+        self.validate_for_table_service().await?;
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// The checks of [`Self::validate_for_write`] for a table service, whose
+    /// completion is not checked against the counts a write takes as it lists.
+    async fn validate_for_table_service(&mut self) -> Result<()> {
         self.clear_read_caches();
         self.validate_for_write(async { Ok(()) }).await?;
         self.completed_writes_before_listing = None;
         self.scheduled_clusterings_before_listing = None;
-        self.timeline.reload_completed_commits().await?;
-        self.clear_read_caches_for_write();
         Ok(())
     }
 
@@ -1224,54 +1243,29 @@ impl Table {
         self.end_write(result).await
     }
 
-    /// Compact a merge-on-read table (experimental), as Java's table service
-    /// client compacts inline: run every pending compaction, oldest first,
-    /// then schedule a compaction with [`Self::schedule_compaction`] and run
-    /// it. A pending compaction whose heartbeat is live is running in another
-    /// handle or process and is left to it.
-    ///
-    /// Whether a compaction is scheduled follows Java's trigger and strategy
-    /// (see [`Self::plan_compaction`]): by default once five delta commits
-    /// have completed since the latest compaction
-    /// (`hoodie.compact.inline.max.delta.commits`). Each compacted file group
-    /// gets a new base file holding its merged rows, and the instant
-    /// completes as a `commit`.
+    /// Compact a merge-on-read table (experimental): every file group whose
+    /// latest file slice carries log files gets a new base file holding its
+    /// merged rows, under one compaction instant that completes as a `commit`.
+    /// A file group a pending clustering plans is left out.
     ///
     /// Rows keep their `_hoodie_commit_time`, so incremental reads see no new
-    /// rows from a compaction. Returns the result of the latest compaction it
-    /// completed, whose `requested_time` is `None` when it completed none.
+    /// rows from a compaction. Returns a result whose `requested_time` is
+    /// `None` when no file group had log files, in which case nothing is
+    /// written.
     ///
     /// Compaction also runs on its own after a delta commit when
-    /// `hoodie.compact.inline` is `true`.
+    /// `hoodie.compact.inline` is `true` and the completed delta commits since
+    /// the latest compaction reach `hoodie.compact.inline.max.delta.commits`
+    /// (default 5).
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] on a copy-on-write table, which has no log files to
-    /// compact, on a table version this crate does not write, while the table still holds a
-    /// METADATA_ONLY bootstrap skeleton, and when `hoodie.read.file.group.reader.version` is `1`,
-    /// which would persist wrong rows.
+    /// compact, while the table still holds a METADATA_ONLY bootstrap skeleton, and when
+    /// `hoodie.read.file.group.reader.version` is `1`, which would persist wrong rows.
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::compact_table(self)).await;
-        self.end_write(result).await
-    }
-
-    /// Schedule a compaction of a merge-on-read table (experimental): plan it
-    /// as [`Self::plan_compaction`] does, under the table lock, and store the
-    /// plan in a `.compaction.requested` instant for [`Self::run_compaction`]
-    /// or any engine to run. Returns the instant time, or `None` when nothing
-    /// is due and no instant is written (Java `scheduleCompaction`).
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::plan_compaction`], [`CoreError::Unsupported`] on
-    /// a table version this crate does not write and when
-    /// `hoodie.read.file.group.reader.version` is `1`, which would persist
-    /// wrong rows, and [`CoreError::WriteConflict`] when another writer took
-    /// the instant time.
-    pub async fn schedule_compaction(&mut self) -> Result<Option<String>> {
-        let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::schedule_compaction(self)).await;
         self.end_write(result).await
     }
 
@@ -1292,92 +1286,12 @@ impl Table {
     /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
     /// [`CoreError::Unsupported`] on a table version this crate does not
     /// write (version 6 included), on a table that does not populate meta
-    /// fields, while the table holds a bootstrap skeleton, and when
-    /// `hoodie.read.file.group.reader.version` is `1`,
-    /// [`CoreError::InvalidValue`] when `hoodie.clustering.max.parallelism` or
-    /// `hoodie.clustering.plan.strategy.max.bytes.per.group` is not a count,
-    /// before anything is stored, and [`CoreError::WriteConflict`] when another
-    /// writer took the instant time.
+    /// fields, while the table holds a bootstrap skeleton, and on a merge-on-read
+    /// table when `hoodie.read.file.group.reader.version` is `1`, and
+    /// [`CoreError::WriteConflict`] when another writer took the instant time.
     pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::schedule_clustering(self)).await;
-        self.end_write(result).await
-    }
-
-    /// Cluster the table (experimental), as Java's table service client
-    /// clusters inline: run every pending clustering, oldest first, then
-    /// schedule one with [`Self::schedule_clustering`] and run it. A pending
-    /// clustering whose heartbeat is live is running in another handle or
-    /// process and is left to it, and one this build cannot run stays pending.
-    /// As with Java's default conflict resolution strategy, a clustering is not
-    /// checked against commits that completed since it was planned: writers
-    /// into its file groups are refused instead.
-    ///
-    /// Whether a clustering is scheduled follows Java's strategy and, when
-    /// `hoodie.clustering.inline` is set, its trigger: by default once four
-    /// commits have completed since the latest clustering
-    /// (`hoodie.clustering.inline.max.commits`). Each planned group of small
-    /// file groups is rewritten into the plan's number of new file groups,
-    /// sorted by `hoodie.clustering.plan.strategy.sort.columns` when set, and
-    /// the instant completes as a `replacecommit` that replaces the planned
-    /// file groups.
-    ///
-    /// Rows keep their `_hoodie_commit_time`, so incremental reads see no new
-    /// rows from a clustering. Returns the result of the latest clustering it
-    /// completed, whose `requested_time` is `None` when it completed none.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::schedule_clustering`].
-    pub async fn cluster(&mut self) -> Result<ClusteringResult> {
-        let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::cluster_table(self)).await;
-        self.end_write(result).await
-    }
-
-    /// Run the pending clustering `instant` from its plan (experimental),
-    /// whichever engine scheduled it, and complete it as a `replacecommit`
-    /// (Java `cluster(instant)`). A clustering a crash left inflight is first
-    /// rolled back by a rollback instant and reverted to requested, keeping
-    /// its plan.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
-    /// clustering, with [`CoreError::WriteConflict`] when its heartbeat is
-    /// live, as it is while another handle or process runs it. Fails with
-    /// [`CoreError::Unsupported`] as [`Self::schedule_clustering`] does, and,
-    /// before the instant moves to inflight, for a plan of another execution
-    /// strategy, over a bootstrap file, or with a sort column that is nested,
-    /// not a column or ambiguous; with [`CoreError::InvalidValue`] for a
-    /// `hoodie.clustering.max.parallelism` or
-    /// `hoodie.clustering.plan.strategy.max.bytes.per.group` that is not a
-    /// count; and with [`CoreError::FileGroup`] for a plan naming a file gone
-    /// from storage.
-    pub async fn run_clustering(&mut self, instant: &str) -> Result<ClusteringResult> {
-        let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::run_clustering(self, instant)).await;
-        self.end_write(result).await
-    }
-
-    /// Run the pending compaction `instant` from its plan (experimental),
-    /// whichever engine scheduled it, and complete it as a `commit` (Java
-    /// `compact(instant)`). A compaction a crash left inflight is first rolled
-    /// back by a rollback instant and reverted to requested, keeping its
-    /// plan.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
-    /// compaction, with [`CoreError::WriteConflict`] when its heartbeat is
-    /// live, as it is while another handle or process runs it, and with
-    /// [`CoreError::Unsupported`] as [`Self::compact`] does (a copy-on-write
-    /// table, a table version this crate does not write, a METADATA_ONLY
-    /// bootstrap skeleton, `hoodie.read.file.group.reader.version` `1`) or for
-    /// a plan operation over a bootstrap file.
-    pub async fn run_compaction(&mut self, instant: &str) -> Result<CompactionResult> {
-        let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::run_compaction(self, instant)).await;
         self.end_write(result).await
     }
 
@@ -6643,10 +6557,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut compactor =
-            Table::new_with_options(&uri, [("hoodie.compact.inline.max.delta.commits", "1")])
-                .await
-                .unwrap();
+        let mut compactor = Table::new(&uri).await.unwrap();
         let storage = compactor.file_system_view.storage.clone();
         let store = BeforeRequestStore::before_put(
             storage.object_store.clone(),

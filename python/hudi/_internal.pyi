@@ -1151,63 +1151,25 @@ class HudiTable:
         ...
     def compact(self) -> "HudiCompactionResult":
         """
-        Compact a merge-on-read table (experimental), as Java's table service client
-        compacts inline: run every pending compaction, oldest first, then schedule one
-        with :meth:`schedule_compaction` and run it. A pending compaction whose
-        heartbeat is live is running elsewhere and is left to it. Each compacted file
-        group gets a new base file holding its merged rows. Rows keep their commit
-        time, so incremental reads see no new rows from a compaction.
-
-        Whether a compaction is scheduled follows Java's trigger and strategy (see
-        :meth:`plan_compaction`): by default once five delta commits have completed
-        since the latest compaction (``hoodie.compact.inline.max.delta.commits``).
+        Compact a merge-on-read table (experimental): every file group whose latest
+        file slice carries log files gets a new base file holding its merged rows, under one
+        compaction instant that completes as a commit. A file group a pending clustering
+        plans is left out. Rows keep their commit time, so incremental reads see no new
+        rows from a compaction.
 
         Compaction also runs on its own after a delta commit when the table was
         opened with ``hoodie.compact.inline`` (in the write call) or
-        ``hoodie.datasource.compaction.async.enable`` (scheduled in the write call and
-        run on a background task, see :meth:`await_compaction`) set to ``true``. Both
-        are off by default.
+        ``hoodie.datasource.compaction.async.enable`` (on a background task, see
+        :meth:`await_compaction`) set to ``true`` and the completed delta commits
+        since the latest compaction reach ``hoodie.compact.inline.max.delta.commits``
+        (default 5). Both are off by default.
 
         Returns:
-            HudiCompactionResult: The latest compaction completed; its
-            ``requested_time`` is ``None`` when none was.
+            HudiCompactionResult: No commit is created when no file group has log files.
 
         Raises:
             HudiCoreError: If the table is copy-on-write, or if
                 ``hoodie.read.file.group.reader.version`` is ``1``.
-        """
-        ...
-    def schedule_compaction(self) -> Optional[str]:
-        """
-        Schedule a compaction of a merge-on-read table (experimental): plan it as
-        :meth:`plan_compaction` does, under the table lock, and store the plan in a
-        ``.compaction.requested`` instant for :meth:`run_compaction` or any engine to run.
-
-        Returns:
-            Optional[str]: The compaction instant time, or ``None`` when nothing is due
-            and no instant is written.
-
-        Raises:
-            HudiCoreError: If the table is copy-on-write, a compaction option is invalid
-                or unsupported, or the table version is not written by this library.
-        """
-        ...
-    def run_compaction(self, instant: str) -> "HudiCompactionResult":
-        """
-        Run the pending compaction at ``instant`` from its plan (experimental),
-        whichever engine scheduled it, and complete it as a commit. A compaction a
-        crash left inflight is first rolled back and reverted to requested, keeping its
-        plan.
-
-        Parameters:
-            instant (str): The requested time of the pending compaction.
-
-        Returns:
-            HudiCompactionResult: The completed compaction.
-
-        Raises:
-            HudiCoreError: If ``instant`` is not a pending compaction, or its heartbeat
-                is live because another handle or process runs it.
         """
         ...
     def plan_compaction(self, instant_time: Optional[str] = None) -> Optional[str]:
@@ -1544,11 +1506,11 @@ class HudiClusteringResult:
 @dataclass(init=False)
 class HudiCompactionResult:
     """
-    Outcome of :meth:`HudiTable.compact` and :meth:`HudiTable.run_compaction`.
+    Outcome of :meth:`HudiTable.compact`.
 
     Attributes:
         requested_time (Optional[str]): Requested time of the completed compaction commit,
-            or ``None`` when no compaction was completed.
+            or ``None`` when no file group had log files and nothing was written.
         completion_time (Optional[str]): When the commit completed, or ``None`` when
             nothing was written or the timeline records no completion times.
         num_file_groups (int): File groups that received a new base file.

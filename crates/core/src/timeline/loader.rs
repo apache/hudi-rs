@@ -485,15 +485,18 @@ impl TimelineLoader {
         Ok(self.storage.list_files(Some(&dir)).await?)
     }
 
-    /// [`Self::list_active_files`], taking the layout-2 listing from `prelisted`
-    /// when it is of this loader's directory on this loader's storage. Any
-    /// other listing is ignored.
+    /// [`Self::list_active_files`], taking the listing from `prelisted` when it
+    /// is of this loader's directory on this loader's storage. Any other
+    /// listing is ignored.
     pub(crate) async fn list_active_files_with(
         &self,
         prelisted: Option<PrelistedTimeline>,
     ) -> Result<Vec<FileMetadata>> {
         if let Some(listing) = prelisted
-            && matches!(self.layout, TimelineLayout::V2Active)
+            && matches!(
+                self.layout,
+                TimelineLayout::V1Active | TimelineLayout::V2Active
+            )
             && listing.dir == self.get_timeline_dir()
             && listing.base_url == self.storage.base_url
         {

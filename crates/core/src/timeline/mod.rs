@@ -1289,7 +1289,6 @@ mod tests {
             .with_metadata_table_enabled(false)
             .with_option("hoodie.keep.min.commits", "3")
             .with_option("hoodie.keep.max.commits", "4")
-            .with_option("hoodie.compact.inline.max.delta.commits", "1")
             .create()
             .await
             .unwrap();
