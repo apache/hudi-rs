@@ -2515,36 +2515,92 @@ async fn test_single_writer_refuses_unsupported_settings() {
             .unwrap_or_else(|e| panic!("{key}={value}: {e}"));
     }
 
-    // A table that already stores one stays refused, naming the key: a write
-    // refuses it, and a handle passing another value fails to open, since the
-    // value conflicts with the stored one.
-    let key = "hoodie.write.concurrency.mode";
+    // A table that already stores unsupported concurrency or lock settings stays
+    // refused by default, while overriding them with supported options lets writes
+    // run without editing `hoodie.properties`.
+    let mode_key = "hoodie.write.concurrency.mode";
+    let provider_key = "hoodie.write.lock.provider";
     let properties = dir.path().join(".hoodie/hoodie.properties");
     let mut text = std::fs::read_to_string(&properties).unwrap();
-    text.push_str(&format!("{key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
+    text.push_str(&format!("{mode_key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
+    text.push_str(&format!(
+        "{provider_key}=org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider\n"
+    ));
     std::fs::write(&properties, text).unwrap();
     let before = timeline();
     let mut stored = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    assert!(
+        !stored.read(&ReadOptions::new()).await.unwrap().is_empty(),
+        "table with stored unsupported concurrency settings remains readable"
+    );
     let error = stored
         .append([batch(&[("d", "sf", 4, 0)])])
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, CoreError::Unsupported(message) if message.contains(key)),
+        matches!(&error, CoreError::Unsupported(message) if message.contains(mode_key)),
         "{error}"
     );
-    let error = Table::new_with_options(dir.path().to_str().unwrap(), [(key, "single_writer")])
+    // Overriding only the concurrency mode leaves the persisted lock provider refused.
+    let mut mode_only =
+        Table::new_with_options(dir.path().to_str().unwrap(), [(mode_key, "SINGLE_WRITER")])
+            .await
+            .unwrap();
+    let error = mode_only
+        .append([batch(&[("d", "sf", 4, 0)])])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Unsupported(message) if message.contains(provider_key)),
+        "{error}"
+    );
+    // Overriding with another unsupported value still refuses on write.
+    let mut unsupported_override = Table::new_with_options(
+        dir.path().to_str().unwrap(),
+        [(mode_key, "NON_BLOCKING_CONCURRENCY_CONTROL")],
+    )
+    .await
+    .unwrap();
+    let error = unsupported_override
+        .append([batch(&[("d", "sf", 4, 0)])])
         .await
         .unwrap_err();
     assert!(
         matches!(
             &error,
-            CoreError::Config(crate::config::error::ConfigError::ConflictingTableProperties(details))
-                if details.contains(key)
+            CoreError::Unsupported(message)
+                if message.contains(mode_key)
+                    && message.contains("NON_BLOCKING_CONCURRENCY_CONTROL")
         ),
         "{error}"
     );
     assert_eq!(timeline(), before);
+
+    // Overriding both with supported values lets writes proceed.
+    for (mode, provider, id) in [
+        (
+            "SINGLE_WRITER",
+            "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
+            "d",
+        ),
+        (
+            "single_writer",
+            "org.apache.hudi.client.transaction.lock.InProcessLockProvider",
+            "e",
+        ),
+    ] {
+        let mut overridden = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [(mode_key, mode), (provider_key, provider)],
+        )
+        .await
+        .unwrap();
+        overridden
+            .append([batch(&[(id, "sf", 4, 0)])])
+            .await
+            .unwrap_or_else(|e| panic!("{mode} + {provider}: {e}"));
+    }
+    assert!(timeline().len() > before.len());
 }
 
 /// `(id, city, ts, v)` of every merged row, whatever read settings the table holds.

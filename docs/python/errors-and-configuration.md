@@ -101,7 +101,9 @@ They reach a table from these places:
 - `.hoodie/hoodie.properties`, which `HudiTable.create` writes, including its `hudi_options`.
   These are the table's own settings: since 0.7.0, an option given when opening the table
   that conflicts with one of them raises `HudiCoreError` (`Conflicting user options with
-  hoodie.properties`).
+  hoodie.properties`), except for read configs (`HudiReadConfig`), `hoodie.write.concurrency.mode`,
+  and `hoodie.write.lock.provider`, where a stored value acts as a default that opening options
+  can override.
 - The options given when opening the table: `HudiTable(uri, options)` or `HudiTableBuilder`.
 - `hudi-defaults.conf` (see [Storage and credentials](storage-and-credentials.md#shared-hudi-configs)),
   for keys set in neither place above.

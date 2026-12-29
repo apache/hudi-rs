@@ -1703,6 +1703,150 @@ async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
     );
 }
 
+/// A merge-on-read table that stores `hoodie.read.file.group.reader.version=1`
+/// (and unsupported concurrency/lock settings) in `hoodie.properties` still
+/// refuses operations by default, while opening with supported overrides lets
+/// predicate update, predicate delete, compaction, and background compaction run.
+#[tokio::test]
+async fn test_mor_writes_override_persisted_reader_version_and_concurrency() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let reader_version_key = HudiReadConfig::FileGroupReaderVersion.as_ref();
+    let mode_key = "hoodie.write.concurrency.mode";
+    let provider_key = "hoodie.write.lock.provider";
+    let in_process = "org.apache.hudi.core.transaction.lock.InProcessLockProvider";
+
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_option(reader_version_key, "1")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_flagged_batch(vec![
+            ("a", 1, 1, false),
+            ("b", 2, 1, false),
+            ("c", 3, 1, false),
+        ])])
+        .await
+        .unwrap();
+    table
+        .upsert([ordered_flagged_batch(vec![("b", 2, 2, true)])])
+        .await
+        .unwrap();
+
+    // Persist unsupported concurrency and lock provider settings alongside reader version 1.
+    let properties = dir.path().join(".hoodie/hoodie.properties");
+    let mut text = std::fs::read_to_string(&properties).unwrap();
+    text.push_str(&format!("{mode_key}=OPTIMISTIC_CONCURRENCY_CONTROL\n"));
+    text.push_str(&format!(
+        "{provider_key}=org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider\n"
+    ));
+    std::fs::write(&properties, text).unwrap();
+
+    let timeline = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let set_value = |v: i64| {
+        RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int64Array::from(vec![v])) as arrow::array::ArrayRef,
+        )])
+        .unwrap()
+    };
+
+    // With only concurrency/lock overridden, persisted reader version 1 still refuses
+    // compaction, predicate delete, and predicate update without touching the timeline.
+    let before = timeline();
+    let mut persisted_v1 = Table::new_with_options(
+        base_uri,
+        [(mode_key, "SINGLE_WRITER"), (provider_key, in_process)],
+    )
+    .await
+    .unwrap();
+    for (operation, error) in [
+        ("compaction", persisted_v1.compact().await.unwrap_err()),
+        (
+            "predicate delete",
+            persisted_v1.delete("value = 3").await.unwrap_err(),
+        ),
+        (
+            "predicate update",
+            persisted_v1
+                .update("value = 1", set_value(10))
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(&error, CoreError::Unsupported(message)
+                if message.starts_with(operation)
+                    && message.contains("hoodie.read.file.group.reader.version=1")),
+            "{operation}: {error}"
+        );
+    }
+    assert_eq!(timeline(), before);
+
+    // Overriding reader version to 2 alongside single-writer concurrency lets
+    // predicate update, predicate delete, and compaction succeed.
+    let mut overridden = Table::new_with_options(
+        base_uri,
+        [
+            (reader_version_key, "2"),
+            (mode_key, "SINGLE_WRITER"),
+            (provider_key, in_process),
+        ],
+    )
+    .await
+    .unwrap();
+    overridden.update("value = 1", set_value(10)).await.unwrap();
+    overridden.delete("value = 3").await.unwrap();
+    assert!(overridden.compact().await.unwrap().requested_time.is_some());
+    let rows = overridden.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        ordered_flagged_rows(&rows),
+        [("a".to_string(), 10, 1, false)]
+    );
+
+    // Background async compaction reopens the table via `build_with_resolved_options`
+    // and must keep the caller's overrides rather than reverting to `hoodie.properties`.
+    let mut async_table = Table::new_with_options(
+        base_uri,
+        [
+            (reader_version_key, "2"),
+            (mode_key, "SINGLE_WRITER"),
+            (provider_key, in_process),
+            ("hoodie.datasource.compaction.async.enable", "true"),
+            ("hoodie.compact.inline.max.delta.commits", "1"),
+        ],
+    )
+    .await
+    .unwrap();
+    async_table
+        .upsert([ordered_flagged_batch(vec![("a", 20, 3, false)])])
+        .await
+        .unwrap();
+    let compacted = async_table
+        .await_compaction()
+        .await
+        .unwrap()
+        .expect("background compaction should run");
+    assert!(compacted.requested_time.is_some());
+    let rows = async_table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        ordered_flagged_rows(&rows),
+        [("a".to_string(), 20, 3, false)]
+    );
+}
+
 #[tokio::test]
 async fn test_merge_on_read_writes_parquet_logs_and_merges_snapshot() {
     let dir = tempdir().unwrap();
