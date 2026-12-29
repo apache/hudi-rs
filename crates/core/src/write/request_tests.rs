@@ -1674,3 +1674,22 @@ async fn test_pending_clustering_plan_requests() {
         assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
     }
 }
+
+/// Another engine deletes the backup of `hoodie.properties` once the new file
+/// is complete, so a write that finds neither reads the file again.
+#[tokio::test]
+async fn test_write_without_table_properties_reads_the_file_again() {
+    let (_, requests) = requests_of(TableTypeValue::CopyOnWrite, async |table| {
+        let base = table.base_url().to_file_path().unwrap();
+        std::fs::remove_file(base.join(".hoodie/hoodie.properties")).unwrap();
+        table.upsert([batch(&ids(0..1), 3)]).await.unwrap_err();
+    })
+    .await;
+    let read: Vec<&str> = requests
+        .iter()
+        .filter(|r| !r.path.contains("/.hoodie/metadata/"))
+        .filter_map(|r| r.path.split_once("/.hoodie/hoodie.properties"))
+        .map(|(_, suffix)| suffix)
+        .collect();
+    assert_eq!(read, ["", ".backup", ""]);
+}

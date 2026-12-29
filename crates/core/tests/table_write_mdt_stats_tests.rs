@@ -970,27 +970,57 @@ async fn test_open_handle_follows_a_removed_or_added_metadata_table() {
     assert_eq!(timeline_file_count(dir.path()), instants);
 }
 
-/// An update of `hoodie.properties` cut short leaves an empty file. Taken as
-/// it is, it would read as a table without a metadata table, which the write
-/// then leaves stale.
+/// Java updates `hoodie.properties` by storing a backup, deleting the file,
+/// writing it again, and deleting the backup. A write that starts in between
+/// reads the backup, and one that finds no complete file stops.
 #[tokio::test]
-async fn test_open_handle_refuses_to_write_on_empty_table_properties() {
-    let dir = tempdir().unwrap();
-    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
-    table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
-    let properties = dir.path().join(".hoodie/hoodie.properties");
-    let stored = std::fs::read(&properties).unwrap();
-    let instants = timeline_file_count(dir.path());
+async fn test_open_handle_writes_from_the_table_properties_backup() {
+    for left in [None, Some(""), Some("hoodie.table.version=9\nhoodie.tab")] {
+        let ctx = format!("{left:?}");
+        let dir = tempdir().unwrap();
+        let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+        table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
+        let file = dir.path().join(".hoodie/hoodie.properties");
+        let backup = dir.path().join(".hoodie/hoodie.properties.backup");
+        let start_update = || {
+            std::fs::rename(&file, &backup).unwrap();
+            if let Some(left) = left {
+                std::fs::write(&file, left).unwrap();
+            }
+        };
 
-    std::fs::write(&properties, "").unwrap();
-    let err = table
-        .upsert([batch(vec![("a", "sf", 2)])])
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("hoodie.table.name"), "{err}");
-    assert_eq!(timeline_file_count(dir.path()), instants);
+        start_update();
+        let updated = table.upsert([batch(vec![("a", "sf", 2)])]).await.unwrap();
+        assert_eq!(counts(&updated), (1, 0, 0), "{ctx}");
 
-    std::fs::write(&properties, stored).unwrap();
-    let updated = table.upsert([batch(vec![("a", "sf", 2)])]).await.unwrap();
-    assert_eq!(counts(&updated), (1, 0, 0));
+        // The write takes the partitions the backup lists.
+        std::fs::rename(&backup, &file).unwrap();
+        let inflight = "hoodie.table.metadata.partitions.inflight";
+        set_table_props(dir.path(), &[(inflight, "record_index")]);
+        start_update();
+        let instants = timeline_file_count(dir.path());
+        let err = table
+            .upsert([batch(vec![("a", "sf", 3)])])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(inflight), "{ctx}: {err}");
+
+        let stored = std::fs::read(&backup).unwrap();
+        std::fs::remove_file(&backup).unwrap();
+        let err = table
+            .upsert([batch(vec![("a", "sf", 3)])])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("hoodie.table.name"),
+            "{ctx}: {err}"
+        );
+        assert_eq!(timeline_file_count(dir.path()), instants, "{ctx}");
+        std::fs::write(&file, stored).unwrap();
+        assert_eq!(
+            stored_rows(dir.path()).await,
+            [("a".to_string(), 2)],
+            "{ctx}"
+        );
+    }
 }

@@ -318,30 +318,6 @@ impl TableBuilder {
     }
 }
 
-/// The table's stored properties and their last-modified time.
-pub(crate) async fn read_table_properties(
-    storage: &Storage,
-) -> Result<(HashMap<String, String>, DateTime<Utc>)> {
-    let (bytes, last_modified) = match storage
-        .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-        .await
-    {
-        Ok(found) => found,
-        // A backup without the file is a table-config update in progress,
-        // not a missing table.
-        Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
-            if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
-        {
-            return Err(CoreError::TableNotFound(format!(
-                "no Hudi table at '{}': {e}",
-                storage.base_url
-            )));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    Ok((parse_properties(&bytes)?, last_modified))
-}
-
 /// Add storage options from env vars for keys starting with `HOODIE_ENV_` or cloud storage
 /// prefixes, without overriding options already present.
 ///
@@ -557,7 +533,24 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (table_properties, last_modified) = read_table_properties(&storage).await?;
+        let (bytes, last_modified) = match storage
+            .get_file_data_and_last_modified(".hoodie/hoodie.properties")
+            .await
+        {
+            Ok(found) => found,
+            // A backup without the file is a table-config update in progress,
+            // not a missing table.
+            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+            {
+                return Err(CoreError::TableNotFound(format!(
+                    "no Hudi table at '{}': {e}",
+                    storage.base_url
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)
     }

@@ -46,6 +46,7 @@ use crate::Result;
 use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
+use crate::config::properties::parse_properties;
 use crate::config::read::HudiReadConfig;
 use crate::config::table::HudiTableConfig::PartitionFields;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
@@ -71,6 +72,7 @@ use crate::schema::resolver::{
 use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
@@ -864,19 +866,11 @@ impl Table {
     ) -> Result<T> {
         self.validate_configs_for_write()?;
         let (properties, layout, beside) = futures::join!(
-            builder::read_table_properties(&self.file_system_view.storage),
+            self.reread_table_properties(),
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
         );
-        let (properties, _) = properties?;
-        if !properties.contains_key(HudiTableConfig::TableName.as_ref()) {
-            return Err(CoreError::Write(format!(
-                "cannot write to '{}': its .hoodie/hoodie.properties has no {}, as after an \
-                 interrupted update of the file",
-                self.base_url(),
-                HudiTableConfig::TableName.as_ref()
-            )));
-        }
+        let properties = properties?;
         if self.adopt_metadata_partitions(&properties) {
             self.validate_configs_for_write()?;
             crate::write::metadata::ensure_supported_metadata_layout(self).await?;
@@ -888,6 +882,31 @@ impl Table {
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    async fn reread_table_properties(&self) -> Result<HashMap<String, String>> {
+        let storage = &self.file_system_view.storage;
+        let file = ".hoodie/hoodie.properties";
+        let backup = ".hoodie/hoodie.properties.backup";
+        for path in [file, backup, file] {
+            let bytes = match storage.get_file_data(path).await {
+                Ok(bytes) => bytes,
+                Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if let Ok(properties) = parse_properties(&bytes)
+                && properties.contains_key(HudiTableConfig::TableName.as_ref())
+            {
+                return Ok(properties);
+            }
+        }
+        Err(CoreError::Write(format!(
+            "cannot write to '{}': neither {file} nor {backup} holds a {}",
+            self.base_url(),
+            HudiTableConfig::TableName.as_ref()
+        )))
     }
 
     /// Take which metadata partitions the table has from its stored

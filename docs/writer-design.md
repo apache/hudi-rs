@@ -430,9 +430,19 @@ of only its own keys and then find every other key missing, or leave a
 partition the other engine enabled stale. So every write to a table of version
 8 or 9 rereads `hoodie.table.metadata.partitions`, its `.inflight` list and
 `hoodie.table.index.defs.path` as it begins, and repeats the checks above when
-they changed. A `hoodie.properties` without a table name, which an interrupted
-update leaves, fails the write: it would read as a table without a metadata
-table.
+they changed.
+
+Java updates `hoodie.properties` by storing `hoodie.properties.backup`,
+deleting the file, writing it again, and deleting the backup. A write that
+starts in between finds no file, or one without a table name, and takes the
+backup. Both list only metadata partitions whose files exist, since Java takes
+a partition off the list before it drops the files. Finding neither, the write
+reads the file once more, because an update deletes the backup only when the
+new file is complete. When that fails too, the write stops: an empty file would
+read as a table without a metadata table. Opening a table does not take the
+backup: while Java upgrades a version 6 table, the stored version is still 6
+after the timeline has moved, and the backup would keep such an open possible
+for longer.
 
 Reading merges base HFile records with log records using
 `MetadataPayloadMerger` (`metadata/payload_merger.rs`), the native equivalent
