@@ -27,6 +27,7 @@ use hudi_core::config::error::ConfigError;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
+use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
@@ -2617,6 +2618,181 @@ async fn test_mor_log_rows_name_their_file_group() {
             let file_id = name.split('_').next().unwrap();
             assert!(file_groups.iter().any(|id| id == file_id), "{name}");
         }
+    }
+}
+
+/// On a table with CDC enabled, the stat of each log file lists the logs its
+/// file slice already had, and the slice's base file: a change data capture
+/// query reads a changed row's previous image from the files the stat names. A
+/// table without CDC lists the new log file only.
+#[tokio::test]
+async fn test_delta_write_stats_list_the_slice_logs_with_cdc() {
+    const CDC: &str = "hoodie.table.cdc.enabled";
+    for cdc in ["true", "false"] {
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(uri)
+            .with_table_name("trips")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_record_index_enabled(true)
+            .create()
+            .await
+            .unwrap();
+        // One file group in each of two partitions, which must not mix.
+        let seed = [
+            ("a", "sf", 1),
+            ("b", "sf", 1),
+            ("c", "nyc", 1),
+            ("d", "nyc", 1),
+            ("e", "nyc", 1),
+        ];
+        table.append([city_batch(seed.to_vec())]).await.unwrap();
+        rewrite_table_props(dir.path(), &[CDC], &[(CDC, cdc)]);
+        let mut table = Table::new(uri).await.unwrap();
+        let base_instant = table.timeline.completed_commits[0].requested_time.clone();
+        // The base file of each file group's latest slice.
+        let base_files = async |table: &Table| -> HashMap<String, String> {
+            let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+            let base_file = |slice: &FileSlice| slice.base_file.as_ref().unwrap().file_name();
+            slices
+                .iter()
+                .map(|slice| (slice.file_id().to_string(), base_file(slice)))
+                .collect()
+        };
+        let seeded = base_files(&table).await;
+
+        // (file group, base file, previous commit, log files) of each log file
+        // the latest commit wrote.
+        let stats = async |table: &Table| {
+            let instant = table.timeline.completed_commits.last().unwrap().clone();
+            let json = table
+                .timeline
+                .get_instant_metadata_in_json(&instant)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let partitions = json["partitionToWriteStats"].as_object().unwrap().clone();
+            let mut stats: Vec<(String, String, Option<String>, Vec<String>)> = Vec::new();
+            for stat in partitions.values().flat_map(|s| s.as_array().unwrap()) {
+                let text = |key: &str| stat[key].as_str().unwrap_or_default().to_string();
+                let path = text("path");
+                let (_, name) = path.rsplit_once('/').unwrap();
+                if name.starts_with('.') {
+                    let logs: Vec<String> =
+                        serde_json::from_value(stat["logFiles"].clone()).unwrap();
+                    assert_eq!(logs.last().map(String::as_str), Some(name));
+                    let previous = stat["prevCommit"].as_str().map(str::to_string);
+                    stats.push((text("fileId"), text("baseFile"), previous, logs));
+                }
+            }
+            stats.sort();
+            stats
+        };
+
+        let both = city_batch(vec![("a", "sf", 2), ("c", "nyc", 2)]);
+        table.upsert([both]).await.unwrap();
+        let first = stats(&table).await;
+        assert_eq!(first.len(), 2);
+        let mut logs: HashMap<String, Vec<String>> = HashMap::new();
+        for (file_id, base_file, previous, names) in &first {
+            assert_eq!(base_file, &seeded[file_id]);
+            assert_eq!(previous.as_ref(), Some(&base_instant));
+            assert_eq!(names.len(), 1);
+            logs.insert(file_id.clone(), names.clone());
+        }
+
+        for write in ["upsert", "update", "delete_keys", "delete", "move"] {
+            match write {
+                "upsert" => table.upsert([city_batch(vec![("a", "sf", 3)])]).await,
+                "update" => {
+                    let set = RecordBatch::try_from_iter([(
+                        "value",
+                        Arc::new(Int64Array::from(vec![4])) as arrow::array::ArrayRef,
+                    )])
+                    .unwrap();
+                    table.update("id = 'a'", set).await
+                }
+                "delete_keys" => {
+                    let key = HoodieKey {
+                        record_key: "a".to_string(),
+                        partition_path: "city=sf".to_string(),
+                    };
+                    table.delete_keys([key]).await
+                }
+                "delete" => table.delete("value = 2").await,
+                // The key's old file group gets a log file of deletes.
+                _ => table.upsert([city_batch(vec![("b", "nyc", 5)])]).await,
+            }
+            .unwrap();
+            let written = stats(&table).await;
+            let [(file_id, base_file, previous, names)] = written.as_slice() else {
+                panic!("{write}: {written:?}");
+            };
+            let known = first.iter().find(|stat| stat.0 == *file_id).unwrap();
+            if cdc == "true" || write != "move" {
+                assert_eq!((base_file, previous), (&known.1, &known.2), "{write}");
+            } else {
+                assert_eq!((base_file.as_str(), previous), ("", &None));
+            }
+            let slice = logs.get_mut(file_id).unwrap();
+            let earlier = if cdc == "true" {
+                slice.clone()
+            } else {
+                Vec::new()
+            };
+            let mut listed = names[..names.len() - 1].to_vec();
+            listed.sort();
+            assert_eq!(listed, earlier, "cdc={cdc}, {write}");
+            slice.push(names.last().unwrap().clone());
+            slice.sort();
+        }
+
+        // One commit moves a key out of a file group and updates another of
+        // its keys: the group gets a log file of deletes, then one of data.
+        let mixed = city_batch(vec![("e", "sf", 6), ("d", "nyc", 6)]);
+        table.upsert([mixed]).await.unwrap();
+        let written = stats(&table).await;
+        let [deletes, data] = written.as_slice() else {
+            panic!("{written:?}");
+        };
+        assert_eq!(deletes.0, data.0);
+        assert!(deletes.3.last().unwrap().contains(".log.1_"), "{deletes:?}");
+        assert!(data.3.last().unwrap().contains(".log.2_"), "{data:?}");
+        let base = (seeded[&data.0].clone(), Some(base_instant.clone()));
+        assert_eq!((data.1.clone(), data.2.clone()), base);
+        let before = |stat: &(String, String, Option<String>, Vec<String>)| {
+            let mut names = stat.3[..stat.3.len() - 1].to_vec();
+            names.sort();
+            names
+        };
+        if cdc == "true" {
+            assert_eq!((deletes.1.clone(), deletes.2.clone()), base);
+            let mut earlier = logs[&deletes.0].clone();
+            assert_eq!(before(deletes), earlier);
+            earlier.push(deletes.3.last().unwrap().clone());
+            earlier.sort();
+            assert_eq!(before(data), earlier);
+        } else {
+            assert_eq!(before(deletes), Vec::<String>::new());
+            assert_eq!(before(data), Vec::<String>::new());
+        }
+
+        // A compaction starts a file slice without log files.
+        let compaction = table.compact().await.unwrap().requested_time;
+        let compacted = base_files(&table).await;
+        table
+            .upsert([city_batch(vec![("d", "nyc", 7)])])
+            .await
+            .unwrap();
+        let written = stats(&table).await;
+        let [(file_id, base_file, previous, names)] = written.as_slice() else {
+            panic!("{written:?}");
+        };
+        assert_ne!(base_file, &seeded[file_id]);
+        assert_eq!((base_file, previous), (&compacted[file_id], &compaction));
+        assert_eq!(names.len(), 1);
     }
 }
 
