@@ -4871,7 +4871,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_read_file_slice_from_paths_default_version_matches_version_one() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -5007,7 +5007,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_reads_base_only_slices_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -5046,7 +5046,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_reads_read_optimized_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -5072,7 +5072,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_merging_read_errors_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         let slice = slices
             .iter()

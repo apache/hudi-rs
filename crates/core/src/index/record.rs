@@ -1816,7 +1816,7 @@ mod tests {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../test/data/secondary_index/cow.zip");
         let dir = hudi_test::extract_test_table_fresh(&zip).join("cow");
-        let path = dir.to_str().unwrap();
+        let path = dir.as_str();
         // Open the table as it was when its indexes had just been created.
         let timeline = dir.join(".hoodie/timeline");
         let names: Vec<String> = std::fs::read_dir(&timeline)
