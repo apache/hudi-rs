@@ -460,8 +460,7 @@ engines, where the plan provides file paths.
 ```python
 from hudi import HudiFileGroupReader
 
-reader = HudiFileGroupReader(
-    "/table/base/path", {"hoodie.read.start.timestamp": "0"})
+reader = HudiFileGroupReader("/table/base/path")
 
 # Returns a PyArrow RecordBatch
 record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
@@ -470,12 +469,12 @@ record_batch = reader.read_file_slice_from_paths("relative/path.parquet", [])
 #### Rust
 
 ```rust,ignore
+use hudi::config::util::empty_options;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::table::ReadOptions;
 
 // Inside an async context
-let reader = FileGroupReader::new_with_options(
-    "/table/base/path", [("hoodie.read.start.timestamp", "0")]).await?;
+let reader = FileGroupReader::new_with_options("/table/base/path", empty_options()).await?;
 
 // Returns an Arrow RecordBatch
 let record_batch = reader
@@ -495,8 +494,7 @@ let record_batch = reader
 #include "arrow/c/abi.h"
 
 // Functions may throw rust::Error on failure
-auto reader = new_file_group_reader_with_options(
-    "/table/base/path", {"hoodie.read.start.timestamp=0"});
+auto reader = new_file_group_reader_with_options("/table/base/path", {});
 
 // Returns an ArrowArrayStream pointer
 std::vector<std::string> log_file_paths{};

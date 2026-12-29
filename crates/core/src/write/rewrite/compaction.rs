@@ -88,15 +88,107 @@ fn async_compactions() -> &'static std::sync::Mutex<AsyncCompactions> {
 
 /// The table's entry in the background-compaction registry: its base path,
 /// and its store when that was injected, since handles over different injected
-/// stores at one URI are different tables to their callers.
+/// stores at one URI are different tables to their callers. A store built from
+/// options is told apart by the endpoint or account it connects to, which the
+/// URL leaves out. These go in this key only: one endpoint can be written in
+/// several ways, which in the lock's key could give one table two locks.
 fn async_compaction_key(table: &Table) -> String {
-    let base_path = table_base_path(table);
-    if table.storage.object_store_injected {
-        let store = std::sync::Arc::as_ptr(&table.storage.object_store) as *const ();
+    registry_key(table_base_path(table), &table.storage)
+}
+
+/// [`async_compaction_key`] for a table at `base_path` over `storage`.
+fn registry_key(base_path: String, storage: &crate::storage::Storage) -> String {
+    if storage.object_store_injected {
+        let store = std::sync::Arc::as_ptr(&storage.object_store) as *const ();
         format!("{base_path}#{store:p}")
     } else {
-        base_path
+        match store_endpoint(&storage.base_url, &storage.options) {
+            Some(endpoint) => format!("{base_path}#{endpoint}"),
+            None => base_path,
+        }
     }
+}
+
+/// The endpoint or account the store connects to, under its canonical option
+/// name. As in `object_store`, an S3-specific endpoint wins over the general
+/// one. For S3 URLs, keep the regional endpoint even when implicit:
+/// the same bucket name can exist in different AWS partitions. An account
+/// named in the URL needs no option, and a trailing `/` doesn't count.
+fn store_endpoint(
+    url: &url::Url,
+    options: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    use object_store::ObjectStoreScheme;
+    use object_store::aws::AmazonS3ConfigKey;
+    use object_store::azure::AzureConfigKey;
+
+    let value_of = |value: &String| value.trim().trim_end_matches('/').to_string();
+    let pairs: Vec<String> = match ObjectStoreScheme::parse(url).ok()?.0 {
+        ObjectStoreScheme::AmazonS3 => {
+            let (mut s3_endpoint, mut endpoint) = (None, None);
+            let mut region = None;
+            let (mut virtual_hosted, mut express) = (false, false);
+            let enabled = |value: &str| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "on" | "yes" | "y"
+                )
+            };
+            for (key, value) in options {
+                match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
+                    Ok(AmazonS3ConfigKey::S3Endpoint) => s3_endpoint = Some(value_of(value)),
+                    Ok(AmazonS3ConfigKey::Endpoint) => endpoint = Some(value_of(value)),
+                    Ok(AmazonS3ConfigKey::Region) => region = Some(value.as_str()),
+                    Ok(AmazonS3ConfigKey::DefaultRegion) if region.is_none() => {
+                        region = Some(value.as_str());
+                    }
+                    Ok(AmazonS3ConfigKey::VirtualHostedStyleRequest) => {
+                        virtual_hosted = enabled(value)
+                    }
+                    Ok(AmazonS3ConfigKey::S3Express) => express = enabled(value),
+                    _ => {}
+                }
+            }
+            let name = AmazonS3ConfigKey::Endpoint.as_ref();
+            let Some(endpoint) = s3_endpoint.or(endpoint) else {
+                if express || !matches!(url.scheme(), "s3" | "s3a") {
+                    return None;
+                }
+                // Both addressing styles reach the same bucket at the regional default.
+                let region = region.unwrap_or("us-east-1");
+                return Some(format!("{name}=https://s3.{region}.amazonaws.com"));
+            };
+            let mut pairs = vec![format!("{name}={endpoint}")];
+            // With virtual hosting, object_store uses an explicit endpoint without appending the bucket.
+            if virtual_hosted {
+                let style = AmazonS3ConfigKey::VirtualHostedStyleRequest.as_ref();
+                pairs.push(format!("{style}=true"));
+            }
+            pairs
+        }
+        ObjectStoreScheme::MicrosoftAzure => {
+            // `az://container` names no account; `abfss://container@account.dfs...`
+            // and `https://account.blob...` name it in the host.
+            let url_names_account = url.host_str().is_some_and(|host| host.contains('.'));
+            let mut pairs: Vec<String> = options
+                .iter()
+                .filter_map(|(key, value)| {
+                    match key.to_ascii_lowercase().parse::<AzureConfigKey>().ok()? {
+                        AzureConfigKey::AccountName if url_names_account => None,
+                        key @ (AzureConfigKey::AccountName | AzureConfigKey::Endpoint) => {
+                            Some(format!("{}={}", key.as_ref(), value_of(value)))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            pairs
+        }
+        _ => return None,
+    };
+    (!pairs.is_empty()).then(|| pairs.join(","))
 }
 
 /// Whether a background compaction of the table is still running, through
@@ -1472,6 +1564,140 @@ mod tests {
             .expect("the first handle's compaction");
         assert_eq!((result.num_file_groups, result.num_log_files), (1, 1));
         assert_eq!(table.await_compaction().await.unwrap(), None);
+    }
+
+    /// Stores at one URL on two endpoints or accounts are two tables, so neither
+    /// gets the other's compaction. `s3a://` on one endpoint and `s3://` on
+    /// another share a base path key, so only the endpoint tells them apart.
+    #[test]
+    fn test_store_endpoint_tells_stores_at_one_url_apart() {
+        let endpoint = |url: &str, options: &[(&str, &str)]| {
+            let options = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            store_endpoint(&url::Url::parse(url).unwrap(), &options)
+        };
+        let one = endpoint("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        let two = endpoint("s3a://bucket/t", &[("aws_endpoint", "http://two:9000")]);
+        assert!(one.is_some());
+        assert_ne!(one, two);
+        assert_eq!(
+            one,
+            endpoint("s3a://bucket/t", &[("endpoint", "http://one:9000")])
+        );
+        assert_ne!(
+            endpoint("az://container/t", &[("azure_storage_account_name", "one")]),
+            endpoint("az://container/t", &[("azure_storage_account_name", "two")]),
+        );
+        assert_eq!(
+            endpoint(
+                "abfss://c@acct.dfs.core.windows.net/t",
+                &[("azure_storage_account_name", "acct")]
+            ),
+            None
+        );
+        assert_eq!(
+            endpoint("s3://bucket/t", &[]).as_deref(),
+            Some("aws_endpoint=https://s3.us-east-1.amazonaws.com")
+        );
+        assert_eq!(
+            endpoint(
+                "s3://bucket--use1-az1--x-s3/t",
+                &[("aws_s3_express", "true")]
+            ),
+            None
+        );
+        assert_eq!(
+            endpoint("file:///t", &[("aws_endpoint", "http://one:9000")]),
+            None
+        );
+    }
+
+    /// Two tables at one URL whose stores connect to different endpoints get
+    /// separate entries; building their storage makes no request.
+    #[test]
+    fn test_registry_key_tells_endpoints_apart() {
+        let key = |base_path: &str, options: &[(&str, &str)]| {
+            let options: std::collections::HashMap<String, String> = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let configs = crate::config::HudiConfigs::new([(
+                crate::config::table::HudiTableConfig::BasePath.as_ref(),
+                base_path,
+            )]);
+            let storage =
+                crate::storage::Storage::new(Arc::new(options), Arc::new(configs)).unwrap();
+            registry_key(crate::write::lock::table_lock_key(base_path), &storage)
+        };
+        let one = key("s3://bucket/t", &[("aws_endpoint", "http://one:9000")]);
+        assert_ne!(
+            one,
+            key("s3://bucket/t", &[("aws_endpoint", "http://two:9000")])
+        );
+        assert_ne!(one, key("s3://bucket/t", &[]));
+        // Every way of naming the endpoint `one` is one entry.
+        for options in [
+            &[("aws_endpoint", "http://one:9000/")][..],
+            &[("aws_endpoint_url", "http://one:9000")],
+            &[("AWS_ENDPOINT_URL", "http://one:9000")],
+            &[("aws_endpoint_url_s3", "http://one:9000")],
+            &[
+                ("AWS_ENDPOINT_URL_S3", "http://one:9000"),
+                ("aws_endpoint", "http://two:9000"),
+            ],
+        ] {
+            assert_eq!(one, key("s3://bucket/t", options), "{options:?}");
+        }
+        for options in [
+            &[("AWS_ENDPOINT_URL", "http://two:9000")][..],
+            &[("aws_endpoint_url_s3", "http://two:9000")],
+            &[
+                ("aws_endpoint_url_s3", "http://two:9000"),
+                ("aws_endpoint", "http://one:9000"),
+            ],
+        ] {
+            assert_ne!(one, key("s3://bucket/t", options), "{options:?}");
+        }
+        let path = "s3://bucket/t";
+        let region = ("aws_region", "us-east-1");
+        let endpoint = ("aws_endpoint", "https://s3.us-east-1.amazonaws.com");
+        let implicit = key(path, &[region]);
+        assert_eq!(implicit, key(path, &[region, endpoint]));
+        assert_eq!(implicit, key(path, &[endpoint]));
+        let s3a = "s3a://bucket/t";
+        assert_eq!(implicit, key(s3a, &[region]));
+        let gov = ("aws_region", "us-gov-west-1");
+        let gov_endpoint = ("aws_endpoint", "https://s3.us-gov-west-1.amazonaws.com");
+        assert_ne!(implicit, key(s3a, &[gov]));
+        assert_eq!(key(s3a, &[gov]), key(path, &[gov, gov_endpoint]));
+        assert_ne!(
+            key(path, &[region, endpoint]),
+            key(s3a, &[gov, gov_endpoint])
+        );
+        let west = ("AWS_DEFAULT_REGION", "us-west-2");
+        let west_endpoint = ("AWS_ENDPOINT_URL_S3", "https://s3.us-west-2.amazonaws.com/");
+        assert_eq!(
+            key(path, &[west]),
+            key(path, &[west, endpoint, west_endpoint])
+        );
+        assert_ne!(key(path, &[west]), key(path, &[west, endpoint]));
+        assert_eq!(implicit, key(path, &[west, endpoint]));
+        assert_eq!(implicit, key(path, &[west, region]));
+        let virtual_hosted = ("aws_virtual_hosted_style_request", "true");
+        let path_style = ("aws_virtual_hosted_style_request", "false");
+        assert_eq!(implicit, key(path, &[virtual_hosted]));
+        assert_eq!(implicit, key(s3a, &[path_style]));
+        assert_eq!(implicit, key(path, &[path_style, endpoint]));
+        assert_eq!(key(path, &[gov]), key(s3a, &[virtual_hosted, gov]));
+        assert_ne!(implicit, key(path, &[virtual_hosted, endpoint]));
+
+        let abfss = "abfss://c@acct.dfs.core.windows.net/t";
+        assert_eq!(
+            key(abfss, &[]),
+            key(abfss, &[("azure_storage_account_name", "acct")])
+        );
     }
 
     /// The background compaction opens the table by its configured base path. At

@@ -225,17 +225,19 @@ before the MDT deltacommit completes, nor the data files before the data
 commit, and the MDT deltacommit is completed only once both are stored.
 
 MDT reads are **fenced by the data timeline** through the reader's
-`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`): an MDT
-deltacommit is trusted unless its data instant is *pending* on the data
-timeline, plus the MDT bootstrap prefix and rolled-back instants. Because the
-writer fences the data instant before touching the MDT, a crash between the
-MDT deltacommit and the data commit leaves a pending data instant, and that MDT
-commit stays invisible until rollback removes it. The valid set has the same
-sources as Java's and never reads the archived timeline: an archived data
-instant is never pending, and this writer never archives the MDT timeline, so
-the MDT deltacommit source already admits it. If another writer archives that
-deltacommit too, readers skip its log blocks until an MDT compaction merges
-them (§5.1).
+`Table::valid_instant_timestamps` (Java `getValidInstantTimestamps`). The
+reader admits completed actions on the active data timeline, including cleans,
+and completed MDT deltacommits whose data instant is not pending. It also
+accounts for bootstrap, rollback and restore instants. A crash between the MDT
+deltacommit and the data commit leaves the data instant pending, so the reader
+ignores that MDT update.
+
+The reader builds this set without opening either archive. A completed clean
+on the active data timeline still makes its file deletions visible if another
+writer archives its MDT deltacommit before compaction. Conversely, an active
+MDT deltacommit can admit an archived data instant because archival only moves
+completed instants. If both timelines have archived the instant, readers skip
+its unmerged log blocks (§5.1).
 
 ### 3.4 Markers and rollback
 
@@ -267,7 +269,8 @@ never passes a pending instant. Commit visibility never opens the history: an
 instant below the earliest active instant counts as committed (Java's
 `isBeforeTimelineStarts`), since archival only moves completed instants, and
 the same rule admits MDT base files whose instant the MDT timeline has
-archived. Slice planning on layout 2 reads it only to place the log file of an
+archived. The instants that build an MDT partition sort before every other, so
+they do not count as the earliest, and a pending one is refused by name. Slice planning on layout 2 reads it only to place the log file of an
 archived delta commit that a later base slice follows, when the plans of the
 active compactions after it cannot: it then reads the completion times of those
 instants from the history files whose range holds them. The MDT's own
