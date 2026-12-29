@@ -317,6 +317,11 @@ pub async fn upsert_batches(
         columns.push("_hoodie_is_deleted".to_string());
     }
     let input = concat(batches)?;
+    let ordering_fields =
+        upsert_ordering_fields(&table.hudi_configs, options.update_columns.as_deref())?;
+    if !populates_meta_fields(&table.hudi_configs) {
+        validate_upsert_ordering_values(&input, &ordering_fields)?;
+    }
     // Derived before the instant is fenced, so input the key generator
     // refuses leaves no timeline trace.
     let input_keys = hoodie_keys_for_batch(&table.hudi_configs, &input, None)?;
@@ -332,8 +337,6 @@ pub async fn upsert_batches(
     // Java dedupes the batch through the merge-mode merger
     // (BaseWriteHelper.reduceRecords), so commit-time ordering keeps the last
     // occurrence here too.
-    let ordering_fields =
-        upsert_ordering_fields(&table.hudi_configs, options.update_columns.as_deref())?;
     let deduplicated = deduplicate_input(&incoming, &input_keys, &ordering_fields)?;
     let incoming_hoodie_keys = if deduplicated.num_rows() == incoming.num_rows() {
         input_keys

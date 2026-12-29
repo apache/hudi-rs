@@ -235,6 +235,31 @@ pub(super) fn ensure_cow_upsert_supported(table: &Table, options: &UpsertOptions
     }
 }
 
+/// The partition move comparator and the record merger can disagree on nulls.
+/// Reject them before deduplication, except on naturally ordered deletes.
+pub(super) fn validate_upsert_ordering_values(
+    batch: &RecordBatch,
+    fields: &[String],
+) -> Result<()> {
+    for field in fields {
+        let Some(column) = nested_column(batch, field)? else {
+            continue;
+        };
+        if let Some(nulls) = column.logical_nulls()
+            && nulls.null_count() > 0
+            && delete_marker_rows(batch)
+                .iter()
+                .enumerate()
+                .any(|(row, deleted)| !deleted && nulls.is_null(row))
+        {
+            return Err(CoreError::Write(format!(
+                "event-time upsert without meta fields requires a non-null ordering field '{field}' on non-delete rows"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_supported_merge_configs(table: &Table) -> Result<()> {
     validate_merge_options(&table.hudi_configs.as_options())
 }

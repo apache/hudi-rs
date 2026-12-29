@@ -6048,6 +6048,119 @@ async fn test_mor_create_refuses_ordering_fields_without_meta_fields() {
 }
 
 #[tokio::test]
+async fn test_cow_upsert_without_meta_fields_rejects_null_ordering_before_commit() {
+    let row = |city: &str, ts: Option<&str>, deleted: Option<bool>| {
+        RecordBatch::try_from_iter_with_nullable([
+            (
+                "id",
+                Arc::new(StringArray::from(vec!["a"])) as Arc<dyn Array>,
+                false,
+            ),
+            ("city", Arc::new(StringArray::from(vec![city])), false),
+            ("ts", Arc::new(StringArray::from(vec![ts])), true),
+            (
+                "_hoodie_is_deleted",
+                Arc::new(BooleanArray::from(vec![deleted])),
+                true,
+            ),
+        ])
+        .unwrap()
+    };
+    for version in [8, 9] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("trips")
+            .with_table_version(version)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_populates_meta_fields(false)
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([row("sf", Some("5"), Some(false))])
+            .await
+            .unwrap();
+        let before = timelines_and_markers(dir.path());
+        let stored = table.read(&ReadOptions::new()).await.unwrap();
+        for input in [
+            vec![row("ny", None, Some(false))],
+            vec![row("sf", None, None)],
+            // A delete exempts only its own row.
+            vec![row("sf", None, Some(true)), row("ny", None, Some(false))],
+            // A valid duplicate must not mask a null in another batch.
+            vec![
+                row("sf", Some("6"), Some(false)),
+                row("ny", None, Some(false)),
+            ],
+        ] {
+            let err = table.upsert(input).await.unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Write(msg) if msg.contains("ts") && msg.contains("null")),
+                "v{version}: {err:?}"
+            );
+            assert_eq!(timelines_and_markers(dir.path()), before);
+        }
+
+        let mut reopened = Table::new(path).await.unwrap();
+        let sf = ReadOptions::new()
+            .with_filters([("city", "=", "sf")])
+            .unwrap();
+        assert_eq!(reopened.read(&ReadOptions::new()).await.unwrap(), stored);
+        assert_eq!(reopened.read(&sf).await.unwrap(), stored);
+
+        // A delete with no ordering value still uses natural ordering.
+        reopened
+            .upsert([row("sf", None, Some(true))])
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .read(&ReadOptions::new())
+                .await
+                .unwrap()
+                .iter()
+                .all(|b| b.num_rows() == 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_cow_upsert_without_meta_fields_rejects_null_ordering_parent() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["meta.ts"])
+        .with_populates_meta_fields(false)
+        .create()
+        .await
+        .unwrap();
+    let batch = nested_ordering_batch(vec![("a", "sf", "v", -1)]);
+    table.append([batch.clone()]).await.unwrap();
+    let before = timelines_and_markers(dir.path());
+    let mut columns = batch.columns().to_vec();
+    let meta = batch.schema().index_of("meta").unwrap();
+    // The child is valid, but its enclosing struct is null.
+    let data = columns[meta]
+        .to_data()
+        .into_builder()
+        .nulls(Some(arrow::buffer::NullBuffer::new_null(1)))
+        .build()
+        .unwrap();
+    columns[meta] = arrow::array::make_array(data);
+    let incoming = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    let err = table.upsert([incoming]).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Write(msg) if msg.contains("meta.ts") && msg.contains("null")),
+        "{err:?}"
+    );
+    assert_eq!(timelines_and_markers(dir.path()), before);
+}
+
+#[tokio::test]
 async fn test_cow_upsert_without_meta_fields_refuses_custom_delete_marker() {
     for version in [8, 9] {
         let dir = tempdir().unwrap();
