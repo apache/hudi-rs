@@ -60,7 +60,9 @@
 //!   naming the config instead of spilling.
 //! - `lance` (on by default): the Lance base file reader. It needs `protoc` to build. Without it,
 //!   reading a Lance base file fails with an error naming the feature. A direct `hudi-core`
-//!   dependency has it off by default.
+//!   dependency has it off by default. docs.rs builds these docs without it, so they leave out
+//!   the reader and the `LanceError` variant of
+//!   [`StorageError`](hudi_core::storage::error::StorageError).
 //!
 //! # Create a table and write to it
 //!

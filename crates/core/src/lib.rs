@@ -41,6 +41,10 @@
 //! Most fallible APIs return [`error::Result`], whose error type is [`error::CoreError`]; config
 //! parsing returns [`config::error::Result`].
 //!
+//! The `lance` feature (off by default) adds the Lance base file reader, in
+//! `file_group::base_file::lance`, and the `LanceError` variant of
+//! [`StorageError`](storage::error::StorageError). docs.rs builds these docs without it.
+//!
 //! [quick start guide]: https://hudi.apache.org/docs/python-rust-quick-start-guide
 //!
 //! # Example
