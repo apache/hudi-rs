@@ -230,8 +230,13 @@ async fn incremental_inputs(
 
 impl CompactionSnapshot {
     /// The table's state as compaction planning reads it: the active
-    /// timeline listed now, and the latest file slices of the timeline the
-    /// table reloads first.
+    /// timeline listed now, and the latest file slices of that listing.
+    ///
+    /// One listing gives both, so what another writer requests or completes
+    /// meanwhile changes neither the pending file groups nor the slices. The
+    /// plan can be out of date by the time it is stored, so a caller that
+    /// schedules it holds the table lock from before this call until its
+    /// requested file is stored.
     pub(crate) async fn from_table(table: &mut Table, instant_time: &str) -> Result<Self> {
         if !table.is_mor() {
             return Err(CoreError::Unsupported(format!(
@@ -247,15 +252,14 @@ impl CompactionSnapshot {
         let layout_two = is_layout_two(table);
         let storage = table.file_system_view.storage.clone();
         let dir = timeline_dir(table);
-        let names: Vec<String> = storage
-            .list_files(Some(&dir))
-            .await?
-            .into_iter()
-            .map(|file| file.name)
-            .collect();
+        let listed = table.timeline.list_active_timeline().await?;
+        let names: Vec<String> = listed.files.iter().map(|file| file.name.clone()).collect();
         let instants = instants_from_listing(&names);
 
-        table.timeline.reload_completed_commits().await?;
+        table
+            .timeline
+            .reload_completed_commits_from(Some(listed))
+            .await?;
         table.clear_read_caches();
         let file_slices = table.plan_file_slices(&ReadOptions::new()).await?;
 
@@ -499,6 +503,72 @@ mod tests {
             table.plan_compaction(None).await,
             Err(CoreError::Timeline(_))
         ));
+    }
+
+    /// A compaction requested and a delta commit completed right after the
+    /// planner lists the timeline are in neither the pending set nor the
+    /// slices: the plan is the one of the table as listed. The next plan
+    /// leaves the requested file group out.
+    #[tokio::test]
+    async fn test_plan_compaction_reads_one_listing_while_another_writer_moves_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = Table::create(&uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(false)
+            .with_option("hoodie.compact.inline.max.delta.commits", "2")
+            .create()
+            .await
+            .unwrap();
+        for ts in [1, 2] {
+            table.upsert([batch(&[("a", "sf", ts)])]).await.unwrap();
+        }
+        let at = "20990101000000000";
+        let options = [("hoodie.compact.inline.max.delta.commits", "2")];
+        let mut other = Table::new_with_options(&uri, options).await.unwrap();
+        let listed_plan = other.plan_compaction(Some(at)).await.unwrap().unwrap();
+        assert_eq!(planned_groups(&listed_plan), [("city=sf".to_string(), 1)]);
+
+        // Counts the planner's LISTs once it starts; the second is the first
+        // after its timeline listing.
+        let lists = Arc::new(std::sync::Mutex::new(None));
+        let requested = listed_plan.to_avro_bytes().unwrap();
+        let store = crate::storage::fault::BeforeRequestStore::before_list(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            {
+                let lists = lists.clone();
+                move |_| match lists.lock().unwrap().as_mut() {
+                    Some(count) => {
+                        *count += 1;
+                        *count == 2
+                    }
+                    None => false,
+                }
+            },
+            Box::pin(async move {
+                let instant = generate_instant_time("local").await;
+                let path = format!("{}/{instant}.compaction.requested", timeline_dir(&other));
+                let storage = other.file_system_view.storage.clone();
+                storage.put_file(&path, requested).await.unwrap();
+                other.upsert([batch(&[("a", "sf", 3)])]).await.unwrap();
+            }),
+        );
+        let mut planner = crate::table::builder::TableBuilder::from_base_uri(&uri)
+            .with_options(options)
+            .with_object_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        *lists.lock().unwrap() = Some(0);
+        let plan = planner.plan_compaction(Some(at)).await.unwrap();
+        assert!(!store.is_armed());
+        assert_eq!(plan, Some(listed_plan));
+
+        assert_eq!(planner.plan_compaction(Some(at)).await.unwrap(), None);
     }
 
     #[test]

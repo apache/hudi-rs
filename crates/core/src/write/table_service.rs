@@ -19,10 +19,9 @@
 //! The commit protocol of a table service, in the three steps Java's table
 //! service client takes:
 //!
-//! 1. [`lock_for_schedule`], [`ScheduleLock::new_instant_time`] then
-//!    [`ScheduleLock::request`]: under the table lock, list the timeline
-//!    again, mint the instant, let the caller plan for it from that listing
-//!    and store `{t}.{action}.requested` with the plan.
+//! 1. [`lock_for_schedule`] then [`ScheduleLock::request`]: under the table
+//!    lock, list the timeline again, let the caller plan from that listing,
+//!    mint the instant and store `{t}.{action}.requested` with the plan.
 //! 2. [`start`]: store the empty `{t}.{action}.inflight`, as Java's
 //!    `transition*RequestedToInflight` does on both timeline layouts.
 //! 3. [`complete`]: the metadata table update, then under the lock the
@@ -65,69 +64,44 @@ pub(crate) async fn lock_for_schedule(table: &mut Table) -> Result<ScheduleLock>
 }
 
 impl ScheduleLock {
-    /// Mint the service's instant time, for the caller to plan for before
-    /// [`Self::request`] stores the plan: a plan depends on its instant time,
-    /// as Java's planner reads which delta commits completed before it.
-    ///
-    /// The future borrows neither the lock nor the table, so a caller's future
-    /// holding it stays `Send`.
-    pub(crate) fn new_instant_time(
-        &self,
-        table: &Table,
-    ) -> impl Future<Output = String> + Send + use<> {
-        let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
-        async move { crate::write::append::generate_instant_time(&timezone).await }
-    }
-
-    /// Start the heartbeat of `instant`, minted by [`Self::new_instant_time`],
-    /// and store its requested file of `action` holding `plan`, then release
-    /// the lock. Dropping the lock instead schedules nothing.
+    /// Mint the service's instant, start its heartbeat and store its
+    /// requested file of `action` holding `plan`, then release the lock.
+    /// Returns the instant time.
     ///
     /// A requested file already at the instant time is another writer's,
     /// and is refused with [`CoreError::WriteConflict`].
     pub(crate) async fn request(
         self,
         table: &Table,
-        instant: &str,
         action: Action,
         plan: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<String> {
+        let timezone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+        let instant = crate::write::append::generate_instant_time(&timezone).await;
         let storage = table.file_system_view.storage.clone();
         let started = table
             .heartbeats
             .start(
                 storage.clone(),
-                instant,
+                &instant,
                 HeartbeatSettings::from_configs(&table.hudi_configs)?,
                 table.current_write_scope(),
             )
             .await?;
         let path =
-            requested_instant(instant, &action)?.relative_path_with_base(&timeline_dir(table))?;
-        // Moved before the put, which can land and still report a failure, and
-        // after it, so a write that read the count while the put was under way
-        // finds it moved on. Only a clustering plan refuses writes.
-        let scheduled = (action == Action::Clustering)
-            .then(|| crate::write::lock::scheduled_clustering_count(table));
-        if let Some(scheduled) = &scheduled {
-            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        let put = storage.put_file_if_absent(&path, plan).await;
-        if let Some(scheduled) = &scheduled {
-            scheduled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        if let Err(error) = put {
+            requested_instant(&instant, &action)?.relative_path_with_base(&timeline_dir(table))?;
+        if let Err(error) = storage.put_file_if_absent(&path, plan).await {
             if started {
                 match error {
                     // The heartbeat, named by the instant time alone, is the
                     // other writer's too when it holds the same instant time.
-                    StorageError::AlreadyExists(..) => table.heartbeats.release(instant),
-                    _ => table.heartbeats.stop_if_unexpired(instant).await,
+                    StorageError::AlreadyExists(..) => table.heartbeats.release(&instant),
+                    _ => table.heartbeats.stop(&instant).await,
                 }
             }
             return Err(instant_conflict(error));
         }
-        Ok(())
+        Ok(instant)
     }
 }
 
@@ -167,11 +141,11 @@ pub(crate) async fn start(table: &Table, instant: &str, action: Action) -> Resul
 /// `completed_action` instant holding `commit_bytes`, as
 /// [`crate::write::complete_write`] completes a write. Under the lock, before
 /// the completed file is stored, the instant must still be inflight with no
-/// pending rollback targeting it and its heartbeat unexpired; otherwise
-/// `written_paths` are removed and the call fails with
-/// [`CoreError::WriteConflict`]. Its metadata table writes are removed only
-/// when no other runner completed the instant or holds it again (see
-/// [`ensure_still_inflight`]).
+/// pending rollback targeting it and its heartbeat unexpired; otherwise the
+/// call fails with [`CoreError::WriteConflict`], and `written_paths` and its
+/// metadata table writes are removed unless they may be another runner's (see
+/// [`ensure_still_inflight`]). A heartbeat that expired before the lock is
+/// taken is refused the same way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn complete(
     table: &mut Table,
@@ -196,33 +170,24 @@ pub(crate) async fn complete(
     .await
 }
 
-/// The check [`complete`] runs before it writes to the metadata table and
-/// again under the lock before the metadata delta commit: `instant` is still an
-/// inflight `pending_action` instant, no pending rollback targets it, and its
-/// heartbeat has not expired. On a refusal, `written_paths` are removed, since
-/// each attempt names its own files.
-///
-/// The metadata table logs under `instant` are removed, with the heartbeat,
-/// only when `wrote_metadata` and no other runner holds the instant: they are
-/// named by the instant alone, so those of another runner that completed it,
-/// or that claimed it again after this one's heartbeat expired, are that
-/// runner's. Such a runner's heartbeat file is left too. The call under the
-/// lock is the one that removes them, since a runner claims under the lock.
+/// The check [`complete`] runs under the lock: `instant` is still an inflight
+/// `pending_action` instant, no pending rollback targets it, and its
+/// heartbeat has not expired. On a refusal, `written_paths` and what it wrote
+/// to the metadata table are removed and its heartbeat stopped, unless another
+/// runner completed the instant or holds it now: the files are named by the
+/// instant and not by the runner, so they may be that runner's. What is kept
+/// under an instant that never completes goes with its next rollback.
 pub(crate) async fn ensure_still_inflight(
     table: &Table,
     instant: &str,
     pending_action: &Action,
     written_paths: &[String],
-    wrote_metadata: bool,
 ) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     let listing =
         crate::write::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     if let Some((_, action)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
-        table.heartbeats.stop_if_unexpired(instant).await;
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
+        table.heartbeats.stop(instant).await;
         return Err(CoreError::instant_lost(format!(
             "{} {instant} was not completed because {action} {instant} completed it already",
             pending_action.as_ref()
@@ -245,24 +210,24 @@ pub(crate) async fn ensure_still_inflight(
     } else {
         return Ok(());
     };
-    let held_elsewhere = held_by_another_runner(table, storage.as_ref(), instant).await?;
-    if held_elsewhere {
+    let refused = || {
+        CoreError::instant_lost(format!(
+            "{} {instant} was not completed because {refusal}",
+            pending_action.as_ref()
+        ))
+    };
+    if held_by_another_runner(table, storage.as_ref(), instant).await? {
         table.heartbeats.release(instant);
-    } else {
-        // Without the lock another runner can claim between the read above
-        // and this stop, which then must not delete its file.
-        table.heartbeats.stop_if_unexpired(instant).await;
+        return Err(refused());
     }
+    table.heartbeats.stop(instant).await;
     for path in written_paths {
         let _ = storage.delete_file(path).await;
     }
-    if wrote_metadata && !held_elsewhere && table.is_metadata_table_enabled() {
+    if table.is_metadata_table_enabled() {
         crate::write::rollback::rollback_orphan_mdt_writes(storage.as_ref(), instant).await?;
     }
-    Err(CoreError::instant_lost(format!(
-        "{} {instant} was not completed because {refusal}",
-        pending_action.as_ref()
-    )))
+    Err(refused())
 }
 
 /// Whether a runner other than this handle holds `instant`: a live
@@ -276,51 +241,6 @@ async fn held_by_another_runner(table: &Table, storage: &Storage, instant: &str)
     Ok(crate::write::heartbeat::heartbeat_age(storage, instant)
         .await?
         .is_some_and(|age| age <= expiry))
-}
-
-/// Remove the metadata table `logs` a table service runner of `instant`
-/// stored before it was refused.
-///
-/// - While no other runner completed or holds the instant, all of them.
-/// - Once another runner completed it, those its metadata delta commit does
-///   not name. One it names is that runner's, even with the very bytes this
-///   runner stored; one it does not name is a log this runner stored after
-///   that runner's claim rolled its earlier ones back, in a file group that
-///   runner never wrote.
-/// - While another runner holds it, none: that runner may still store a log
-///   at any of these paths, and removes at its completion every log of the
-///   instant its delta commit does not name.
-///
-/// It runs under the table lock, where claims run, so no runner can claim the
-/// instant, and roll back and store logs, between the check and the removal.
-/// A stop of this handle's heartbeat under way is waited for first, outside
-/// the lock, as a claim waits for one.
-pub(crate) async fn remove_refused_metadata_logs(
-    table: &Table,
-    instant: &str,
-    logs: &[crate::write::metadata::CreatedLog],
-) -> Result<()> {
-    if logs.is_empty() {
-        return Ok(());
-    }
-    table.heartbeats.settle(instant).await;
-    let _lease = crate::write::lock::lock_provider_for(table).lock().await?;
-    let storage = table.file_system_view.storage.clone();
-    let listing =
-        crate::write::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    if listing.completed.iter().any(|(ts, _)| ts == instant) {
-        return crate::write::metadata::remove_uncommitted_created_logs(
-            storage.as_ref(),
-            instant,
-            logs,
-        )
-        .await;
-    }
-    if held_by_another_runner(table, storage.as_ref(), instant).await? {
-        return Ok(());
-    }
-    crate::write::metadata::remove_created_logs(storage.as_ref(), logs).await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -346,20 +266,14 @@ mod tests {
         path.join(".hoodie/timeline")
     }
 
-    /// Mint an instant under `schedule` and request it with `plan`.
-    async fn request(schedule: ScheduleLock, table: &Table, plan: &[u8]) -> Result<String> {
-        let instant = schedule.new_instant_time(table).await;
-        schedule
-            .request(table, &instant, Action::Compaction, plan.to_vec())
-            .await
-            .map(|()| instant)
-    }
-
     /// Request then start an instant, returning its time, with a data file
     /// standing in for what the service wrote.
     async fn started(table: &mut Table, path: &Path) -> (String, String) {
         let schedule = lock_for_schedule(table).await.unwrap();
-        let instant = request(schedule, table, b"plan").await.unwrap();
+        let instant = schedule
+            .request(table, Action::Compaction, b"plan".to_vec())
+            .await
+            .unwrap();
         start(table, &instant, Action::Compaction).await.unwrap();
         let written = format!("{instant}.parquet");
         std::fs::write(path.join(&written), b"data").unwrap();
@@ -383,7 +297,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path()).await;
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        let instant = request(schedule, &table, b"plan").await.unwrap();
+        let instant = schedule
+            .request(&table, Action::Compaction, b"plan".to_vec())
+            .await
+            .unwrap();
         let requested = timeline(dir.path()).join(format!("{instant}.compaction.requested"));
         let inflight = timeline(dir.path()).join(format!("{instant}.compaction.inflight"));
         assert_eq!(std::fs::read(&requested).unwrap(), b"plan");
@@ -427,7 +344,10 @@ mod tests {
         );
         set_store(&mut table, store);
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        request(schedule, &table, b"plan").await.unwrap_err()
+        schedule
+            .request(&table, Action::Compaction, b"plan".to_vec())
+            .await
+            .unwrap_err()
     }
 
     /// A requested file already at the instant time is another writer's:
@@ -455,91 +375,11 @@ mod tests {
         assert!(heartbeat_files(dir.path()).is_empty());
     }
 
-    /// A requested put that fails once the heartbeat expired, as when the
-    /// schedule stalled past it, leaves the file, which another writer may
-    /// have stored since.
-    #[tokio::test]
-    async fn test_request_failing_after_its_heartbeat_expired_keeps_the_heartbeat() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut table = mor_table(dir.path()).await;
-        let heartbeats = table.heartbeats.clone();
-        let faulty = crate::storage::fault::FaultyPutStore::new(
-            table.file_system_view.storage.object_store.clone(),
-            crate::storage::fault::PutFault::NotLanded,
-            |location| location.as_ref().ends_with(".compaction.requested"),
-        );
-        let store = crate::storage::fault::BeforeRequestStore::before_put(
-            faulty,
-            |location| location.as_ref().ends_with(".compaction.requested"),
-            Box::pin(async move { heartbeats.expire_all_for_test() }),
-        );
-        set_store(&mut table, store.clone());
-        let schedule = lock_for_schedule(&mut table).await.unwrap();
-        let error = request(schedule, &table, b"plan").await.unwrap_err();
-        assert!(!store.is_armed());
-        assert!(!is_instant_lost(&error), "{error}");
-        assert_eq!(heartbeat_files(dir.path()).len(), 1);
-    }
-
-    /// An instant whose own heartbeat expired, with its heartbeat file older
-    /// than the expiry and so no other runner's, refused by
-    /// [`ensure_still_inflight`]; `completed` completes it elsewhere first.
-    async fn refused_after_expiry(path: &Path, completed: bool) -> CoreError {
-        let mut table = mor_table(path).await;
-        let (instant, written) = started(&mut table, path).await;
-        if completed {
-            let completion = crate::write::append::generate_instant_time("local").await;
-            std::fs::write(
-                timeline(path).join(format!("{instant}_{completion}.commit")),
-                b"",
-            )
-            .unwrap();
-        }
-        table.heartbeats.expire_for_test(&instant);
-        let heartbeat = path.join(crate::write::heartbeat::heartbeat_path(&instant));
-        std::fs::File::options()
-            .write(true)
-            .open(&heartbeat)
-            .unwrap()
-            .set_modified(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap();
-        let error = ensure_still_inflight(
-            &table,
-            &instant,
-            &Action::Compaction,
-            std::slice::from_ref(&written),
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(!path.join(&written).exists());
-        assert!(heartbeat.exists(), "an expired heartbeat's file is left");
-        assert_eq!(table.heartbeats.is_live_here(&instant), None);
-        error
-    }
-
-    #[tokio::test]
-    async fn test_ensure_still_inflight_expired_keeps_the_heartbeat_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = refused_after_expiry(dir.path(), false).await;
-        assert!(error.to_string().contains("heartbeat expired"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn test_ensure_still_inflight_completed_elsewhere_after_expiry_keeps_the_heartbeat_file()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let error = refused_after_expiry(dir.path(), true).await;
-        assert!(
-            error.to_string().contains("completed it already"),
-            "{error}"
-        );
-    }
-
     /// The instant's own heartbeat expired, as when the service stalled past
     /// it: another writer may roll it back, so completion is refused and what
     /// it wrote goes. Tokio's clock is paused, so time moves only when the
-    /// test moves it.
+    /// test moves it, and the heartbeat file, which has the host's time, is
+    /// removed.
     #[tokio::test(start_paused = true)]
     async fn test_ensure_still_inflight_refuses_an_instant_whose_heartbeat_expired() {
         let dir = tempfile::tempdir().unwrap();
@@ -555,13 +395,17 @@ mod tests {
         .unwrap();
         let (instant, written) = started(&mut table, dir.path()).await;
         tokio::time::advance(std::time::Duration::from_secs(180)).await;
+        std::fs::remove_file(
+            dir.path()
+                .join(crate::write::heartbeat::heartbeat_path(&instant)),
+        )
+        .unwrap();
 
         let error = ensure_still_inflight(
             &table,
             &instant,
             &Action::Compaction,
             std::slice::from_ref(&written),
-            true,
         )
         .await
         .unwrap_err();
@@ -570,73 +414,6 @@ mod tests {
             "{error}"
         );
         assert!(!dir.path().join(written).exists());
-    }
-
-    /// An instant whose own heartbeat expired, with an MDT log under it, as a
-    /// runner leaves it once it wrote to the metadata table. `held_elsewhere`
-    /// keeps a live heartbeat file, as another runner that claimed the instant
-    /// again stores it; otherwise there is none.
-    async fn expired_with_metadata_log(
-        path: &Path,
-        held_elsewhere: bool,
-    ) -> (CoreError, String, std::path::PathBuf, std::path::PathBuf) {
-        let mut table = Table::create(path.to_str().unwrap())
-            .with_table_name("t")
-            .with_table_type(TableTypeValue::MergeOnRead)
-            .with_record_key_fields(["id"])
-            .with_ordering_fields(["ts"])
-            .create()
-            .await
-            .unwrap();
-        let (instant, written) = started(&mut table, path).await;
-        let log = path.join(format!(
-            ".hoodie/metadata/files/.files-0000-0_{instant}.log.1_0-0-0"
-        ));
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        std::fs::write(&log, b"log").unwrap();
-        table.heartbeats.expire_for_test(&instant);
-        let heartbeat = path.join(crate::write::heartbeat::heartbeat_path(&instant));
-        if held_elsewhere {
-            std::fs::write(&heartbeat, b"").unwrap();
-        } else {
-            std::fs::remove_file(&heartbeat).unwrap();
-        }
-        let error = ensure_still_inflight(
-            &table,
-            &instant,
-            &Action::Compaction,
-            std::slice::from_ref(&written),
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&error, CoreError::WriteConflict { message, .. } if message.contains("heartbeat expired")),
-            "{error}"
-        );
-        assert!(!path.join(&written).exists());
-        (error, written, log, heartbeat)
-    }
-
-    /// With no runner holding the instant, the metadata table writes under
-    /// it are this runner's, and go.
-    #[tokio::test]
-    async fn test_ensure_still_inflight_removes_the_metadata_writes_of_an_expired_instant() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, _, log, _) = expired_with_metadata_log(dir.path(), false).await;
-        assert!(!log.exists());
-    }
-
-    /// Another runner claimed the instant again after this one's heartbeat
-    /// expired, and wrote its metadata table logs under it: they stay, and so
-    /// does its heartbeat.
-    #[tokio::test]
-    async fn test_ensure_still_inflight_keeps_the_metadata_writes_of_a_runner_holding_the_instant()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, _, log, heartbeat) = expired_with_metadata_log(dir.path(), true).await;
-        assert_eq!(std::fs::read(&log).unwrap(), b"log");
-        assert!(heartbeat.exists());
     }
 
     /// The schedule lock is the table lock: a second schedule waits for the
@@ -649,14 +426,20 @@ mod tests {
         let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
         let waiting = tokio::spawn(async move {
             let schedule = lock_for_schedule(&mut other).await.unwrap();
-            request(schedule, &other, b"second").await.unwrap()
+            schedule
+                .request(&other, Action::Compaction, b"second".to_vec())
+                .await
+                .unwrap()
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
             !waiting.is_finished(),
             "the second schedule waits for the lock"
         );
-        let first = request(schedule, &table, b"first").await.unwrap();
+        let first = schedule
+            .request(&table, Action::Compaction, b"first".to_vec())
+            .await
+            .unwrap();
         let second = waiting.await.unwrap();
         assert!(first < second);
     }
@@ -668,7 +451,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path()).await;
         let schedule = lock_for_schedule(&mut table).await.unwrap();
-        let instant = request(schedule, &table, b"plan").await.unwrap();
+        let instant = schedule
+            .request(&table, Action::Compaction, b"plan".to_vec())
+            .await
+            .unwrap();
         std::fs::remove_file(timeline(dir.path()).join(format!("{instant}.compaction.requested")))
             .unwrap();
 
@@ -693,7 +479,6 @@ mod tests {
             &instant,
             &Action::Compaction,
             std::slice::from_ref(&written),
-            true,
         )
         .await
         .unwrap();
@@ -715,7 +500,6 @@ mod tests {
             &instant,
             &Action::Compaction,
             std::slice::from_ref(&written),
-            true,
         )
         .await
         .unwrap_err();
@@ -755,7 +539,6 @@ mod tests {
             &instant,
             &Action::Compaction,
             std::slice::from_ref(&written),
-            true,
         )
         .await
         .unwrap_err();
@@ -763,10 +546,10 @@ mod tests {
         assert!(!dir.path().join(written).exists());
     }
 
-    /// Another runner completed the instant: refused, and this attempt's
-    /// files, which that commit does not name, are removed.
+    /// Another writer completed the instant: refused, and the files, which
+    /// that commit names too, stay.
     #[tokio::test]
-    async fn test_ensure_still_inflight_removes_the_files_of_an_instant_completed_elsewhere() {
+    async fn test_ensure_still_inflight_keeps_the_files_of_an_instant_completed_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let mut table = mor_table(dir.path()).await;
         let (instant, written) = started(&mut table, dir.path()).await;
@@ -782,11 +565,10 @@ mod tests {
             &instant,
             &Action::Compaction,
             std::slice::from_ref(&written),
-            true,
         )
         .await
         .unwrap_err();
         assert!(is_instant_lost(&error), "{error}");
-        assert!(!dir.path().join(written).exists());
+        assert!(dir.path().join(written).exists());
     }
 }

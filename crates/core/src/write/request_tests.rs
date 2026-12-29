@@ -894,17 +894,10 @@ async fn test_metadata_partition_is_listed_each_time_outside_a_write() {
 /// due, where a write goes by what it listed when it began.
 #[tokio::test]
 async fn test_compaction_lists_both_timelines_after_its_commit() {
-    let due = async |dir: &std::path::Path| {
-        drop(written_table(dir, TableTypeValue::MergeOnRead).await);
-        Table::new_with_options(
-            dir.to_str().unwrap(),
-            [("hoodie.compact.inline.max.delta.commits", "1")],
-        )
-        .await
-        .unwrap()
-    };
-    let (compacted, requests) =
-        requests_on(due, async |table| table.compact().await.unwrap()).await;
+    let (compacted, requests) = requests_of(TableTypeValue::MergeOnRead, async |table| {
+        table.compact().await.unwrap()
+    })
+    .await;
     assert!(compacted.requested_time.is_some());
     let commit = requests
         .iter()

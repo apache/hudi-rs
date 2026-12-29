@@ -42,16 +42,10 @@ clustering, then retry. New inserts and `compact()` go around the planned file g
 ## Compact a merge-on-read table
 
 On a merge-on-read table, upserts, updates and deletes write log files beside the Parquet base
-files, and every read merges them. `compact()` works as Hudi's Java client does inline: it first
-runs any compaction left pending (one another engine scheduled, or one that crashed), then
-schedules a new compaction if one is due and runs it. A compaction folds the log files of the
-file groups it plans into new base files, as one compaction commit, leaving out file groups a
-pending clustering plans. Rows keep their commit time, so compaction adds nothing to
-[incremental reads](incremental-reads.md). The compaction API is marked experimental.
-
-A compaction is due once the delta commits since the last compaction reach
-`hoodie.compact.inline.max.delta.commits` (default 5); `hoodie.compact.inline.trigger.strategy`
-selects other triggers, as in Hudi's Java client. The example sets it to 1.
+files, and every read merges them. `compact()` folds the log files of every file group into a
+new base file, as one compaction commit, leaving out file groups a pending clustering plans. Rows keep their commit time, so compaction adds
+nothing to [incremental reads](incremental-reads.md). The compaction API is marked
+experimental.
 
 ```python
 import tempfile
@@ -60,12 +54,7 @@ import pyarrow as pa
 from hudi import HudiTable
 
 base = tempfile.mkdtemp()
-table = HudiTable.create(
-    f"{base}/trips",
-    record_key="uuid",
-    table_type="mor",
-    hudi_options={"hoodie.compact.inline.max.delta.commits": "1"},
-)
+table = HudiTable.create(f"{base}/trips", record_key="uuid", table_type="mor")
 table.append(pa.table({"uuid": ["a", "b"], "fare": [10.0, 20.0]}))
 table.upsert(pa.table({"uuid": ["a"], "fare": [11.0]}))
 print([len(s.log_file_names) for s in table.get_file_slices()])
@@ -81,15 +70,9 @@ print([len(s.log_file_names) for s in table.get_file_slices()])
 [0]
 ```
 
-When no compaction is pending or due, `compact()` writes nothing and returns a result whose
+When no file group has log files, `compact()` writes nothing and returns a result whose
 `requested_time` is `None`. A copy-on-write table has nothing to compact, and `compact()`
 raises `HudiCoreError` there.
-
-`schedule_compaction()` and `run_compaction(instant)` split the two steps.
-`schedule_compaction()` stores the plan as a requested compaction instant and returns its
-instant time, or `None` when nothing is due. `run_compaction(instant)` runs a requested
-compaction, including one Spark or Flink scheduled. If the compaction crashed partway, it first
-rolls back what the crash left, then runs the same plan at the same instant.
 
 Do not call `compact()` while another process writes to the table or compacts it. To compact beside
 writes, use background compaction, described below; see
@@ -97,13 +80,13 @@ writes, use background compaction, described below; see
 
 ## Compact automatically
 
-Two table configs compact after a write once a compaction is due, by the trigger described
-above. Both are off by default.
+Two table configs compact once the delta commits since the last compaction reach
+`hoodie.compact.inline.max.delta.commits` (default 5). Both are off by default.
 
-- `hoodie.compact.inline=true` runs `compact()` inside the write call.
-- `hoodie.datasource.compaction.async.enable=true` schedules the compaction inside the write
-  call and runs it on a background task while writes continue; `await_compaction()` waits for it
-  and returns its result, or `None` when none was started since the last call.
+- `hoodie.compact.inline=true` compacts inside the write call that reaches the count.
+- `hoodie.datasource.compaction.async.enable=true` compacts on a background task while writes
+  continue; `await_compaction()` waits for it and returns its result, or `None` when none was
+  started since the last call.
 
 Configs passed in `hudi_options` at create time are stored with the table and apply to every
 handle that opens it.

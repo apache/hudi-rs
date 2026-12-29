@@ -5117,12 +5117,7 @@ mod postgres_debezium_tables {
         assert_eq!(rows(uri, projected()).await?, expected);
         assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
 
-        // Java's compaction trigger, met by any delta commit.
-        let result =
-            Table::new_with_options(uri, [("hoodie.compact.inline.max.delta.commits", "1")])
-                .await?
-                .compact()
-                .await?;
+        let result = Table::new(uri).await?.compact().await?;
         assert_eq!(result.num_log_files, num_log_files);
         assert_eq!(rows(uri, projected()).await?, expected);
         assert_eq!(rows(uri, ReadOptions::new()).await?, expected);
@@ -5661,10 +5656,6 @@ mod streams_polled_past_their_end {
             (vec![slice(true, false, 2), slice(true, true, 1)], 3)
         );
 
-        // Java's compaction trigger, met by any delta commit.
-        let mut table =
-            Table::new_with_options(uri, [("hoodie.compact.inline.max.delta.commits", "1")])
-                .await?;
         table.compact().await?;
         let (slices, table_rows) = read_every_path(uri).await?;
         assert_eq!(table_rows, 2);

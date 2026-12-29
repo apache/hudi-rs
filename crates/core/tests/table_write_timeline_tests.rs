@@ -561,13 +561,6 @@ async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
             }
             Compaction => {
                 table.upsert([a2()]).await.unwrap();
-                // Java's compaction trigger, met by any delta commit.
-                table = Table::new_with_options(
-                    base_uri,
-                    [("hoodie.compact.inline.max.delta.commits", "1")],
-                )
-                .await
-                .unwrap();
                 let x = table.compact().await.unwrap();
                 (x.requested_time, x.completion_time)
             }

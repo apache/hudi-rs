@@ -1218,12 +1218,7 @@ async fn test_compaction_beside_a_write_leaves_its_bookkeeping_due() {
     let mut writer = Table::new_with_options(&uri, options).await.unwrap();
     let compaction_uri = uri.clone();
     let compaction = Box::pin(async move {
-        let mut compactor = Table::new_with_options(
-            &compaction_uri,
-            [("hoodie.compact.inline.max.delta.commits", "1")],
-        )
-        .await
-        .unwrap();
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
         assert!(compactor.compact().await.unwrap().requested_time.is_some());
     });
     let storage = writer.file_system_view.storage.clone();
@@ -1580,12 +1575,7 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
     let mut writer = Table::new_with_options(&uri, keep).await.unwrap();
     let compaction_uri = uri.clone();
     let compaction = Box::pin(async move {
-        let mut compactor = Table::new_with_options(
-            &compaction_uri,
-            [("hoodie.compact.inline.max.delta.commits", "1")],
-        )
-        .await
-        .unwrap();
+        let mut compactor = Table::new(&compaction_uri).await.unwrap();
         assert!(compactor.compact().await.unwrap().requested_time.is_some());
     });
     let storage = writer.file_system_view.storage.clone();
@@ -2636,7 +2626,6 @@ async fn test_mor_writes_ignore_read_settings() {
                     .with_partition_fields(["city"])
                     .with_ordering_fields(["ts"])
                     .with_metadata_table_enabled(metadata_table)
-                    .with_option("hoodie.compact.inline.max.delta.commits", "1")
                     .create()
                     .await
                     .unwrap();
@@ -2884,7 +2873,6 @@ async fn dropped_compaction_whose_commit_put_lands_later() {
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
         .with_ordering_fields(["ts"])
-        .with_option("hoodie.compact.inline.max.delta.commits", "1")
         .create()
         .await
         .unwrap();
