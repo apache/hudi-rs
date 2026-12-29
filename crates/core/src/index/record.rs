@@ -34,7 +34,7 @@ use crate::index::{CopyGroup, CopyGrouper, HoodieIndex, HoodieKey, RecordLocatio
 use crate::metadata::table::encode::RecordIndexDecoder;
 use crate::metadata::table::records::MetadataPartitionType;
 use crate::storage::Storage;
-use crate::storage::reader::{HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE, hfile_whole_read_max_size};
+use crate::storage::reader::hfile_whole_read_with_keys_max_size;
 use crate::table::Table;
 use crate::timeline::instant::Instant;
 use crate::timeline::selector::InstantRange;
@@ -450,8 +450,7 @@ pub(super) async fn read_index_shards<F: IndexEntries>(
     };
     // A Spark-compacted shard can be large; read whole only below the
     // threshold the base file reader uses for a keyed read.
-    let whole_below =
-        hfile_whole_read_max_size(&table.hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
+    let whole_below = hfile_whole_read_with_keys_max_size(&table.hudi_configs)?;
 
     // Shards hold disjoint keys, so each is folded on its own and the caller
     // combines them.

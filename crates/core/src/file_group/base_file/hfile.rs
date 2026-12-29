@@ -127,13 +127,12 @@ impl HFileBaseFileReader {
         relative_path: &str,
         options: &BaseFileReadOptions,
     ) -> Result<HFileReader> {
-        let mut whole_below =
+        let whole_below = if options.key_predicate.is_some() {
+            crate::storage::reader::hfile_whole_read_with_keys_max_size(&self.storage.hudi_configs)
+        } else {
             crate::storage::reader::hfile_whole_read_max_size(&self.storage.hudi_configs)
-                .map_err(|e| StorageError::Creation(format!("{e}")))?;
-        if options.key_predicate.is_some() {
-            whole_below =
-                whole_below.min(crate::storage::reader::HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
         }
+        .map_err(|e| StorageError::Creation(format!("{e}")))?;
         HFileReader::open_sized(
             &self.storage,
             relative_path,
