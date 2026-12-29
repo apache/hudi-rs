@@ -596,6 +596,13 @@ impl MergePlan {
     ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
         let key_field = MetaField::RecordKey.as_ref();
         let configs = ctx.hudi_configs.as_ref();
+        // Rows carrying the table's custom delete marker are deletes, as in Java's
+        // merge handle and in this crate's merge-on-read reads.
+        let custom_marker =
+            crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+                configs.raw_options(),
+            )?;
+        let custom_marker = custom_marker.as_ref();
         let mut rli_deletes = Vec::new();
         let mut marker_deletes = 0usize;
         let mut inserted = 0;
@@ -651,13 +658,15 @@ impl MergePlan {
                 let mut kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
                     // Only the touched stored rows and the incoming rows go
                     // through the merger; a stored row that wins stays in place.
-                    let candidates = concat_batches(
-                        &old.schema(),
-                        [&take_batch(&old, &matched_old)?, &incoming],
-                    )?;
+                    let stored = take_batch(&old, &matched_old)?;
+                    let candidates = concat_batches(&old.schema(), [&stored, &incoming])?;
+                    // Only incoming rows count the custom marker as a delete:
+                    // stored rows are kept as they are, as the reader returns them.
+                    let mut markers = delete_marker_rows(&stored);
+                    markers.extend(delete_marker_rows_with_marker(&incoming, custom_marker));
                     let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
                     let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
-                    for winner in winning_rows(&candidates, &fields)? {
+                    for winner in winning_rows_with_markers(&candidates, &fields, &markers)? {
                         match matched_old.get(winner as usize) {
                             Some(&index) => keep_old[index as usize] = true,
                             None => kept_incoming.push(winner - matched_old.len() as u32),
@@ -669,7 +678,7 @@ impl MergePlan {
                 };
                 // A losing upsert or a delete of a missing key contributes
                 // nothing to the file's write counts.
-                let markers = delete_marker_rows(&incoming);
+                let markers = delete_marker_rows_with_marker(&incoming, custom_marker);
                 kept_incoming.retain(|&index| {
                     let row = index as usize;
                     !markers[row] || matched_keys.contains(incoming_keys.value(row))
@@ -742,7 +751,7 @@ impl MergePlan {
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
                 // written as they are.
-                let delete_markers = delete_marker_rows(&written);
+                let delete_markers = delete_marker_rows_with_marker(&written, custom_marker);
                 let written = if delete_markers.contains(&true) {
                     let written_keys = row_record_keys(configs, &written)?;
                     let written_partitions =
@@ -832,7 +841,7 @@ impl MergePlan {
                 }
                 let updated = restamp_matched_rows(&updated, &mask, &ctx.instant)?;
                 // Setting the delete marker deletes the row, as an upsert does.
-                let delete_markers = delete_marker_rows(&updated);
+                let delete_markers = delete_marker_rows_with_marker(&updated, custom_marker);
                 let doomed: Vec<bool> = (0..updated.num_rows())
                     .map(|row| delete_markers[row] && mask.is_valid(row) && mask.value(row))
                     .collect();

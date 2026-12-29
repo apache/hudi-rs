@@ -340,7 +340,11 @@ pub async fn upsert_batches(
         hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?
     };
     let incoming = deduplicated;
-    let delete_markers = delete_marker_rows(&incoming);
+    let custom_marker =
+        crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+            table.hudi_configs.raw_options(),
+        )?;
+    let delete_markers = delete_marker_rows_with_marker(&incoming, custom_marker.as_ref());
     // Small-file packing (Java UpsertPartitioner.assignInserts): assign insert
     // rows to existing small file groups first; chosen groups join the read
     // set so their rows are preserved through the rewrite.

@@ -79,14 +79,17 @@ struct DeleteMarkers<'a> {
     custom: Option<CustomDeleteMarker<'a>>,
 }
 
-enum CustomDeleteMarker<'a> {
+/// Matches the rows of one batch that carry the table's custom delete marker,
+/// `hoodie.payload.delete.field` and `hoodie.payload.delete.marker`.
+pub(crate) enum CustomDeleteMarker<'a> {
     String(&'a StringArray, &'a str),
     Int32(&'a Int32Array, i32),
     Int64(&'a Int64Array, i64),
 }
 
 impl<'a> CustomDeleteMarker<'a> {
-    fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
+    /// `None` when the column's type cannot hold the marker.
+    pub(crate) fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
         if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
             return Some(Self::String(array, marker));
         }
@@ -105,7 +108,7 @@ impl<'a> CustomDeleteMarker<'a> {
             .map(|array| Self::Int64(array, value))
     }
 
-    fn matches(&self, row: usize) -> bool {
+    pub(crate) fn matches(&self, row: usize) -> bool {
         match *self {
             Self::String(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,

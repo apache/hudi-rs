@@ -6997,3 +6997,108 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
         );
     }
 }
+
+/// A copy-on-write upsert deletes the rows that carry the table's custom delete
+/// marker (`hoodie.payload.delete.field` / `hoodie.payload.delete.marker`), as a
+/// merge-on-read upsert does: a marked row of a stored key removes it, and a
+/// marked row of a new key writes nothing. With event-time ordering, a marked
+/// row that loses to the stored row leaves it in place.
+#[tokio::test]
+async fn test_copy_on_write_upsert_honors_custom_delete_marker() {
+    for ordered in [false, true] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut builder = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D");
+        if ordered {
+            builder = builder.with_ordering_fields(["event_time"]);
+        }
+        let mut table = builder.create().await.unwrap();
+        table
+            .append([ordered_op_batch(vec![
+                ("a", 1, 100, "I"),
+                ("b", 2, 100, "I"),
+                ("c", 3, 100, "I"),
+            ])])
+            .await
+            .unwrap();
+        table
+            .upsert([ordered_op_batch(vec![
+                ("a", 10, 150, "D"),
+                ("b", 20, 150, "U"),
+                ("c", 30, 50, "D"),
+                ("d", 40, 150, "D"),
+            ])])
+            .await
+            .unwrap();
+
+        // With event-time ordering, the delete of `c` is older than its stored row.
+        let expected = if ordered {
+            vec![("b".to_string(), 20), ("c".to_string(), 3)]
+        } else {
+            vec![("b".to_string(), 20)]
+        };
+        let reopened = Table::new(base_uri).await.unwrap();
+        let rows = reopened.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(rows_by_id(&rows), expected, "ordered: {ordered}");
+    }
+}
+
+/// Rows stored before the table had a custom delete marker are kept as they
+/// are by a copy-on-write upsert, even when they hold the marker's value: only
+/// an incoming row that carries it is a delete.
+#[tokio::test]
+async fn test_copy_on_write_upsert_keeps_stored_rows_holding_the_custom_marker() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "D"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let mut table = Table::new_with_options(
+        base_uri,
+        [
+            ("hoodie.payload.delete.field", "op"),
+            ("hoodie.payload.delete.marker", "D"),
+        ],
+    )
+    .await
+    .unwrap();
+    // The update of `a` is older than its stored row, so the stored row wins.
+    table
+        .upsert([ordered_op_batch(vec![
+            ("a", 10, 50, "U"),
+            ("b", 20, 150, "U"),
+        ])])
+        .await
+        .unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 1), ("b".to_string(), 20)]
+    );
+}

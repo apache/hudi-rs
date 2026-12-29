@@ -20,16 +20,24 @@
 //! Row and batch helpers shared by the copy-on-write and merge-on-read paths.
 
 use super::*;
-use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_context::{CustomDeleteMarker, RecordContext};
 use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 
 /// Select winners in input order. Java takes the newer row on a tie, or
 /// whenever either version is a delete with natural (commit-time) ordering.
 pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec<u32>> {
+    winning_rows_with_markers(batch, fields, &delete_marker_rows(batch))
+}
+
+/// [`winning_rows`], with each row's delete marker given by `markers`.
+pub(super) fn winning_rows_with_markers(
+    batch: &RecordBatch,
+    fields: &[String],
+    markers: &[bool],
+) -> Result<Vec<u32>> {
     u32::try_from(batch.num_rows())
         .map_err(|_| CoreError::Write("too many rows for one file-group merge".into()))?;
     let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
-    let markers = delete_marker_rows(batch);
     let ctx = RecordContext {
         ordering_field_names: fields.to_vec(),
         ..Default::default()
@@ -292,15 +300,28 @@ pub(super) fn partition_paths_for_batch(batch: &RecordBatch) -> Vec<String> {
 /// Rows carrying a true `_hoodie_is_deleted` delete marker, read as the file
 /// group reader reads it (a null or non-boolean marker is not a delete).
 pub(super) fn delete_marker_rows(batch: &RecordBatch) -> Vec<bool> {
-    batch
+    delete_marker_rows_with_marker(batch, None)
+}
+
+/// [`delete_marker_rows`], plus the rows whose `custom_marker` field, a
+/// (`hoodie.payload.delete.field`, `hoodie.payload.delete.marker`) pair, holds
+/// the marker, matched as the file group reader matches it.
+pub(super) fn delete_marker_rows_with_marker(
+    batch: &RecordBatch,
+    custom_marker: Option<&(String, String)>,
+) -> Vec<bool> {
+    let built_in = batch
         .column_by_name("_hoodie_is_deleted")
-        .and_then(|column| column.as_any().downcast_ref::<BooleanArray>())
-        .map(|markers| {
-            (0..batch.num_rows())
-                .map(|row| markers.is_valid(row) && markers.value(row))
-                .collect()
+        .and_then(|column| column.as_any().downcast_ref::<BooleanArray>());
+    let custom = custom_marker.and_then(|(field, marker)| {
+        CustomDeleteMarker::new(batch.column_by_name(field)?.as_ref(), marker)
+    });
+    (0..batch.num_rows())
+        .map(|row| {
+            built_in.is_some_and(|markers| markers.is_valid(row) && markers.value(row))
+                || custom.as_ref().is_some_and(|marker| marker.matches(row))
         })
-        .unwrap_or_else(|| vec![false; batch.num_rows()])
+        .collect()
 }
 
 /// Overlay single-row SET values onto rows where `matched` is true.
