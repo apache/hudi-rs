@@ -2269,7 +2269,6 @@ mod tests {
                 instant,
                 files,
                 crate::write::metadata::metadata_hfile_codec_for(table).unwrap(),
-                crate::write::metadata::LogPut::Overwrite,
             )
             .await
             .unwrap();

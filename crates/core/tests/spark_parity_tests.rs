@@ -700,11 +700,7 @@ async fn parity_m_rs_writes_around_a_pending_spark_clustering() {
             .await
             .unwrap();
         if mor {
-            let mut compactor =
-                Table::new_with_options(path.to_str().unwrap(), [(COMPACT_EVERY, "1")])
-                    .await
-                    .unwrap();
-            assert_eq!(compactor.compact().await.unwrap().num_file_groups, 1);
+            assert_eq!(table.compact().await.unwrap().num_file_groups, 1);
         }
 
         run_spark(
@@ -1452,8 +1448,8 @@ async fn parity_j_spark_sql_dml_on_rs_tables() {
 
 // ---------------------------------------------------------------------------
 // Scenario K: rs compaction of rs-written MOR tables, read and written by
-// Spark; a compaction plan rs left inflight is readable by Spark, and the
-// next rs compaction rolls back what it wrote and runs it.
+// Spark; a compaction plan rs left pending is readable by Spark and rolled
+// back by the next rs compaction.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
@@ -1469,12 +1465,9 @@ async fn parity_k_rs_compaction_spark_interop() {
     // Spark reads below, which run with and without the metadata table, read
     // rs-compacted metadata base files.
     let open = || async {
-        Table::new_with_options(
-            path.to_str().unwrap(),
-            [(MDT_COMPACT_EVERY, "2"), (COMPACT_EVERY, "1")],
-        )
-        .await
-        .unwrap()
+        Table::new_with_options(path.to_str().unwrap(), [(MDT_COMPACT_EVERY, "2")])
+            .await
+            .unwrap()
     };
     let mut table = open().await;
     table
@@ -1593,7 +1586,7 @@ async fn parity_k_rs_compaction_spark_interop() {
 
     // A compaction rs requested and never completed, as a crash leaves it:
     // Spark reads through the pending plan, and the next rs compaction rolls
-    // back what it wrote and runs it at its instant.
+    // it back before compacting.
     table
         .upsert([batch(&[row("e", Some("sf"), 3, 52)])])
         .await
@@ -1616,10 +1609,13 @@ async fn parity_k_rs_compaction_spark_interop() {
             metrics: None,
             bootstrap_file_path: None,
         }]),
-        extra_metadata: Some(std::collections::HashMap::new()),
+        extra_metadata: Some(std::collections::HashMap::from([(
+            CompactionPlan::COMPACTOR_KEY.to_string(),
+            CompactionPlan::HUDI_RS_COMPACTOR.to_string(),
+        )])),
         version: Some(CompactionPlan::LATEST_VERSION),
         strategy: None,
-        preserve_hoodie_metadata: Some(false),
+        preserve_hoodie_metadata: Some(true),
         missing_schedule_partitions: None,
     };
     let pending = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
@@ -1649,10 +1645,8 @@ async fn parity_k_rs_compaction_spark_interop() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with(&pending) && name.ends_with(".commit")),
-        "the pending plan ran at its instant: {names:?}"
+        names.iter().all(|name| !name.starts_with(&pending)),
+        "{names:?}"
     );
     assert!(
         names.iter().any(|name| name.ends_with(".rollback")),
@@ -1661,164 +1655,16 @@ async fn parity_k_rs_compaction_spark_interop() {
     assert_eq!(
         spark_read(&env, path),
         expected,
-        "spark read after rs reverted and ran the pending plan"
+        "spark read after rs rolled back and compacted"
     );
     assert_eq!(
         rs_read(path).await,
         expected,
-        "rs read after rs reverted and ran the pending plan"
+        "rs read after rs rolled back and compacted"
     );
 }
 
 const MDT_COMPACT_EVERY: &str = "hoodie.metadata.compact.max.delta.commits";
-/// Java's compaction trigger, which `Table::compact` follows.
-const COMPACT_EVERY: &str = "hoodie.compact.inline.max.delta.commits";
-
-/// Requested times of the compactions on the timeline with no completed
-/// commit, oldest first.
-fn pending_compactions(path: &Path) -> Vec<String> {
-    let names = timeline_names(path);
-    let mut pending: Vec<String> = names
-        .iter()
-        .filter_map(|name| name.strip_suffix(".compaction.requested"))
-        .filter(|instant| !is_active_commit(path, instant))
-        .map(str::to_string)
-        .collect();
-    pending.sort();
-    pending
-}
-
-/// Compactions scheduled by one engine and run by the other: rs runs a plan
-/// Spark scheduled, Spark runs a plan rs scheduled, and each engine reads and
-/// writes on top of what the other completed.
-#[tokio::test]
-#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
-async fn parity_o_compactions_scheduled_by_one_engine_run_by_the_other() {
-    if !enabled() {
-        return;
-    }
-    let env = spark_env();
-    let dir = tempdir().unwrap();
-    let path = dir.path();
-    rs_create(path, TableTypeValue::MergeOnRead, true).await;
-    let open = || async {
-        Table::new_with_options(path.to_str().unwrap(), [(COMPACT_EVERY, "1")])
-            .await
-            .unwrap()
-    };
-    let mut table = open().await;
-    table
-        .append([batch(&[
-            row("a", Some("sf"), 1, 10),
-            row("b", Some("nyc"), 1, 20),
-        ])])
-        .await
-        .unwrap();
-    table
-        .upsert([batch(&[row("a", Some("sf"), 2, 11)])])
-        .await
-        .unwrap();
-
-    run_spark(
-        &env,
-        "spark_service.py",
-        &[
-            "--path",
-            &path.to_string_lossy(),
-            "--service",
-            "compact-schedule",
-        ],
-    );
-    let pending = pending_compactions(path);
-    assert_eq!(
-        pending.len(),
-        1,
-        "spark scheduled one compaction: {pending:?}"
-    );
-    let result = open().await.run_compaction(&pending[0]).await.unwrap();
-    assert_eq!(result.requested_time.as_deref(), Some(pending[0].as_str()));
-    assert!(
-        is_active_commit(path, &pending[0]),
-        "rs completed spark's plan"
-    );
-    let expected = vec![row("a", Some("sf"), 2, 11), row("b", Some("nyc"), 1, 20)];
-    assert_eq!(
-        spark_read(&env, path),
-        expected,
-        "spark read after rs ran its plan"
-    );
-    assert_eq!(
-        rs_read(path).await,
-        expected,
-        "rs read after rs ran spark's plan"
-    );
-
-    spark_write(
-        &env,
-        path,
-        "upsert",
-        "mor",
-        true,
-        &[row("b", Some("nyc"), 2, 21), row("c", Some("sf"), 1, 30)],
-    );
-    let expected = vec![
-        row("a", Some("sf"), 2, 11),
-        row("b", Some("nyc"), 2, 21),
-        row("c", Some("sf"), 1, 30),
-    ];
-    assert_eq!(rs_read(path).await, expected, "rs read after spark upsert");
-
-    let instant = open()
-        .await
-        .schedule_compaction()
-        .await
-        .unwrap()
-        .expect("rs plans a compaction of spark's log file");
-    run_spark(
-        &env,
-        "spark_service.py",
-        &[
-            "--path",
-            &path.to_string_lossy(),
-            "--service",
-            "compact-execute",
-            "--instant",
-            &instant,
-        ],
-    );
-    assert!(
-        is_active_commit(path, &instant),
-        "spark completed rs's plan"
-    );
-    assert!(pending_compactions(path).is_empty());
-    assert_eq!(
-        spark_read(&env, path),
-        expected,
-        "spark read after it ran rs's plan"
-    );
-    assert_eq!(
-        rs_read(path).await,
-        expected,
-        "rs read after spark ran its plan"
-    );
-
-    open()
-        .await
-        .upsert([batch(&[row("c", Some("sf"), 2, 31)])])
-        .await
-        .unwrap();
-    let expected = vec![
-        row("a", Some("sf"), 2, 11),
-        row("b", Some("nyc"), 2, 21),
-        row("c", Some("sf"), 2, 31),
-    ];
-    assert_eq!(
-        spark_read(&env, path),
-        expected,
-        "spark read after rs upsert"
-    );
-    assert_eq!(rs_read(path).await, expected, "rs read after rs upsert");
-}
 
 /// Completed compactions on the metadata table's timeline.
 fn metadata_compactions(path: &Path) -> usize {

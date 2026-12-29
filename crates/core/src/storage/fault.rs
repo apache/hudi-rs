@@ -623,18 +623,17 @@ enum Request {
     List,
     Head,
     Get,
-    Delete,
 }
 
-/// Wraps a store and, before the first put, LIST, HEAD, GET or delete the predicate
+/// Wraps a store and, before the first put, LIST, HEAD or GET the predicate
 /// matches goes out, runs a task to completion: another handle acting while
 /// a write or read is under way.
 pub(crate) struct BeforeRequestStore {
     inner: Arc<dyn ObjectStore>,
     /// The request whose location or prefix the predicate sees.
     on: Request,
-    matches: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
-    task: Arc<std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>>,
+    matches: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    task: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl BeforeRequestStore {
@@ -674,15 +673,6 @@ impl BeforeRequestStore {
         Self::build(inner, Request::Get, matches, task)
     }
 
-    /// Runs `task` before the first delete whose location `matches`.
-    pub(crate) fn before_delete(
-        inner: Arc<dyn ObjectStore>,
-        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
-        task: futures::future::BoxFuture<'static, ()>,
-    ) -> Arc<Self> {
-        Self::build(inner, Request::Delete, matches, task)
-    }
-
     fn build(
         inner: Arc<dyn ObjectStore>,
         on: Request,
@@ -692,8 +682,8 @@ impl BeforeRequestStore {
         Arc::new(Self {
             inner,
             on,
-            matches: Arc::new(matches),
-            task: Arc::new(std::sync::Mutex::new(Some(task))),
+            matches: Box::new(matches),
+            task: std::sync::Mutex::new(Some(task)),
         })
     }
 
@@ -765,31 +755,7 @@ impl ObjectStore for BeforeRequestStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        if self.on != Request::Delete {
-            return self.inner.delete_stream(locations);
-        }
-        let (inner, matches, task) = (self.inner.clone(), self.matches.clone(), self.task.clone());
-        locations
-            .then(move |location| {
-                let (inner, matches, task) = (inner.clone(), matches.clone(), task.clone());
-                async move {
-                    let location = location?;
-                    let before = if matches(&location) {
-                        task.lock().unwrap().take()
-                    } else {
-                        None
-                    };
-                    if let Some(before) = before {
-                        before.await;
-                    }
-                    inner
-                        .delete_stream(futures::stream::once(async { Ok(location) }).boxed())
-                        .next()
-                        .await
-                        .unwrap()
-                }
-            })
-            .boxed()
+        self.inner.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {

@@ -27,17 +27,8 @@ def main() -> int:
     parser.add_argument(
         "--service",
         required=True,
-        choices=[
-            "compact",
-            "compact-schedule",
-            "compact-execute",
-            "cluster",
-            "cluster-schedule",
-            "cluster-execute",
-            "clean",
-        ],
+        choices=["compact", "cluster", "cluster-schedule", "cluster-execute", "clean"],
     )
-    parser.add_argument("--instant", help="the pending instant compact-execute runs")
     parser.add_argument(
         "--partitions", help="partition paths a scheduled clustering selects, comma-separated"
     )
@@ -56,17 +47,6 @@ def main() -> int:
     if args.service == "compact":
         spark.sql(
             f"CALL run_compaction(op => 'scheduleandexecute', path => '{args.path}')"
-        ).show(truncate=False)
-    elif args.service == "compact-schedule":
-        # One delta commit is enough to plan, as the rs side's tests configure.
-        spark.sql(
-            f"CALL run_compaction(op => 'schedule', path => '{args.path}', "
-            "options => 'hoodie.compact.inline.max.delta.commits=1')"
-        ).show(truncate=False)
-    elif args.service == "compact-execute":
-        spark.sql(
-            f"CALL run_compaction(op => 'execute', path => '{args.path}', "
-            f"instants => '{args.instant}')"
         ).show(truncate=False)
     elif args.service == "cluster":
         spark.sql(

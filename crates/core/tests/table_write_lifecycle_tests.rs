@@ -546,13 +546,7 @@ async fn assert_stored_base_path_is_ignored(table_type: TableTypeValue) {
     };
     let named_contents = contents_of(&named);
 
-    // Java's compaction trigger, met by any delta commit.
-    let mut table = Table::new_with_options(
-        opened.to_str().unwrap(),
-        [("hoodie.compact.inline.max.delta.commits", "1")],
-    )
-    .await
-    .unwrap();
+    let mut table = Table::new(opened.to_str().unwrap()).await.unwrap();
     assert_snapshot_async(&table, vec![("a", 1)]).await;
     let metadata_table = table.new_metadata_table().await.unwrap();
     let metadata_path = metadata_table.base_url().path().to_string();

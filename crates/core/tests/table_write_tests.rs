@@ -1641,11 +1641,7 @@ async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
         .unwrap();
 
     let open = async |version: &str| {
-        // Java's compaction trigger, met by any delta commit.
-        let options = [
-            (HudiReadConfig::FileGroupReaderVersion.as_ref(), version),
-            ("hoodie.compact.inline.max.delta.commits", "1"),
-        ];
+        let options = [(HudiReadConfig::FileGroupReaderVersion.as_ref(), version)];
         Table::new_with_options(base_uri, options).await.unwrap()
     };
     let timeline = || {
@@ -1666,17 +1662,6 @@ async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
     let mut version_one = open("1").await;
     for (operation, error) in [
         ("compaction", version_one.compact().await.unwrap_err()),
-        (
-            "compaction",
-            version_one.schedule_compaction().await.unwrap_err(),
-        ),
-        (
-            "compaction",
-            version_one
-                .run_compaction("20991231000000000")
-                .await
-                .unwrap_err(),
-        ),
         (
             "predicate delete",
             version_one.delete("value = 2").await.unwrap_err(),
