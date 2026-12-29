@@ -784,8 +784,8 @@ impl Timeline {
     ///
     /// On timeline layout 2 a clean, rollback, restore or savepoint reads the
     /// same from either. A commit, delta commit or replace commit read from the
-    /// archive also has the write stat fields the active read leaves out, such
-    /// as `runtimeStats`.
+    /// archive also has the write stat fields the active read leaves out,
+    /// `runtimeStats` and `cdcStats`.
     pub async fn get_instant_metadata_in_json(&self, instant: &Instant) -> Result<String> {
         let active = self
             .active_loader

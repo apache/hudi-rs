@@ -3129,7 +3129,9 @@ impl HudiTimeline {
     ///
     /// An instant from :meth:`get_archived_instants` that is no longer on the active
     /// timeline is read from the archive instead, rendered as JSON with sorted keys, or
-    /// as an empty string when its archived entry carries no metadata.
+    /// as an empty string when its archived entry carries no metadata. From table
+    /// version 8 on, a commit read from the archive also has the ``runtimeStats`` and
+    /// ``cdcStats`` of its write stats, which the active read leaves out.
     ///
     /// Parameters:
     ///     instant (HudiInstant): An instant from this timeline.
