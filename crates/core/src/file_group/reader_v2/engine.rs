@@ -1147,9 +1147,8 @@ impl HoodieFileGroupReader {
     /// about what is safe to call from where.
     ///
     /// Returns an empty stream when the input split has no base file (log-only
-    /// file group), and when the instant range excludes this base file: the
-    /// range is a per-file decision, so it is settled here rather than by
-    /// reading the file and discarding its rows.
+    /// file group), and when the instant range excludes the whole base file, which
+    /// is settled here rather than by reading the file and discarding its rows.
     ///
     /// Mirrors Java's `HoodieFileGroupReader.makeBaseFileIterator()`.
     async fn base_file_source(&mut self) -> Result<BaseSource> {
@@ -1531,24 +1530,17 @@ impl HoodieFileGroupReader {
         }))
     }
 
-    /// The range to test each base row against, when the base file was written
-    /// after the range ends (see [`InstantRange::ends_before`]). `None` when the
-    /// file's own commit decides for all of its rows, or when the table does not
-    /// store a commit time per row.
-    ///
-    /// [`InstantRange::ends_before`]: crate::timeline::selector::InstantRange::ends_before
+    /// See [`crate::file_group::reader::base_row_range`].
     fn base_row_range<'a>(
         reader_context: &'a ReaderContext,
         input_split: &InputSplit,
     ) -> Option<&'a crate::timeline::selector::InstantRange> {
-        let range = reader_context.instant_range.as_ref()?;
-        if !reader_context.record_context.populate_meta_fields
-            || crate::util::path::is_metadata_table_path(&reader_context.table_path)
-        {
-            return None;
-        }
-        let commit_time = Self::base_file_commit_time(input_split)?;
-        range.ends_before(&commit_time).then_some(range)
+        crate::file_group::reader::base_row_range(
+            reader_context.instant_range.as_ref()?,
+            Self::base_file_commit_time(input_split).as_deref(),
+            reader_context.record_context.populate_meta_fields,
+            crate::util::path::is_metadata_table_path(&reader_context.table_path),
+        )
     }
 
     /// Drop the base rows outside [`Self::base_row_range`], if there is one.
@@ -1577,20 +1569,9 @@ impl HoodieFileGroupReader {
     /// after the range ends is kept when its rows carry their own commit time,
     /// and [`Self::keep_base_rows_in_range`] then decides per row.
     ///
-    /// This mirrors the Java reader. `HoodieFileGroupReader` only applies
-    /// `applyInstantRangeFilter` when `getInstantRange().isPresent()` (empty on a
-    /// plain snapshot); inflight / rolled-back *base files* are otherwise excluded
-    /// at the file-slice level by `HoodieTableFileSystemView`, never by a per-row
-    /// `_hoodie_commit_time` test. The range here (set by the gluten adapter for a
-    /// native snapshot read: instants <= latest completed) exists to exclude base
-    /// files from inflight / rolled-back commits; log-block exclusion is handled
-    /// separately in the log path via `valid_block_instants`, not here.
-    ///
-    /// Masking rows by the per-row `_hoodie_commit_time` *column* would be a
-    /// fragile proxy: **virtual-key** tables
-    /// (`hoodie.populate.meta.fields=false`) persist a NULL `_hoodie_commit_time`,
-    /// so every base row would be masked out and the read would silently return
-    /// 0 rows even though the file's own instant is in range.
+    /// **Virtual-key** tables (`hoodie.populate.meta.fields=false`) persist a NULL
+    /// `_hoodie_commit_time`, so there the file's own instant decides alone. Log
+    /// blocks are excluded in the log path via `valid_block_instants`, not here.
     fn base_file_in_range(&self) -> Result<bool> {
         let Some(instant_range) = &self.reader_context.instant_range else {
             return Ok(true);

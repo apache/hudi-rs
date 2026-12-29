@@ -75,6 +75,9 @@ use url::Url;
 #[derive(Clone)]
 pub struct FileGroupReader {
     emit_delete: bool,
+    /// Keep every base row, whatever commit wrote it. A CDC image needs this: its
+    /// end timestamp selects log blocks, not base rows.
+    whole_base_file: bool,
     variant_scan: VariantScan,
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
@@ -256,6 +259,7 @@ impl FileGroupReader {
 
         Ok(Self {
             emit_delete: false,
+            whole_base_file: false,
             variant_scan: VariantScan::default(),
             hudi_configs,
             storage,
@@ -521,23 +525,25 @@ impl FileGroupReader {
         apply_commit_time_filter(&self.hudi_configs, records)
     }
 
-    /// The range to test each row of this base file against, when the file was
-    /// written after the read ends (see [`InstantRange::ends_before`]). `None`
-    /// for any other file, so an ordinary read does not need the commit times.
+    /// See [`base_row_range`].
     fn base_row_range(&self, base_file_path: &str) -> Result<Option<InstantRange>> {
-        let populates_meta_fields: bool = self
+        if self.whole_base_file {
+            return Ok(None);
+        }
+        let range = self.create_instant_range_for_log_file_scan()?;
+        let commit_time =
+            crate::file_group::reader_v2::adapter::base_file_commit_time(base_file_path);
+        let populates_meta_fields = self
             .hudi_configs
             .get_or_default(HudiTableConfig::PopulatesMetaFields)
             .into();
-        if !populates_meta_fields || self.is_metadata_table() {
-            return Ok(None);
-        }
-        let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
-        let Ok(base_file) = file_name.parse::<BaseFile>() else {
-            return Ok(None);
-        };
-        let range = self.create_instant_range_for_log_file_scan()?;
-        Ok(range.ends_before(&base_file.commit_time).then_some(range))
+        Ok(base_row_range(
+            &range,
+            commit_time.as_deref(),
+            populates_meta_fields,
+            self.is_metadata_table(),
+        )
+        .cloned())
     }
 
     pub(crate) fn create_instant_range_for_log_file_scan(&self) -> Result<InstantRange> {
@@ -893,6 +899,13 @@ impl FileGroupReader {
         Ok(Arc::new(HudiConfigs::new(configs)))
     }
 
+    fn v2_parameters(&self) -> crate::file_group::reader_v2::reader_parameters::ReaderParameters {
+        crate::file_group::reader_v2::reader_parameters::ReaderParameters {
+            whole_base_file: self.whole_base_file,
+            ..Default::default()
+        }
+    }
+
     fn merge_type<'a>(&'a self, options: &'a ReadOptions) -> Option<&'a str> {
         options
             .hudi_options
@@ -967,6 +980,7 @@ impl FileGroupReader {
             data_schema,
             requested_schema,
             self.completion_gate_inputs.clone(),
+            self.v2_parameters(),
         )
         .await?;
 
@@ -1670,7 +1684,7 @@ impl FileGroupReader {
                         .iter()
                         .any(|p| p.column() == s.column)
             }),
-            crate::file_group::reader_v2::reader_parameters::ReaderParameters::default(),
+            self.v2_parameters(),
         )
         .await?;
 
@@ -1971,6 +1985,22 @@ pub(crate) fn commit_time_membership_mask(
             !commit_times.is_null(i) && admitted.is_in_range_lexicographic(commit_times.value(i))
         })
         .collect::<BooleanArray>())
+}
+
+/// The range to test each row of a base file against, when the file was written
+/// after the range ends (see [`InstantRange::ends_before`]). `None` when the
+/// file's own commit decides for all of its rows, so an ordinary read does not
+/// need the commit times, or when the table does not store them per row.
+pub(crate) fn base_row_range<'a>(
+    range: &'a InstantRange,
+    base_file_commit_time: Option<&str>,
+    populates_meta_fields: bool,
+    is_metadata_table: bool,
+) -> Option<&'a InstantRange> {
+    let per_row = populates_meta_fields
+        && !is_metadata_table
+        && base_file_commit_time.is_some_and(|instant| range.ends_before(instant));
+    per_row.then_some(range)
 }
 
 /// Keep the rows whose own commit is in `range`, or every row without a range.
