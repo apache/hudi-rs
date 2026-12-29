@@ -1524,8 +1524,16 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     // A write whose heartbeat expired may be rolled back by another writer
-    // already, so it must not complete.
-    table.heartbeats.ensure_not_expired(instant)?;
+    // already, so it must not complete. A table service removes what it wrote
+    // too, under the lock, where rollbacks run.
+    if let Err(expired) = table.heartbeats.ensure_not_expired(instant) {
+        if let Some(pending_action) = &table_service_action {
+            let _lease = lock::lock_provider_for(table).lock().await?;
+            table_service::ensure_still_inflight(table, instant, pending_action, written_paths)
+                .await?;
+        }
+        return Err(expired);
+    }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let is_staged = staged.is_some();
