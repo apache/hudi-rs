@@ -743,6 +743,7 @@ mod tests {
         assert!(includes(&[on_source], stored));
         assert!(includes(&[on_source, (path_field, "=", stored)], stored));
         assert!(!includes(&[on_source, (path_field, "=", other)], other));
+        assert!(!includes(&[on_source, (path_field, "=", other)], stored));
     }
 
     #[test]
