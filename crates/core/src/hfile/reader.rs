@@ -555,7 +555,7 @@ impl HFileReader {
     /// Over-includes, like the two functions it dispatches to, so the caller must
     /// still filter the records it gets back.
     #[deprecated(
-        since = "0.8.0",
+        since = "0.9.0",
         note = "Use HFileReader::blocks_for_keys or HFileReader::blocks_for_prefix instead. Merge and deduplicate results for multiple prefixes by offset."
     )]
     pub fn blocks_for_predicate(
