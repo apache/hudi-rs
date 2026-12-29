@@ -245,18 +245,6 @@ impl PartitionPruner {
         self.is_partitioned
     }
 
-    /// Whether a timestamp predicate on this partition needs the actual row value.
-    pub(super) fn needs_timestamp_recheck(&self, partition_path: &str) -> bool {
-        let filters = self.and_filters.iter().filter(|filter| {
-            matches!(filter.field.data_type(), DataType::Timestamp(..)) && !filter.values.is_empty()
-        });
-        let mut filters = filters.peekable();
-        filters.peek().is_some()
-            && self.parse_segments(partition_path).is_ok_and(|segments| {
-                filters.any(|filter| !segments.contains_key(filter.field.name()))
-            })
-    }
-
     /// Returns `true` if the partition path should be included based on the filters.
     pub fn should_include(&self, partition_path: &str) -> bool {
         let segments = match self.parse_segments(partition_path) {
@@ -703,6 +691,7 @@ mod tests {
 
     #[test]
     fn test_partition_pruner_spark_timestamp_paths() {
+        use crate::expr::filter::col;
         let schema = Schema::new(vec![
             Field::new(
                 "ts",
@@ -726,9 +715,13 @@ mod tests {
         assert!(!path_only.should_include(local));
         assert!(path_only.should_include("ts=2024-01-01 12%3A00%3A00/region=us"));
 
-        let empty = crate::expr::filter::col("ts").in_list(Vec::<String>::new());
-        let empty_in = PartitionPruner::new(&[empty], &schema, &configs).unwrap();
+        let none = Vec::<String>::new();
+        let empty_in =
+            PartitionPruner::new(&[col("ts").in_list(none.clone())], &schema, &configs).unwrap();
         assert!(!empty_in.should_include(local));
+        let empty_not_in =
+            PartitionPruner::new(&[col("ts").not_in_list(none)], &schema, &configs).unwrap();
+        assert!(empty_not_in.should_include(local));
 
         let pruner = PartitionPruner::new(&filters, &schema, &configs).unwrap();
         assert!(pruner.unapplied_filters().is_empty());

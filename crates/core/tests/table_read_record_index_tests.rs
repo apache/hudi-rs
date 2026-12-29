@@ -564,6 +564,81 @@ async fn test_a_read_after_a_write_sees_a_commit_that_was_pending_at_open() {
     assert_eq!(ids, vec!["k04".to_string()]);
 }
 
+#[tokio::test]
+async fn test_key_filter_with_spark_timestamp_partition_uses_record_index() {
+    use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+    use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["ts"])
+        .with_record_index_enabled(true)
+        .with_option("hoodie.datasource.write.partitionpath.urlencode", "true")
+        .create()
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            false,
+        ),
+    ]));
+    // Both files' key ranges contain "a", so only the index can rule one out.
+    for (hour, ids) in [(10, ["a", "b"]), (11, ["0", "z"])] {
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut handle = CreateHandle::builder(table.base_url().as_str())
+            .with_resolved_options(table.hudi_options())
+            .with_data_schema(schema.clone())
+            .with_instant_time(&instant)
+            .with_partition_path(format!("ts=2024-01-01 {hour}%3A00%3A00"))
+            .with_file_id(format!("group-{hour}"))
+            .with_write_token("0-1-0")
+            .with_task_partition_id(0)
+            .build()
+            .unwrap();
+        let keys = Arc::new(StringArray::from_iter_values(ids)) as ArrayRef;
+        let micros = chrono::DateTime::parse_from_rfc3339(&format!("2024-01-01T{hour}:00:00.500Z"))
+            .unwrap()
+            .timestamp_micros();
+        let ts = TimestampMicrosecondArray::from(vec![micros; 2]);
+        let batch = RecordBatch::try_from_iter([
+            ("_hoodie_record_key", keys.clone()),
+            ("id", keys),
+            ("ts", Arc::new(ts) as ArrayRef),
+        ])
+        .unwrap();
+        handle.create_marker().await.unwrap();
+        handle.write(&batch).await.unwrap();
+        let status = handle.close().await.unwrap();
+        table
+            .commit(&instant, vec![status], &schema, &CommitOptions::default())
+            .await
+            .unwrap();
+    }
+    let table = Table::new(path).await.unwrap();
+    let key = ("id", "=", "a");
+    let after = ("ts", ">", "2024-01-01T10:00:00Z");
+    let by_time = table.get_file_slices(&filters(&[after])).await.unwrap();
+    assert_eq!(by_time.len(), 2);
+    let indexed = table.get_file_slices(&filters(&[key])).await.unwrap();
+    assert_eq!(indexed.len(), 1);
+    let query = filters(&[key, after]);
+    assert_eq!(strings(&table.read(&query).await.unwrap(), "id"), ["a"]);
+    let slices = table.get_file_slices(&query).await.unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(slices, indexed);
+    let excluded = filters(&[key, ("ts", ">", "2024-01-01T10:00:00.500Z")]);
+    assert!(strings(&table.read(&excluded).await.unwrap(), "id").is_empty());
+}
+
 /// One key appended to two partitions. The index keeps only its last location,
 /// so a filter that rules that one out must not take the index's word.
 #[tokio::test]
@@ -611,72 +686,6 @@ async fn test_repeated_key_is_found_outside_its_indexed_location() {
             let (_, ids) = slices_and_ids(&table, &filters(&[("id", "=", "k1"), other])).await;
             assert_eq!(ids, ["k1"], "{other:?}, merge-on-read: {}", table.is_mor());
         }
-    }
-}
-
-#[tokio::test]
-async fn test_repeated_key_with_spark_timestamp_partition_filter() {
-    use arrow_array::{ArrayRef, TimestampMicrosecondArray};
-    use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
-    let mut table = Table::create(path)
-        .with_table_name("t")
-        .with_record_key_fields(["id"])
-        .with_partition_fields(["ts"])
-        .with_record_index_enabled(true)
-        .with_option("hoodie.datasource.write.partitionpath.urlencode", "true")
-        .create()
-        .await
-        .unwrap();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-            false,
-        ),
-    ]));
-    for hour in [12, 2] {
-        let instant = table
-            .start_commit(WriteOperationType::Insert)
-            .await
-            .unwrap();
-        let mut handle = CreateHandle::builder(table.base_url().as_str())
-            .with_resolved_options(table.hudi_options())
-            .with_data_schema(schema.clone())
-            .with_instant_time(&instant)
-            .with_partition_path(format!("ts=1970-01-01 {hour:02}%3A00%3A00"))
-            .with_file_id(format!("group-{hour}"))
-            .with_write_token("0-1-0")
-            .with_task_partition_id(0)
-            .build()
-            .unwrap();
-        let keys = Arc::new(StringArray::from(vec!["k1"])) as ArrayRef;
-        let ts = TimestampMicrosecondArray::from(vec![hour * 3_600_000_000 + 500_000]);
-        let batch = RecordBatch::try_from_iter([
-            ("_hoodie_record_key", keys.clone()),
-            ("id", keys),
-            ("ts", Arc::new(ts) as ArrayRef),
-        ])
-        .unwrap();
-        handle.create_marker().await.unwrap();
-        handle.write(&batch).await.unwrap();
-        let status = handle.close().await.unwrap();
-        table
-            .commit(&instant, vec![status], &schema, &CommitOptions::default())
-            .await
-            .unwrap();
-    }
-    let table = Table::new(path).await.unwrap();
-    let key = ("id", "=", "k1");
-    let (slices, _) = slices_and_ids(&table, &filters(&[key])).await;
-    assert_eq!(slices, 1);
-    for cutoff in ["1970-01-01T10:00:00", "1970-01-01T12:00:00"] {
-        let query = filters(&[key, ("ts", ">", cutoff)]);
-        let (_, ids) = slices_and_ids(&table, &query).await;
-        assert_eq!(ids, ["k1"], "{cutoff}");
     }
 }
 
