@@ -43,6 +43,8 @@ pub const EMPTY_PARTITION_PATH: &str = "";
 
 /// Build the partition [Schema] in the order declared by `partition_field_names`.
 ///
+/// TIMESTAMP-annotated fields contain formatted strings in partition paths.
+///
 /// The resulting schema order must match the on-disk partition path segment order
 /// (which follows the `hoodie.table.partition.fields` config), not the arbitrary
 /// column order of the underlying Parquet schema. Returns an error if any declared
@@ -52,13 +54,25 @@ pub const EMPTY_PARTITION_PATH: &str = "";
 pub(crate) fn project_partition_schema(
     table_schema: &Schema,
     partition_field_names: &[String],
+    hudi_configs: &HudiConfigs,
 ) -> Result<Schema> {
+    let specs = partition_field_specs(hudi_configs);
     let fields: Vec<Arc<Field>> = partition_field_names
         .iter()
         .map(|name| {
             table_schema
                 .field_with_name(name)
-                .map(|f| Arc::new(f.clone()))
+                .map(|f| {
+                    let field = if specs
+                        .iter()
+                        .any(|spec| spec.name == name.as_str() && spec.is_timestamp())
+                    {
+                        f.clone().with_data_type(DataType::Utf8)
+                    } else {
+                        f.clone()
+                    };
+                    Arc::new(field)
+                })
                 .map_err(|_| {
                     CoreError::Schema(format!(
                         "Partition field `{name}` declared in \
@@ -445,6 +459,39 @@ mod tests {
     }
 
     #[test]
+    fn numeric_custom_timestamp_does_not_prevent_region_pruning() {
+        let table_schema = Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("bucket", DataType::Int32, false),
+        ]);
+        let configs = HudiConfigs::new([
+            (
+                "hoodie.table.partition.fields",
+                "region:SIMPLE,ts:TIMESTAMP,bucket:SIMPLE",
+            ),
+            (
+                "hoodie.table.keygenerator.class",
+                "org.apache.hudi.keygen.CustomKeyGenerator",
+            ),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]);
+        let names = vec!["region".to_string(), "ts".to_string(), "bucket".to_string()];
+        let schema = project_partition_schema(&table_schema, &names, &configs).unwrap();
+        let region = Filter::try_from(("region", "=", "eu")).unwrap();
+        let ts = Filter::try_from(("ts", "=", "1709251200000")).unwrap();
+        let pruner = PartitionPruner::new(&[region, ts.clone()], &schema, &configs).unwrap();
+
+        assert!(pruner.should_include("region=eu/ts=2024-03-01/bucket=1"));
+        assert!(!pruner.should_include("region=us/ts=2024-03-01/bucket=1"));
+        assert_eq!(pruner.unapplied_filters().len(), 1);
+        assert_eq!(pruner.unapplied_filters()[0].field, ts.field);
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).data_type(), &DataType::Int32);
+        assert_eq!(table_schema.field(1).data_type(), &DataType::Int64);
+    }
+
+    #[test]
     fn project_partition_schema_preserves_config_order() {
         let table_schema = Schema::new(vec![
             Field::new("id", DataType::Int32, false),
@@ -459,7 +506,12 @@ mod tests {
             "integration_id".to_string(),
         ];
 
-        let projected = project_partition_schema(&table_schema, &partition_field_names).unwrap();
+        let projected = project_partition_schema(
+            &table_schema,
+            &partition_field_names,
+            &HudiConfigs::new([] as [(&str, &str); 0]),
+        )
+        .unwrap();
 
         assert_eq!(projected.fields().len(), 3);
         assert_eq!(projected.field(0).name(), "org");
@@ -475,7 +527,12 @@ mod tests {
         ]);
         let partition_field_names = vec!["org".to_string(), "not_in_schema".to_string()];
 
-        let err = project_partition_schema(&table_schema, &partition_field_names).unwrap_err();
+        let err = project_partition_schema(
+            &table_schema,
+            &partition_field_names,
+            &HudiConfigs::new([] as [(&str, &str); 0]),
+        )
+        .unwrap_err();
 
         assert!(matches!(err, CoreError::Schema(_)));
         assert!(err.to_string().contains("not_in_schema"));
@@ -484,7 +541,12 @@ mod tests {
     #[test]
     fn project_partition_schema_empty_config_returns_empty_schema() {
         let table_schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
-        let projected = project_partition_schema(&table_schema, &[]).unwrap();
+        let projected = project_partition_schema(
+            &table_schema,
+            &[],
+            &HudiConfigs::new([] as [(&str, &str); 0]),
+        )
+        .unwrap();
         assert_eq!(projected.fields().len(), 0);
     }
 
