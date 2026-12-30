@@ -66,8 +66,16 @@ pub(crate) struct TimelineListing {
     /// Instants of every action with fencing files and no completed file,
     /// in timestamp order.
     pub(crate) pending: Vec<PendingInstant>,
-    /// `(timestamp, action)` of completed instants.
-    pub(crate) completed: Vec<(String, String)>,
+    pub(crate) completed: Vec<CompletedInstant>,
+}
+
+/// An instant with a completed file on the timeline.
+#[derive(Clone)]
+pub(crate) struct CompletedInstant {
+    pub(crate) timestamp: String,
+    pub(crate) action: String,
+    /// `None` on timeline layout 1, which records none.
+    pub(crate) completion_time: Option<String>,
 }
 
 /// A rollback whose plan was persisted but which never completed.
@@ -135,7 +143,7 @@ pub(crate) async fn rollback_failed_writes(
     let relisted_completed: std::collections::HashSet<&str> = relisted
         .completed
         .iter()
-        .map(|(timestamp, _)| timestamp.as_str())
+        .map(|instant| instant.timestamp.as_str())
         .collect();
     let initial_completed_refs: std::collections::HashSet<&str> =
         initial_completed.iter().map(String::as_str).collect();
@@ -486,7 +494,7 @@ fn find_pending_instants(
     let completed = listing
         .completed
         .into_iter()
-        .map(|(timestamp, _)| timestamp)
+        .map(|instant| instant.timestamp)
         .collect();
     (pending, rollbacks, completed)
 }
@@ -530,13 +538,17 @@ pub(crate) fn timeline_listing(files: &[FileMetadata]) -> TimelineListing {
                 entry.0 = action;
             }
             entry.1.push(name.clone());
-        } else if let Some((_, action)) = name.split_once('.') {
-            completed.push((timestamp, action.to_string()));
+        } else if let Some((times, action)) = name.split_once('.') {
+            completed.push(CompletedInstant {
+                timestamp,
+                action: action.to_string(),
+                completion_time: times.split_once('_').map(|(_, time)| time.to_string()),
+            });
         }
     }
     let completed_timestamps: std::collections::HashSet<&str> = completed
         .iter()
-        .map(|(timestamp, _)| timestamp.as_str())
+        .map(|instant| instant.timestamp.as_str())
         .collect();
     let mut pending: Vec<PendingInstant> = fenced
         .into_iter()

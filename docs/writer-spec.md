@@ -449,7 +449,7 @@ current-thread runtime left idle between calls refreshes nothing, so the
 heartbeat expires, other writers roll the instant back, and its commit
 fails. A `Table` dropped with instants open stops refreshing their
 heartbeats and leaves their files, so other writers roll them back once the
-heartbeats expire. Metadata table compaction is skipped while any instant is
+heartbeats expire. Metadata table compaction is skipped while any write is
 pending, so a caller that always keeps an instant open defers it.
 
 Staged commits support one writer process per table. The heartbeat lets a

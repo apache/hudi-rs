@@ -723,7 +723,7 @@ impl WriteFence {
         }) || listing
             .completed
             .iter()
-            .any(|(timestamp, _)| timestamp == instant);
+            .any(|completed| completed.timestamp == instant);
         let conflict = |description: String| {
             Ok(Some(OtherWriter {
                 description,
@@ -744,16 +744,16 @@ impl WriteFence {
                 ));
             }
         }
-        match listing.completed.iter().find(|(timestamp, action)| {
-            timestamp == instant
+        match listing.completed.iter().find(|completed| {
+            completed.timestamp == instant
                 || (self.staged_start.is_none()
-                    && is_write(action)
-                    && !(self.commit_is_compaction && action == "commit")
-                    && !self.planned_from.contains(timestamp))
+                    && is_write(&completed.action)
+                    && !(self.commit_is_compaction && completed.action == "commit")
+                    && !self.planned_from.contains(&completed.timestamp))
         }) {
-            Some((timestamp, action)) => conflict(format!(
-                "{action} {timestamp} of another writer completed after this write listed the \
-                 timeline"
+            Some(completed) => conflict(format!(
+                "{} {} of another writer completed after this write listed the timeline",
+                completed.action, completed.timestamp
             )),
             None => Ok(None),
         }

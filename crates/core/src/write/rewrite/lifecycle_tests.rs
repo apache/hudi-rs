@@ -1718,8 +1718,8 @@ async fn rolled_back_completed_instants(dir: &std::path::Path) -> Vec<String> {
     let completed: Vec<&str> = listing
         .completed
         .iter()
-        .filter(|(_, action)| action != "rollback")
-        .map(|(timestamp, _)| timestamp.as_str())
+        .filter(|instant| instant.action != "rollback")
+        .map(|instant| instant.timestamp.as_str())
         .collect();
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir.join(".hoodie/timeline")).unwrap() {
@@ -2205,7 +2205,7 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
                 "{options:?} {age:?}: {error}"
             );
             assert!(still_pending, "{options:?} {age:?}");
-            assert!(listing.completed.iter().all(|(_, a)| a != "rollback"));
+            assert!(listing.completed.iter().all(|i| i.action != "rollback"));
             assert_eq!(heartbeat_files(dir.path()), vec![pending.clone()]);
         }
     }
