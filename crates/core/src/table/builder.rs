@@ -65,7 +65,8 @@ pub struct TableBuilder {
 enum ConflictCheck {
     /// Reject user options that conflict with values in `hoodie.properties`.
     Enforce,
-    /// Skip conflict validation; persisted properties take precedence.
+    /// Skip conflict validation; persisted table properties take precedence while
+    /// user-overridable options keep their resolved values.
     Skip,
 }
 
@@ -452,7 +453,9 @@ impl OptionResolver {
     /// Resolve all options by combining the ones from hoodie.properties, user-provided options,
     /// env vars, and global Hudi configs. The precedence order is as follows:
     ///
-    /// 1. hoodie.properties, except a base path stored there, which is ignored
+    /// 1. hoodie.properties, except a base path stored there (which is ignored) and
+    ///    read configs, `hoodie.write.concurrency.mode`, and `hoodie.write.lock.provider`
+    ///    (which act as defaults that user-provided options can override without conflict)
     /// 2. User-provided options
     ///    - Explicit Hudi options provided by the user
     ///    - Generic options provided by the user
@@ -616,10 +619,29 @@ impl OptionResolver {
             Self::validate_no_conflicts_with_table_properties(options, &table_properties)?;
         }
 
-        // Overlay persisted values on user options; writer-managed metadata may differ.
-        options.extend(table_properties);
+        // Overlay persisted table properties on user options (writer-managed
+        // metadata may differ), while keeping user overrides for non-table
+        // read and write concurrency/lock configs.
+        for (key, value) in table_properties {
+            if Self::is_user_overridable_key(&key) {
+                options.entry(key).or_insert(value);
+            } else {
+                options.insert(key, value);
+            }
+        }
 
         Ok(())
+    }
+
+    /// Non-table configs whose persisted value in `hoodie.properties` acts as a default that
+    /// user options can override without conflict: read configs ([`HudiReadConfig`]),
+    /// `hoodie.write.concurrency.mode`, and `hoodie.write.lock.provider`.
+    fn is_user_overridable_key(key: &str) -> bool {
+        HudiReadConfig::scope_of_key(key).is_some()
+            || matches!(
+                key,
+                crate::write::lock::CONCURRENCY_MODE_KEY | crate::write::lock::LOCK_PROVIDER_KEY
+            )
     }
 
     /// Persisted metadata table keys that `HudiTableConfig` does not model, such as
@@ -698,8 +720,9 @@ impl OptionResolver {
             }
         }
 
-        // Keys that `HudiTableConfig` does not model: compare the raw strings. Read configs are
-        // not table configs, so a persisted one is a default rather than a conflict source.
+        // Keys that `HudiTableConfig` does not model: compare the raw strings. Read configs and
+        // write concurrency/lock configs are not table properties, so a persisted value is a
+        // default rather than a conflict source.
         let modeled_keys: HashSet<&str> = configs
             .iter()
             .flat_map(|config| {
@@ -709,7 +732,7 @@ impl OptionResolver {
         for (key, table_raw) in table_properties {
             if modeled_keys.contains(key.as_str())
                 || Self::is_writer_managed_key(key)
-                || HudiReadConfig::scope_of_key(key).is_some()
+                || Self::is_user_overridable_key(key)
             {
                 continue;
             }
@@ -1168,10 +1191,25 @@ mod tests {
         let mut options = map(&[
             ("hoodie.table.type", "MERGE_ON_READ"),
             ("hoodie.base.path", "/opened"),
+            (HudiReadConfig::FileGroupReaderVersion.as_ref(), "2"),
+            ("hoodie.write.concurrency.mode", "SINGLE_WRITER"),
+            (
+                "hoodie.write.lock.provider",
+                "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
+            ),
         ]);
         let table_properties = map(&[
             ("hoodie.table.type", "COPY_ON_WRITE"),
             ("hoodie.base.path", "/stored"),
+            (HudiReadConfig::FileGroupReaderVersion.as_ref(), "1"),
+            (
+                "hoodie.write.concurrency.mode",
+                "OPTIMISTIC_CONCURRENCY_CONTROL",
+            ),
+            (
+                "hoodie.write.lock.provider",
+                "org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider",
+            ),
         ]);
 
         OptionResolver::merge_table_properties(&mut options, table_properties, ConflictCheck::Skip)
@@ -1179,6 +1217,15 @@ mod tests {
 
         assert_eq!(options["hoodie.table.type"], "COPY_ON_WRITE");
         assert_eq!(options["hoodie.base.path"], "/opened");
+        assert_eq!(
+            options[HudiReadConfig::FileGroupReaderVersion.as_ref()],
+            "2"
+        );
+        assert_eq!(options["hoodie.write.concurrency.mode"], "SINGLE_WRITER");
+        assert_eq!(
+            options["hoodie.write.lock.provider"],
+            "org.apache.hudi.core.transaction.lock.InProcessLockProvider"
+        );
     }
 
     #[test]
@@ -1214,11 +1261,53 @@ mod tests {
     }
 
     #[test]
-    fn test_persisted_read_config_is_not_a_conflict() {
-        let key = HudiReadConfig::InputPartitions.as_ref();
-        let table = map(&[(key, "4")]);
-        let user = map(&[(key, "8")]);
-        assert!(OptionResolver::validate_no_conflicts_with_table_properties(&user, &table).is_ok());
+    fn test_persisted_read_and_concurrency_configs_act_as_overridable_defaults() {
+        let reader_version = HudiReadConfig::FileGroupReaderVersion.as_ref();
+        let input_partitions = HudiReadConfig::InputPartitions.as_ref();
+        let mode_key = crate::write::lock::CONCURRENCY_MODE_KEY;
+        let provider_key = crate::write::lock::LOCK_PROVIDER_KEY;
+        let in_process = "org.apache.hudi.core.transaction.lock.InProcessLockProvider";
+        let dynamo = "org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider";
+
+        let table_properties = map(&[
+            (reader_version, "1"),
+            (input_partitions, "4"),
+            (mode_key, "OPTIMISTIC_CONCURRENCY_CONTROL"),
+            (provider_key, dynamo),
+            ("hoodie.table.metadata.partitions", "files"),
+        ]);
+
+        let mut overridden = map(&[
+            (reader_version, "2"),
+            (input_partitions, "8"),
+            (mode_key, "SINGLE_WRITER"),
+            (provider_key, in_process),
+            ("hoodie.table.metadata.partitions", "files,record_index"),
+        ]);
+        OptionResolver::merge_table_properties(
+            &mut overridden,
+            table_properties.clone(),
+            ConflictCheck::Enforce,
+        )
+        .unwrap();
+        assert_eq!(overridden[reader_version], "2");
+        assert_eq!(overridden[input_partitions], "8");
+        assert_eq!(overridden[mode_key], "SINGLE_WRITER");
+        assert_eq!(overridden[provider_key], in_process);
+        assert_eq!(overridden["hoodie.table.metadata.partitions"], "files");
+
+        // Without user overrides, persisted values still apply as defaults.
+        let mut defaults = HashMap::new();
+        OptionResolver::merge_table_properties(
+            &mut defaults,
+            table_properties,
+            ConflictCheck::Enforce,
+        )
+        .unwrap();
+        assert_eq!(defaults[reader_version], "1");
+        assert_eq!(defaults[input_partitions], "4");
+        assert_eq!(defaults[mode_key], "OPTIMISTIC_CONCURRENCY_CONTROL");
+        assert_eq!(defaults[provider_key], dynamo);
     }
 
     #[test]

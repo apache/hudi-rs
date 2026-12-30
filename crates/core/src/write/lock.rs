@@ -53,8 +53,8 @@ use crate::error::CoreError;
 use crate::storage::util::parse_uri;
 use crate::table::Table;
 
-const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
-const LOCK_PROVIDER_KEY: &str = "hoodie.write.lock.provider";
+pub(crate) const CONCURRENCY_MODE_KEY: &str = "hoodie.write.concurrency.mode";
+pub(crate) const LOCK_PROVIDER_KEY: &str = "hoodie.write.lock.provider";
 /// Java `InProcessLockProvider`, under its current and its pre-1.3.0 name.
 const IN_PROCESS_LOCK_PROVIDERS: [&str; 2] = [
     "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
