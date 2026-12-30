@@ -1838,7 +1838,8 @@ impl Table {
                     .or_default()
                     .insert(group.file_id);
             }
-            (timeline.create_view_as_of(timestamp).await?, Some(touched))
+            let view = timeline.create_view_as_of(timestamp).await?;
+            (view.of_window(base_file_only), Some(touched))
         } else {
             (self.timeline.create_view_as_of(timestamp).await?, None)
         };
@@ -2408,8 +2409,9 @@ impl Table {
         // about log files appended after it — so a slice assembled from range
         // metadata alone is missing either its base file or its newest logs.
         //
-        // Read the slice that is live at the end of the range instead, exactly
-        // as a snapshot read of `timeline` at `end_timestamp` would. The
+        // Read the slice that is live at the end of the range instead, as a
+        // snapshot read of `timeline` at `end_timestamp` would, with the log
+        // files of the range that a later compaction's slice holds. The
         // commit-time mask then narrows its rows back to the window.
         let touched: HashSet<(&str, &str)> = file_groups
             .iter()
@@ -2421,7 +2423,10 @@ impl Table {
             })
             .collect();
 
-        let timeline_view = timeline.create_view_as_of(end_timestamp).await?;
+        let timeline_view = timeline
+            .create_view_as_of(end_timestamp)
+            .await?
+            .of_window(base_file_only);
         let mut file_slices: Vec<FileSlice> = Box::pin(self.get_file_slices_in_view(
             end_timestamp,
             async { Ok(&timeline_view) },

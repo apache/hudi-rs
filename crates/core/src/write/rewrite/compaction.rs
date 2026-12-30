@@ -1152,6 +1152,27 @@ mod tests {
     /// Complete a delta commit started by [`start_delta_commit_unlocked`].
     async fn finish_delta_commit_unlocked(table: &Table, pending: PendingDeltaCommit) {
         let storage = table.file_system_view.storage.clone();
+        if table.is_metadata_table_enabled() {
+            let file = pending.stat.path.as_deref().unwrap();
+            let (partition, name) = file.rsplit_once('/').unwrap();
+            let size = storage.get_file_data(file).await.unwrap().len() as i64;
+            let stats = crate::write::metadata::update_files_partition_entries(
+                &storage,
+                &pending.instant,
+                &[(partition.to_string(), name.to_string(), size, false)],
+                crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC,
+            )
+            .await
+            .unwrap();
+            crate::write::metadata::write_metadata_commit(
+                &storage,
+                &pending.instant,
+                HashMap::from([("files".to_string(), stats)]),
+                "local",
+            )
+            .await
+            .unwrap();
+        }
         let bytes = crate::write::commit_metadata_bytes(
             table,
             "UPSERT",
@@ -1466,6 +1487,433 @@ mod tests {
                 ("a".into(), "sf".into(), 3, 12),
                 ("b".into(), "sf".into(), 2, 21)
             ]
+        );
+    }
+
+    /// The completion time of the commit requested at `instant`.
+    fn completion_time(table: &Table, instant: &str) -> String {
+        table
+            .timeline
+            .completed_commits
+            .iter()
+            .find(|commit| commit.requested_time == instant)
+            .and_then(|commit| commit.completion_time.clone())
+            .unwrap()
+    }
+
+    fn window_options(start: &str, end: &str) -> ReadOptions {
+        ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(start)
+            .with_end_timestamp(end)
+    }
+
+    /// The base file and the log files of each slice that the eager and the
+    /// streamed plan of `(start, end]` agree on.
+    async fn window_files(
+        table: &Table,
+        start: &str,
+        end: &str,
+    ) -> Vec<(Option<String>, Vec<String>)> {
+        use futures::TryStreamExt;
+        let options = window_options(start, end);
+        let files = |slices: Vec<FileSlice>| {
+            let mut files: Vec<_> = slices
+                .iter()
+                .map(|slice| {
+                    let logs: Vec<String> = slice.log_files.iter().map(|f| f.file_name()).collect();
+                    (slice.base_file.as_ref().map(BaseFile::file_name), logs)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let eager = files(table.get_file_slices(&options).await.unwrap());
+        let stream = table.get_file_slices_stream(&options).await.unwrap();
+        assert_eq!(eager, files(stream.try_collect().await.unwrap()));
+        eager
+    }
+
+    /// `(id, city, ts, v)` of an incremental read of `(start, end]`, by id.
+    async fn window(table: &Table, start: &str, end: &str) -> Vec<(String, String, i64, i64)> {
+        window_files(table, start, end).await;
+        data_only(&snapshot_with(table, &window_options(start, end)).await)
+    }
+
+    /// A merge-on-read table of `version` that holds `a` and `b` in one file
+    /// slice.
+    async fn table_for_unlocked_commits(
+        path: &Path,
+        version: isize,
+        metadata_table: bool,
+    ) -> (Table, FileSlice) {
+        let rows = batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)]);
+        table_of_one_slice(path, version, metadata_table, rows).await
+    }
+
+    async fn table_of_one_slice(
+        path: &Path,
+        version: isize,
+        metadata_table: bool,
+        rows: RecordBatch,
+    ) -> (Table, FileSlice) {
+        let mut table = Table::create(path.to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_table_version(version)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .with_metadata_table_enabled(metadata_table)
+            .create()
+            .await
+            .unwrap();
+        table.append([rows]).await.unwrap();
+        let slice = latest_slices(&table).await.remove(0);
+        (table, slice)
+    }
+
+    /// A window that starts once a compaction has completed holds a delta commit
+    /// requested before the compaction and completed after it. The delta
+    /// commit's log file belongs to the slice of the compaction, which was
+    /// requested later than every commit in the window.
+    #[tokio::test]
+    async fn test_a_window_reads_a_delta_commit_that_outlives_a_compaction() {
+        for (version, metadata_table) in [(8, false), (9, false), (8, true), (9, true)] {
+            let case = format!("table version {version}, metadata table {metadata_table}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut table, slice) =
+                table_for_unlocked_commits(dir.path(), version, metadata_table).await;
+            let early =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 2, 11)])).await;
+            let early_time = early.instant.clone();
+            finish_delta_commit_unlocked(&table, early).await;
+            let late =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 3, 22)])).await;
+            let late_time = late.instant.clone();
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            assert!(late_time < compaction);
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+            finish_delta_commit_unlocked(&table, late).await;
+
+            let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let [early, late, compaction] =
+                [&early_time, &late_time, &compaction].map(|time| completion_time(&table, time));
+            let (a, b) = (
+                ("a".to_string(), "sf".to_string(), 2, 11),
+                ("b".to_string(), "sf".to_string(), 3, 22),
+            );
+            assert_eq!(
+                window(&table, &compaction, &late).await,
+                std::slice::from_ref(&b),
+                "{case}: after the compaction"
+            );
+            assert_eq!(
+                window(&table, &early, &late).await,
+                [b],
+                "{case}: with the compaction"
+            );
+            assert_eq!(
+                window(&table, &early, &compaction).await,
+                [],
+                "{case}: up to the compaction"
+            );
+            assert_eq!(data_only(&snapshot(&table).await)[0], a);
+        }
+    }
+
+    /// A window that ends before a compaction completes reads the slice before
+    /// the compaction, also once the compaction has completed.
+    #[tokio::test]
+    async fn test_a_window_that_ends_before_a_compaction_completes_reads_the_slice_before_it() {
+        for (version, metadata_table) in [(8, false), (9, false), (8, true), (9, true)] {
+            let case = format!("table version {version}, metadata table {metadata_table}");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut table, slice) =
+                table_for_unlocked_commits(dir.path(), version, metadata_table).await;
+            let first = slice.base_instant_time().to_string();
+            let early =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 2, 11)])).await;
+            finish_delta_commit_unlocked(&table, early).await;
+            let late =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 3, 22)])).await;
+            let late_time = late.instant.clone();
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            finish_delta_commit_unlocked(&table, late).await;
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+
+            let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let [first, late, compaction] =
+                [&first, &late_time, &compaction].map(|time| completion_time(&table, time));
+            assert!(late < compaction);
+            let files = window_files(&table, &first, &late).await;
+            assert_eq!(files.len(), 1, "{case}");
+            assert_eq!(
+                files[0].0,
+                slice.base_file.as_ref().map(BaseFile::file_name),
+                "{case}"
+            );
+            assert_eq!(files[0].1.len(), 2, "{case}");
+            assert_eq!(
+                window(&table, &first, &late).await,
+                [
+                    ("a".to_string(), "sf".to_string(), 2, 11),
+                    ("b".to_string(), "sf".to_string(), 3, 22),
+                ],
+                "{case}"
+            );
+        }
+    }
+
+    /// Give the completed commit requested at `requested` the completion time
+    /// `completion`.
+    fn retime(path: &Path, requested: &str, completion: &str) {
+        let timeline = path.join(".hoodie/timeline");
+        let names = timeline_files(path);
+        let name = names
+            .iter()
+            .find(|name| name.starts_with(&format!("{requested}_")))
+            .unwrap();
+        let (_, action) = name.split_once('.').unwrap();
+        let renamed = timeline.join(format!("{requested}_{completion}.{action}"));
+        std::fs::rename(timeline.join(name), renamed).unwrap();
+    }
+
+    fn sf_row(id: &str, ts: i64, v: i64) -> (String, String, i64, i64) {
+        (id.to_string(), "sf".to_string(), ts, v)
+    }
+
+    /// `rows` with the delete marker column set to `deleted`.
+    fn marked(rows: &[(&str, &str, i64, i64)], deleted: bool) -> RecordBatch {
+        let batch = batch(rows);
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            "_hoodie_is_deleted",
+            DataType::Boolean,
+            true,
+        )));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(arrow_array::BooleanArray::from(vec![
+            deleted;
+            rows.len()
+        ])));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    /// Two copy-on-write commits on one file group complete in the opposite
+    /// order of their requests. A window that holds only the first one reads its
+    /// base file, not the later one of the second.
+    #[tokio::test]
+    async fn test_a_window_reads_a_base_file_older_than_one_completed_before_it() {
+        for (version, second_key) in [(8, "a"), (8, "b"), (9, "a"), (9, "b")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let mut table = Table::create(path.to_str().unwrap())
+                .with_table_name("t")
+                .with_table_type(TableTypeValue::CopyOnWrite)
+                .with_table_version(version)
+                .with_record_key_fields(["id"])
+                .with_partition_fields(["city"])
+                .with_ordering_fields(["ts"])
+                .with_metadata_table_enabled(false)
+                .create()
+                .await
+                .unwrap();
+            table
+                .append([batch(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)])])
+                .await
+                .unwrap();
+            let first = table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+            let second = table
+                .upsert([batch(&[(second_key, "sf", 3, 12)])])
+                .await
+                .unwrap();
+            let table = Table::new(path.to_str().unwrap()).await.unwrap();
+            let start = completion_time(&table, &second.requested_time.unwrap());
+            let end = generate_instant_time("local").await;
+            retime(path, &first.requested_time.unwrap(), &end);
+
+            let table = Table::new(path.to_str().unwrap()).await.unwrap();
+            assert_eq!(
+                window(&table, &start, &end).await,
+                [sf_row("a", 2, 11)],
+                "table version {version}, then {second_key}"
+            );
+        }
+    }
+
+    /// A compaction whose completion time precedes its request, before the
+    /// completion of a delta commit whose log file is in the slice it compacts.
+    /// A window that holds only the delta commit reads that slice.
+    #[tokio::test]
+    async fn test_a_window_reads_a_slice_compacted_before_it() {
+        for (version, merged) in [(8, false), (8, true), (9, false), (9, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let (mut table, slice) = table_for_unlocked_commits(path, version, false).await;
+            let delta =
+                start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 3, 22)])).await;
+            let delta_time = delta.instant.clone();
+            let compacted_at = generate_instant_time("local").await;
+            let delta_done = generate_instant_time("local").await;
+            let mut delta = Some(delta);
+            if merged {
+                finish_delta_commit_unlocked(&table, delta.take().unwrap()).await;
+                table = Table::new(path.to_str().unwrap()).await.unwrap();
+            } else {
+                complete_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 2, 11)])).await;
+            }
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+            if let Some(delta) = delta {
+                finish_delta_commit_unlocked(&table, delta).await;
+            }
+            let end = generate_instant_time("local").await;
+            retime(path, &delta_time, &delta_done);
+            retime(path, &compaction, &compacted_at);
+
+            let table = Table::new(path.to_str().unwrap()).await.unwrap();
+            let rows = window(&table, &compacted_at, &end).await;
+            assert!(
+                rows.contains(&sf_row("b", 3, 22)),
+                "table version {version}, merged {merged}: {rows:?}"
+            );
+        }
+    }
+
+    /// A window reads a late delta commit's rows although the compaction kept
+    /// versions from before the window with higher ordering values: that of `a`
+    /// from a log file, that of `b` from the base file.
+    #[tokio::test]
+    async fn test_a_window_reads_late_rows_that_the_compacted_ones_outrank() {
+        for metadata_table in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut table, slice) =
+                table_for_unlocked_commits(dir.path(), 9, metadata_table).await;
+            complete_delta_commit_unlocked(&table, &slice, batch(&[("a", "sf", 9, 19)])).await;
+            let late = start_delta_commit_unlocked(
+                &table,
+                &slice,
+                batch(&[("a", "sf", 2, 12), ("b", "sf", 0, 22)]),
+            )
+            .await;
+            let late_time = late.instant.clone();
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+            finish_delta_commit_unlocked(&table, late).await;
+
+            let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            let [compaction, late] =
+                [&compaction, &late_time].map(|time| completion_time(&table, time));
+            assert_eq!(
+                window(&table, &compaction, &late).await,
+                [sf_row("a", 2, 12), sf_row("b", 0, 22)],
+                "metadata table {metadata_table}"
+            );
+            assert_eq!(
+                data_only(&snapshot(&table).await),
+                [sf_row("a", 9, 19), sf_row("b", 1, 20)]
+            );
+        }
+    }
+
+    /// A late delta commit deletes a key. With the completion times as written
+    /// no commit in the window wrote the key. With a compaction completed before
+    /// its request, one did, and the delete removes its row from the window.
+    #[tokio::test]
+    async fn test_a_window_applies_a_late_delete() {
+        for compacted_early in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let stored = marked(&[("a", "sf", 1, 10), ("b", "sf", 1, 20)], false);
+            let (mut table, slice) = table_of_one_slice(path, 9, false, stored).await;
+            let compacted_at = generate_instant_time("local").await;
+            complete_delta_commit_unlocked(&table, &slice, marked(&[("b", "sf", 2, 21)], false))
+                .await;
+            let late =
+                start_delta_commit_unlocked(&table, &slice, marked(&[("b", "sf", 3, 22)], true))
+                    .await;
+            let (compaction, slices) = request_compaction(&mut table).await.unwrap().unwrap();
+            execute_compaction(&mut table, &compaction, slices)
+                .await
+                .unwrap();
+            finish_delta_commit_unlocked(&table, late).await;
+            let end = generate_instant_time("local").await;
+            let mut start = completion_time(
+                &Table::new(path.to_str().unwrap()).await.unwrap(),
+                &compaction,
+            );
+            if compacted_early {
+                retime(path, &compaction, &compacted_at);
+                start = compacted_at;
+            }
+
+            let table = Table::new(path.to_str().unwrap()).await.unwrap();
+            assert_eq!(
+                window(&table, &start, &end).await,
+                [],
+                "compacted early: {compacted_early}"
+            );
+        }
+    }
+
+    /// A window keeps the rows of a delta commit whose file group is replaced by
+    /// a commit requested later and completed before the window, as Spark does.
+    #[tokio::test]
+    async fn test_a_window_keeps_a_file_group_replaced_after_its_last_commit_was_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, slice) = table_for_unlocked_commits(dir.path(), 9, false).await;
+        let late = start_delta_commit_unlocked(&table, &slice, batch(&[("b", "sf", 3, 22)])).await;
+        let late_time = late.instant.clone();
+        let replace_time = generate_instant_time("local").await;
+        let storage = table.file_system_view.storage.clone();
+        crate::write::fence_timeline_instant(
+            storage.as_ref(),
+            &timeline_dir(&table),
+            &replace_time,
+            Action::ReplaceCommit,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let bytes = crate::write::commit_metadata_bytes(
+            &table,
+            "DELETE_PARTITION",
+            HashMap::new(),
+            Some(HashMap::from([(
+                slice.partition_path.clone(),
+                vec![slice.file_id().to_string()],
+            )])),
+            late.schema.as_ref(),
+        )
+        .unwrap();
+        let completed = crate::timeline::instant::Instant::new_completed(
+            replace_time.clone(),
+            Action::ReplaceCommit,
+            Some(generate_instant_time("local").await),
+        )
+        .unwrap();
+        let path = completed
+            .relative_path_with_base(&timeline_dir(&table))
+            .unwrap();
+        storage.put_file_if_absent(&path, bytes).await.unwrap();
+        finish_delta_commit_unlocked(&table, late).await;
+
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(data_only(&snapshot(&table).await), []);
+        let [replace, late] = [&replace_time, &late_time].map(|time| completion_time(&table, time));
+        assert_eq!(
+            window(&table, &replace, &late).await,
+            [("b".to_string(), "sf".to_string(), 3, 22)]
         );
     }
 

@@ -377,6 +377,31 @@ impl FileGroup {
             .map(|(_, fs)| fs)
     }
 
+    /// The slice an incremental window reads, whose latest commit was requested
+    /// at `last_commit`: the slice as of that commit, with the log files that
+    /// commits requested by then left in later slices.
+    ///
+    /// See "Slices of an incremental window" in `docs/reader-spec.md`.
+    pub(crate) fn window_slice(&self, last_commit: &str) -> Option<FileSlice> {
+        let is_late = |log_file: &&LogFile| log_file.delta_commit_time.as_str() <= last_commit;
+        let later = || {
+            self.file_slices
+                .range::<str, _>((Bound::Excluded(last_commit), Bound::Unbounded))
+                .map(|(_, slice)| slice)
+        };
+        let mut slice = self
+            .get_file_slice_as_of(last_commit)
+            .or_else(|| later().rfind(|slice| slice.log_files.iter().any(|f| is_late(&f))))?
+            .clone();
+        slice.log_files.extend(
+            later()
+                .flat_map(|slice| &slice.log_files)
+                .filter(is_late)
+                .cloned(),
+        );
+        Some(slice)
+    }
+
     /// Retrieves a mutable reference to the closest [FileSlice] that was created on or before the
     /// given `timestamp`.
     ///
@@ -1036,5 +1061,41 @@ mod tests {
         assert_eq!(slice.file_id(), "file-id-0");
         assert_eq!(slice.base_instant_time(), "20240101120000000");
         assert_eq!(slice.log_files.len(), 1);
+    }
+
+    #[test]
+    fn test_window_slice_adds_late_log_files_of_the_window() {
+        let base = |instant| create_base_file_with_completion("file-id-0", instant, None);
+        let log = |instant, completion| {
+            create_log_file_with_completion("file-id-0", instant, Some(completion), 1)
+        };
+        let mut compacted = FileGroup::new("file-id-0".to_string(), "partition1".to_string());
+        compacted.add_base_file(base("20240101130000000")).unwrap();
+        compacted
+            .add_log_files([
+                log("20240101120000000", "20240101140000000"),
+                log("20240101150000000", "20240101160000000"),
+            ])
+            .unwrap();
+        let mut both = compacted.clone();
+        both.add_base_file(base("20240101110000000")).unwrap();
+
+        for (file_group, planned) in [
+            (&both, "20240101110000000"),
+            // The slice before the compaction was cleaned.
+            (&compacted, "20240101130000000"),
+        ] {
+            let slice = file_group.window_slice("20240101120000000").unwrap();
+            assert_eq!(slice.base_instant_time(), planned);
+            assert!(
+                slice
+                    .log_files
+                    .iter()
+                    .any(|f| f.delta_commit_time == "20240101120000000")
+            );
+        }
+        let slice = both.window_slice("20240101120000000").unwrap();
+        assert_eq!(slice.log_files.len(), 1);
+        assert!(compacted.window_slice("20240101100000000").is_none());
     }
 }

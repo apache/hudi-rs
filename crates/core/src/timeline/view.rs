@@ -33,6 +33,7 @@ use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::TimelineLayoutVersion;
 use crate::file_group::FileGroup;
+use crate::file_group::file_slice::FileSlice;
 use crate::file_group::log_file::LogFile;
 use crate::timeline::completion_time::CompletionTimeView;
 use crate::timeline::instant::Instant;
@@ -93,6 +94,9 @@ pub struct TimelineView {
     /// What placing log files of archived delta commits reads, on timeline
     /// layout 2.
     log_placement: Option<LogPlacementReader>,
+
+    /// Whether [`Self::file_slice_of`] plans an incremental window.
+    of_window: bool,
 }
 
 impl TimelineView {
@@ -168,6 +172,25 @@ impl TimelineView {
             pending_instants: HashSet::new(),
             pending_compactions: HashSet::new(),
             log_placement: None,
+            of_window: false,
+        }
+    }
+
+    /// Plan an incremental window, whose latest commit this view is as of.
+    /// A read of base files alone takes no log files from later slices.
+    pub(crate) fn of_window(mut self, base_file_only: bool) -> Self {
+        self.of_window = !base_file_only;
+        self
+    }
+
+    /// The slice of `file_group` that this view reads.
+    pub(crate) fn file_slice_of(&self, file_group: &FileGroup) -> Option<FileSlice> {
+        if self.of_window {
+            file_group.window_slice(&self.as_of_timestamp)
+        } else {
+            file_group
+                .get_file_slice_as_of(&self.as_of_timestamp)
+                .cloned()
         }
     }
 

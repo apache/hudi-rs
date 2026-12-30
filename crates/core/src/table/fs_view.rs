@@ -471,14 +471,13 @@ impl FileSystemView {
         partition_to_file_groups: &[(String, Vec<FileGroup>)],
         timeline_view: &TimelineView,
     ) -> Vec<FileSlice> {
-        let timestamp = timeline_view.as_of_timestamp();
         let excluding_file_groups = timeline_view.excluding_file_groups();
 
         let mut file_slices: Vec<FileSlice> = partition_to_file_groups
             .iter()
             .flat_map(|(_, file_groups)| file_groups)
             .filter(|fg| !excluding_file_groups.contains(*fg))
-            .filter_map(|fg| fg.get_file_slice_as_of(timestamp).cloned())
+            .filter_map(|fg| timeline_view.file_slice_of(fg))
             .collect();
         // A partition's file groups come out of the listing in hash order, so
         // sort to give every read of the same table the same slice order.

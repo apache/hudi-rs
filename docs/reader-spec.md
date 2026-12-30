@@ -357,6 +357,10 @@ A snapshot read is pinned to one completed commit timestamp; mid-read writes are
 
 The range is half-open: (`start_timestamp`, `end_timestamp`]. A record updated multiple times within the range yields its latest in-range state, not the full update history. Records updated only outside the range are not returned.
 
+#### Slices of an incremental window
+
+For each file group a commit in the range touched, the read plans the slice as of the range's last commit by requested time. A delta commit can be requested before a compaction and complete after it, which puts its log file in the compaction's slice, later than that commit. The plan adds such log files to the slice: those in later slices whose delta commit was requested no later than the range's last commit. It keeps the slice as of the last commit, which holds the range's other commits when completion times do not follow the order of the requests. If there is no slice as of the last commit, the latest slice with such a log file is planned. The commit-time filter then narrows the rows to the range. Read-optimized reads plan no log files. On timeline layout 1, log files carry their base file's instant, so none is added.
+
 ### MOR streaming fallback
 
 Streaming yields true streaming batches when the slice is base-file-only or `hoodie.read.use.read_optimized.mode = true`. A MOR slice with log files is merged, and what the stream yields depends on which file group reader serves it: version 2, the default, merges a bounded chunk at a time and yields each chunk, while version 1 has no incremental form for its whole-batch sort and dedup, so it collects-and-merges and yields the result as a single batch.
