@@ -24,26 +24,41 @@ updates:
     directory: "/python"
     schedule:
       interval: weekly
+    # leave a requirement alone if it already allows the new version
+    versioning-strategy: increase-if-necessary
 
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     ignore:
-        # we manually review and update arrow and datafusion dependencies
+        # we manually review and update arrow, datafusion and avro dependencies
         - dependency-name: "arrow*"
         - dependency-name: "parquet"
         - dependency-name: "datafusion*"
+        - dependency-name: "apache-avro*"
 
   - package-ecosystem: cargo
     directory: /demo/apps/datafusion
     schedule:
       interval: weekly
+    ignore:
+        # we manually review and update arrow, datafusion and avro dependencies
+        - dependency-name: "arrow*"
+        - dependency-name: "parquet"
+        - dependency-name: "datafusion*"
+        - dependency-name: "apache-avro*"
 
   - package-ecosystem: cargo
     directory: /demo/apps/hudi-table-api/rust
     schedule:
       interval: weekly
+    ignore:
+        # we manually review and update arrow, datafusion and avro dependencies
+        - dependency-name: "arrow*"
+        - dependency-name: "parquet"
+        - dependency-name: "datafusion*"
+        - dependency-name: "apache-avro*"
 
   - package-ecosystem: github-actions
     directory: /
