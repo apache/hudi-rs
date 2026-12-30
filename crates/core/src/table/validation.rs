@@ -27,6 +27,22 @@ use crate::error::CoreError;
 use crate::merge::record_merger::RecordMerger;
 use strum::IntoEnumIterator;
 
+/// Whether this crate reads tables of the given `hoodie.table.version`; see
+/// [`READABLE_TABLE_VERSIONS`]. A readable table is not necessarily writable: writes other
+/// than appends need table version 8 or 9.
+///
+/// ```
+/// use hudi_core::table::is_table_version_readable;
+///
+/// assert!(is_table_version_readable(9));
+/// assert!(is_table_version_readable(6));
+/// assert!(!is_table_version_readable(7));
+/// assert!(!is_table_version_readable(10));
+/// ```
+pub fn is_table_version_readable(version: isize) -> bool {
+    READABLE_TABLE_VERSIONS.contains(&version)
+}
+
 pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> {
     if hudi_configs.get_or_default(SkipConfigValidation).into() {
         return Ok(());
@@ -42,9 +58,14 @@ pub fn validate_configs(hudi_configs: &HudiConfigs) -> crate::error::Result<()> 
 
     // additional validation
     let table_version: isize = hudi_configs.get(TableVersion)?.into();
-    if !READABLE_TABLE_VERSIONS.contains(&table_version) {
+    if !is_table_version_readable(table_version) {
+        let supported = READABLE_TABLE_VERSIONS
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(CoreError::Unsupported(format!(
-            "Only support table version 6, 8, and 9. Found: {table_version}"
+            "Only support table versions {supported}. Found: {table_version}"
         )));
     }
 
@@ -95,7 +116,7 @@ mod tests {
         assert!(result.is_err());
         if let Err(CoreError::Unsupported(msg)) = result {
             assert!(
-                msg.contains("Only support table version 6, 8, and 9"),
+                msg.contains("Only support table versions 6, 8, 9. Found: 5"),
                 "Unexpected message: {msg}"
             );
         } else {
