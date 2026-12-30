@@ -53,7 +53,9 @@ fn plant_orphan_base_file(table_dir: &Path, instant: &str) -> PathBuf {
 }
 
 fn fixture_zip(relative: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR").replace("/core", "/test")).join(relative)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../test")
+        .join(relative)
 }
 
 async fn probe(zip: &str, label: &str) {
