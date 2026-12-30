@@ -66,6 +66,13 @@ pub(crate) struct PendingInstant {
     pub(crate) fencing_files: Vec<String>,
 }
 
+impl PendingInstant {
+    /// Whether its requested file, which holds a table service's plan, is there.
+    fn is_requested(&self) -> bool {
+        self.fencing_files.iter().any(|n| n.ends_with(".requested"))
+    }
+}
+
 /// A timeline directory's instants by state, from one listing.
 #[derive(Clone, Default)]
 pub(crate) struct TimelineListing {
@@ -272,12 +279,7 @@ pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Re
         .find(|pending| {
             pending.timestamp == instant && PendingKind::Clustering.matches(&pending.action)
         })
-        .filter(|pending| {
-            pending
-                .fencing_files
-                .iter()
-                .any(|name| name.ends_with(".requested"))
-        })
+        .filter(|pending| pending.is_requested())
         .ok_or_else(|| {
             CoreError::InvalidValue(format!(
                 "clustering {instant} cannot run: the timeline holds no requested clustering \
@@ -341,7 +343,9 @@ pub(crate) async fn resume_orphaned_clustering_rollbacks(table: &Table) -> Resul
             continue;
         };
         if !PendingKind::Clustering.matches(&target.action)
-            || pending.iter().any(|p| p.timestamp == target.commit_time)
+            || pending
+                .iter()
+                .any(|p| p.timestamp == target.commit_time && p.is_requested())
         {
             continue;
         }
@@ -381,11 +385,7 @@ async fn rollback_pending_instants(
     let timeline = timeline_dir(table);
     let (mut pending, pending_rollbacks, completed) = find_pending_instants(listing);
     pending.retain(|instant| {
-        kind.matches(&instant.action)
-            && only.is_none_or(|only| instant.timestamp == only)
-            // A requested clustering wrote nothing, so it runs as it is.
-            && (kind != PendingKind::Clustering
-                || instant.fencing_files.iter().any(|n| n.ends_with(".inflight")))
+        kind.matches(&instant.action) && only.is_none_or(|only| instant.timestamp == only)
     });
     let mut resumable = HashMap::new();
     for rollback in pending_rollbacks {
@@ -414,6 +414,17 @@ async fn rollback_pending_instants(
             )));
         }
         resumable.entry(target.commit_time).or_insert(rollback);
+    }
+    if kind == PendingKind::Clustering {
+        // A requested clustering wrote nothing, so it runs as it is, unless a
+        // rollback of it is still to finish.
+        pending.retain(|instant| {
+            resumable.contains_key(&instant.timestamp)
+                || instant
+                    .fencing_files
+                    .iter()
+                    .any(|n| n.ends_with(".inflight"))
+        });
     }
     if kind == PendingKind::DataWrite && only.is_none() {
         pending = failed_writes(table, storage.as_ref(), &timeline, pending, &resumable).await?;
@@ -919,8 +930,11 @@ async fn rollback_instant(
         }
     }
     // The runner that claimed the clustering reverts it, so it must hold it
-    // still: see `revert_clustering_to_requested`.
-    if reverts_to_requested(&target.action) && pending.is_some() {
+    // still: see `revert_clustering_to_requested`. One whose plan is gone
+    // cannot be claimed.
+    let has_runner =
+        reverts_to_requested(&target.action) && pending.is_some_and(PendingInstant::is_requested);
+    if has_runner {
         table.ensure_holds(failed_ts)?;
     }
     // A surviving file must fail the rollback before the instant is unfenced.
@@ -991,7 +1005,7 @@ async fn rollback_instant(
     // A reverted clustering stays pending and the runner that claimed it
     // holds its heartbeat; deleting that would let another runner take the
     // instant. One whose plan is gone has no runner, so its heartbeat goes.
-    if reverts_to_requested && pending.is_some() {
+    if has_runner {
         return Ok(());
     }
     // Java `WriterHeartbeatUtils.deleteHeartbeatFile`: never fatal, since the
@@ -1117,7 +1131,7 @@ pub(crate) async fn remove_unnamed_metadata_logs(
 }
 
 /// Delete the base files of clustering `instant` its commit does not name,
-/// `named` holding those it does, from the partitions it writes (Java
+/// `named` holding those it does, from the `partitions` it plans (Java
 /// `HoodieTable#reconcileAgainstMarkers`). They are listed rather than read
 /// from the markers, since a put of an overtaken runner can land after the
 /// takeover deleted that runner's markers.
@@ -1125,23 +1139,21 @@ pub(crate) async fn remove_unnamed_base_files(
     storage: &Storage,
     instant: &str,
     named: &[String],
+    partitions: &[String],
 ) -> Result<()> {
-    let named: HashSet<&str> = named.iter().map(String::as_str).collect();
-    let partitions: HashSet<&str> = named
-        .iter()
-        .map(|path| path.rsplit_once('/').map_or("", |(partition, _)| partition))
-        .collect();
-    let suffix = format!("_{instant}.parquet");
-    for partition in partitions {
-        let subdir = (!partition.is_empty()).then_some(partition);
+    let suffix = &format!("_{instant}.parquet");
+    bounded_in_order(partitions, MAX_CONCURRENT_LISTS, |partition| async move {
+        let subdir = (!partition.is_empty()).then_some(partition.as_str());
         for file in storage.list_files(subdir).await? {
             let path = crate::write::keygen::relative_data_path(partition, &file.name);
-            if file.name.ends_with(&suffix) && !named.contains(path.as_str()) {
+            if file.name.ends_with(suffix) && !named.contains(&path) {
                 log::warn!("removing data file {path}, which {instant} does not commit");
                 storage.delete_file(&path).await?;
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 

@@ -207,7 +207,8 @@ found missing or expired, and the other open instants of its own `Table`
 handle, and counts a completed write only at its own instant time
 (`writer-spec.md`, Commit).
 Table services make no post-fence check, so one run by another process can
-still race a write, and a compaction of the metadata table keeps no heartbeat.
+still race a write, or share its instant time with another action's instant,
+and a compaction of the metadata table keeps no heartbeat.
 A compaction or clustering of the table keeps one, and is refused at completion
 once it expired. A clustering keeps its plan, so another runner can take an
 expired one over at the same instant. Claims, reverts and completions run

@@ -1183,24 +1183,20 @@ async fn test_cluster_rolls_back_again_a_clustering_whose_revert_left_it_infligh
     assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
 }
 
-/// A rollback of a clustering that also deleted the clustering's plan,
-/// and crashed before it completed, is finished by the next clustering:
-/// nothing runs that clustering again to resume it otherwise.
-#[tokio::test]
-async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone() {
+/// Store a rollback of the clustering `crashed` that never completed, as a
+/// crash while it deleted `files` or the clustering's timeline files leaves it,
+/// and return its instant.
+async fn leave_pending_rollback(path: &Path, crashed: &str, files: &[String]) -> String {
     use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackPlan, HoodieRollbackRequest};
-    let dir = tempfile::tempdir().unwrap();
-    let (before, crashed) = crashed_clustering(dir.path(), CrashPoint::DataFile, &[]).await;
-    let crashed_files = data_files_of(dir.path(), &crashed);
-    let base = url::Url::from_directory_path(dir.path()).unwrap();
-    let requests = crashed_files
+    let base = url::Url::from_directory_path(path).unwrap();
+    let requests = files
         .iter()
         .map(|file| {
             let (partition, name) = file.split_once('/').unwrap();
             HoodieRollbackRequest {
                 partition_path: partition.to_string(),
                 file_id: Some(name.split('_').next().unwrap().to_string()),
-                latest_base_instant: Some(crashed.clone()),
+                latest_base_instant: Some(crashed.to_string()),
                 files_to_be_deleted: vec![format!("{base}{file}")],
                 log_blocks_to_be_deleted: Some(HashMap::new()),
             }
@@ -1208,13 +1204,13 @@ async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone()
         .collect();
     let plan = HoodieRollbackPlan {
         instant_to_rollback: Some(HoodieInstantInfo {
-            commit_time: crashed.clone(),
+            commit_time: crashed.to_string(),
             action: "clustering".to_string(),
         }),
         rollback_requests: Some(requests),
         version: Some(1),
     };
-    let timeline = dir.path().join(".hoodie/timeline");
+    let timeline = path.join(".hoodie/timeline");
     let rollback = generate_instant_time("local").await;
     std::fs::write(
         timeline.join(format!("{rollback}.rollback.requested")),
@@ -1222,7 +1218,26 @@ async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone()
     )
     .unwrap();
     std::fs::write(timeline.join(format!("{rollback}.rollback.inflight")), b"").unwrap();
-    for state in ["inflight", "requested"] {
+    rollback
+}
+
+/// A rollback of a clustering that also deleted the clustering's plan,
+/// and crashed before it completed, is finished by the next clustering:
+/// nothing runs that clustering again to resume it otherwise.
+#[tokio::test]
+async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone() {
+    finishes_the_rollback_without_a_plan(&["inflight", "requested"]).await;
+    // A clustering left inflight without its plan cannot run again either.
+    finishes_the_rollback_without_a_plan(&["requested"]).await;
+}
+
+async fn finishes_the_rollback_without_a_plan(deleted: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (before, crashed) = crashed_clustering(dir.path(), CrashPoint::DataFile, &[]).await;
+    let crashed_files = data_files_of(dir.path(), &crashed);
+    let timeline = dir.path().join(".hoodie/timeline");
+    let rollback = leave_pending_rollback(dir.path(), &crashed, &crashed_files).await;
+    for state in deleted {
         std::fs::remove_file(timeline.join(format!("{crashed}.clustering.{state}"))).unwrap();
     }
 
@@ -1596,4 +1611,60 @@ async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes(
     assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
     let table = Table::new(&uri).await.unwrap();
     assert_eq!(without_files(&snapshot(&table).await), before);
+}
+
+/// A rollback that deleted its clustering's inflight file and crashed before it
+/// completed leaves the clustering requested. The runner that claims it finishes
+/// that rollback and keeps its own heartbeat, so no other runner takes the
+/// clustering and rolls back a file the runner then commits.
+#[tokio::test]
+async fn test_run_clustering_finishing_a_rollback_of_a_requested_one_keeps_its_heartbeat() {
+    use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let mut table = clusterable(dir.path(), table_type.clone(), &[]).await;
+        let before = without_files(&snapshot(&table).await);
+        let instant = table.schedule_clustering().await.unwrap().unwrap();
+        leave_pending_rollback(dir.path(), &instant, &[]).await;
+
+        let claimed = Arc::new(std::sync::Mutex::new(None));
+        let puts = std::sync::atomic::AtomicUsize::new(0);
+        let suffix = format!("_{instant}.parquet");
+        let store = crate::storage::fault::BeforeRequestStore::before_put(
+            Arc::new(object_store::local::LocalFileSystem::new()),
+            move |location| {
+                location.as_ref().ends_with(&suffix)
+                    && puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            },
+            Box::pin({
+                let (instant, uri, claimed) = (instant.clone(), uri.clone(), claimed.clone());
+                async move {
+                    let other = Table::new(&uri).await.unwrap();
+                    let claim = claim_pending_clustering(&other, &instant).await;
+                    if claim.is_ok() {
+                        revert_clustering_to_requested(&other, &instant)
+                            .await
+                            .unwrap();
+                        crate::write::table_service::start(&other, &instant, Action::Clustering)
+                            .await
+                            .unwrap();
+                    }
+                    *claimed.lock().unwrap() = Some(claim);
+                }
+            }),
+        );
+        let mut running = open_over(&uri, store).await;
+        running.run_clustering(&instant).await.unwrap();
+
+        assert_eq!(completed_rollbacks_of(dir.path(), &instant), 1);
+        assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+        let table = Table::new(&uri).await.unwrap();
+        assert_eq!(without_files(&snapshot(&table).await), before);
+        let claimed = claimed.lock().unwrap().take().unwrap();
+        assert!(
+            matches!(claimed, Err(CoreError::WriteConflict { .. })),
+            "{table_type:?}: {claimed:?}"
+        );
+    }
 }

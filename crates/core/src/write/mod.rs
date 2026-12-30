@@ -1653,8 +1653,23 @@ pub(crate) async fn complete_updated_write(
                 rollback::remove_unnamed_metadata_logs(storage.as_ref(), instant, &named).await?;
             }
             if is_clustering {
-                rollback::remove_unnamed_base_files(storage.as_ref(), instant, written_paths)
-                    .await?;
+                // Every planned group is replaced, so these are all the
+                // partitions any run of the plan writes. Layout 2 only.
+                let partitions: Vec<String> =
+                    crate::metadata::replace_commit::HoodieReplaceCommitMetadata::from_avro_bytes(
+                        &commit_bytes,
+                    )?
+                    .partition_to_replace_file_ids
+                    .unwrap_or_default()
+                    .into_keys()
+                    .collect();
+                rollback::remove_unnamed_base_files(
+                    storage.as_ref(),
+                    instant,
+                    written_paths,
+                    &partitions,
+                )
+                .await?;
             }
             Ok::<_, CoreError>(())
         };
