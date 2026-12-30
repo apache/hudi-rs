@@ -2342,7 +2342,9 @@ mod tests {
 
     /// A fresh copy of a table-services fixture: its base path and its
     /// timeline directory.
-    fn fresh_table_services_copy(table: &SampleTable) -> (String, std::path::PathBuf) {
+    fn fresh_table_services_copy(
+        table: &SampleTable,
+    ) -> (hudi_test::FreshTable, std::path::PathBuf) {
         let base = table.path_fresh(hudi_test::TableFormat::MorAvro);
         let dir = if table.as_ref().starts_with("v6") {
             Path::new(&base).join(".hoodie")
