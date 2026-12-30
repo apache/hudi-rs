@@ -57,6 +57,7 @@ pub(crate) mod table_service;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
+pub use compaction_plan::CompactionOptions;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;

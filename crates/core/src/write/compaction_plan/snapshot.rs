@@ -19,26 +19,20 @@
 
 //! Building a [`CompactionSnapshot`] from a table.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 
-use super::{
-    CompactionScheduleConfig, CompactionSnapshot, IncrementalInputs, SnapshotInstant,
-    plan_compaction,
-};
+use super::{CompactionOptions, CompactionSnapshot, SnapshotInstant, plan_compaction};
 use crate::Result;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::compaction::CompactionPlan;
-use crate::metadata::replace_commit::{
-    HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
-};
+use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
 use crate::table::Table;
-use crate::write::append::{generate_instant_time, is_layout_two, timeline_dir};
+use crate::write::append::{generate_instant_time, timeline_dir};
 
 /// The actions a compaction plan reads from the timeline.
 const PLANNED_ACTIONS: [&str; 5] = [
@@ -49,25 +43,18 @@ const PLANNED_ACTIONS: [&str; 5] = [
     "compaction",
 ];
 
-/// A timeline file name's instant: `(requested time, action, completed,
-/// completion time)`. Layout 2 names a completed instant
-/// `<requested>_<completed>.<action>`, layout 1 `<requested>.<action>`; a
-/// pending one is `<requested>.<action>.requested|inflight` on both.
-fn parse_timeline_file(name: &str) -> Option<(String, String, bool, Option<String>)> {
-    let requested: String = name.chars().take_while(char::is_ascii_digit).collect();
-    if requested.is_empty() {
+/// A timeline file name's instant: `(requested time, action, completed)`.
+/// Layout 2 names a completed instant `<requested>_<completed>.<action>`,
+/// layout 1 `<requested>.<action>`; a pending one is
+/// `<requested>.<action>.requested|inflight` on both.
+fn parse_timeline_file(name: &str) -> Option<(String, String, bool)> {
+    let (times, rest) = name.split_once('.')?;
+    let requested = times
+        .split_once('_')
+        .map_or(times, |(requested, _)| requested);
+    if requested.is_empty() || !times.chars().all(|c| c.is_ascii_digit() || c == '_') {
         return None;
     }
-    let rest = &name[requested.len()..];
-    let (completion, rest) = match rest.strip_prefix('_') {
-        Some(after) => {
-            let completion: String = after.chars().take_while(char::is_ascii_digit).collect();
-            let rest = &after[completion.len()..];
-            (Some(completion), rest)
-        }
-        None => (None, rest),
-    };
-    let rest = rest.strip_prefix('.')?;
     let (action, completed) = match rest.rsplit_once('.') {
         Some((action, "requested" | "inflight")) => (action, false),
         // Layout 1 copy-on-write inflight files carry no action.
@@ -76,22 +63,20 @@ fn parse_timeline_file(name: &str) -> Option<(String, String, bool, Option<Strin
     };
     PLANNED_ACTIONS
         .contains(&action)
-        .then(|| (requested, action.to_string(), completed, completion))
+        .then(|| (requested.to_string(), action.to_string(), completed))
 }
 
 /// Each instant in its latest state, ordered by requested time.
 fn instants_from_listing(names: &[String]) -> Vec<SnapshotInstant> {
     let mut latest: BTreeMap<String, SnapshotInstant> = BTreeMap::new();
     for name in names {
-        let Some((requested_time, action, completed, completion_time)) = parse_timeline_file(name)
-        else {
+        let Some((requested_time, action, completed)) = parse_timeline_file(name) else {
             continue;
         };
         let instant = SnapshotInstant {
             requested_time: requested_time.clone(),
             action,
             completed,
-            completion_time: completion_time.filter(|_| completed),
         };
         match latest.get(&requested_time) {
             Some(existing) if existing.completed || !instant.completed => {}
@@ -101,14 +86,6 @@ fn instants_from_listing(names: &[String]) -> Vec<SnapshotInstant> {
         }
     }
     latest.into_values().collect()
-}
-
-/// The completed file of `instant` on the timeline, as listed.
-fn completed_file_name(instant: &SnapshotInstant) -> String {
-    match &instant.completion_time {
-        Some(completion) => format!("{}_{completion}.{}", instant.requested_time, instant.action),
-        None => format!("{}.{}", instant.requested_time, instant.action),
-    }
 }
 
 async fn read_plan(storage: &Storage, dir: &str, requested_time: &str) -> Result<CompactionPlan> {
@@ -169,87 +146,6 @@ async fn pending_clustering_file_groups(
         .unwrap_or_default())
 }
 
-fn stat_partitions<'a>(
-    stats: impl Iterator<Item = (&'a String, &'a HoodieWriteStat)>,
-) -> Vec<String> {
-    stats
-        .map(|(partition, stat)| {
-            stat.partition_path
-                .clone()
-                .unwrap_or_else(|| partition.clone())
-        })
-        .collect()
-}
-
-/// Partition paths in a completed instant's write stats (Java
-/// `HoodieWriteStat#getPartitionPath`).
-async fn partitions_written(
-    storage: &Storage,
-    dir: &str,
-    instant: &SnapshotInstant,
-    layout_two: bool,
-) -> Result<Vec<String>> {
-    let bytes = storage
-        .get_file_data(&format!("{dir}/{}", completed_file_name(instant)))
-        .await?;
-    if instant.action == "replacecommit" {
-        let metadata = if layout_two {
-            HoodieReplaceCommitMetadata::from_avro_bytes(&bytes)?
-        } else {
-            HoodieReplaceCommitMetadata::from_json_bytes(&bytes)?
-        };
-        let stats = metadata
-            .partition_to_write_stats
-            .iter()
-            .flatten()
-            .flat_map(|(partition, stats)| stats.iter().map(move |stat| (partition, stat)));
-        return Ok(stat_partitions(stats));
-    }
-    let metadata = if layout_two {
-        HoodieCommitMetadata::from_avro_bytes(&bytes)?
-    } else {
-        HoodieCommitMetadata::from_json_bytes(&bytes)?
-    };
-    Ok(stat_partitions(metadata.iter_write_stats()))
-}
-
-/// The inputs of the incremental partitions, or `None` when one of them
-/// cannot be read: Java's `getPartitions` then falls back to every partition.
-async fn incremental_inputs(
-    storage: &Storage,
-    dir: &str,
-    instants: &[SnapshotInstant],
-    layout_two: bool,
-    instant_time: &str,
-) -> Option<IncrementalInputs> {
-    let last_compaction = instants
-        .iter()
-        .rev()
-        .find(|instant| instant.completed && instant.action == "commit")?;
-    let since = last_compaction.requested_time.as_str();
-    let missing = read_plan(storage, dir, since)
-        .await
-        .ok()?
-        .missing_schedule_partitions
-        .unwrap_or_default();
-    let mut written = HashMap::new();
-    for instant in instants.iter().filter(|instant| {
-        instant.completed
-            && matches!(instant.action.as_str(), "deltacommit" | "replacecommit")
-            && instant.completed_at() >= since
-            && instant.completed_at() < instant_time
-    }) {
-        let partitions = partitions_written(storage, dir, instant, layout_two)
-            .await
-            .ok()?;
-        written.insert(instant.requested_time.clone(), partitions);
-    }
-    Some(IncrementalInputs {
-        partitions_written: written,
-        last_compaction_missing_partitions: missing,
-    })
-}
-
 impl CompactionSnapshot {
     /// The table's state as compaction planning reads it: the active
     /// timeline listed now, and the latest file slices of that listing.
@@ -261,7 +157,7 @@ impl CompactionSnapshot {
     /// name-based filter. The plan can be out of date by the time it is stored, so a caller that
     /// schedules it holds the table lock from before this call until its
     /// requested file is stored.
-    pub(crate) async fn from_table(table: &mut Table, instant_time: &str) -> Result<Self> {
+    pub(crate) async fn from_table(table: &mut Table) -> Result<Self> {
         if !table.is_mor() {
             return Err(CoreError::Unsupported(format!(
                 "compaction applies to MERGE_ON_READ tables; '{}' is {}",
@@ -273,7 +169,6 @@ impl CompactionSnapshot {
             .hudi_configs
             .get(HudiTableConfig::TableVersion)?
             .into();
-        let layout_two = is_layout_two(table);
         let storage = table.file_system_view.storage.clone();
         let dir = timeline_dir(table);
         let listed = table.timeline.list_active_timeline().await?;
@@ -301,56 +196,46 @@ impl CompactionSnapshot {
                 _ => {}
             }
         }
-        let incremental =
-            incremental_inputs(&storage, &dir, &instants, layout_two, instant_time).await;
         Ok(Self {
             table_version,
             instants,
             file_slices,
             pending_file_groups,
-            incremental,
         })
     }
 }
 
 impl Table {
-    /// The compaction plan Java would schedule for this merge-on-read table
-    /// now, without writing it: `None` when Java would schedule nothing.
+    /// The compaction plan of this merge-on-read table now, without writing
+    /// it; `None` when there is nothing to compact.
     ///
-    /// The plan follows Java's `ScheduleCompactionActionExecutor` with the
-    /// table's options: the trigger (`hoodie.compact.inline.trigger.strategy`,
-    /// `hoodie.compact.inline.max.delta.commits`,
-    /// `hoodie.compact.inline.max.delta.seconds`), incremental partitions
-    /// (`hoodie.table.services.incremental.enabled`), file groups under a
-    /// pending compaction or clustering left out, and the strategy
-    /// (`hoodie.compaction.strategy`: `LogFileSizeBasedCompactionStrategy`,
-    /// the default, `LogFileNumBasedCompactionStrategy`,
-    /// `BoundedIOCompactionStrategy` or `UnBoundedCompactionStrategy`, with
-    /// `hoodie.compaction.target.io` and the log file thresholds). Serialize
-    /// it with [`CompactionPlan::to_avro_bytes`] for the bytes of a
-    /// `.compaction.requested` instant.
-    ///
-    /// `instant_time` is the compaction instant to plan for; `None` mints one
-    /// in the table's timeline timezone. This reloads the table's timeline.
+    /// The plan takes every file group with log files that `options` lets
+    /// through, by log size, largest first, and leaves out the file groups
+    /// under a pending compaction or clustering. Serialize it with
+    /// [`CompactionPlan::to_avro_bytes`] for the bytes of a
+    /// `.compaction.requested` instant. This reloads the table's timeline.
     ///
     /// # Errors
     ///
-    /// [`CoreError::Unsupported`] on a copy-on-write table, for an
-    /// unsupported trigger or strategy, and for a METADATA_ONLY bootstrap
-    /// skeleton; [`CoreError::InvalidValue`] for an option that does not
-    /// parse; [`CoreError::FileGroup`] for a file whose size is not known;
-    /// [`CoreError::TimestampParsingError`] for an instant time a time
-    /// trigger cannot read; and errors reading the timeline, a pending
-    /// compaction or clustering plan, or the file slices.
+    /// [`CoreError::Unsupported`] on a copy-on-write table and for a
+    /// METADATA_ONLY bootstrap skeleton; [`CoreError::InvalidValue`] when no
+    /// file group fits [`CompactionOptions::max_input_bytes`];
+    /// [`CoreError::FileGroup`] for a file whose size is not known; and errors
+    /// reading the timeline, a pending compaction or clustering plan, or the
+    /// file slices.
     ///
     /// # Example
     ///
     /// ```no_run
     /// # async fn example() -> hudi_core::error::Result<()> {
-    /// use hudi_core::table::Table;
+    /// use hudi_core::table::{CompactionOptions, Table};
     ///
     /// let mut table = Table::new("/tmp/hudi_mor_table").await?;
-    /// if let Some(plan) = table.plan_compaction(None).await? {
+    /// let options = CompactionOptions {
+    ///     max_input_bytes: Some(10 * 1024 * 1024 * 1024),
+    ///     ..Default::default()
+    /// };
+    /// if let Some(plan) = table.plan_compaction(&options).await? {
     ///     for operation in plan.operations.unwrap_or_default() {
     ///         println!("{:?} {:?}", operation.partition_path, operation.file_id);
     ///     }
@@ -360,20 +245,21 @@ impl Table {
     /// ```
     pub async fn plan_compaction(
         &mut self,
-        instant_time: Option<&str>,
+        options: &CompactionOptions,
     ) -> Result<Option<CompactionPlan>> {
-        let config = CompactionScheduleConfig::from_options(&self.hudi_configs.as_options())?;
-        let instant_time = match instant_time {
-            Some(instant_time) => instant_time.to_string(),
-            None => {
-                generate_instant_time(&crate::write::metadata::timeline_timezone(
-                    &self.hudi_configs,
-                ))
-                .await
-            }
-        };
-        let snapshot = CompactionSnapshot::from_table(self, &instant_time).await?;
-        plan_compaction(&snapshot, &instant_time, &config, None)
+        let timezone = crate::write::metadata::timeline_timezone(&self.hudi_configs);
+        let instant_time = generate_instant_time(&timezone).await;
+        self.plan_compaction_at(&instant_time, options).await
+    }
+
+    /// [`Self::plan_compaction`] for the compaction instant `instant_time`.
+    async fn plan_compaction_at(
+        &mut self,
+        instant_time: &str,
+        options: &CompactionOptions,
+    ) -> Result<Option<CompactionPlan>> {
+        let snapshot = CompactionSnapshot::from_table(self).await?;
+        plan_compaction(&snapshot, instant_time, options)
     }
 }
 
@@ -424,9 +310,9 @@ mod tests {
         groups
     }
 
-    /// On a table this crate wrote: the plan covers both partitions before
-    /// any compaction, only the partition written since after one, and
-    /// leaves out a group under a pending plan.
+    /// On a table this crate wrote: the plan covers every file group with log
+    /// files, only those written since after a compaction, and leaves out a
+    /// group under a pending plan.
     #[tokio::test]
     async fn test_plan_compaction_on_a_written_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -436,7 +322,6 @@ mod tests {
             .with_record_key_fields(["id"])
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
-            .with_option("hoodie.compact.inline.max.delta.commits", "2")
             .create()
             .await
             .unwrap();
@@ -444,12 +329,22 @@ mod tests {
             .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
             .await
             .unwrap();
-        assert_eq!(table.plan_compaction(None).await.unwrap(), None);
+        assert_eq!(
+            table
+                .plan_compaction(&CompactionOptions::default())
+                .await
+                .unwrap(),
+            None
+        );
         table
             .upsert([batch(&[("a", "sf", 2), ("b", "ny", 2)])])
             .await
             .unwrap();
-        let plan = table.plan_compaction(None).await.unwrap().unwrap();
+        let plan = table
+            .plan_compaction(&CompactionOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             planned_groups(&plan),
             [("city=ny".to_string(), 1), ("city=sf".to_string(), 1)]
@@ -462,7 +357,11 @@ mod tests {
         for ts in [3, 4] {
             table.upsert([batch(&[("a", "sf", ts)])]).await.unwrap();
         }
-        let plan = table.plan_compaction(None).await.unwrap().unwrap();
+        let plan = table
+            .plan_compaction(&CompactionOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(planned_groups(&plan), [("city=sf".to_string(), 2)]);
 
         // A pending plan's file group is left out.
@@ -475,7 +374,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(table.plan_compaction(None).await.unwrap(), None);
+        assert_eq!(
+            table
+                .plan_compaction(&CompactionOptions::default())
+                .await
+                .unwrap(),
+            None
+        );
         storage
             .delete_file(&format!(
                 "{}/{pending}.compaction.requested",
@@ -488,13 +393,19 @@ mod tests {
         // does not parse fails the plan, as in Java.
         let clustering = format!("{}/{pending}.clustering.requested", timeline_dir(&table));
         storage.put_file(&clustering, Vec::new()).await.unwrap();
-        assert!(table.plan_compaction(None).await.unwrap().is_some());
+        assert!(
+            table
+                .plan_compaction(&CompactionOptions::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
         storage
             .put_file(&clustering, b"not avro".to_vec())
             .await
             .unwrap();
         assert!(matches!(
-            table.plan_compaction(None).await,
+            table.plan_compaction(&CompactionOptions::default()).await,
             Err(CoreError::Timeline(_))
         ));
     }
@@ -514,7 +425,6 @@ mod tests {
             .with_partition_fields(["city"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
-            .with_option("hoodie.compact.inline.max.delta.commits", "2")
             .create()
             .await
             .unwrap();
@@ -522,9 +432,13 @@ mod tests {
             table.upsert([batch(&[("a", "sf", ts)])]).await.unwrap();
         }
         let at = "20990101000000000";
-        let options = [("hoodie.compact.inline.max.delta.commits", "2")];
-        let mut other = Table::new_with_options(&uri, options).await.unwrap();
-        let listed_plan = other.plan_compaction(Some(at)).await.unwrap().unwrap();
+        let options = CompactionOptions::default();
+        let mut other = Table::new(&uri).await.unwrap();
+        let listed_plan = other
+            .plan_compaction_at(at, &options)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(planned_groups(&listed_plan), [("city=sf".to_string(), 1)]);
 
         // Counts the planner's LISTs once it starts; the second is the first
@@ -552,17 +466,19 @@ mod tests {
             }),
         );
         let mut planner = crate::table::builder::TableBuilder::from_base_uri(&uri)
-            .with_options(options)
             .with_object_store(store.clone())
             .build()
             .await
             .unwrap();
         *lists.lock().unwrap() = Some(0);
-        let plan = planner.plan_compaction(Some(at)).await.unwrap();
+        let plan = planner.plan_compaction_at(at, &options).await.unwrap();
         assert!(!store.is_armed());
         assert_eq!(plan, Some(listed_plan));
 
-        assert_eq!(planner.plan_compaction(Some(at)).await.unwrap(), None);
+        assert_eq!(
+            planner.plan_compaction_at(at, &options).await.unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -570,27 +486,23 @@ mod tests {
         let parse = |name: &str| parse_timeline_file(name);
         assert_eq!(
             parse("20250101000000000_20250101000001000.deltacommit"),
-            Some((
-                "20250101000000000".into(),
-                "deltacommit".into(),
-                true,
-                Some("20250101000001000".into())
-            ))
+            Some(("20250101000000000".into(), "deltacommit".into(), true))
         );
         assert_eq!(
             parse("20250101000000000.deltacommit"),
-            Some(("20250101000000000".into(), "deltacommit".into(), true, None))
+            Some(("20250101000000000".into(), "deltacommit".into(), true))
         );
         assert_eq!(
             parse("20250101000000000.compaction.requested"),
-            Some(("20250101000000000".into(), "compaction".into(), false, None))
+            Some(("20250101000000000".into(), "compaction".into(), false))
         );
         assert_eq!(
             parse("20250101000000000.inflight"),
-            Some(("20250101000000000".into(), "commit".into(), false, None))
+            Some(("20250101000000000".into(), "commit".into(), false))
         );
         assert_eq!(parse("20250101000000000.clean"), None);
         assert_eq!(parse("hoodie.properties"), None);
+        assert_eq!(parse("_1.commit"), None);
         assert_eq!(parse("history"), None);
     }
 
@@ -619,7 +531,6 @@ mod tests {
                 ("4", "deltacommit", false)
             ]
         );
-        assert_eq!(instants[1].completion_time.as_deref(), Some("3"));
     }
 
     #[test]

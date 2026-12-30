@@ -32,7 +32,6 @@ from hudi import (
     HudiQueryType,
     HudiReadOptions,
     HudiTable,
-    HudiTableBuilder,
     HudiWriteResult,
 )
 from hudi._internal import get_test_table_path
@@ -976,18 +975,12 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     assert table.await_compaction() is None
 
 
-def test_plan_compaction_returns_the_plan_java_would_schedule():
+def test_plan_compaction_returns_the_plan_as_json():
     # A Spark-written table: a compaction, then two delta commits into its one
     # file group. The plan takes their logs, not the ones the compaction folded.
     path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
-    instant = "20991231000000000"
-    assert HudiTableBuilder.from_base_uri(path).build().plan_compaction(instant) is None
-    table = (
-        HudiTableBuilder.from_base_uri(path)
-        .with_hudi_option("hoodie.compact.inline.max.delta.commits", "2")
-        .build()
-    )
-    plan = json.loads(table.plan_compaction(instant))
+    table = HudiTable(path)
+    plan = json.loads(table.plan_compaction())
     file_id = "71682de1-30cf-46a9-ae33-f473d7b0960c-0"
     assert plan == {
         "operations": [
@@ -1018,17 +1011,23 @@ def test_plan_compaction_returns_the_plan_java_would_schedule():
     }
 
 
-def test_plan_compaction_refuses_copy_on_write_and_bad_options(tmp_path):
+def test_plan_compaction_takes_what_its_arguments_let_through(tmp_path):
+    table = HudiTable(get_test_table_path("v9_mor_compacted_incremental", "mor_avro"))
+    whole = json.loads(table.plan_compaction())
+    filtered = table.plan_compaction(
+        partitions=[""], min_log_files=2, min_log_bytes=1826
+    )
+    assert json.loads(filtered) == whole
+    assert json.loads(table.plan_compaction(max_input_bytes=1 << 40)) == whole
+    assert table.plan_compaction(partitions=["other"]) is None
+    assert table.plan_compaction(min_log_files=3) is None
+    assert table.plan_compaction(min_log_bytes=1827) is None
+    with pytest.raises(HudiCoreError, match="max_input_bytes 1826"):
+        table.plan_compaction(max_input_bytes=1826)
+    with pytest.raises(TypeError):
+        table.plan_compaction("20991231000000000")
     with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
         new_table(tmp_path).plan_compaction()
-    path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
-    table = (
-        HudiTableBuilder.from_base_uri(path)
-        .with_hudi_option("hoodie.compaction.strategy", "DayBasedCompactionStrategy")
-        .build()
-    )
-    with pytest.raises(HudiCoreError, match="not supported"):
-        table.plan_compaction()
 
 
 @pytest.mark.parametrize("codec", [None, "NONE"])

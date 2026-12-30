@@ -55,8 +55,8 @@ use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
-use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
+use hudi::table::{CompactionOptions, CompactionResult};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
@@ -2079,23 +2079,24 @@ impl HudiTable {
         Ok(HudiCompactionResult::from(result))
     }
 
-    /// Return the compaction plan Java would schedule for this merge-on-read table
-    /// now, as JSON, without writing it; ``None`` when Java would schedule nothing.
+    /// Return the compaction plan of this merge-on-read table now, as JSON,
+    /// without writing it; ``None`` when there is nothing to compact.
     ///
-    /// The plan follows Java's ``ScheduleCompactionActionExecutor`` with the table's
-    /// options: the trigger (``hoodie.compact.inline.trigger.strategy``,
-    /// ``hoodie.compact.inline.max.delta.commits``,
-    /// ``hoodie.compact.inline.max.delta.seconds``), incremental partitions
-    /// (``hoodie.table.services.incremental.enabled``), file groups under a pending
-    /// compaction or clustering left out, and the strategy
-    /// (``hoodie.compaction.strategy``: ``LogFileSizeBasedCompactionStrategy``, the
-    /// default, ``LogFileNumBasedCompactionStrategy``, ``BoundedIOCompactionStrategy``
-    /// or ``UnBoundedCompactionStrategy``, with ``hoodie.compaction.target.io`` and the
-    /// log file thresholds). This reloads the table's timeline.
+    /// The plan takes every file group with log files that the arguments let
+    /// through, by log size, largest first. File groups under a pending
+    /// compaction or clustering are left out. This reloads the table's timeline.
     ///
     /// Parameters:
-    ///     instant_time (Optional[str]): The compaction instant to plan for; ``None``
-    ///         mints one in the table's timeline timezone.
+    ///     partitions (Optional[List[str]]): Compact only these partitions, by
+    ///         relative path (``""`` on an unpartitioned table); ``None`` means
+    ///         every partition.
+    ///     min_log_files (Optional[int]): Leave out file groups with fewer log
+    ///         files.
+    ///     min_log_bytes (Optional[int]): Leave out file groups whose log files
+    ///         total fewer bytes.
+    ///     max_input_bytes (Optional[int]): The most bytes of base and log files,
+    ///         as stored, that the compaction reads. File groups are taken while
+    ///         they fit; ``None`` sets no limit.
     ///
     /// Returns:
     ///     Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
@@ -2103,17 +2104,26 @@ impl HudiTable {
     ///     ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
     ///
     /// Raises:
-    ///     HudiCoreError: If the table is copy-on-write, a compaction option is invalid
-    ///         or unsupported, or the timeline or file slices cannot be read.
-    #[pyo3(signature = (instant_time=None))]
+    ///     HudiCoreError: If the table is copy-on-write, no file group to compact fits
+    ///         ``max_input_bytes``, or the timeline or file slices cannot be read.
+    #[pyo3(signature = (*, partitions=None, min_log_files=None, min_log_bytes=None, max_input_bytes=None))]
     fn plan_compaction(
         &mut self,
-        instant_time: Option<String>,
+        partitions: Option<Vec<String>>,
+        min_log_files: Option<usize>,
+        min_log_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
         py: Python,
     ) -> PyResult<Option<String>> {
+        let options = CompactionOptions {
+            partitions,
+            min_log_files,
+            min_log_bytes,
+            max_input_bytes,
+        };
         py.detach(|| {
             let plan = rt()
-                .block_on(self.inner.plan_compaction(instant_time.as_deref()))
+                .block_on(self.inner.plan_compaction(&options))
                 .map_err(PythonError::from)?;
             plan.map(|plan| {
                 serde_json::to_string(&plan).map_err(|e| {

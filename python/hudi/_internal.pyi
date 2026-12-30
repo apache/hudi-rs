@@ -1172,25 +1172,33 @@ class HudiTable:
                 ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
-    def plan_compaction(self, instant_time: Optional[str] = None) -> Optional[str]:
+    def plan_compaction(
+        self,
+        *,
+        partitions: Optional[List[str]] = None,
+        min_log_files: Optional[int] = None,
+        min_log_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = None,
+    ) -> Optional[str]:
         """
-        Return the compaction plan Java would schedule for this merge-on-read table
-        now, as JSON, without writing it; ``None`` when Java would schedule nothing.
+        Return the compaction plan of this merge-on-read table now, as JSON,
+        without writing it; ``None`` when there is nothing to compact.
 
-        The plan follows Java's ``ScheduleCompactionActionExecutor`` with the table's
-        options: the trigger (``hoodie.compact.inline.trigger.strategy``,
-        ``hoodie.compact.inline.max.delta.commits``,
-        ``hoodie.compact.inline.max.delta.seconds``), incremental partitions
-        (``hoodie.table.services.incremental.enabled``), file groups under a pending
-        compaction or clustering left out, and the strategy
-        (``hoodie.compaction.strategy``: ``LogFileSizeBasedCompactionStrategy``, the
-        default, ``LogFileNumBasedCompactionStrategy``, ``BoundedIOCompactionStrategy``
-        or ``UnBoundedCompactionStrategy``, with ``hoodie.compaction.target.io`` and the
-        log file thresholds). This reloads the table's timeline.
+        The plan takes every file group with log files that the arguments let
+        through, by log size, largest first. File groups under a pending
+        compaction or clustering are left out. This reloads the table's timeline.
 
         Parameters:
-            instant_time (Optional[str]): The compaction instant to plan for; ``None``
-                mints one in the table's timeline timezone.
+            partitions (Optional[List[str]]): Compact only these partitions, by
+                relative path (``""`` on an unpartitioned table); ``None`` means
+                every partition.
+            min_log_files (Optional[int]): Leave out file groups with fewer log
+                files.
+            min_log_bytes (Optional[int]): Leave out file groups whose log files
+                total fewer bytes.
+            max_input_bytes (Optional[int]): The most bytes of base and log files,
+                as stored, that the compaction reads. File groups are taken while
+                they fit; ``None`` sets no limit.
 
         Returns:
             Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
@@ -1198,8 +1206,8 @@ class HudiTable:
             ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
 
         Raises:
-            HudiCoreError: If the table is copy-on-write, a compaction option is invalid
-                or unsupported, or the timeline or file slices cannot be read.
+            HudiCoreError: If the table is copy-on-write, no file group to compact fits
+                ``max_input_bytes``, or the timeline or file slices cannot be read.
         """
         ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
