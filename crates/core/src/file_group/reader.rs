@@ -1028,7 +1028,16 @@ impl FileGroupReader {
             .try_get(HudiReadConfig::FileGroupReaderVersion)?
         {
             Some(value) => {
-                FileGroupReaderVersion::try_from(usize::from(value)).map_err(CoreError::Config)
+                let version = FileGroupReaderVersion::try_from(usize::from(value))
+                    .map_err(CoreError::Config)?;
+                if version == FileGroupReaderVersion::One {
+                    log_once::warn_once!(
+                        "hoodie.read.file.group.reader.version=1 is deprecated and will be \
+                         removed in a later release; version 2, the default, returns the rows \
+                         Spark does in cases where version 1 does not"
+                    );
+                }
+                Ok(version)
             }
             None => Ok(FileGroupReaderVersion::default()),
         }
@@ -1083,9 +1092,9 @@ impl FileGroupReader {
             return Err(CoreError::Unsupported(
                 "A table with a CUSTOM record merge mode needs its own merger, \
                  which no reader here implements for this table's payload class. \
-                 Set hoodie.read.file.group.reader.version=1 to read it with the \
-                 reader that served it before, which merges without that merger -- \
-                 unless the base file is HFile, which that reader cannot read at all"
+                 Set hoodie.read.use.read_optimized.mode=true in the read's options \
+                 to read its base files only; rows that are only in its log files \
+                 are left out"
                     .to_string(),
             ));
         }
@@ -5299,8 +5308,8 @@ mod file_group_reader_version_tests {
         Ok(())
     }
 
-    /// The same table errors once a merge is real, and the error names the
-    /// version that reads it.
+    /// The same table errors once a merge is real, and the error names
+    /// read-optimized mode.
     #[tokio::test]
     async fn test_custom_merge_mode_merging_read_errors_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
@@ -5322,7 +5331,7 @@ mod file_group_reader_version_tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("hoodie.read.file.group.reader.version=1"),
+                .contains("hoodie.read.use.read_optimized.mode=true"),
             "the error must name the way back, got: {err}"
         );
         Ok(())

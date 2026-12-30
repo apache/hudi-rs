@@ -127,9 +127,11 @@ pub enum HudiReadConfig {
     /// Which implementation of the file group reader serves a read: `2`
     /// (default) or `1`.
     ///
-    /// A read version 2 cannot serve is served by version 1 instead, so neither
-    /// value can make a working read fail. Set `1` explicitly to opt out of the
-    /// newer reader entirely.
+    /// Version 1 is deprecated and will be removed in a later release; setting
+    /// it logs a warning.
+    ///
+    /// Until then, a read version 2 cannot serve is served by version 1 instead.
+    /// Setting `1` explicitly is not a supported way to opt out of version 2.
     ///
     /// An unrecognised value is an error rather than a fall back to the default
     /// — silently reading with the other implementation would leave a caller
@@ -292,8 +294,8 @@ impl Display for HudiReadConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileGroupReaderVersion {
     /// The reader that has always served reads: whole-batch sort and dedup.
-    /// Reachable explicitly, as an escape hatch, and reached by fall back
-    /// whenever [`Self::Two`] cannot serve a read.
+    /// Deprecated: reached by fall back whenever [`Self::Two`] cannot serve a
+    /// read, and explicitly only until it is removed.
     One,
     /// The merge-on-read reader being ported in, and the default.
     ///

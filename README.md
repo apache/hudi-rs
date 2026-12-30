@@ -777,7 +777,7 @@ silently redirect every later read.
 | `hoodie.read.query.type`                                        | `snapshot`    | per read      | `snapshot` or `incremental`.                                                                                             |
 | `hoodie.read.as.of.timestamp`                                   | latest commit | per read      | Snapshot time-travel point.                                                                                              |
 | `hoodie.read.start.timestamp` / `hoodie.read.end.timestamp`     | earliest / latest | per read  | Incremental window, half-open `(start, end]`; completion times on table version 8 and later, requested times before. A start before the active timeline fails once commits are archived. |
-| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1. On MOR tables, version 1 is refused by compaction, by updates with a filter, and by deletes whose filter is not looked up by record key, such as one on another column. |
+| `hoodie.read.file.group.reader.version`                         | `2`           | table or read | Which file group reader merges a slice. Version 2 is the default; a read it cannot serve falls back to version 1. **Version 1 is deprecated** and will be removed in a later release; setting it logs a warning. On MOR tables, version 1 is refused by compaction, by updates with a filter, and by deletes whose filter is not looked up by record key, such as one on another column. |
 | `hoodie.read.use.read_optimized.mode`                           | `false`       | table or read | Read base files only, skipping the log files, on MOR tables.                                                             |
 | `hoodie.read.stream.batch_size`                                 | `1024`        | table or read | Rows per batch for streaming reads.                                                                                      |
 | `hoodie.read.file.slice.read.concurrency`                       | `4`           | table or read | File slices read concurrently per DataFusion partition; a `Table` read defaults to the available cores.                  |
@@ -788,9 +788,9 @@ silently redirect every later read.
 | `hoodie.metadata.enable`                                        | unset         | table or read | `false` makes a read list storage instead of using the metadata table and its indexes, for example when that table is stale. Writes still update it. |
 
 A table whose `hoodie.record.merge.mode` is `CUSTOM` needs a merger for its payload class. When
-neither reader has one, the read fails rather than returning wrong rows; set
-`hoodie.read.file.group.reader.version=1` to read it the way it was read before, unless its base
-files are HFile, which version 1 cannot read.
+the reader has none, the read fails rather than returning wrong rows; set
+`hoodie.read.use.read_optimized.mode=true` in the read's options to read its base files only.
+Rows that are only in its log files are left out.
 
 Base files are read from Parquet, Lance (`hoodie.table.base.file.format=lance`, with the `lance`
 feature), and HFile (metadata tables only).
