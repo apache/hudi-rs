@@ -161,8 +161,10 @@ the latest file slices.
 `hudi_options` takes `hoodie.*` table configs, which are written into
 `.hoodie/hoodie.properties` and apply whenever the table is opened, for example the
 [compaction triggers](maintenance.md#compact-automatically) or the
-[archival bounds](maintenance.md#timeline-archival). `storage_options` takes cloud settings and
-credentials; see [Storage and credentials](storage-and-credentials.md).
+[archival bounds](maintenance.md#timeline-archival). These write settings are not stored and apply
+only to the returned table: `hoodie.hfile.compression.algorithm` and
+[`hoodie.clean.failed.writes.policy`](concurrency.md#detect-a-second-writer). `storage_options` takes
+cloud settings and credentials; see [Storage and credentials](storage-and-credentials.md).
 
 ## Open an existing table
 

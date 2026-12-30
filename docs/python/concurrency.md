@@ -23,16 +23,78 @@
 
 hudi-rs supports one writer per table at a time. Writers in separate processes or on separate
 machines, including Spark jobs writing the same table, are not coordinated, and running them at
-the same time is not supported. On a table of version 8 or later:
+the same time is not supported. By default nothing detects it:
+
+- When two processes write at once, both writes can report success although the rows of one are
+  lost.
+- A write rolls back every pending write it finds from another process, also one still running
+  there, whose commit then usually raises `HudiWriteConflictError`. If that commit was already
+  finishing, it can report success and still lose its rows, because the rollback deletes its files.
+  A Spark or Flink writer that sees a running hudi-rs write does the same.
+
+Writes that overlap in one process are detected on a table of version 8 or later: through separate
+handles on the same path, at least one of them raises `HudiWriteConflictError`.
+
+Run the writes of one table from one process, one after another. Hudi's Spark writer has the same
+default.
+
+### Detect a second writer
+
+If a second hudi-rs process might write to the table by mistake, set
+`hoodie.clean.failed.writes.policy` to `LAZY` in the options of every `HudiTable` that writes, in
+every process:
+
+```python
+import tempfile
+
+from hudi import HudiTable
+
+uri = tempfile.mkdtemp() + "/trips"
+HudiTable.create(uri, record_key="id")  # or use a table that exists already
+
+table = HudiTable(uri, {"hoodie.clean.failed.writes.policy": "LAZY"})
+```
+
+The setting is not saved with the table. `HudiTable.create` accepts it in `hudi_options`, but it then
+applies only to the table object that `create` returns, so pass it each time you open the table to
+write.
+
+**Do not add it to `.hoodie/hoodie.properties` of a table that Spark also writes.** Spark reads it
+from there and then uses `LAZY` too. Spark under `LAZY` does not stop for a hudi-rs write
+that is running, so both can report success while the rows of one are lost. With its default
+setting, Spark rolls the hudi-rs write back, and that write usually fails with an error.
+
+On a table of version 8 or later, a handle with this setting behaves as follows:
 
 - A write that finds another write still running raises `HudiWriteConflictError`. When two writes
   overlap, both can fail.
-- A write detects another running write by its heartbeat, a file under `.hoodie/.heartbeat` that
-  the running write keeps refreshing. A pending write whose heartbeat is missing, or older than
-  10 minutes by default, is rolled back as failed. That includes a write still running in Spark
+- Each write keeps a heartbeat, a file under `.hoodie/.heartbeat`, and refreshes it while it runs.
+  A pending write whose heartbeat is missing, or older than 10 minutes by default, is rolled back as
+  failed. That includes a write still running in a hudi-rs process that did not set `LAZY`, in Spark
   with its default settings or in hudi-rs before 0.8.0, since those keep no heartbeat.
+- Each write waits for a few more storage requests: on S3, one to store the heartbeat and one to
+  list the timeline again.
 
-Run the writes of one table from one process, one after another.
+The setting also has an older key, `hoodie.cleaner.policy.failed.writes`, and the current key above
+wins when both are set. If the table stores one value and you pass another, opening it therefore
+depends on the keys:
+
+- Both use the same key, current or older: any difference, except in upper and lower case, raises an
+  error that names both values.
+- The table stores the current key and you pass the older one: opening raises that error only when
+  one of the two values is `LAZY`. Otherwise the table opens, since every other value leaves the
+  detection off.
+- The table stores the older key and you pass the current one: the table opens and your value is
+  used.
+
+This is rare: a table stores the setting only when someone added it to the table's properties, or
+passed it to `HudiTable.create` in hudi-rs 0.7.0 or earlier.
+
+Check the spelling: any value other than `LAZY`, in either case, leaves the detection off without an
+error. hudi-rs logs a warning for a value it does not know, but Python and C++ do not show it today.
+
+This makes hudi-rs refuse to write beside a writer that keeps a heartbeat. It does not make Spark
+refuse, and it does not let two processes write at once.
 
 ## Compaction beside writes
 

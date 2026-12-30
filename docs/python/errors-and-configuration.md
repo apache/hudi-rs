@@ -98,7 +98,8 @@ describes; the tables below list the write configs hudi-rs reads, with its defau
 
 They reach a table from these places:
 
-- `.hoodie/hoodie.properties`, which `HudiTable.create` writes, including its `hudi_options`.
+- `.hoodie/hoodie.properties`, which `HudiTable.create` writes, including its `hudi_options` except
+  [a few write settings](create-a-table.md#other-table-settings).
   These are the table's own settings: since 0.7.0, an option given when opening the table
   that conflicts with one of them raises `HudiCoreError` (`Conflicting user options with
   hoodie.properties`).
@@ -160,6 +161,7 @@ or as options when opening it. The main ones hudi-rs reads:
 | `hoodie.datasource.compaction.async.enable` | `false` | compact a merge-on-read table on a background task |
 | `hoodie.compact.inline.max.delta.commits` | `5` | delta commits that trigger either compaction |
 | `hoodie.keep.max.commits` / `hoodie.keep.min.commits` | `30` / `20` | timeline archival bounds |
+| `hoodie.clean.failed.writes.policy` | `EAGER` | `LAZY` [detects a second writer](concurrency.md#detect-a-second-writer) in another hudi-rs process; pass it each time you open the table to write, since it is not stored. Any other value, `NEVER` included, works as `EAGER`: failed writes are rolled back. hudi-rs logs a warning for it, which Python and C++ do not show today. |
 
 The full API reference, with every argument and return value, is in the docstrings of
 [`python/hudi/_internal.pyi`](../../python/hudi/_internal.pyi).

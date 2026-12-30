@@ -348,6 +348,7 @@ async fn test_replace_verbs_exclude_log_only_mor_groups() {
 use crate::config::table::TableTypeValue;
 use crate::error::CoreError;
 use crate::table::{ReadOptions, Table, UpsertOptions};
+use crate::write::heartbeat::{DETECT_WRITERS, store_policy};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
@@ -1644,7 +1645,22 @@ async fn seeded_table_with(
     table_type: TableTypeValue,
     metadata: bool,
 ) -> Table {
-    let mut table = Table::create(dir.to_str().unwrap())
+    seeded_table_of(dir, table_type, metadata, &[]).await
+}
+
+/// [`seeded_table`] whose writers, in any process, detect each other.
+async fn detecting_table(dir: &std::path::Path, table_type: TableTypeValue) -> Table {
+    seeded_table_of(dir, table_type, true, &[DETECT_WRITERS]).await
+}
+
+/// [`seeded_table_with`] that stores the failed-writes policies `stored`.
+async fn seeded_table_of(
+    dir: &std::path::Path,
+    table_type: TableTypeValue,
+    metadata: bool,
+    stored: Options<'_>,
+) -> Table {
+    Table::create(dir.to_str().unwrap())
         .with_table_name("t")
         .with_table_type(table_type)
         .with_record_key_fields(["id"])
@@ -1654,6 +1670,10 @@ async fn seeded_table_with(
         .create()
         .await
         .unwrap();
+    for policy in stored {
+        store_policy(dir, *policy);
+    }
+    let mut table = Table::new(dir.to_str().unwrap()).await.unwrap();
     table
         .append([batch(&[("seed", "sf", 1, 0)])])
         .await
@@ -1748,7 +1768,7 @@ async fn test_single_writer_refuses_a_writer_that_would_roll_back_a_running_one(
     use crate::storage::fault::BeforeRequestStore;
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let dir = tempfile::tempdir().unwrap();
-        let mut first = seeded_table(dir.path(), table_type.clone()).await;
+        let mut first = detecting_table(dir.path(), table_type.clone()).await;
         let second_result = Arc::new(std::sync::Mutex::new(None));
         let (slot, second_dir) = (second_result.clone(), dir.path().to_path_buf());
         let second = Box::pin(async move {
@@ -1803,7 +1823,7 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_pending_insta
     use crate::storage::fault::BeforeRequestStore;
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let dir = tempfile::tempdir().unwrap();
-        let mut late = seeded_table(dir.path(), table_type.clone()).await;
+        let mut late = detecting_table(dir.path(), table_type.clone()).await;
         let (fenced_tx, fenced_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let mut early = other_process(dir.path()).await;
@@ -1871,7 +1891,7 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_commit() {
     use crate::storage::fault::BeforeRequestStore;
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let dir = tempfile::tempdir().unwrap();
-        let mut late = seeded_table(dir.path(), table_type.clone()).await;
+        let mut late = detecting_table(dir.path(), table_type.clone()).await;
         let other_dir = dir.path().to_path_buf();
         let whole_write = Box::pin(async move {
             let mut other = other_process(&other_dir).await;
@@ -1901,6 +1921,204 @@ async fn test_single_writer_refuses_a_writer_whose_plan_predates_a_commit() {
     }
 }
 
+/// Two writes of one process that both planned before either stored its fencing
+/// files: the second to fence is refused, with no heartbeat stored.
+#[tokio::test]
+async fn test_writes_of_this_process_that_planned_together_do_not_both_commit() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut one = seeded_table(dir.path(), table_type.clone()).await;
+        let mut two = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let lock = crate::write::lock::lock_provider_for(&one);
+        let held = lock.lock().await.unwrap();
+        let writes = futures::future::join(
+            one.upsert([writer_rows("a")]),
+            two.upsert([writer_rows("b")]),
+        );
+        let release = async {
+            // Both plan, then wait for the table lock to fence.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            drop(held);
+        };
+        let ((one, two), ()) = futures::future::join(writes, release).await;
+        assert!(
+            one.is_ok() != two.is_ok(),
+            "{table_type:?}: {one:?} {two:?}"
+        );
+        let error = one.err().or(two.err()).unwrap();
+        assert!(
+            matches!(
+                &error,
+                CoreError::WriteConflict {
+                    reason: crate::error::WriteConflictReason::InstantLost,
+                    ..
+                }
+            ),
+            "{table_type:?}: {error}"
+        );
+        assert!(data_timeline(dir.path()).await.pending.is_empty());
+        let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(rows(&reader).await, 4, "{table_type:?}");
+    }
+}
+
+/// A write that listed the timeline before another write of the process
+/// completed is refused as it fences, with no heartbeat stored.
+#[tokio::test]
+async fn test_write_planned_before_another_of_this_process_completed_is_refused() {
+    use crate::timeline::instant::Action;
+    for (table_type, action) in [
+        (TableTypeValue::CopyOnWrite, Action::Commit),
+        (TableTypeValue::MergeOnRead, Action::DeltaCommit),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut late = seeded_table(dir.path(), table_type.clone()).await;
+        late.reload_timeline_for_write().await.unwrap();
+        let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        other.upsert([writer_rows("b")]).await.unwrap();
+        let lock = crate::write::lock::lock_provider_for(&late);
+        let instant = crate::write::append::generate_instant_time("local").await;
+        let error = crate::write::WriteFence::new(&late, false)
+            .unwrap()
+            .fence(
+                &instant,
+                action,
+                Vec::new(),
+                Vec::new(),
+                lock.lock().await.unwrap(),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains("completed")),
+            "{table_type:?}: {error}"
+        );
+        assert!(data_timeline(dir.path()).await.pending.is_empty());
+    }
+}
+
+/// A write that listed the timeline before another handle started an instant is
+/// refused as it fences, though that handle was dropped meanwhile: the instant
+/// can still be committed from another handle.
+#[tokio::test]
+async fn test_write_planned_before_a_dropped_handle_started_an_instant_is_refused() {
+    use crate::timeline::instant::Action;
+    let dir = tempfile::tempdir().unwrap();
+    let mut late = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    late.reload_timeline_for_write().await.unwrap();
+    let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let started = other
+        .start_commit(crate::write::WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    drop(other);
+    let lock = crate::write::lock::lock_provider_for(&late);
+    let instant = crate::write::append::generate_instant_time("local").await;
+    let error = crate::write::WriteFence::new(&late, false)
+        .unwrap()
+        .fence(
+            &instant,
+            Action::Commit,
+            Vec::new(),
+            Vec::new(),
+            lock.lock().await.unwrap(),
+            async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&started)),
+        "{error}"
+    );
+    let reader = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(reader.pending_commits().await.unwrap(), [started]);
+}
+
+/// A write whose instant time a listed instant of another action already has, as
+/// after a clock set back, is refused before it stores anything. The other
+/// action's fencing files do not collide with its own, so without a metadata
+/// table only the listing tells.
+#[tokio::test]
+async fn test_write_at_the_instant_time_of_a_listed_instant_is_refused() {
+    use crate::timeline::instant::Action;
+    for options in [&[][..], &[DETECT_WRITERS]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first =
+            seeded_table_of(dir.path(), TableTypeValue::CopyOnWrite, false, options).await;
+        let taken = first
+            .overwrite([batch(&[("a", "sf", 1, 0)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        drop(first);
+        let files = || {
+            let mut names: Vec<String> = [".hoodie/timeline", ".hoodie/.heartbeat"]
+                .iter()
+                .filter_map(|path| std::fs::read_dir(dir.path().join(path)).ok())
+                .flatten()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let lock = crate::write::lock::lock_provider_for(&table);
+        let error = crate::write::WriteFence::new(&table, false)
+            .unwrap()
+            .fence(
+                &taken,
+                Action::Commit,
+                Vec::new(),
+                Vec::new(),
+                lock.lock().await.unwrap(),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::WriteConflict { reason: crate::error::WriteConflictReason::InstantLost, message } if message.contains(&taken)),
+            "{options:?}: {error}"
+        );
+        assert_eq!(files(), before, "{options:?}");
+
+        // `start_commit` mints its instant time itself, so the handle's listing
+        // holds every time of the next minute.
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let zone = crate::write::metadata::timeline_timezone(&table.hudi_configs);
+        let now = chrono::Utc::now();
+        let completed = (0..60_000)
+            .map(|millis| {
+                let time = now + chrono::TimeDelta::milliseconds(millis);
+                let format = "%Y%m%d%H%M%S%3f";
+                if zone.eq_ignore_ascii_case("utc") {
+                    time.format(format).to_string()
+                } else {
+                    time.with_timezone(&chrono::Local)
+                        .format(format)
+                        .to_string()
+                }
+            })
+            .collect();
+        let mut listed = crate::timeline::ListedInstants::clone(&table.timeline.listed);
+        listed.completed = completed;
+        table.timeline.listed = Arc::new(listed);
+        let error = table
+            .start_commit(crate::write::WriteOperationType::Upsert)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already has an instant at the same time"),
+            "{options:?}: {error}"
+        );
+        assert_eq!(files(), before, "{options:?}");
+    }
+}
+
 /// A write that mints the instant time another write already fenced, as two
 /// processes can within one millisecond, is refused without stopping or
 /// deleting the heartbeat, which is the other write's too, so a writer that
@@ -1917,8 +2135,13 @@ async fn test_single_writer_same_instant_time_keeps_the_running_writers_heartbea
     for (overwrite, metadata, rows_after_retry) in cases {
         let case = format!("overwrite: {overwrite}, metadata: {metadata}");
         let dir = tempfile::tempdir().unwrap();
-        let mut running =
-            seeded_table_with(dir.path(), TableTypeValue::CopyOnWrite, metadata).await;
+        let mut running = seeded_table_of(
+            dir.path(),
+            TableTypeValue::CopyOnWrite,
+            metadata,
+            &[DETECT_WRITERS],
+        )
+        .await;
         let instant_time = Arc::new(std::sync::Mutex::new(None::<String>));
         let is_requested = |path: &object_store::path::Path| {
             path.as_ref().contains("/.hoodie/timeline/")
@@ -2056,7 +2279,7 @@ async fn test_single_writer_rolled_back_write_does_not_complete() {
     ];
     for (pause, matches) in pauses {
         let dir = tempfile::tempdir().unwrap();
-        let mut table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+        let mut table = detecting_table(dir.path(), TableTypeValue::CopyOnWrite).await;
         let other = Arc::new(std::sync::Mutex::new(None));
         let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
         wrap_store(&mut table, |inner| {
@@ -2122,7 +2345,7 @@ async fn test_single_writer_rolled_back_write_does_not_complete() {
 async fn test_single_writer_heartbeat_with_one_tolerable_miss_outlasts_its_interval() {
     use crate::storage::fault::BeforeRequestStore;
     let dir = tempfile::tempdir().unwrap();
-    seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    detecting_table(dir.path(), TableTypeValue::CopyOnWrite).await;
     let options = [
         ("hoodie.client.heartbeat.interval_in_ms", "60000"),
         ("hoodie.client.heartbeat.tolerable.misses", "1"),
@@ -2220,7 +2443,7 @@ async fn test_single_writer_heartbeat_age_decides_rollback() {
 async fn test_single_writer_heartbeat_lifecycle() {
     use crate::storage::fault::{BeforeRequestStore, PutFault};
     let dir = tempfile::tempdir().unwrap();
-    let mut table = seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let mut table = detecting_table(dir.path(), TableTypeValue::CopyOnWrite).await;
     let is_marker = |path: &object_store::path::Path| {
         path.as_ref().contains("/.hoodie/.temp/") && !path.as_ref().contains("metadata")
     };
@@ -2346,7 +2569,7 @@ async fn test_single_writer_expired_own_heartbeat_fails_the_commit() {
     ];
     for (options, stall, expired, refreshes) in cases {
         let dir = tempfile::tempdir().unwrap();
-        seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
+        detecting_table(dir.path(), TableTypeValue::CopyOnWrite).await;
         let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options.to_vec())
             .await
             .unwrap();
@@ -2441,6 +2664,7 @@ async fn test_single_writer_refuses_unsupported_settings() {
             "org.apache.hudi.core.transaction.lock.InProcessLockProvider",
         ),
         ("hoodie.client.heartbeat.interval_in_ms", "1000"),
+        (DETECT_WRITERS.0, "NEVER"),
     ];
     let dir = tempfile::tempdir().unwrap();
     seeded_table(dir.path(), TableTypeValue::CopyOnWrite).await;
@@ -2489,7 +2713,7 @@ async fn test_single_writer_refuses_unsupported_settings() {
     };
     for (key, value) in refused
         .into_iter()
-        .filter(|(key, _)| key.starts_with("hoodie.write."))
+        .filter(|(key, _)| !key.starts_with("hoodie.client."))
     {
         let fresh = tempfile::tempdir().unwrap();
         let error = create(fresh.path().to_path_buf(), key, value)
@@ -2503,7 +2727,7 @@ async fn test_single_writer_refuses_unsupported_settings() {
     }
     for (key, value) in accepted
         .into_iter()
-        .filter(|(key, _)| key.starts_with("hoodie.write."))
+        .filter(|(key, _)| !key.starts_with("hoodie.client."))
     {
         let fresh = tempfile::tempdir().unwrap();
         let mut created = create(fresh.path().to_path_buf(), key, value)
@@ -2810,7 +3034,7 @@ async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let uri = url::Url::from_directory_path(dir.path()).unwrap();
     let uri = uri.as_str();
-    let mut table = Table::create(uri)
+    Table::create(uri)
         .with_table_name("t")
         .with_record_key_fields(["id"])
         .with_partition_fields(["city"])
@@ -2818,6 +3042,8 @@ async fn failed_commit_put_stops_heartbeat_and_rolls_back() {
         .create()
         .await
         .unwrap();
+    store_policy(dir.path(), DETECT_WRITERS);
+    let mut table = Table::new(uri).await.unwrap();
     table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
 
     let storage = table.file_system_view.storage.clone();

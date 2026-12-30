@@ -255,7 +255,10 @@ impl TableCreateBuilder {
     /// [`Self::with_record_index_enabled`], read the way Java's `Boolean.parseBoolean` is.
     /// The write option `hoodie.hfile.compression.algorithm` is not stored: it
     /// applies to the metadata table's initial files and to writes through the
-    /// returned handle.
+    /// returned handle. Neither is the failed-writes policy,
+    /// `hoodie.clean.failed.writes.policy` or its older name
+    /// `hoodie.cleaner.policy.failed.writes`: it applies to the returned
+    /// handle, and every other writer passes its own when it opens the table.
     pub fn with_option(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
         let key = key.as_ref();
         let value = value.into();
@@ -309,7 +312,7 @@ impl TableCreateBuilder {
                 "'{key}' is set by a dedicated table builder method and cannot be passed to with_option"
             )));
         }
-        // Every option is stored as a table property, and writes refuse these
+        // These options are stored as table properties, and writes refuse these
         // settings, so a table created with them could never be written.
         crate::write::lock::ensure_supported_concurrency_options(&self.options)?;
         let table_name = self.table_name.ok_or_else(|| {
@@ -468,6 +471,10 @@ impl TableCreateBuilder {
         } else {
             crate::write::metadata::DEFAULT_METADATA_HFILE_CODEC
         };
+        let failed_writes_policy: HashMap<String, String> = self
+            .options
+            .extract_if(|key, _| crate::write::heartbeat::is_failed_writes_policy_key(key))
+            .collect();
         props.insert(
             HudiTableConfig::TimelineTimezone.as_ref().to_string(),
             timeline_timezone.to_string(),
@@ -723,6 +730,7 @@ impl TableCreateBuilder {
         }
 
         let mut options = self.storage_options;
+        options.extend(failed_writes_policy);
         if let Some(value) = metadata_hfile_compression {
             options.insert(
                 crate::write::metadata::HFILE_COMPRESSION_ALGORITHM.to_string(),

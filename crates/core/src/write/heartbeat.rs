@@ -18,17 +18,10 @@
  */
 //! Writer heartbeats (Java `HoodieHeartbeatClient`).
 //!
-//! A data write keeps an empty object at `.hoodie/.heartbeat/<instant>` from
-//! just before its requested file is stored until its instant completes or the
-//! write fails, and stores it again every
-//! `hoodie.client.heartbeat.interval_in_ms`, or twice per expiry when that is
-//! sooner. Another writer reads the object's
-//! last-modified time: a pending instant whose heartbeat is missing, or older
-//! than the interval times `hoodie.client.heartbeat.tolerable.misses`, belongs
-//! to a failed write; any other belongs to a write still running.
+//! See "Writes of one process" and "Heartbeat" in `docs/writer-design.md` §3.2.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -56,12 +49,108 @@ pub(crate) fn heartbeat_path(instant: &str) -> String {
     format!("{HEARTBEAT_DIR}/{instant}")
 }
 
+const DETECT_WRITERS_KEYS: [&str; 2] = [
+    "hoodie.clean.failed.writes.policy",
+    "hoodie.cleaner.policy.failed.writes",
+];
+
+#[cfg(test)]
+pub(crate) const DETECT_WRITERS: (&str, &str) = (DETECT_WRITERS_KEYS[0], "LAZY");
+
+/// Adds `key=value` to the properties of the table at `base`, which
+/// `Table::create` does not store but a table can carry.
+#[cfg(test)]
+pub(crate) fn store_policy(base: &std::path::Path, (key, value): (&str, &str)) {
+    let path = base.join(".hoodie/hoodie.properties");
+    let properties = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{}\n{key}={value}\n", properties.trim_end())).unwrap();
+}
+
+pub(crate) fn is_failed_writes_policy_key(key: &str) -> bool {
+    DETECT_WRITERS_KEYS.contains(&key)
+}
+
+fn failed_writes_policy(options: &HashMap<String, String>) -> Option<(&'static str, &str)> {
+    DETECT_WRITERS_KEYS
+        .iter()
+        .find_map(|key| Some((*key, options.get(*key)?.as_str())))
+}
+
+pub(crate) fn overridden_policy<'a>(
+    passed: &'a HashMap<String, String>,
+    stored: &'a HashMap<String, String>,
+) -> Option<[(&'static str, &'a str); 2]> {
+    let used = failed_writes_policy(passed)?;
+    let [current, _] = DETECT_WRITERS_KEYS;
+    let stored = (current, stored.get(current)?.as_str());
+    (used.0 != current && is_lazy(used.1) != is_lazy(stored.1)).then_some([used, stored])
+}
+
+fn detects_other_writers(options: &HashMap<String, String>) -> bool {
+    failed_writes_policy(options).is_some_and(|(_, value)| is_lazy(value))
+}
+
+fn is_lazy(policy: &str) -> bool {
+    policy.eq_ignore_ascii_case("LAZY")
+}
+
+pub(crate) fn unsupported_policy_warning(configs: &HudiConfigs) -> Option<String> {
+    let options = configs.as_options();
+    let (key, value) = failed_writes_policy(&options)?;
+    let supported = ["EAGER", "LAZY"]
+        .iter()
+        .any(|policy| value.eq_ignore_ascii_case(policy));
+    (!supported).then(|| {
+        format!(
+            "{key}={value} is not supported and is treated as EAGER: writers in other processes \
+             are not detected, and their running writes can be rolled back"
+        )
+    })
+}
+
+type Clients = HashMap<String, Vec<Weak<HeartbeatClient>>>;
+
+fn clients() -> &'static Mutex<Clients> {
+    static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
+    CLIENTS.get_or_init(Mutex::default)
+}
+
+fn clients_on(base_path: &str) -> Vec<Arc<HeartbeatClient>> {
+    locked(clients())
+        .get(base_path)
+        .into_iter()
+        .flatten()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenedBy {
+    StartCommit,
+    WriteVerb,
+}
+
+pub(crate) fn opened_in_process(base_path: &str, instant: &str) -> Option<OpenedBy> {
+    clients_on(base_path).iter().find_map(|client| {
+        let state = locked(&client.state);
+        let heartbeat = state.running.get(instant)?;
+        (matches!(heartbeat.kept, Kept::InProcess) && heartbeat.is_live()).then_some(
+            if heartbeat.scope.is_some() {
+                OpenedBy::WriteVerb
+            } else {
+                OpenedBy::StartCommit
+            },
+        )
+    })
+}
+
 /// How often a heartbeat is stored, and how many intervals it may miss before
 /// it expires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HeartbeatSettings {
     interval: Duration,
     tolerable_misses: u32,
+    detect_writers: bool,
 }
 
 impl HeartbeatSettings {
@@ -97,7 +186,12 @@ impl HeartbeatSettings {
         Ok(Self {
             interval: Duration::from_millis(interval_ms.into()),
             tolerable_misses,
+            detect_writers: detects_other_writers(&options),
         })
+    }
+
+    pub(crate) fn detect_writers(&self) -> bool {
+        self.detect_writers
     }
 
     /// How long a heartbeat stays live after it was last stored (Java
@@ -177,22 +271,29 @@ impl Beat {
 }
 
 struct Heartbeat {
+    kept: Kept,
+    /// The write verb that started the heartbeat, if any.
+    scope: Option<Weak<()>>,
+    completing: Option<Weak<()>>,
+}
+
+enum Kept {
+    InProcess,
+    Stored(StoredHeartbeat),
+}
+
+struct StoredHeartbeat {
     storage: Arc<Storage>,
     expiry: Duration,
     last_beat: Arc<Mutex<Beat>>,
     stop: tokio::sync::watch::Sender<bool>,
     refresher: AbortOnDrop<()>,
-    /// The write verb that started the heartbeat, if any.
-    scope: Option<Weak<()>>,
-    /// Whether the instant has entered its completion task, so dropping the
-    /// write future leaves its heartbeat running until that task finishes.
-    completing: bool,
 }
 
 impl std::fmt::Debug for Heartbeat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Heartbeat")
-            .field("expiry", &self.expiry)
+            .field("stored", &matches!(self.kept, Kept::Stored(_)))
             .finish_non_exhaustive()
     }
 }
@@ -202,22 +303,29 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HeartbeatClient {
-    /// Store the heartbeat of `instant` and refresh it every interval (Java
-    /// `start`), returning whether this call started it. A heartbeat already
+    /// Open `instant` and, when `settings` detect other writers, store its
+    /// heartbeat and refresh it every interval (Java `start`), returning
+    /// whether this call started it. A heartbeat already
     /// running for `instant` is left as is. `scope` is the write verb that owns
     /// the instant, which stops the heartbeat when it ends; with `None` the
     /// heartbeat runs until [`Self::stop`] or until the client is dropped,
     /// which stops refreshing and leaves the file to expire, as Java's `close`
     /// does.
     pub(crate) async fn start(
-        &self,
+        self: &Arc<Self>,
         storage: Arc<Storage>,
+        base_path: &str,
         instant: &str,
         settings: HeartbeatSettings,
         scope: Option<Weak<()>>,
     ) -> Result<bool> {
         if locked(&self.state).running.contains_key(instant) {
             return Ok(false);
+        }
+        self.register(base_path);
+        if !settings.detect_writers {
+            self.insert(instant, Kept::InProcess, scope);
+            return Ok(true);
         }
         let path = heartbeat_path(instant);
         let started = Beat::now();
@@ -235,19 +343,55 @@ impl HeartbeatClient {
             last_beat.clone(),
             stopped,
         )));
-        locked(&self.state).running.insert(
-            instant.to_string(),
-            Heartbeat {
-                storage,
-                expiry: settings.expiry(),
-                last_beat,
-                stop,
-                refresher,
-                scope,
-                completing: false,
-            },
-        );
+        let stored = StoredHeartbeat {
+            storage,
+            expiry: settings.expiry(),
+            last_beat,
+            stop,
+            refresher,
+        };
+        self.insert(instant, Kept::Stored(stored), scope);
         Ok(true)
+    }
+
+    fn register(self: &Arc<Self>, base_path: &str) {
+        let mut clients = locked(clients());
+        let clients = clients.entry(base_path.to_string()).or_default();
+        clients.retain(|client| client.strong_count() > 0);
+        let this = Arc::downgrade(self);
+        if !clients.iter().any(|client| client.ptr_eq(&this)) {
+            clients.push(this);
+        }
+    }
+
+    pub(crate) fn others_open(
+        self: &Arc<Self>,
+        base_path: &str,
+        instant: Option<&str>,
+        staged: bool,
+    ) -> bool {
+        clients_on(base_path).iter().any(|client| {
+            let own = staged && Arc::ptr_eq(client, self);
+            locked(&client.state)
+                .running
+                .iter()
+                .any(|(other, heartbeat)| {
+                    Some(other.as_str()) != instant
+                        && !(own && heartbeat.scope.is_none())
+                        && heartbeat.is_live()
+                })
+        })
+    }
+
+    fn insert(&self, instant: &str, kept: Kept, scope: Option<Weak<()>>) {
+        let heartbeat = Heartbeat {
+            kept,
+            scope,
+            completing: None,
+        };
+        locked(&self.state)
+            .running
+            .insert(instant.to_string(), heartbeat);
     }
 
     /// Stop refreshing the heartbeat of `instant` and leave its file, for a
@@ -255,8 +399,13 @@ impl HeartbeatClient {
     /// other writer's heartbeat too, since it is named by the instant time
     /// alone.
     pub(crate) fn release(&self, instant: &str) {
-        if let Some(heartbeat) = locked(&self.state).running.remove(instant) {
-            let _ = heartbeat.stop.send(true);
+        let removed = locked(&self.state).running.remove(instant);
+        if let Some(Heartbeat {
+            kept: Kept::Stored(stored),
+            ..
+        }) = removed
+        {
+            let _ = stored.stop.send(true);
         }
     }
 
@@ -266,7 +415,7 @@ impl HeartbeatClient {
     /// here passes. Reads only this handle's record of its last refresh.
     pub(crate) fn ensure_not_expired(&self, instant: &str) -> Result<()> {
         let state = locked(&self.state);
-        let Some(heartbeat) = state.running.get(instant) else {
+        let Some(Kept::Stored(heartbeat)) = state.running.get(instant).map(|h| &h.kept) else {
             return Ok(());
         };
         let since = heartbeat.since_last_beat();
@@ -291,10 +440,7 @@ impl HeartbeatClient {
         if state.abandoned.contains(instant) {
             return Some(false);
         }
-        state
-            .running
-            .get(instant)
-            .map(|heartbeat| heartbeat.since_last_beat() <= heartbeat.expiry)
+        state.running.get(instant).map(Heartbeat::is_live)
     }
 
     /// Whether this handle runs the heartbeat of `instant` outside any write
@@ -313,15 +459,21 @@ impl HeartbeatClient {
         locked(&self.state)
             .running
             .get(instant)
-            .is_some_and(|heartbeat| heartbeat.scope.is_some() == scoped)
+            .is_some_and(|heartbeat| {
+                let closed = matches!(heartbeat.kept, Kept::InProcess) && !heartbeat.is_live();
+                heartbeat.scope.is_some() == scoped && !closed
+            })
     }
 
     /// Mark the heartbeat of `instant` as completing so dropping the write
-    /// future leaves it running for the completion task.
-    pub(crate) fn mark_completing(&self, instant: &str) {
+    /// future leaves it running for the completion task, which holds the
+    /// returned value.
+    pub(crate) fn mark_completing(&self, instant: &str) -> Arc<()> {
+        let completing = Arc::new(());
         if let Some(heartbeat) = locked(&self.state).running.get_mut(instant) {
-            heartbeat.completing = true;
+            heartbeat.completing = Some(Arc::downgrade(&completing));
         }
+        completing
     }
 
     /// Stop refreshing the heartbeat of `instant` and delete it (Java `stop`).
@@ -370,6 +522,9 @@ impl HeartbeatClient {
         let runtime = tokio::runtime::Handle::try_current().ok();
         let mut state = locked(&self.state);
         for (instant, heartbeat) in abandoned {
+            if matches!(heartbeat.kept, Kept::InProcess) {
+                continue;
+            }
             state.abandoned.insert(instant.clone());
             if let Some(runtime) = &runtime {
                 runtime.spawn(heartbeat.stop_and_delete(instant));
@@ -390,7 +545,7 @@ impl HeartbeatClient {
             .iter()
             .filter(|(_, heartbeat)| {
                 heartbeat.scope.as_ref().is_some_and(|s| s.ptr_eq(scope))
-                    && !(skip_completing && heartbeat.completing)
+                    && !(skip_completing && heartbeat.completing.is_some())
             })
             .map(|(instant, _)| instant.clone())
             .collect();
@@ -401,16 +556,34 @@ impl HeartbeatClient {
     }
 }
 
-impl Heartbeat {
+impl StoredHeartbeat {
     /// How long ago this heartbeat was last stored.
     fn since_last_beat(&self) -> Duration {
         locked(&self.last_beat).elapsed()
     }
+}
+
+impl Heartbeat {
+    fn is_live(&self) -> bool {
+        match &self.kept {
+            Kept::InProcess => {
+                self.scope.is_none()
+                    || self
+                        .completing
+                        .as_ref()
+                        .is_none_or(|task| task.strong_count() > 0)
+            }
+            Kept::Stored(stored) => stored.since_last_beat() <= stored.expiry,
+        }
+    }
 
     async fn stop_and_delete(self, instant: String) {
-        let _ = self.stop.send(true);
-        let _ = self.refresher.await;
-        if let Err(error) = self.storage.delete_file(&heartbeat_path(&instant)).await {
+        let Kept::Stored(stored) = self.kept else {
+            return;
+        };
+        let _ = stored.stop.send(true);
+        let _ = stored.refresher.await;
+        if let Err(error) = stored.storage.delete_file(&heartbeat_path(&instant)).await {
             log::warn!("Unable to delete heartbeat for instant {instant}: {error}");
         }
     }
@@ -479,6 +652,59 @@ mod tests {
     use super::*;
     use crate::storage::fault::BeforeRequestStore;
 
+    #[test]
+    fn test_detection_is_off_unless_the_policy_is_lazy() {
+        let read = |options: &[(&str, &str)]| {
+            let configs = HudiConfigs::new(options.iter().copied());
+            let settings = HeartbeatSettings::from_configs(&configs).unwrap();
+            (
+                settings.detect_writers(),
+                unsupported_policy_warning(&configs),
+            )
+        };
+        assert_eq!(read(&[]), (false, None));
+        for key in DETECT_WRITERS_KEYS {
+            assert_eq!(read(&[(key, "eager")]), (false, None), "{key}");
+            assert_eq!(read(&[(key, "lazy")]), (true, None), "{key}");
+            for value in ["NEVER", "never", "", "true"] {
+                let (detects, warning) = read(&[(key, value)]);
+                assert!(!detects, "{key}={value}");
+                let named = format!("{key}={value} is not supported");
+                assert!(warning.unwrap().starts_with(&named), "{named}");
+            }
+        }
+        // As in Java, the current name wins over the older one.
+        let [current, older] = DETECT_WRITERS_KEYS;
+        assert_eq!(read(&[(current, "EAGER"), (older, "LAZY")]), (false, None));
+        assert_eq!(read(&[(current, "LAZY"), (older, "EAGER")]), (true, None));
+    }
+
+    /// An instant whose completion task died, as when its runtime shut down,
+    /// is no longer open, though the client that opened it lives on.
+    #[tokio::test]
+    async fn test_instant_closes_when_its_completion_task_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = Storage::new_with_base_url(base_url).unwrap();
+        let settings = HeartbeatSettings::from_configs(&HudiConfigs::empty()).unwrap();
+        let client = Arc::new(HeartbeatClient::default());
+        let (table, instant) = ("completion-task", "20260101000000000");
+        let verb = Arc::new(());
+        let scope = Some(Arc::downgrade(&verb));
+        client
+            .start(storage, table, instant, settings, scope)
+            .await
+            .unwrap();
+        let completing = client.mark_completing(instant);
+        assert_eq!(opened_in_process(table, instant), Some(OpenedBy::WriteVerb));
+        assert!(client.others_open(table, None, true));
+        assert!(client.runs_scoped(instant));
+        drop(completing);
+        assert!(!client.runs_scoped(instant));
+        assert_eq!(opened_in_process(table, instant), None);
+        assert!(!client.others_open(table, None, true));
+    }
+
     /// A host suspend stops the monotonic clock but not the wall clock, so only
     /// the wall time of the last beat is moved back here.
     #[tokio::test(start_paused = true)]
@@ -487,20 +713,24 @@ mod tests {
         let base_url = url::Url::from_directory_path(dir.path()).unwrap();
         let storage = Storage::new_with_base_url(base_url).unwrap();
         let settings = HeartbeatSettings {
+            detect_writers: true,
             interval: Duration::from_secs(60),
             tolerable_misses: 5,
         };
-        let client = HeartbeatClient::default();
+        let client = Arc::new(HeartbeatClient::default());
         for (suspended, expired) in [(240, false), (360, true)] {
             let instant = format!("20260101000000{suspended}");
             client
-                .start(storage.clone(), &instant, settings, None)
+                .start(storage.clone(), "t", &instant, settings, None)
                 .await
                 .unwrap();
             let file = dir.path().join(heartbeat_path(&instant));
             std::fs::remove_file(&file).unwrap();
-            locked(&locked(&client.state).running[&instant].last_beat).wall -=
-                Duration::from_secs(suspended);
+            let last_beat = match &locked(&client.state).running[&instant].kept {
+                Kept::Stored(stored) => stored.last_beat.clone(),
+                Kept::InProcess => panic!("the heartbeat must be stored"),
+            };
+            locked(&last_beat).wall -= Duration::from_secs(suspended);
 
             assert_eq!(client.ensure_not_expired(&instant).is_err(), expired);
             assert_eq!(client.is_live_here(&instant), Some(!expired));
@@ -516,6 +746,7 @@ mod tests {
     async fn test_refresh_stored_after_the_last_beat_expired_does_not_revive_it() {
         let dir = tempfile::tempdir().unwrap();
         let settings = HeartbeatSettings {
+            detect_writers: true,
             interval: Duration::from_secs(60),
             tolerable_misses: 5,
         };

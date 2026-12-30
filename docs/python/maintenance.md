@@ -86,8 +86,8 @@ Two table configs compact once the delta commits since the last compaction reach
   continue; `await_compaction()` waits for it and returns its result, or `None` when none was
   started since the last call.
 
-Configs passed in `hudi_options` at create time are stored with the table and apply to every
-handle that opens it.
+Compaction configs passed in `hudi_options` at create time are stored with the table and apply to
+every handle that opens it.
 
 ```python
 inline = HudiTable.create(
@@ -155,10 +155,10 @@ On table version 8 and later, a write that crashes leaves an unfinished commit. 
 on the table rolls it back from its marker files, deleting the partial files, before it starts.
 Readers never see the partial data, since a commit is visible only once it completes.
 
-If the process was killed in the middle of a write, that write's last heartbeat still looks live for
-10 minutes by default. Until it expires, new writes raise `HudiWriteConflictError`, because they
-cannot tell the crashed write from a running one. Make sure the old process has stopped, then retry
-after that time.
+If the process was killed in the middle of a write, make sure it has stopped, then write again. If
+the writers are set to [detect a second writer](concurrency.md#detect-a-second-writer), the killed
+write's last heartbeat still looks live for 10 minutes by default. Until it expires, new writes
+raise `HudiWriteConflictError`, because they cannot tell the crashed write from a running one.
 
 A write can also fail after the metadata table compacted its changes in. hudi-rs then refuses to
 roll it back, because the metadata table would still list its files, and later writes raise an

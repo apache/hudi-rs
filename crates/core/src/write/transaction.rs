@@ -26,7 +26,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 
 use super::append::{generate_instant_time, is_layout_two, timeline_dir};
-use super::heartbeat::{HeartbeatSettings, heartbeat_age};
+use super::heartbeat::{HeartbeatSettings, heartbeat_age, opened_in_process};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
@@ -175,21 +175,8 @@ fn ensure_indexes_from_base_files_only(table: &Table, commits: &str) -> Result<(
 /// Java `BaseHoodieWriteClient#startCommit` without its eager rollback: the
 /// caller may keep earlier instants open and complete them later. A
 /// replacecommit's requested file names the operation, as the overwrite
-/// verbs write it, and the partition paths it replaces. The instant's heartbeat starts before its requested file,
-/// as under Java's LAZY failed-writes policy, and runs past this call until
-/// the instant is committed or rolled back.
-///
-/// Another writer is refused with the write verbs' start guard and
-/// post-fence check: a pending write with a live heartbeat fails the start,
-/// and so does another pending write found when the timeline is listed again
-/// once the fencing files are stored, which are then removed. Unlike a verb,
-/// the start rolls no failed write back, since a caller may start an instant
-/// before it recommits the ones it checkpointed: pending writes whose
-/// heartbeats were missing or expired at the start, and the other open
-/// instants of this handle, are not another writer. Nothing is planned yet,
-/// so only a write completed at the start's own instant time is checked. A
-/// start that loses its instant time to another writer leaves the heartbeat,
-/// named by the instant time alone, to that writer.
+/// verbs write it, and the partition paths it replaces. How it treats other
+/// writers is step 1 of "Commit" in `docs/writer-spec.md`.
 pub(crate) async fn start_commit(
     table: &Table,
     operation: WriteOperationType,
@@ -214,23 +201,30 @@ pub(crate) async fn start_commit(
         Vec::new()
     };
     let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
+    let detects_writers = settings.detect_writers();
     let storage = table.file_system_view.storage.clone();
     let lock = super::lock::lock_provider_for(table);
     let locked = lock.lock().await?;
-    let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    let failed = super::rollback::ensure_no_other_live_writer(table, listed).await?;
+    let base_path = super::lock::table_base_path(table);
+    let failed = if detects_writers || table.heartbeats.others_open(&base_path, None, true) {
+        let listed = super::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
+        super::rollback::ensure_no_other_live_writer(table, listed).await?
+    } else {
+        Default::default()
+    };
     let fence = super::WriteFence::for_staged_commit(table, failed)?;
     let instant = generate_instant_time(&crate::write::metadata::timeline_timezone(
         &table.hudi_configs,
     ))
     .await;
+    fence.ensure_instant_time_is_free(&instant)?;
     let mut started = AbandonOnDrop {
         heartbeats: &table.heartbeats,
         instant: Some(instant.clone()),
     };
     let heartbeat_started = table
         .heartbeats
-        .start(storage.clone(), &instant, settings, None)
+        .start(storage.clone(), &base_path, &instant, settings, None)
         .await?;
     let fenced = match fence_commit(
         table,
@@ -239,10 +233,13 @@ pub(crate) async fn start_commit(
         &action,
         requested_bytes,
         operation,
+        !detects_writers,
     )
     .await
     {
         Ok(()) => {
+            super::lock::completed_write_count(table)
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(locked);
             fence
                 .refuse_other_writer(&instant, action, heartbeat_started)
@@ -293,6 +290,7 @@ async fn fence_commit(
     action: &Action,
     requested_bytes: Vec<u8>,
     operation: WriteOperationType,
+    refuse_same_instant_time: bool,
 ) -> Result<()> {
     let timeline = timeline_dir(table);
     let mut fencing: Instant = format!("{instant}.{}.requested", action.as_ref()).parse()?;
@@ -305,14 +303,36 @@ async fn fence_commit(
     // The commit reads the operation back from here, so a recommit after a
     // restart needs only the instant.
     let inflight_bytes = inflight_commit_metadata_bytes(operation.as_ref(), is_layout_two(table))?;
-    if let Err(error) = storage.put_file_if_absent(&inflight, inflight_bytes).await {
-        // A requested-only instant is not listed as pending, yet holds back
-        // archival until a write verb rolls it back.
-        let _ = storage.delete_file(&inflight).await;
-        let _ = storage.delete_file(&requested).await;
-        return Err(error.into());
-    }
-    Ok(())
+    let (stored, listed) = futures::join!(
+        storage.put_file_if_absent(&inflight, inflight_bytes),
+        async {
+            if refuse_same_instant_time {
+                timeline_files(table).await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    );
+    let error = match stored.map_err(CoreError::from).and(listed) {
+        Ok(files) => {
+            let own = [&requested, &inflight].map(|path| path.rsplit('/').next());
+            let other = files.iter().map(|file| file.name.as_str()).find(|name| {
+                name.strip_prefix(instant)
+                    .is_some_and(|rest| rest.starts_with(['.', '_']))
+                    && !own.contains(&Some(*name))
+            });
+            let Some(other) = other else {
+                return Ok(());
+            };
+            CoreError::instant_lost(format!("{other} is on the timeline"))
+        }
+        Err(error) => error,
+    };
+    // A requested-only instant is not listed as pending, yet holds back
+    // archival until a write verb rolls it back.
+    let _ = storage.delete_file(&inflight).await;
+    let _ = storage.delete_file(&requested).await;
+    Err(error)
 }
 
 /// The state of an instant of an action [`start_commit`] creates, on the
@@ -320,8 +340,7 @@ async fn fence_commit(
 enum CommitState {
     /// Inflight, with its action and the name of its inflight file.
     Inflight(Action, String),
-    /// Completed, with its completion time on timeline layout 2.
-    Completed(Option<String>),
+    Completed,
     Other,
 }
 
@@ -350,15 +369,51 @@ fn staged_inflight_file<'a>(table: &Table, pending: &'a PendingInstant) -> Optio
         .find(|name| name.ends_with(".inflight"))
 }
 
-fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
-    for file in files {
-        if let Ok(parsed) = file.name.parse::<Instant>()
-            && parsed.requested_time == instant
-            && is_staged_action(table, parsed.action.as_ref())
-            && parsed.state == State::Completed
-        {
-            return CommitState::Completed(parsed.completion_time);
+fn completed_at<'a>(
+    table: &'a Table,
+    files: &'a [FileMetadata],
+    instant: &'a str,
+) -> impl Iterator<Item = Instant> + 'a {
+    files
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(move |parsed| {
+            parsed.requested_time == instant
+                && parsed.state == State::Completed
+                && is_staged_action(table, parsed.action.as_ref())
+        })
+}
+
+async fn completion_holding(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+    paths: &[&str],
+) -> Result<Option<String>> {
+    for completed in completed_at(table, files, instant) {
+        if paths.is_empty() {
+            return Ok(completed.completion_time);
         }
+        let metadata = table.timeline.get_instant_metadata(&completed).await?;
+        let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+        let committed: HashSet<&str> = metadata
+            .iter_write_stats()
+            .filter_map(|(_, stat)| stat.path.as_deref())
+            .collect();
+        if paths.iter().all(|path| committed.contains(path)) {
+            return Ok(completed.completion_time);
+        }
+    }
+    table.heartbeats.stop(instant).await;
+    Err(CoreError::instant_lost(format!(
+        "cannot commit {instant}: it is completed by a commit without these files; another write \
+         completed at its instant time, or it was committed with other statuses"
+    )))
+}
+
+fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitState {
+    if completed_at(table, files, instant).next().is_some() {
+        return CommitState::Completed;
     }
     timeline_listing(files)
         .pending
@@ -372,6 +427,31 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
             ))
         })
         .unwrap_or(CommitState::Other)
+}
+
+/// Refuse `instant` when `files` show two actions at its instant time: its
+/// markers, metadata table files and heartbeat, all named by the instant time,
+/// may then be another write's.
+fn ensure_only_action(
+    table: &Table,
+    files: &[FileMetadata],
+    instant: &str,
+    step: &str,
+) -> Result<()> {
+    let mut actions = files
+        .iter()
+        .filter_map(|file| file.name.parse::<Instant>().ok())
+        .filter(|parsed| parsed.requested_time == instant)
+        .map(|parsed| parsed.action);
+    let first = actions.next();
+    if actions.all(|action| Some(&action) == first.as_ref()) {
+        return Ok(());
+    }
+    table.heartbeats.release(instant);
+    Err(CoreError::instant_lost(format!(
+        "cannot {step} {instant}: another write has the same instant time, and its files would be \
+         deleted too; once it has finished, read the table before writing again"
+    )))
 }
 
 /// [`ensure_inflight`], stopping the heartbeat of an instant that is no
@@ -412,7 +492,7 @@ async fn ensure_not_rolling_back(
 fn ensure_inflight<'a>(state: &'a CommitState, instant: &str) -> Result<(&'a Action, &'a str)> {
     match state {
         CommitState::Inflight(action, inflight) => Ok((action, inflight)),
-        CommitState::Completed(_) => Err(CoreError::instant_lost(format!(
+        CommitState::Completed => Err(CoreError::instant_lost(format!(
             "cannot commit {instant}: it is already completed"
         ))),
         CommitState::Other => Err(CoreError::instant_lost(format!(
@@ -636,6 +716,9 @@ pub(crate) async fn has_live_heartbeat(table: &Table, instant: &str) -> Result<b
     if let Some(live) = table.heartbeats.is_live_here(instant) {
         return Ok(live);
     }
+    if opened_in_process(&super::lock::table_base_path(table), instant).is_some() {
+        return Ok(true);
+    }
     let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
     Ok(heartbeat_age(&table.file_system_view.storage, instant)
         .await?
@@ -700,7 +783,13 @@ pub(crate) async fn commit(
     let settings = HeartbeatSettings::from_configs(&table.hudi_configs)?;
     table
         .heartbeats
-        .start(storage.clone(), instant, settings, None)
+        .start(
+            storage.clone(),
+            &super::lock::table_base_path(table),
+            instant,
+            settings,
+            None,
+        )
         .await?;
     // Before any side effect, as Java's `commitStats` checks it: another
     // writer may already be rolling the instant back.
@@ -729,17 +818,17 @@ pub(crate) async fn commit(
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
         let state = commit_state(table, &files, instant);
-        if let CommitState::Completed(completion) = &state
-            && recommit
-        {
+        if matches!(state, CommitState::Completed) && recommit {
             drop(locked);
+            let completion = completion_holding(table, &files, instant, &paths).await?;
             futures::join!(
                 markers::delete_marker_dir(storage.as_ref(), instant),
                 table.heartbeats.stop(instant)
             );
-            return Ok(write_result(instant, completion.clone(), &stats));
+            return Ok(write_result(instant, completion, &stats));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
+        ensure_only_action(table, &files, instant, "commit")?;
         action = started_action.clone();
         if action == Action::ReplaceCommit {
             ensure_indexes_from_base_files_only(table, "replacecommits")?;
@@ -803,7 +892,7 @@ pub(crate) async fn commit(
     // Independent: the partitions are those of the files the commit keeps.
     // Both run to the end, and reconciliation's error is reported first.
     let (reconciled, ensured) = futures::join!(
-        reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism),
+        reconcile_against_markers(table, instant, &paths, parallelism),
         futures::stream::iter(ensured)
             .buffer_unordered(parallelism)
             .try_collect::<Vec<()>>(),
@@ -1200,11 +1289,12 @@ pub(crate) async fn rollback(table: &Table, instant: &str) -> Result<bool> {
     let lock = super::lock::lock_provider_for(table);
     let _locked = lock.lock().await?;
     let files = timeline_files(table).await?;
-    if let CommitState::Completed(_) = commit_state(table, &files, instant) {
+    if matches!(commit_state(table, &files, instant), CommitState::Completed) {
         return Err(CoreError::Write(format!(
             "cannot roll back {instant}: it is already completed"
         )));
     }
+    ensure_only_action(table, &files, instant, "roll back")?;
     super::rollback::rollback_pending_write(table, &files, instant).await
 }
 
@@ -1219,6 +1309,7 @@ async fn rollback_and_fence_metadata_commit(table: &Table, instant: &str) -> Res
     }
     let storage = table.file_system_view.storage.as_ref();
     if super::metadata::has_metadata_commit(storage, instant).await? {
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
     }
     // Only this writer fences the instant's metadata commit, under the lock
@@ -1301,7 +1392,7 @@ pub(crate) async fn ensure_committable(
         Err(error) => Err(error),
     };
     if checked.is_err()
-        && !matches!(state, CommitState::Completed(_))
+        && !matches!(state, CommitState::Completed)
         && table.is_metadata_table_enabled()
     {
         super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
@@ -1332,7 +1423,7 @@ pub(crate) async fn ensure_not_rolled_back(
     }
     let files = timeline_files(table).await?;
     let refusal = match commit_state(table, &files, instant) {
-        CommitState::Completed(_) => {
+        CommitState::Completed => {
             table.heartbeats.stop(instant).await;
             return Err(CoreError::instant_lost(format!(
                 "instant {instant} was not committed because another commit completed it"
@@ -1949,11 +2040,12 @@ async fn ensure_files_exist(storage: &Storage, paths: &[&str], parallelism: usiz
 /// Returns every file the marker dir held, for the commit to delete once it
 /// completes.
 async fn reconcile_against_markers(
-    storage: &Storage,
+    table: &Table,
     instant: &str,
     paths: &[&str],
     parallelism: usize,
 ) -> Result<Vec<String>> {
+    let storage = table.file_system_view.storage.as_ref();
     let valid: HashSet<&str> = paths.iter().copied().collect();
     let (markers, listed) = markers::list_markers(storage, instant).await?;
     let invalid: Vec<String> = markers
@@ -1964,6 +2056,9 @@ async fn reconcile_against_markers(
         })
         .map(|(path, _)| path)
         .collect();
+    if !invalid.is_empty() {
+        ensure_only_action(table, &timeline_files(table).await?, instant, "commit")?;
+    }
     futures::stream::iter(invalid)
         .map(|path| async move { storage.delete_file(&path).await })
         .buffer_unordered(parallelism)

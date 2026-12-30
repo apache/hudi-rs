@@ -33,6 +33,7 @@ use crate::metadata::replace_commit::{
 };
 use crate::storage::fault::{BeforeRequestStore, DeleteFails, FaultyPutStore, PutFault};
 use crate::table::{QueryType, ReadOptions, Table};
+use crate::write::heartbeat::{DETECT_WRITERS, store_policy};
 use crate::write::{
     AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType,
     WriteStatus,
@@ -64,8 +65,26 @@ async fn create_table_with(
     partitioned: bool,
     table_type: TableTypeValue,
 ) -> Table {
+    let builder = Table::create(dir.to_str().unwrap());
+    create_table_from(builder, metadata, partitioned, table_type).await
+}
+
+/// [`create_table`] that stores the policy under which its writers, in any
+/// process, detect each other.
+async fn detecting_table(dir: &Path, metadata: bool) -> Table {
+    create_table(dir, metadata).await;
+    store_policy(dir, DETECT_WRITERS);
+    Table::new(dir.to_str().unwrap()).await.unwrap()
+}
+
+async fn create_table_from(
+    builder: crate::write::create::TableCreateBuilder,
+    metadata: bool,
+    partitioned: bool,
+    table_type: TableTypeValue,
+) -> Table {
     let partition_fields: &[&str] = if partitioned { &["city"] } else { &[] };
-    Table::create(dir.to_str().unwrap())
+    builder
         .with_table_name("t")
         .with_table_type(table_type)
         .with_record_key_fields(["id"])
@@ -842,7 +861,7 @@ async fn test_commit_insert_only_lists_partition_once() {
     for metadata in [false, true] {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), metadata).await;
+        let mut table = detecting_table(dir.path(), metadata).await;
         let base = commit_base(&mut table).await;
         for (n, key) in ["x1", "x2", "x3"].into_iter().enumerate() {
             let instant = table
@@ -1348,7 +1367,7 @@ async fn test_commit_instant_finished_concurrently_fails() {
         let ctx = format!("{finisher}, metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        create_table(dir.path(), metadata).await;
+        detecting_table(dir.path(), metadata).await;
         let mut table = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
             .await
             .unwrap();
@@ -1507,7 +1526,7 @@ async fn test_commit_completed_meanwhile_keeps_its_metadata_table_writes() {
 #[tokio::test]
 async fn test_commit_rolled_back_meanwhile_stops_its_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), true).await;
+    let mut table = detecting_table(dir.path(), true).await;
     let instant = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -1716,7 +1735,7 @@ async fn test_recommit_missing_file_fails_and_stays_inflight() {
 #[tokio::test]
 async fn test_recommit_completed_instant_only_clears_markers() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let instant = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -1749,6 +1768,391 @@ async fn test_recommit_completed_instant_only_clears_markers() {
     assert_eq!(completed_files(dir.path(), &instant).len(), 1);
     assert!(dir.path().join(&committed).exists());
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+}
+
+/// Two processes can complete writes of different actions at one instant time.
+/// A recommit is then refused, keeping its markers, unless one of the completed
+/// commits holds its files.
+#[tokio::test]
+async fn test_recommit_refuses_another_writes_completed_instant() {
+    for (metadata, own_completed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ctx = format!("metadata table enabled: {metadata}, own completed: {own_completed}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let other = table
+            .overwrite([batch("nyc", &[("x", 1)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let own = if own_completed {
+            let options = CommitOptions::default();
+            let result = table
+                .commit(&instant, vec![status.clone()], &schema(), &options)
+                .await
+                .unwrap();
+            create_handle(&table, &instant, "sf", "group-0")
+                .create_marker()
+                .await
+                .unwrap();
+            result.completion_time
+        } else {
+            None
+        };
+        drop(table);
+        let timeline = dir.path().join(".hoodie/timeline");
+        for name in instant_files(&timeline, &other) {
+            let renamed = name.replacen(&other, &instant, 1);
+            std::fs::rename(timeline.join(name), timeline.join(renamed)).unwrap();
+        }
+        let completed = completed_files(dir.path(), &instant).len();
+        assert_eq!(completed, 1 + usize::from(own_completed), "{ctx}");
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let result = table
+            .recommit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await;
+        if own_completed {
+            assert_eq!(result.unwrap().completion_time, own, "{ctx}");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                is_conflict(
+                    &error,
+                    WriteConflictReason::InstantLost,
+                    &[&instant, "another write completed"]
+                ),
+                "{ctx}: {error}"
+            );
+        }
+        assert!(!table.heartbeats.runs_unscoped(&instant), "{ctx}");
+        assert_eq!(
+            markers(&table, &instant).await.len(),
+            usize::from(!own_completed),
+            "{ctx}"
+        );
+    }
+}
+
+/// When a write verb of another process, with an instant of another action at
+/// the staged commit's instant time, goes on past the start of its fencing.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VerbGoesOn {
+    /// Before the staged commit, up to its inflight file.
+    ToItsInflightFile,
+    /// Before the staged commit, up to its own completed instant.
+    BeforeCommit,
+    /// Once the staged commit lists its markers, up to its own completed instant.
+    AtMarkers,
+    /// Once the staged commit lists the metadata table's timeline.
+    AtMetadataTimeline,
+    /// Once the staged commit stores its completed instant.
+    AtCompletion,
+}
+
+/// Two processes start writes of different actions at one instant time, and
+/// neither sees the other's first file. Neither write deletes the other's data
+/// or metadata files: a staged commit that finds the other write is refused, and
+/// so is its rollback; one that does not find it commits beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_staged_commit_keeps_the_files_of_a_write_at_its_instant_time() {
+    use VerbGoesOn::*;
+    let on_timeline = |path: &str, state: &str| {
+        path.contains("/.hoodie/timeline/") && !path.contains("/metadata/") && path.ends_with(state)
+    };
+    for (metadata, goes_on, commits, read) in [
+        (
+            false,
+            ToItsInflightFile,
+            [false, true],
+            vec![("s", 1), ("v", 1)],
+        ),
+        (false, BeforeCommit, [false, true], vec![("s", 1), ("v", 1)]),
+        (true, BeforeCommit, [false, true], vec![("v", 1)]),
+        (false, AtMarkers, [false, true], vec![("s", 1), ("v", 1)]),
+        (true, AtMetadataTimeline, [false, true], vec![("v", 1)]),
+        (
+            true,
+            AtMarkers,
+            [true, false],
+            vec![("a", 1), ("b", 2), ("s", 1)],
+        ),
+        (false, AtCompletion, [true, true], vec![("s", 1), ("v", 1)]),
+        (
+            true,
+            AtCompletion,
+            [true, false],
+            vec![("a", 1), ("b", 2), ("s", 1)],
+        ),
+    ] {
+        let ctx = format!("metadata table enabled: {metadata}, verb goes on: {goes_on:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("table");
+        std::fs::create_dir(&base).unwrap();
+        commit_base(&mut create_table(&base, metadata).await).await;
+        // Another path to the table shares no lock or open instant with the
+        // first, as another process does not.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        let mut verb = Table::new(base.to_str().unwrap()).await.unwrap();
+        let mut staged = Table::new(link.to_str().unwrap()).await.unwrap();
+
+        let instant = Arc::new(std::sync::Mutex::new(String::new()));
+        let [go, finish] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+        let (minted_sender, minted) = tokio::sync::oneshot::channel();
+        let (paused_sender, paused) = tokio::sync::oneshot::channel::<()>();
+        let (seen, gate) = (instant.clone(), go.clone());
+        let store = BeforeRequestStore::before_put(
+            verb.file_system_view.storage.object_store.clone(),
+            move |path| {
+                let first = on_timeline(path.as_ref(), ".replacecommit.requested");
+                if first {
+                    let name = path.filename().unwrap();
+                    *seen.lock().unwrap() = name.split('.').next().unwrap().to_string();
+                }
+                first
+            },
+            async move {
+                minted_sender.send(()).unwrap();
+                gate.notified().await;
+            }
+            .boxed(),
+        );
+        let gate = finish.clone();
+        let store = BeforeRequestStore::before_put(
+            store,
+            move |path| {
+                let state = match goes_on {
+                    ToItsInflightFile => ".replacecommit.inflight",
+                    _ => ".replacecommit",
+                };
+                on_timeline(path.as_ref(), state)
+            },
+            async move {
+                let _ = paused_sender.send(());
+                gate.notified().await;
+            }
+            .boxed(),
+        );
+        set_store(&mut verb, store);
+        let verb = tokio::spawn(async move { verb.overwrite([batch("nyc", &[("v", 1)])]).await });
+        minted.await.unwrap();
+
+        let instant = instant.lock().unwrap().clone();
+        let storage = staged.file_system_view.storage.clone();
+        let operation = WriteOperationType::Upsert;
+        let action = crate::timeline::instant::Action::Commit;
+        super::fence_commit(
+            &staged,
+            &storage,
+            &instant,
+            &action,
+            vec![],
+            operation,
+            true,
+        )
+        .await
+        .unwrap();
+        let status = stage(&staged, &instant, "sf", "group-s", &[("s", 1)]).await;
+        // Ends once the verb waits before the file it goes on to, or is refused.
+        let verb_goes_on = async move {
+            go.notify_one();
+            let _ = paused.await;
+        }
+        .boxed();
+        let inner = storage.object_store.clone();
+        let marker_dir = format!(".hoodie/.temp/{instant}");
+        match goes_on {
+            ToItsInflightFile | BeforeCommit => verb_goes_on.await,
+            AtMarkers => {
+                let markers =
+                    move |path: &object_store::path::Path| path.as_ref().ends_with(&marker_dir);
+                let store = BeforeRequestStore::before_list(inner, markers, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+            AtMetadataTimeline => {
+                let timeline = |path: &object_store::path::Path| {
+                    path.as_ref().ends_with(".hoodie/metadata/.hoodie/timeline")
+                };
+                let store = BeforeRequestStore::before_list(inner, timeline, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+            AtCompletion => {
+                let completed =
+                    move |path: &object_store::path::Path| on_timeline(path.as_ref(), ".commit");
+                let store = BeforeRequestStore::before_put(inner, completed, verb_goes_on);
+                set_store(&mut staged, store);
+            }
+        }
+        let lost = |error: CoreError, message: &str| {
+            assert!(
+                is_conflict(
+                    &error,
+                    WriteConflictReason::InstantLost,
+                    &[&instant, message]
+                ),
+                "{ctx}: {error}"
+            );
+        };
+        let committed = staged
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await;
+        let staged_commits = committed.is_ok();
+        if let Err(error) = committed {
+            lost(error, "another write has the same instant time");
+            assert!(!staged.heartbeats.runs_unscoped(&instant), "{ctx}");
+            let error = staged.rollback(&instant).await.unwrap_err();
+            lost(error, "another write has the same instant time");
+        }
+        finish.notify_one();
+        let verb = verb.await.unwrap();
+        assert_eq!([staged_commits, verb.is_ok()], commits, "{ctx}: {verb:?}");
+        if let Err(error) = verb {
+            lost(error, "another writer started an instant");
+        }
+        assert_eq!(rows(&base).await, expected(&read), "{ctx}");
+    }
+}
+
+/// Two writes of different actions that failed at one instant time: neither is
+/// rolled back by name, and the next write removes the files of both.
+#[tokio::test]
+async fn test_next_write_rolls_back_two_failed_writes_of_one_instant_time() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        commit_base(&mut table).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let operation = WriteOperationType::InsertOverwriteTable;
+        let requested = HoodieRequestedReplaceMetadata::for_operation(operation.as_ref())
+            .to_avro_bytes()
+            .unwrap();
+        let storage = table.file_system_view.storage.clone();
+        let action = crate::timeline::instant::Action::ReplaceCommit;
+        super::fence_commit(
+            &table, &storage, &instant, &action, requested, operation, false,
+        )
+        .await
+        .unwrap();
+        let files = [
+            path(&stage(&table, &instant, "sf", "group-s", &[("s", 1)]).await),
+            path(&stage(&table, &instant, "nyc", "group-v", &[("v", 1)]).await),
+        ];
+        let error = table.rollback(&instant).await.unwrap_err();
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &[
+                    "cannot roll back",
+                    "another write has the same instant time"
+                ]
+            ),
+            "{ctx}: {error}"
+        );
+        assert!(
+            files.iter().all(|file| dir.path().join(file).exists()),
+            "{ctx}"
+        );
+        drop(table);
+
+        let mut next = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        next.append([batch("la", &[("e", 5)])]).await.unwrap();
+        assert!(
+            files.iter().all(|file| !dir.path().join(file).exists()),
+            "{ctx}"
+        );
+        let timeline = dir.path().join(".hoodie/timeline");
+        assert_eq!(
+            instant_files(&timeline, &instant),
+            Vec::<String>::new(),
+            "{ctx}"
+        );
+        assert_eq!(
+            rows(dir.path()).await,
+            expected(&[("a", 1), ("b", 2), ("e", 5)]),
+            "{ctx}"
+        );
+    }
+}
+
+/// A recommit of a completed instant compares the files the commit kept: the
+/// statuses it was committed with pass, also when several flushes rewrote one
+/// file group, and one more staged file is refused. When the commit file
+/// cannot be read, the recommit fails and can be repeated.
+#[tokio::test]
+async fn test_recommit_of_a_completed_instant_compares_every_file() {
+    use crate::table::builder::TableBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = create_table(dir.path(), true).await;
+    let base = commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let created = stage(&table, &instant, "nyc", "group-1", &[("c", 3)]).await;
+    let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
+    let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
+    let uncommitted = stage(&table, &instant, "nyc", "group-2", &[("d", 4)]).await;
+    let statuses = vec![created, first, second];
+    let options = CommitOptions::default();
+    let committed = table
+        .commit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap();
+    drop(table);
+
+    let store = crate::storage::fault::GetFails(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        |path| path.ends_with(".commit"),
+    );
+    let mut unreadable = TableBuilder::from_base_uri(uri)
+        .with_object_store(Arc::new(store))
+        .build()
+        .await
+        .unwrap();
+    let error = unreadable
+        .recommit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("get failed"), "{error}");
+    drop(unreadable);
+
+    let mut table = Table::new(uri).await.unwrap();
+    let again = table
+        .recommit(&instant, statuses.clone(), &schema(), &options)
+        .await
+        .unwrap();
+    assert_eq!(again.completion_time, committed.completion_time);
+    let more = [statuses, vec![uncommitted]].concat();
+    let error = table
+        .recommit(&instant, more, &schema(), &options)
+        .await
+        .unwrap_err();
+    assert!(
+        is_conflict(
+            &error,
+            WriteConflictReason::InstantLost,
+            &[&instant, "other statuses"]
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        rows(dir.path()).await,
+        expected(&[("a", 10), ("b", 20), ("c", 3)])
+    );
 }
 
 /// A commit that failed once its metadata table deltacommit was fenced and
@@ -1804,7 +2208,9 @@ async fn metadata_table_layout(dir: &Path, layout: &str) -> Table {
         "all_v8" => builder.with_table_version(8),
         _ => builder,
     };
-    builder.create().await.unwrap()
+    builder.create().await.unwrap();
+    store_policy(dir, DETECT_WRITERS);
+    Table::new(dir.to_str().unwrap()).await.unwrap()
 }
 
 /// Fails the first put `fails` matches, given the path and the instant's
@@ -1990,7 +2396,7 @@ async fn test_recommit_after_landed_completed_instant_put() {
 async fn test_start_commit_inflight_put_failure_leaves_no_instant() {
     for fault in [PutFault::NotLanded, PutFault::LandedThenError] {
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), false).await;
+        let mut table = detecting_table(dir.path(), false).await;
         let store = FaultyPutStore::new(
             table.file_system_view.storage.object_store.clone(),
             fault,
@@ -2016,10 +2422,43 @@ async fn test_start_commit_inflight_put_failure_leaves_no_instant() {
     }
 }
 
+/// A failed listing beside the inflight file fails the start and leaves nothing
+/// on the timeline, so the next start succeeds.
+#[tokio::test]
+async fn test_start_commit_listing_failure_leaves_no_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let store = table.file_system_view.storage.object_store.clone();
+    set_store(
+        &mut table,
+        Arc::new(crate::storage::fault::GetFails(store.clone(), |path| {
+            path.ends_with("/.hoodie/timeline")
+        })),
+    );
+    let error = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("list failed"), "{error}");
+    let left: Vec<String> = std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".requested") || name.ends_with(".inflight"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+
+    set_store(&mut table, store);
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(table.pending_commits().await.unwrap(), [instant]);
+}
+
 #[tokio::test]
 async fn test_commit_unknown_instant_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let error = table
         .commit(
             "20260101000000000",
@@ -2044,7 +2483,7 @@ async fn test_commit_unknown_instant_fails() {
 #[tokio::test]
 async fn test_commit_completed_instant_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let instant = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -3885,7 +4324,7 @@ async fn test_commit_replace_conflicts_with_replacecommit_between_locks() {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        create_table(dir.path(), metadata).await;
+        detecting_table(dir.path(), metadata).await;
         let mut table = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
             .await
             .unwrap();
@@ -4017,7 +4456,7 @@ async fn test_commit_replace_between_locks() {
         let ctx = format!("between the locks: {landing}");
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        create_table(dir.path(), true).await;
+        detecting_table(dir.path(), true).await;
         let mut table = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
             .await
             .unwrap();
@@ -5152,7 +5591,7 @@ fn other_process_uri(dir: &Path) -> String {
 #[tokio::test]
 async fn test_staged_heartbeat_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let seen = Arc::new(std::sync::Mutex::new(None));
     let (slot, observed) = (seen.clone(), dir.path().to_path_buf());
     let store = BeforeRequestStore::before_put(
@@ -5203,7 +5642,7 @@ async fn test_staged_heartbeat_lifecycle() {
 async fn test_has_live_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    create_table(dir.path(), false).await;
+    detecting_table(dir.path(), false).await;
     let mut writer = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
         .await
         .unwrap();
@@ -5287,7 +5726,7 @@ async fn test_has_live_heartbeat() {
 async fn test_last_heartbeat_time() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    create_table(dir.path(), false).await;
+    detecting_table(dir.path(), false).await;
     let mut writer = Table::new_with_options(&uri, [SLOW_HEARTBEAT])
         .await
         .unwrap();
@@ -5337,7 +5776,7 @@ async fn test_heartbeat_outlives_one_hung_refresh() {
         ("hoodie.client.heartbeat.tolerable.misses", "6"),
     ];
     let dir = tempfile::tempdir().unwrap();
-    create_table(dir.path(), false).await;
+    detecting_table(dir.path(), false).await;
     let mut table = Table::new_with_options(dir.path().to_str().unwrap(), settings)
         .await
         .unwrap();
@@ -5374,7 +5813,7 @@ async fn test_heartbeat_outlives_one_hung_refresh() {
 async fn test_staged_instant_survives_another_writer() {
     for metadata in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), metadata).await;
+        let mut table = detecting_table(dir.path(), metadata).await;
         let instant = table
             .start_commit(WriteOperationType::Upsert)
             .await
@@ -5432,7 +5871,7 @@ async fn test_commit_heartbeat_expired_under_lock_refused() {
         ("hoodie.client.heartbeat.tolerable.misses", "2"),
     ];
     let dir = tempfile::tempdir().unwrap();
-    create_table(dir.path(), true).await;
+    detecting_table(dir.path(), true).await;
     let mut table = Table::new_with_options(dir.path().to_str().unwrap(), short)
         .await
         .unwrap();
@@ -5485,7 +5924,7 @@ async fn test_staged_expired_heartbeat_is_rolled_back_by_another_writer() {
         ("hoodie.client.heartbeat.tolerable.misses", "2"),
     ];
     let dir = tempfile::tempdir().unwrap();
-    create_table(dir.path(), false).await;
+    detecting_table(dir.path(), false).await;
     let mut table = Table::new_with_options(dir.path().to_str().unwrap(), short)
         .await
         .unwrap();
@@ -5563,7 +6002,7 @@ async fn test_recommit_after_restart_restarts_heartbeat() {
     for metadata in [false, true] {
         let ctx = format!("metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
-        let mut stopped = create_table(dir.path(), metadata).await;
+        let mut stopped = detecting_table(dir.path(), metadata).await;
         let instant = stopped
             .start_commit(WriteOperationType::Upsert)
             .await
@@ -5660,7 +6099,7 @@ async fn test_rollback_and_commit_refuse_an_instant_a_clone_is_writing() {
 #[tokio::test]
 async fn test_start_commit_dropped_mid_fence_abandons_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
     let store = BeforeRequestStore::before_put(
         table.file_system_view.storage.object_store.clone(),
@@ -5720,7 +6159,7 @@ async fn test_start_commit_dropped_mid_fence_abandons_heartbeat() {
 #[tokio::test]
 async fn test_start_commit_refuses_another_live_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let first = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -5759,7 +6198,7 @@ async fn test_start_commit_refuses_another_live_writer() {
 #[tokio::test]
 async fn test_start_commit_refuses_a_writer_found_after_fencing() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let other = Arc::new(std::sync::Mutex::new(None));
     let (slot, other_dir) = (other.clone(), dir.path().to_path_buf());
     let store = BeforeRequestStore::before_put(
@@ -5816,7 +6255,7 @@ async fn same_instant_time_starts(
     let is_requested = |path: &object_store::path::Path| {
         path.as_ref().contains("/.hoodie/timeline/") && path.as_ref().ends_with(".requested")
     };
-    let mut table = create_table(dir, false).await;
+    let mut table = detecting_table(dir, false).await;
     let instant_time = Arc::new(std::sync::Mutex::new(None::<String>));
     let mut other = other_process(dir).await;
     let store = SameInstantTimeStore::new(
@@ -5954,13 +6393,97 @@ async fn test_start_commit_refuses_the_instant_time_of_a_completed_write() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
+/// By default too, a start is refused when another process fenced or completed
+/// an instant of another action at its instant time after the handle listed the
+/// timeline. On a table without a metadata table, readers would take files
+/// staged at that time for the completed instant's, and neither a commit nor a
+/// rollback of the start's instant could follow.
+#[tokio::test]
+async fn test_start_commit_refuses_the_instant_time_of_an_unlisted_instant_by_default() {
+    for completed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = create_table(dir.path(), false).await;
+        let mut table = other_process(dir.path()).await;
+        let written = other
+            .overwrite([batch("nyc", &[("x", 1)])])
+            .await
+            .unwrap()
+            .requested_time
+            .unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        let files = {
+            let timeline = timeline.clone();
+            move || {
+                let mut names: Vec<String> = std::fs::read_dir(&timeline)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name.starts_with(char::is_numeric))
+                    .collect();
+                names.sort();
+                names
+            }
+        };
+        if !completed {
+            for name in files().iter().filter(|name| !name.ends_with(".requested")) {
+                std::fs::remove_file(timeline.join(name)).unwrap();
+            }
+        }
+        let minted = Arc::new(std::sync::Mutex::new(String::new()));
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            {
+                let minted = minted.clone();
+                move |path| {
+                    let name = path.as_ref().rsplit('/').next().unwrap();
+                    let matched = name.ends_with(".commit.requested");
+                    if matched {
+                        *minted.lock().unwrap() =
+                            name.chars().take_while(char::is_ascii_digit).collect();
+                    }
+                    matched
+                }
+            },
+            {
+                let (minted, files) = (minted.clone(), files.clone());
+                Box::pin(async move {
+                    let minted = minted.lock().unwrap().clone();
+                    for name in files() {
+                        let renamed = name.replacen(&written, &minted, 1);
+                        std::fs::rename(timeline.join(name), timeline.join(renamed)).unwrap();
+                    }
+                })
+            },
+        );
+        set_store(&mut table, store.clone());
+        let error = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap_err();
+        assert!(!store.is_armed());
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &[&minted.lock().unwrap(), "at the same time"]
+            ),
+            "completed: {completed}: {error}"
+        );
+        let left = files();
+        assert_eq!(left.len(), if completed { 3 } else { 1 }, "{left:?}");
+        assert!(
+            left.iter().all(|name| name.contains("replacecommit")),
+            "{left:?}"
+        );
+    }
+}
+
 /// A failed write found pending at the start, here another process's instant
 /// whose heartbeat expired, is neither rolled back nor taken for another
 /// writer: the start succeeds and leaves it for a write verb or a rollback.
 #[tokio::test]
 async fn test_start_commit_passes_over_a_failed_instant() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let crashed = other_process(dir.path())
         .await
         .start_commit(WriteOperationType::Upsert)
@@ -5991,7 +6514,7 @@ async fn test_start_commit_passes_over_a_failed_instant() {
 #[tokio::test]
 async fn test_start_commit_beside_a_clone_completing_an_instant() {
     let dir = tempfile::tempdir().unwrap();
-    let mut table = create_table(dir.path(), false).await;
+    let mut table = detecting_table(dir.path(), false).await;
     let first = table
         .start_commit(WriteOperationType::Upsert)
         .await
@@ -6128,10 +6651,14 @@ async fn test_staged_deltacommit_and_replacecommit_keep_heartbeats() {
         let ctx = format!("merge-on-read: {mor}, metadata table enabled: {metadata}");
         let dir = tempfile::tempdir().unwrap();
         let (mut table, operations, action) = if mor {
-            let table = create_mor_table(dir.path(), metadata, true).await;
+            create_mor_table(dir.path(), metadata, true).await;
+            let uri = dir.path().to_str().unwrap();
+            let table = Table::new_with_options(uri, [DETECT_WRITERS])
+                .await
+                .unwrap();
             (table, [Upsert, Insert], "deltacommit")
         } else {
-            let table = create_table(dir.path(), metadata).await;
+            let table = detecting_table(dir.path(), metadata).await;
             (
                 table,
                 [InsertOverwrite, InsertOverwriteTable],
@@ -6488,7 +7015,7 @@ async fn test_commit_metadata_fence_landed_then_already_exists_recommits() {
 #[tokio::test]
 async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
     let dir = tempfile::tempdir().unwrap();
-    let mut other = create_table(dir.path(), false).await;
+    let mut other = detecting_table(dir.path(), false).await;
     commit_base(&mut other).await;
     let instant = other
         .start_commit(WriteOperationType::Upsert)
@@ -6544,16 +7071,21 @@ async fn test_write_keeps_a_commit_completed_before_its_heartbeat_read() {
 /// rollback.
 #[tokio::test]
 async fn test_verb_refused_when_another_writers_rollback_targets_it() {
-    for metadata in [false, true] {
-        let ctx = format!("metadata table enabled: {metadata}");
+    for (metadata, detect) in [(false, true), (true, true), (false, false), (true, false)] {
+        let ctx = format!("metadata table enabled: {metadata}, detects writers: {detect}");
         let dir = tempfile::tempdir().unwrap();
-        let mut table = create_table(dir.path(), metadata).await;
+        let mut table = if detect {
+            detecting_table(dir.path(), metadata).await
+        } else {
+            create_table(dir.path(), metadata).await
+        };
         let uri = other_process_uri(dir.path());
         commit_base(&mut table).await;
         let heartbeats = dir.path().join(".hoodie/.heartbeat");
         let task = async move {
             // The running write's heartbeat, as old as a stalled writer's.
-            for entry in std::fs::read_dir(&heartbeats).unwrap() {
+            assert_eq!(heartbeats.exists(), detect);
+            for entry in std::fs::read_dir(&heartbeats).into_iter().flatten() {
                 std::fs::File::options()
                     .write(true)
                     .open(entry.unwrap().path())
@@ -6636,8 +7168,14 @@ fn tally(counts: &crate::storage::counting::RequestCounts) -> [usize; 6] {
 }
 
 /// Stages `files` new base files in one partition under one instant and
-/// commits them, returning the commit's requests as [`tally`] counts them.
-async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
+/// commits or recommits them, returning its requests as [`tally`] counts them.
+/// `unnamed` more are staged that no status names.
+async fn staged_commit_requests(
+    metadata: bool,
+    files: usize,
+    recommit: bool,
+    unnamed: usize,
+) -> [usize; 6] {
     use crate::storage::counting::CountingObjectStore;
     use crate::table::builder::TableBuilder;
     use object_store::local::LocalFileSystem;
@@ -6659,14 +7197,104 @@ async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
         let key = format!("k{n}");
         statuses.push(stage(&table, &instant, "nyc", &format!("group-{n}"), &[(&key, 0)]).await);
     }
+    for n in 0..unnamed {
+        stage(
+            &table,
+            &instant,
+            "nyc",
+            &format!("unnamed-{n}"),
+            &[("u", 0)],
+        )
+        .await;
+    }
     let before = tally(&counts);
-    table
-        .commit(&instant, statuses, &schema(), &CommitOptions::default())
-        .await
-        .unwrap();
+    let options = CommitOptions::default();
+    if recommit {
+        table
+            .recommit(&instant, statuses, &schema(), &options)
+            .await
+    } else {
+        table.commit(&instant, statuses, &schema(), &options).await
+    }
+    .unwrap();
     let after = tally(&counts);
     assert!(markers(&table, &instant).await.is_empty());
     std::array::from_fn(|i| after[i] - before[i])
+}
+
+/// A recommit of an instant that completed reads its commit file once,
+/// however many files it holds, and without statuses not at all. A recommit of
+/// an inflight instant reads as much as its commit does.
+#[tokio::test]
+async fn test_recommit_of_a_completed_instant_reads_its_commit_once() {
+    use crate::storage::counting::CountingObjectStore;
+    use crate::table::builder::TableBuilder;
+    use object_store::local::LocalFileSystem;
+
+    for (metadata, files) in [(false, 1), (false, 20), (true, 1), (true, 20)] {
+        let ctx = format!("metadata table enabled: {metadata}, files: {files}");
+        let commit = staged_commit_requests(metadata, files, false, 0).await;
+        let recommit = staged_commit_requests(metadata, files, true, 0).await;
+        assert_eq!(recommit[0], commit[0], "{ctx}: {recommit:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Insert)
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        for n in 0..files {
+            let key = format!("k{n}");
+            let group = format!("group-{n}");
+            statuses.push(stage(&table, &instant, "nyc", &group, &[(&key, 0)]).await);
+        }
+        table
+            .commit(
+                &instant,
+                statuses.clone(),
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        drop(table);
+        let requests = async |statuses: Vec<WriteStatus>| {
+            let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+            let mut table = TableBuilder::from_base_uri(dir.path().to_str().unwrap())
+                .with_object_store(store)
+                .build()
+                .await
+                .unwrap();
+            let before = tally(&counts);
+            table
+                .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+                .await
+                .unwrap();
+            let after = tally(&counts);
+            let made: [usize; 6] = std::array::from_fn(|i| after[i] - before[i]);
+            made
+        };
+        let without = requests(Vec::new()).await;
+        let with = requests(statuses).await;
+        // The timeline and the markers are listed either way.
+        assert_eq!(without, [0, 0, 2, 0, 0, 0], "{ctx}");
+        assert_eq!(with, [1, 0, 2, 0, 0, 0], "{ctx}");
+    }
+}
+
+/// A commit lists the timeline once more before it deletes staged files no
+/// status names, however many, and makes no other request but the deletes.
+#[tokio::test]
+async fn test_commit_lists_the_timeline_again_only_to_delete_files() {
+    for metadata in [false, true] {
+        let mut listed_again = staged_commit_requests(metadata, 1, false, 0).await;
+        listed_again[2] += 1;
+        for unnamed in [1, 5] {
+            let ctx = format!("metadata table enabled: {metadata}, unnamed files: {unnamed}");
+            let made = staged_commit_requests(metadata, 1, false, unnamed).await;
+            assert_eq!(made[..4], listed_again[..4], "{ctx}: {made:?}");
+        }
+    }
 }
 
 /// A staged commit deletes its markers, one per file, in one delete stream,
@@ -6675,10 +7303,10 @@ async fn staged_commit_requests(metadata: bool, files: usize) -> [usize; 6] {
 #[tokio::test]
 async fn test_staged_commit_deletes_markers_in_one_stream() {
     for metadata in [false, true] {
-        let one = staged_commit_requests(metadata, 1).await;
+        let one = staged_commit_requests(metadata, 1, false, 0).await;
         for files in [10, 100] {
             let ctx = format!("metadata table enabled: {metadata}, files: {files}");
-            let many = staged_commit_requests(metadata, files).await;
+            let many = staged_commit_requests(metadata, files, false, 0).await;
             assert_eq!(many[..4], one[..4], "{ctx}: {many:?} against {one:?}");
             assert_eq!(
                 many[4..],
@@ -7264,4 +7892,346 @@ async fn test_commit_schema_changed_after_first_check_refused() {
         assert_eq!(table.pending_commits().await.unwrap(), [instant.as_str()]);
         assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
     }
+}
+
+/// By default no heartbeat is stored, yet an instant one handle keeps open
+/// refuses a write on any handle of the process, and then commits.
+#[tokio::test]
+async fn test_open_instant_refuses_writes_of_this_process() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("t@prod");
+        std::fs::create_dir(path).unwrap();
+        let mut table = create_table(path, metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let mut clone = table.clone();
+        let mut other = Table::new(path.to_str().unwrap()).await.unwrap();
+        let url = url::Url::from_directory_path(dir.path()).unwrap();
+        let mut escaped = Table::new(&format!("{url}t%40prod")).await.unwrap();
+        let (here, there) = ("open on this table handle", "open on another table handle");
+        for (writer, handle, state) in [
+            ("the handle", &mut table, here),
+            ("a clone", &mut clone, here),
+            ("another handle", &mut other, there),
+            ("a handle on the escaped URL", &mut escaped, there),
+        ] {
+            let error = handle
+                .append([batch("nyc", &[("b", 2)])])
+                .await
+                .unwrap_err();
+            assert!(
+                is_conflict(&error, WriteConflictReason::InstantLost, &[&instant, state]),
+                "{ctx}, {writer}: {error}"
+            );
+            assert!(
+                handle.has_live_heartbeat(&instant).await.unwrap(),
+                "{ctx}, {writer}"
+            );
+            assert_eq!(handle.last_heartbeat_time(&instant).await.unwrap(), None);
+        }
+        assert_eq!(heartbeat_files(path), Vec::<String>::new(), "{ctx}");
+
+        table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert!(!other.has_live_heartbeat(&instant).await.unwrap(), "{ctx}");
+        other.append([batch("nyc", &[("b", 2)])]).await.unwrap();
+        assert_eq!(rows(path).await, expected(&[("a", 1), ("b", 2)]), "{ctx}");
+        assert_eq!(rollback_plans(path), 0, "{ctx}");
+    }
+}
+
+/// An instant whose handles are all dropped is a failed write: the next write
+/// of the process rolls it back at once. So is that of a dropped write call.
+#[tokio::test]
+async fn test_instant_of_a_dropped_writer_is_rolled_back_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let mut dropped = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let open = dropped
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    drop(dropped);
+    assert!(!table.has_live_heartbeat(&open).await.unwrap());
+    table.append([batch("sf", &[("a", 1)])]).await.unwrap();
+    assert_eq!(rollback_plans(dir.path()), 1);
+
+    let mut hung = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let store = BeforeRequestStore::before_put(
+        hung.file_system_view.storage.object_store.clone(),
+        |path| path.as_ref().ends_with(".parquet"),
+        futures::future::pending().boxed(),
+    );
+    set_store(&mut hung, store.clone());
+    let write = hung.append([batch("sf", &[("lost", 0)])]);
+    tokio::time::timeout(std::time::Duration::from_secs(2), write)
+        .await
+        .unwrap_err();
+    assert!(!store.is_armed());
+    table.append([batch("sf", &[("b", 2)])]).await.unwrap();
+    assert_eq!(rollback_plans(dir.path()), 2);
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
+}
+
+/// An instant started beside a write verb that is running on another handle of
+/// the process, or on a clone, is refused by default too: the verb would
+/// complete without seeing what the instant's commit replaced.
+#[tokio::test]
+async fn test_start_commit_beside_a_running_verb_of_this_process_is_refused() {
+    for clone in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), false).await;
+        commit_base(&mut table).await;
+        let mut second = if clone {
+            table.clone()
+        } else {
+            Table::new(dir.path().to_str().unwrap()).await.unwrap()
+        };
+        let started = Arc::new(std::sync::Mutex::new(None));
+        let slot = started.clone();
+        let store = BeforeRequestStore::before_put(
+            table.file_system_view.storage.object_store.clone(),
+            |path| path.as_ref().ends_with(".parquet"),
+            async move {
+                *slot.lock().unwrap() = Some(second.start_commit(WriteOperationType::Upsert).await);
+            }
+            .boxed(),
+        );
+        set_store(&mut table, store.clone());
+        table.append([batch("nyc", &[("z", 9)])]).await.unwrap();
+        assert!(!store.is_armed());
+        let error = started.lock().unwrap().take().unwrap().unwrap_err();
+        assert!(
+            is_conflict(&error, WriteConflictReason::InstantLost, &["running"]),
+            "clone: {clone}: {error}"
+        );
+        assert!(table.pending_commits().await.unwrap().is_empty());
+    }
+}
+
+/// A handle that detects other writers and one that does not refuse each
+/// other's open instants within the process.
+#[tokio::test]
+async fn test_handles_of_this_process_that_differ_in_detection_refuse_each_other() {
+    for detecting_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plain = create_table(dir.path(), false).await;
+        let uri = dir.path().to_str().unwrap();
+        let mut detecting = Table::new_with_options(uri, [DETECT_WRITERS])
+            .await
+            .unwrap();
+        let (first, second) = if detecting_first {
+            (&mut detecting, &mut plain)
+        } else {
+            (&mut plain, &mut detecting)
+        };
+        let instant = first
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let appended = second.append([batch("nyc", &[("b", 2)])]).await;
+        let started = second.start_commit(WriteOperationType::Upsert).await;
+        for error in [appended.unwrap_err(), started.unwrap_err()] {
+            assert!(
+                is_conflict(&error, WriteConflictReason::InstantLost, &[&instant]),
+                "detecting first: {detecting_first}: {error}"
+            );
+        }
+        assert!(first.rollback(&instant).await.unwrap());
+        second.append([batch("nyc", &[("b", 2)])]).await.unwrap();
+    }
+}
+
+/// An instant two handles of the process hold stays open until both are gone.
+#[tokio::test]
+async fn test_instant_held_by_two_handles_stays_open_when_one_is_dropped() {
+    for drop_the_starter in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut starter = create_table(dir.path(), false).await;
+        let instant = starter
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&starter, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let mut second = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        // Refused under the lock, once the handle holds the instant, for a
+        // schema no commit can record.
+        let unusable = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "bad-name",
+            arrow_schema::DataType::Int32,
+            true,
+        )]);
+        second
+            .commit(
+                &instant,
+                vec![status.clone()],
+                &unusable,
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(second.heartbeats.runs_unscoped(&instant));
+        let mut holder = if drop_the_starter {
+            drop(starter);
+            second
+        } else {
+            drop(second);
+            starter
+        };
+        let mut other = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let error = other.append([batch("nyc", &[("b", 2)])]).await.unwrap_err();
+        assert!(
+            is_conflict(&error, WriteConflictReason::InstantLost, &["is open"]),
+            "{error}"
+        );
+        holder
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
+    }
+}
+
+/// By default a write in another process takes an open instant for a failed
+/// write and rolls it back; the instant's commit is then refused, and only the
+/// other process's rows are in the table.
+#[tokio::test]
+async fn test_another_process_rolls_back_an_open_instant_by_default() {
+    for metadata in [false, true] {
+        let ctx = format!("metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table(dir.path(), metadata).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let status = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let mut other = other_process(dir.path()).await;
+        assert!(!other.has_live_heartbeat(&instant).await.unwrap(), "{ctx}");
+        other.append([batch("nyc", &[("b", 2)])]).await.unwrap();
+        assert_eq!(rollback_plans(dir.path()), 1, "{ctx}");
+        let error = table
+            .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["not an inflight commit"]
+            ),
+            "{ctx}: {error}"
+        );
+        assert_eq!(rows(dir.path()).await, expected(&[("b", 2)]), "{ctx}");
+    }
+}
+
+/// `Table::create` applies a policy it is given, under either key and in either
+/// case, to the handle it returns and stores none, so a later open chooses its
+/// own.
+#[tokio::test]
+async fn test_create_does_not_store_the_failed_writes_policy() {
+    const OLDER: &str = "hoodie.cleaner.policy.failed.writes";
+    for (key, value, other) in [
+        (DETECT_WRITERS.0, "LAZY", "EAGER"),
+        (DETECT_WRITERS.0, "EAGER", "LAZY"),
+        (OLDER, "lazy", "EAGER"),
+    ] {
+        let ctx = format!("{key}={value}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let builder = Table::create(uri).with_option(key, value);
+        let created = create_table_from(builder, true, true, TableTypeValue::CopyOnWrite).await;
+        for properties in [
+            ".hoodie/hoodie.properties",
+            ".hoodie/metadata/.hoodie/hoodie.properties",
+        ] {
+            let stored = std::fs::read_to_string(dir.path().join(properties)).unwrap();
+            assert!(!stored.contains("failed.writes"), "{ctx}: {stored}");
+        }
+
+        let unset = Table::new(uri).await.unwrap();
+        let reopened = Table::new_with_options(uri, [(key, other)]).await.unwrap();
+        for (mut table, detects) in [
+            (created, value.eq_ignore_ascii_case("LAZY")),
+            (unset, false),
+            (reopened, other == "LAZY"),
+        ] {
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            assert_eq!(
+                heartbeat_files(dir.path()).contains(&instant),
+                detects,
+                "{ctx}"
+            );
+            table.rollback(&instant).await.unwrap();
+        }
+    }
+}
+
+/// A handle opened without options detects other writers when the table stores
+/// the policy, under either key, and one that passes the same value opens.
+#[tokio::test]
+async fn test_a_stored_failed_writes_policy_applies_to_every_handle() {
+    for key in [DETECT_WRITERS.0, "hoodie.cleaner.policy.failed.writes"] {
+        let dir = tempfile::tempdir().unwrap();
+        create_table(dir.path(), false).await;
+        store_policy(dir.path(), (key, "LAZY"));
+        for options in [vec![], vec![(key, "lazy")], vec![(key, "LAZY")]] {
+            let mut table = Table::new_with_options(dir.path().to_str().unwrap(), options.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{options:?}: {e}"));
+            let instant = table
+                .start_commit(WriteOperationType::Upsert)
+                .await
+                .unwrap();
+            assert_eq!(heartbeat_files(dir.path()), [instant.as_str()], "{key}");
+            table.rollback(&instant).await.unwrap();
+        }
+    }
+}
+
+/// A table that stores `NEVER`, which Java accepts and hudi-rs does not
+/// support, stays writable: failed writes are rolled back as under `EAGER`, and
+/// no heartbeat is stored.
+#[tokio::test]
+async fn test_table_that_stores_never_stays_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    create_table(dir.path(), false).await;
+    store_policy(dir.path(), (DETECT_WRITERS.0, "NEVER"));
+    let mut starter = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    starter
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new());
+    drop(starter);
+    let error = Table::new_with_options(dir.path().to_str().unwrap(), [DETECT_WRITERS])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("LAZY") && error.contains("NEVER"), "{error}");
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    table.append([batch("sf", &[("a", 1)])]).await.unwrap();
+    assert_eq!(rollback_plans(dir.path()), 1);
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let status = stage(&table, &instant, "nyc", "group-0", &[("b", 2)]).await;
+    table
+        .commit(&instant, vec![status], &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 1), ("b", 2)]));
 }

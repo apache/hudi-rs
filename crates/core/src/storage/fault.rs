@@ -315,7 +315,8 @@ impl ObjectStore for BatchNotFound {
     }
 }
 
-/// Fails every read of a path the predicate matches.
+/// Fails every read of a path, and every delimiter listing of a prefix, the
+/// predicate matches.
 #[derive(Debug)]
 pub(crate) struct GetFails(pub(crate) Arc<dyn ObjectStore>, pub(crate) fn(&str) -> bool);
 
@@ -366,6 +367,12 @@ impl ObjectStore for GetFails {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        if prefix.is_some_and(|prefix| (self.1)(prefix.as_ref())) {
+            return Err(object_store::Error::Generic {
+                store: "GetFails",
+                source: "list failed".into(),
+            });
+        }
         self.0.list_with_delimiter(prefix).await
     }
 

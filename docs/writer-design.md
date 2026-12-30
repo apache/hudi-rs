@@ -151,7 +151,104 @@ handles in the same process. A write refuses `hoodie.write.concurrency.mode`
 other than `SINGLE_WRITER` and `hoodie.write.lock.provider` other than
 `InProcessLockProvider`, which it cannot honor. The lock does not make
 concurrent writers safe, since it spans one process and planning reads a
-snapshot taken before the request section; a second writer is refused instead:
+snapshot taken before the request section.
+
+By default a table has one writer process, as in Java's `SINGLE_WRITER` mode
+under the `EAGER` failed-writes policy, and a write spends no request on
+finding another. On table version 8 and later:
+
+- **Writes of one process.** A process knows the handles that have written a
+  table, by its base path, and which instants each has open. A write verb that
+  finds one of them pending fails with `CoreError::WriteConflict` instead of
+  rolling it back. A write that fenced its instant while the process had another
+  one open, or after another write completed or `start_commit` returned that its
+  plan did not see, makes the post-fence check below, and `start_commit` the
+  start guard too. A write alone in its process makes neither.
+  - Each write opens its instant before it reads the others, so two open writes
+    cannot both miss each other. A process counts the instants completed on a
+    table, before and after the commit file is stored, and those started with
+    `start_commit`, once their files are stored. A write reads the count before
+    it lists the timeline and again after it fenced its instant. It reads the
+    open instants first and the count second, since a write is counted before
+    it closes.
+  - A write verb closes its instant when it ends or its future is dropped, so the
+    next write rolls it back at once. Once it is completing, the completion task
+    keeps the instant open until the task ends, or dies with its runtime.
+  - An instant of `start_commit` closes when it is committed or rolled back
+    through a handle that has it open, or when every such handle is dropped. One
+    finished through another handle stays open on the first: it refuses nothing,
+    as it is no longer pending, but later writes of the process list the timeline
+    once more until that handle is dropped.
+  - The base path is compared as storage resolves it, as for the table lock.
+    Handles that reach one table by different URLs, such as a symlink and its
+    target or `az://` and `abfss://`, count as two processes, and so do two copies
+    of this library in one process.
+- **Completion check.** In the complete section, right before it stores its
+  completed instant, a write verb or staged commit lists the timeline and
+  fails with `WriteConflict` when its inflight file is gone or a pending
+  rollback targets it. It rolls back what it wrote to the metadata table, and
+  a write verb deletes the data files it stored, since a rollback planned from
+  the markers before a file was stored does not delete it; a staged commit
+  leaves its files to the caller's rollback. An instant another commit
+  completed meanwhile is refused too, with the metadata table left as that
+  commit wrote it. The check narrows the window rather than closing it:
+  completion and rollback in different processes are not mutually excluded.
+- **Start guard.** A pending write that this process does not have open is
+  rolled back (§3.4), unless its writer keeps a heartbeat and it is live; the
+  write that found it then fails with `WriteConflict`. Reading the heartbeat
+  costs a request only when a write is pending.
+
+So two processes that write at once can both succeed with the rows of one lost,
+as in Java, and a write rolls back an instant another process has open. If that
+instant's commit is already past its completion check, it reports success, and
+the rollback deletes its data files.
+
+A write whose new instant time is that of an instant the handle has listed, of
+any action, fails with `WriteConflict` before it stores anything, as can happen
+after a clock is set back. Fencing files of different actions do not collide on
+a file name, so `start_commit` lists the timeline again beside its inflight
+file, once its requested file is stored, and fails with `WriteConflict`,
+removing both, when any other file has its instant time. Two cases stay open: a
+write verb does not see an instant of another action whose first file is stored
+after the listing at its start, and `start_commit` does not see a write verb's
+stored after its own. Both take two processes and the same millisecond. A
+staged commit is then refused, and so is the rollback of its instant: the
+markers, the metadata table files and the heartbeat are named by the instant
+time alone, so either would delete the other write's files. Both look for a
+second action in the timeline listing they already make. A commit lists the
+timeline once more before it deletes a marked file its statuses do not name, or
+metadata table files of its instant, so it also sees a write that stored its
+first file since. When neither listing shows the other write, both can succeed,
+and each keeps its files; on a table with a metadata table the second to store
+its metadata delta commit is refused instead. On a table without one, readers
+count the rows of a refused write's data files once the other write completes,
+since its instant time is then that of a completed commit. `recommit` of an
+instant that completed reads the commit file and fails with `WriteConflict`
+when it does not hold the caller's files. That is one request, or two when both
+writes completed, made only in this case: a commit, and a `recommit` of an
+instant that is still inflight, make none for it.
+
+`hoodie.clean.failed.writes.policy=LAZY` makes the writes of a handle detect a
+writer in another process that keeps a heartbeat, and fail. It adds a
+heartbeat, and makes the post-fence check on every write. The older key,
+`hoodie.cleaner.policy.failed.writes`, is read when the current one is not set,
+as in Java. Opening a table fails when the caller passes the older key, the
+table stores the current one, which would win, and only one of the two is
+`LAZY`. A key in `hudi-defaults.conf` is ignored when the caller or the table
+sets either. Any value but `EAGER` and `LAZY`, Java's `NEVER` included, works
+as `EAGER`, so a table that stores one stays writable. Each write verb and
+`start_commit` logs a warning, which no binding shows, as none installs a
+logger.
+
+The policy belongs to a writer, not to the table: `Table::create` applies the
+one it is given to the handle it returns and does not store it, and each writer
+passes its own when it opens the table. The rules above for a stored policy are
+for a table that already carries one in `hoodie.properties`. Spark writers read
+it from there, and under `LAZY` a Java writer neither rolls back nor refuses a
+pending write when it starts, and as a single writer checks no conflict when it
+commits. A Java write that starts while a hudi-rs write runs can then complete
+beside it, with the rows of one lost, where under `EAGER` it rolls the hudi-rs
+write back, whose commit then fails.
 
 - **Heartbeat.** The request section stores an empty
   `.hoodie/.heartbeat/{instant}` object before the requested file, as Java's
@@ -164,9 +261,6 @@ snapshot taken before the request section; a second writer is refused instead:
   settings, as Java does, so every writer of a table must use the same
   interval and tolerable misses: a writer with a shorter expiry rolls back a
   write that is still running.
-- **Start guard.** Eager rollback (§3.4) does not roll back a pending write
-  whose heartbeat is live; the write that found it fails with
-  `CoreError::WriteConflict`.
 - **Post-fence check.** Once its fencing files are stored, a write lists the
   timeline again and fails with `WriteConflict` when it shows another pending
   write, or a completed write the plan did not see (a compaction completing on
@@ -183,32 +277,25 @@ snapshot taken before the request section; a second writer is refused instead:
 - **Own expiry.** A write whose own heartbeat has not been stored within the
   expiry fails before the complete section, since another writer may be
   rolling it back.
-- **Completion check.** In the complete section, right before it stores its
-  completed instant, a write verb or staged commit lists the timeline and
-  fails with `WriteConflict` when its inflight file is gone or a pending
-  rollback targets it. It rolls back what it wrote to the metadata table, and
-  a write verb deletes the data files it stored, since a rollback planned from
-  the markers before a file was stored does not delete it; a staged commit
-  leaves its files to the caller's rollback. An instant another commit
-  completed meanwhile is refused too, with the metadata table left as that
-  commit wrote it. The check narrows the window rather than closing it:
-  completion and rollback in different processes are not mutually excluded.
 
-This covers the data writes of the verbs above on table version 8 and later.
-An instant started with `Table::start_commit` keeps a heartbeat the same way,
-from before its requested file until it is committed or rolled back, so the
-verbs refuse to roll it back while its heartbeat is live. `start_commit` applies
-the start guard, the post-fence check and the same-instant-time rule too, but
-rolls back no failed write: it passes over pending writes whose heartbeats it
-found missing or expired, and the other open instants of its own `Table`
-handle, and counts a completed write only at its own instant time
-(`writer-spec.md`, Commit).
-It does not cover table services: a compaction of the table, or of its
-metadata table, keeps no heartbeat and makes no post-fence check, so one run
-by another process can still race a write. A writer killed without cleanup
-leaves a heartbeat that blocks other writers until it expires. Writers that
-keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
-by, and still roll back, the writers that do.
+This covers the data writes of the verbs above on table version 8 and later. An
+instant started with `Table::start_commit` is open, and keeps a heartbeat when
+the write detects other writers, from before its requested file until it is
+committed or rolled back. By default `start_commit` stores its two fencing
+files and only checks that no other instant has its instant time, unless a
+write verb is running or another handle has an instant open in the process.
+Then, or when it detects other writers, it applies the start guard, the
+post-fence check and the same-instant-time rule too, but rolls back no failed
+write: it passes over pending writes that the process does not have open and
+whose heartbeats it found missing or expired, and the other open instants of
+its own `Table` handle, and counts a completed write only at its own instant
+time (`writer-spec.md`, Commit).
+It does not cover table services: a compaction of the table, or of its metadata
+table, keeps no heartbeat and makes no post-fence check, so one run by another
+process can still race a write. A writer killed without cleanup leaves a
+heartbeat that blocks other writers until it expires. Writers that keep no
+heartbeat (hudi-rs without `LAZY`, Java in `EAGER` mode, older hudi-rs) are
+still rolled back by, and still roll back, the writers that do.
 
 ### 3.3 Ordering and fencing
 
@@ -246,7 +333,8 @@ its unmerged log blocks (§5.1).
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
   file.
 - Failed writes are rolled back **eagerly** on the next table load for write.
-  A pending write is failed when its heartbeat (§3.2) is missing or expired,
+  A pending write is failed when no handle of this process has it open and its
+  heartbeat (§3.2) is missing or expired,
   checked against a second listing, since a write that completed meanwhile has
   deleted its heartbeat. Markers identify files to delete, orphan MDT
   deltacommits are removed, the heartbeat is deleted, and a

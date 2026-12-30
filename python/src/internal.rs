@@ -1794,6 +1794,9 @@ impl HudiTable {
     ///         ``hoodie.properties``. Read options belong on the reader, not here. The write
     ///         option ``hoodie.hfile.compression.algorithm`` is not stored; it applies to the
     ///         metadata table's initial files and to writes through the returned table.
+    ///         Neither is ``hoodie.clean.failed.writes.policy``, nor its older name
+    ///         ``hoodie.cleaner.policy.failed.writes``: it applies to writes through the
+    ///         returned table only.
     ///     storage_options (Optional[Dict[str, str]]): Storage options such as cloud credentials.
     ///
     /// Returns:
@@ -2146,10 +2149,12 @@ impl HudiTable {
     /// start a commit. Other pending instants stay pending, so
     /// the next instant can start before this one commits. Any other write, such as
     /// :meth:`append` and the other write methods, raises
-    /// ``HudiWriteConflictError`` while a pending write's heartbeat is live,
-    /// including an instant started here and not yet committed or rolled back. A
-    /// pending write whose heartbeat is missing or expired is rolled back by such a
-    /// write, which deletes its staged files.
+    /// ``HudiWriteConflictError`` while an instant started here is not yet
+    /// committed or rolled back, unless this ``HudiTable`` has been garbage collected:
+    /// keep it until then, or the next write rolls the instant back and deletes its
+    /// staged files. So does a write in another process, unless this table was opened
+    /// with ``hoodie.clean.failed.writes.policy`` set to ``LAZY`` and the instant's
+    /// heartbeat is live.
     ///
     /// Supports tables at version 8 or 9. A metadata table with a
     /// ``record_index``, ``column_stats`` or ``partition_stats`` partition allows
@@ -2191,6 +2196,10 @@ impl HudiTable {
     ///         or if a partition path has an empty, ``.`` or ``..`` segment, is empty on a
     ///         partitioned table, or is not empty on an unpartitioned table. No
     ///         instant is created.
+    ///     HudiWriteConflictError: If another process created an instant at the same
+    ///         instant time; call it again. Also if it finds another write running in
+    ///         this process or, when this table was opened with
+    ///         ``hoodie.clean.failed.writes.policy`` set to ``LAZY``, in another one.
     #[pyo3(signature = (operation, *, partition_paths=None))]
     fn start_commit(
         &mut self,
@@ -2257,7 +2266,8 @@ impl HudiTable {
     /// :meth:`commit` after a restart, from the statuses the caller kept for
     /// ``instant``. A replacecommit replaces the partitions :meth:`start_commit`
     /// recorded. An instant that already completed keeps its commit and only has
-    /// its markers deleted.
+    /// its markers deleted, if that commit holds the files of ``statuses``. Without
+    /// statuses, that is not checked.
     ///
     /// The table lock is in-process, so recommit an instant only once the writer
     /// that started it has stopped.
@@ -2272,6 +2282,12 @@ impl HudiTable {
     ///     HudiWriteResult: The completed commit and its counts.
     ///
     /// Raises:
+    ///     HudiWriteConflictError: If the instant completed without the files of
+    ///         ``statuses``: another process completed a write of its own at the same
+    ///         instant time, or it was committed with other statuses. On a table
+    ///         without a metadata table, reads may already return the rows of those
+    ///         files, so read the table before writing them again. Also as
+    ///         :meth:`commit`.
     ///     HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
     #[pyo3(signature = (instant, statuses, schema, *, extra_metadata=None))]
     fn recommit(

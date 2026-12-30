@@ -715,9 +715,20 @@ impl OptionResolver {
             }
             if let Some(user_raw) = user_options.get(key)
                 && user_raw != table_raw
+                && !(crate::write::heartbeat::is_failed_writes_policy_key(key)
+                    && user_raw.eq_ignore_ascii_case(table_raw))
             {
                 conflicts.push((key.clone(), user_raw.clone(), table_raw.clone()));
             }
+        }
+        if let Some([(passed_key, user_raw), (key, table_raw)]) =
+            crate::write::heartbeat::overridden_policy(user_options, table_properties)
+        {
+            conflicts.push((
+                format!("{key} (passed as {passed_key})"),
+                user_raw.to_string(),
+                table_raw.to_string(),
+            ));
         }
 
         if !conflicts.is_empty() {
@@ -760,7 +771,13 @@ impl OptionResolver {
         if let Some(bytes) = read
             && let Ok(global_configs) = parse_data_for_options(&bytes.into(), " \t=")
         {
+            let policy_is_set = options
+                .keys()
+                .any(|key| crate::write::heartbeat::is_failed_writes_policy_key(key));
             for (key, value) in global_configs {
+                if policy_is_set && crate::write::heartbeat::is_failed_writes_policy_key(&key) {
+                    continue;
+                }
                 if key.starts_with("hoodie.") && !options.contains_key(&key) {
                     options.insert(key.to_string(), value.to_string());
                 }
@@ -1819,6 +1836,79 @@ mod tests {
 
         assert_eq!(resolver.hudi_options["hoodie.database.name"], "tmpdb");
         assert_eq!(resolver.hudi_options["hoodie.table.type"], "mor");
+    }
+
+    /// The failed-writes policy has two names. One a caller passes under
+    /// either name is used, or refused when the table stores one of another
+    /// effect under the name that wins; a default never takes its place.
+    #[tokio::test]
+    #[serial(env_vars)]
+    async fn test_failed_writes_policy_passed_under_either_name_is_not_overridden() {
+        const CURRENT: &str = "hoodie.clean.failed.writes.policy";
+        const OLDER: &str = "hoodie.cleaner.policy.failed.writes";
+        let _env = EnvVarGuard::save([HUDI_CONF_DIR]);
+        let conf = tempfile::tempdir().unwrap();
+        // (stored, default, passed, whether writes detect others, or `None` when opening fails)
+        type Setting = (&'static str, &'static str);
+        type Case = (Option<Setting>, Option<Setting>, Setting, Option<bool>);
+        let cases: [Case; 10] = [
+            (Some((CURRENT, "EAGER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "NEVER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "LAZY")), None, (OLDER, "EAGER"), None),
+            (
+                Some((CURRENT, "NEVER")),
+                None,
+                (OLDER, "EAGER"),
+                Some(false),
+            ),
+            (Some((OLDER, "EAGER")), None, (OLDER, "LAZY"), None),
+            (Some((CURRENT, "EAGER")), None, (CURRENT, "LAZY"), None),
+            (Some((CURRENT, "LAZY")), None, (OLDER, "lazy"), Some(true)),
+            (Some((OLDER, "EAGER")), None, (CURRENT, "LAZY"), Some(true)),
+            (None, Some((CURRENT, "EAGER")), (OLDER, "LAZY"), Some(true)),
+            (None, Some((OLDER, "EAGER")), (CURRENT, "LAZY"), Some(true)),
+        ];
+        for (stored, default, passed, detects) in cases {
+            let ctx = format!("stored {stored:?}, default {default:?}, passed {passed:?}");
+            let line = |policy: Option<Setting>| {
+                policy.map_or(String::new(), |(key, value)| format!("{key}={value}\n"))
+            };
+            std::fs::write(conf.path().join("hudi-defaults.conf"), line(default)).unwrap();
+            unsafe {
+                std::env::set_var(HUDI_CONF_DIR, conf.path());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            Table::create(uri)
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .create()
+                .await
+                .unwrap();
+            if let Some(policy) = stored {
+                crate::write::heartbeat::store_policy(dir.path(), policy);
+            }
+            match Table::new_with_options(uri, [passed]).await {
+                Ok(table) => {
+                    let settings = crate::write::heartbeat::HeartbeatSettings::from_configs(
+                        &table.hudi_configs,
+                    )
+                    .unwrap();
+                    assert_eq!(Some(settings.detect_writers()), detects, "{ctx}");
+                }
+                Err(error) => {
+                    assert_eq!(detects, None, "{ctx}: {error}");
+                    let error = error.to_string();
+                    let stored = stored.unwrap().1;
+                    assert!(
+                        error.contains(passed.0)
+                            && error.contains("LAZY")
+                            && error.contains(stored),
+                        "{ctx}: {error}"
+                    );
+                }
+            }
+        }
     }
 
     /// With validation skipped, a table whose properties lack or mangle the table name or type
