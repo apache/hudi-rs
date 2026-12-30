@@ -41,7 +41,8 @@ pub use crate::config::table::READABLE_TABLE_VERSIONS;
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{
-    AppendOptions, ClusteringResult, CompactionResult, Savepoint, UpsertOptions, WriteResult,
+    AppendOptions, ClusteringOptions, ClusteringResult, CompactionOptions, CompactionResult,
+    Savepoint, UpsertOptions, WriteResult,
 };
 pub use builder::read_table_version;
 pub use history::HistoryEntry;
@@ -1275,9 +1276,7 @@ impl Table {
     }
 
     /// Schedule a clustering (experimental): plan it as
-    /// [`plan_clustering`](crate::write::clustering::plan_clustering) does,
-    /// with Java's default size-based strategy and the table's
-    /// `hoodie.clustering.*` options, under the table lock, and store the plan
+    /// [`Self::plan_clustering`] does, under the table lock, and store the plan
     /// in a `.clustering.requested` instant for any engine to run. Returns the
     /// instant time, or `None` when nothing is to be clustered and no instant
     /// is written (Java `scheduleClustering`).
@@ -1287,39 +1286,40 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// The errors of
-    /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
-    /// [`CoreError::Unsupported`] on a table version this crate does not
+    /// The errors of [`Self::plan_clustering`], [`CoreError::Unsupported`] on a table version this crate does not
     /// write (version 6 included), on a table that does not populate meta
     /// fields, while the table holds a bootstrap skeleton, and on a merge-on-read
-    /// table when `hoodie.read.file.group.reader.version` is `1`,
-    /// [`CoreError::InvalidValue`] when `hoodie.clustering.max.parallelism` or
-    /// `hoodie.clustering.plan.strategy.max.bytes.per.group` is not a count,
-    /// before anything is stored, and [`CoreError::WriteConflict`] when another
-    /// writer took the instant time.
-    pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
+    /// table when `hoodie.read.file.group.reader.version` is `1`, and
+    /// [`CoreError::WriteConflict`] when another writer took the instant time.
+    pub async fn schedule_clustering(
+        &mut self,
+        options: &ClusteringOptions,
+    ) -> Result<Option<String>> {
         let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::schedule_clustering(self)).await;
+        let result = boxed(crate::write::schedule_clustering(self, options)).await;
         self.end_write(result).await
     }
 
     /// Cluster the table (experimental), as Java's table service client
     /// clusters inline: run every pending clustering, oldest first, then
-    /// schedule one with [`Self::schedule_clustering`] and run it. A pending
+    /// schedule one with [`Self::schedule_clustering`] and run it. The options
+    /// choose what is scheduled; a pending clustering runs as it was planned.
+    /// A pending
     /// clustering whose heartbeat is live is running in another handle or
     /// process and is left to it, and one this build cannot run stays pending.
     /// As with Java's default conflict resolution strategy, a clustering is not
     /// checked against commits that completed since it was planned: writers
     /// into its file groups are refused instead.
     ///
-    /// Whether a clustering is scheduled follows Java's strategy and, when
-    /// `hoodie.clustering.inline` is set, its trigger: by default once four
-    /// commits have completed since the latest clustering
-    /// (`hoodie.clustering.inline.max.commits`). Each planned group of small
-    /// file groups is rewritten into the plan's number of new file groups,
-    /// sorted by `hoodie.clustering.plan.strategy.sort.columns` when set, and
-    /// the instant completes as a `replacecommit` that replaces the planned
-    /// file groups.
+    /// [`ClusteringOptions::max_input_bytes`] limits what all of them read
+    /// between them. A pending clustering over what is left of it stays
+    /// pending, with a warning. Groups of small files that do not fit are left
+    /// to the next call, so on a large table call it until it completes none.
+    ///
+    /// Each planned group of small file groups is rewritten into the plan's
+    /// number of new file groups, sorted by the plan's sort columns, and the
+    /// instant completes as a `replacecommit` that replaces the planned file
+    /// groups.
     ///
     /// Rows keep their `_hoodie_commit_time`, so incremental reads see no new
     /// rows from a clustering. Returns the result of the latest clustering it
@@ -1328,9 +1328,9 @@ impl Table {
     /// # Errors
     ///
     /// The errors of [`Self::schedule_clustering`].
-    pub async fn cluster(&mut self) -> Result<ClusteringResult> {
+    pub async fn cluster(&mut self, options: &ClusteringOptions) -> Result<ClusteringResult> {
         let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::cluster_table(self)).await;
+        let result = boxed(crate::write::cluster_table(self, options)).await;
         self.end_write(result).await
     }
 
@@ -1338,7 +1338,8 @@ impl Table {
     /// whichever engine scheduled it, and complete it as a `replacecommit`
     /// (Java `cluster(instant)`). A clustering a crash left inflight is first
     /// rolled back by a rollback instant and reverted to requested, keeping
-    /// its plan.
+    /// its plan. `max_input_bytes` is the most bytes of base and log files, as
+    /// stored, that the plan may read; `None` sets no limit.
     ///
     /// # Errors
     ///
@@ -1348,14 +1349,16 @@ impl Table {
     /// [`CoreError::Unsupported`] as [`Self::schedule_clustering`] does, and,
     /// before the instant moves to inflight, for a plan of another execution
     /// strategy, over a bootstrap file, or with a sort column that is nested,
-    /// not a column or ambiguous; with [`CoreError::InvalidValue`] for a
-    /// `hoodie.clustering.max.parallelism` or
-    /// `hoodie.clustering.plan.strategy.max.bytes.per.group` that is not a
-    /// count; and with [`CoreError::FileGroup`] for a plan naming a file gone
+    /// not a column or ambiguous; with [`CoreError::InvalidValue`] for a plan
+    /// that reads more than `max_input_bytes`; and with [`CoreError::FileGroup`] for a plan naming a file gone
     /// from storage.
-    pub async fn run_clustering(&mut self, instant: &str) -> Result<ClusteringResult> {
+    pub async fn run_clustering(
+        &mut self,
+        instant: &str,
+        max_input_bytes: Option<u64>,
+    ) -> Result<ClusteringResult> {
         let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::run_clustering(self, instant)).await;
+        let result = boxed(crate::write::run_clustering(self, instant, max_input_bytes)).await;
         self.end_write(result).await
     }
 

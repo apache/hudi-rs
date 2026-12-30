@@ -1775,7 +1775,7 @@ async fn parity_q_clusterings_across_engines() {
 
         let instant = open()
             .await
-            .schedule_clustering()
+            .schedule_clustering(&hudi_core::table::ClusteringOptions::default())
             .await
             .unwrap()
             .expect("rs plans a clustering of the small file groups");
@@ -1874,7 +1874,7 @@ async fn parity_q_clusterings_across_engines() {
             heartbeats_before,
             "{spark_type}: the refused upsert leaves no heartbeat"
         );
-        let result = open().await.run_clustering(&instant).await.unwrap();
+        let result = open().await.run_clustering(&instant, None).await.unwrap();
         assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
         assert!(pending_clusterings(path).is_empty(), "{spark_type}");
         assert_eq!(

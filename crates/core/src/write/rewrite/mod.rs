@@ -68,7 +68,9 @@ mod rows;
 mod validate;
 
 pub use cluster::ClusteringResult;
-pub(crate) use cluster::{cluster_table, run_clustering, schedule_clustering};
+pub(crate) use cluster::{
+    cluster_table, resolve_sort_columns, run_clustering, schedule_clustering,
+};
 pub use compaction::CompactionResult;
 pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact_inline};
 use cow::*;

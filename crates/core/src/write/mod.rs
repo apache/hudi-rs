@@ -34,7 +34,7 @@
 
 pub(crate) mod append;
 pub(crate) mod archival;
-pub mod clustering;
+mod clustering;
 mod compaction_plan;
 mod create;
 mod file;
@@ -57,6 +57,8 @@ pub(crate) mod table_service;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
+pub use clustering::ClusteringOptions;
+pub use compaction_plan::CompactionOptions;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;
@@ -69,7 +71,7 @@ pub use rewrite::{ClusteringResult, CompactionResult, UpsertOptions};
 pub(crate) use rewrite::{
     await_async_compaction, cluster_table, compact_table, delete_filter, delete_keys,
     delete_records, dynamic_partition_overwrite_batches, maybe_compact_inline, overwrite_batches,
-    run_clustering, schedule_clustering, update_filter, upsert_batches,
+    resolve_sort_columns, run_clustering, schedule_clustering, update_filter, upsert_batches,
 };
 pub(crate) use rewrite::{ensure_parquet_base_file_format, ensure_writable_table_version};
 pub use savepoint::Savepoint;

@@ -21,7 +21,9 @@
 //! `PartitionAwareClusteringPlanStrategy`.
 //!
 //! [`build_clustering_plan`] is a pure function from what the strategy reads
-//! of a table, a [`ClusteringSnapshot`], to the plan Java would schedule.
+//! of a table, a [`ClusteringSnapshot`], and the caller's [`ClusteringOptions`]
+//! to a plan. With the options Java's configs would give, it is the plan Java
+//! schedules.
 //! [`ClusteringSnapshot::from_table`] gathers that from a table.
 //! [`Table::schedule_clustering`] stores the plan on the timeline.
 //!
@@ -53,313 +55,158 @@ mod tests;
 
 pub(crate) use pending::{PendingClustering, refusal};
 
-const PARAM_PREFIX: &str = "hoodie.clustering.plan.strategy.";
-const PLAN_STRATEGY_CLASS: &str = "hoodie.clustering.plan.strategy.class";
-const EXECUTION_STRATEGY_CLASS: &str = "hoodie.clustering.execution.strategy.class";
-const PARTITION_FILTER_MODE: &str = "hoodie.clustering.plan.partition.filter.mode";
-const INCREMENTAL_TABLE_SERVICES: &str = "hoodie.table.services.incremental.enabled";
 /// Java `HoodieClusteringConfig.PLAN_STRATEGY_SORT_COLUMNS`, which the plan
 /// carries to the execution strategy.
-pub const SORT_COLUMNS: &str = "hoodie.clustering.plan.strategy.sort.columns";
+pub(crate) const SORT_COLUMNS: &str = "hoodie.clustering.plan.strategy.sort.columns";
 
-/// The plan strategies this module implements: Java's default and the Java
-/// engine's equivalent, which plans the same way.
-const SIZE_BASED_STRATEGIES: [&str; 2] = [
-    "org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy",
-    "org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy",
-];
+/// The execution strategy a plan names, by which Spark picks how to run it:
 /// Java `HoodieClusteringConfig.EXECUTION_STRATEGY_CLASS_NAME` default.
-const DEFAULT_EXECUTION_STRATEGY: &str =
+const EXECUTION_STRATEGY: &str =
     "org.apache.hudi.client.clustering.run.strategy.SparkSortAndSizeExecutionStrategy";
 
 const MIB: i64 = 1024 * 1024;
 
-/// How file slices are ordered before a partition's slices are packed into
-/// groups (Java `ClusteringFileSliceSortByField`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileSliceSortBy {
-    /// Base file commit time, ascending; a slice without a base file first.
-    InstantTime,
-    /// Base file size, descending; a slice without a base file counts as
-    /// `hoodie.parquet.max.file.size`.
-    Size,
+/// The most base file bytes one group reads, Java's default
+/// `max.bytes.per.group`. A group is rewritten in memory.
+pub(crate) const MAX_GROUP_BYTES: i64 = 2 * 1024 * MIB;
+/// The size counted for a file slice without a base file, Java's default
+/// maximum base file size.
+const NEW_BASE_FILE_BYTES: i64 = 120 * MIB;
+
+/// Options controlling which file groups a clustering takes and how it lays
+/// their rows out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusteringOptions {
+    /// Columns to sort each group's rows by, ascending with nulls first.
+    /// Empty keeps the rows in the order they are read.
+    pub sort_columns: Vec<String>,
+    /// Cluster only these partitions, by relative path (`""` on an
+    /// unpartitioned table). `None` means the partitions written since the
+    /// last clustering and those it left out, or every partition without one.
+    pub partitions: Option<Vec<String>>,
+    /// Take only file groups whose base file is smaller than this. Defaults to
+    /// 300 MiB.
+    pub small_file_bytes: u64,
+    /// The size of the input each new file is written for. Defaults to 1 GiB.
+    pub target_file_bytes: u64,
+    /// The most bytes of base and log files, as stored, that the clustering
+    /// reads. Defaults to 100 GiB; `None` sets no limit.
+    pub max_input_bytes: Option<u64>,
 }
 
-/// The plan strategy's settings, Java `HoodieClusteringConfig` and the write
-/// configs it reads, with Java's defaults.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClusteringPlanConfig {
-    /// `hoodie.clustering.plan.strategy.small.file.limit`: only slices whose
-    /// base file is smaller are clustered (300 MiB).
-    pub small_file_limit: i64,
-    /// `hoodie.clustering.plan.strategy.max.bytes.per.group` (2 GiB).
-    pub max_bytes_per_group: i64,
-    /// `hoodie.clustering.plan.strategy.max.num.groups` (30).
-    pub max_num_groups: usize,
-    /// `hoodie.clustering.plan.strategy.target.file.max.bytes`: sets a
-    /// group's number of output file groups (1 GiB).
-    pub target_file_max_bytes: i64,
-    /// `hoodie.clustering.plan.strategy.single.group.clustering.enabled`:
-    /// whether a group of one slice that writes one file group is kept (true).
-    pub single_group_clustering_enabled: bool,
-    /// `hoodie.clustering.plan.strategy.file.slices.sort.by` (`SIZE`).
-    pub file_slices_sort_by: Vec<FileSliceSortBy>,
-    /// `hoodie.parquet.max.file.size`: the size assumed for a slice without a
-    /// base file (120 MiB).
-    pub parquet_max_file_size: i64,
-    /// `hoodie.clustering.plan.strategy.sort.columns`, passed to the
-    /// execution strategy.
-    pub sort_columns: Option<String>,
-    /// `hoodie.clustering.execution.strategy.class`, recorded in the plan.
-    pub execution_strategy_class: String,
-    /// `hoodie.clustering.plan.strategy.partition.selected`: schedule only
-    /// these partitions.
-    pub partition_selected: Option<Vec<String>>,
-    /// `hoodie.table.services.incremental.enabled` (true): schedule only the
-    /// partitions written since the last clustering, and record the ones left
-    /// out.
-    pub incremental: bool,
-    /// `hoodie.clustering.inline` (false): when set, nothing is scheduled
-    /// until `inline_max_commits` commits have completed since the last
-    /// clustering.
-    pub inline: bool,
-    /// `hoodie.clustering.inline.max.commits` (4).
-    pub inline_max_commits: usize,
-    /// `hoodie.clustering.async.enabled` or `hoodie.clustering.schedule.inline`
-    /// (both false): when set, nothing is scheduled until `async_max_commits`
-    /// commits have completed since the last clustering.
-    pub async_or_schedule_inline: bool,
-    /// `hoodie.clustering.async.max.commits` (4).
-    pub async_max_commits: usize,
-}
-
-impl Default for ClusteringPlanConfig {
+impl Default for ClusteringOptions {
     fn default() -> Self {
+        const MIB: u64 = 1024 * 1024;
         Self {
-            small_file_limit: 300 * MIB,
-            max_bytes_per_group: 2 * 1024 * MIB,
-            max_num_groups: 30,
-            target_file_max_bytes: 1024 * MIB,
-            single_group_clustering_enabled: true,
-            file_slices_sort_by: vec![FileSliceSortBy::Size],
-            parquet_max_file_size: 120 * MIB,
-            sort_columns: None,
-            execution_strategy_class: DEFAULT_EXECUTION_STRATEGY.to_string(),
-            partition_selected: None,
-            incremental: true,
-            inline: false,
-            inline_max_commits: 4,
-            async_or_schedule_inline: false,
-            async_max_commits: 4,
+            sort_columns: Vec::new(),
+            partitions: None,
+            small_file_bytes: 300 * MIB,
+            target_file_bytes: 1024 * MIB,
+            max_input_bytes: Some(100 * 1024 * MIB),
         }
     }
 }
 
-impl ClusteringPlanConfig {
-    /// Read the settings from table or write options.
-    ///
-    /// # Errors
-    ///
-    /// [`CoreError::InvalidValue`] for a value Java would not parse, and
-    /// [`CoreError::Unsupported`] for a plan strategy other than the
-    /// size-based one, a partition filter mode other than `NONE`, a
-    /// partition regex pattern, or a consistent hashing bucket index, which
-    /// are not implemented. [`CoreError::InvalidValue`] also when inline
-    /// clustering and inline scheduling are both enabled, as Java refuses.
-    pub fn from_options(options: &HashMap<String, String>) -> Result<Self> {
-        let get = |key: &str| {
-            options
-                .get(key)
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
-        };
-        let mut config = Self::default();
-
-        if let Some(class) = get(PLAN_STRATEGY_CLASS)
-            && !SIZE_BASED_STRATEGIES.contains(&class)
-        {
-            return Err(CoreError::Unsupported(format!(
-                "clustering plan strategy '{class}' is not implemented; only the \
-                 size-based strategy is"
-            )));
-        }
-        if let Some(mode) = get(PARTITION_FILTER_MODE)
-            && !mode.eq_ignore_ascii_case("NONE")
-        {
-            return Err(CoreError::Unsupported(format!(
-                "clustering partition filter mode '{mode}' is not implemented"
-            )));
-        }
-        // Java defaults such a table to the consistent bucket strategy and
-        // rejects the size-based one.
-        if get("hoodie.index.type").is_some_and(|t| t.eq_ignore_ascii_case("BUCKET"))
-            && get("hoodie.index.bucket.engine")
-                .is_some_and(|e| e.eq_ignore_ascii_case("CONSISTENT_HASHING"))
-        {
-            return Err(CoreError::Unsupported(
-                "clustering a table with a consistent hashing bucket index is not implemented"
-                    .to_string(),
-            ));
-        }
-        let regex_key = format!("{PARAM_PREFIX}partition.regex.pattern");
-        if let Some(pattern) = get(&regex_key) {
-            return Err(CoreError::Unsupported(format!(
-                "{regex_key} '{pattern}' is not implemented"
-            )));
-        }
-
-        let long = |key: &str, default: i64| -> Result<i64> {
-            match get(key) {
-                Some(value) => value.parse().map_err(|e| {
-                    CoreError::InvalidValue(format!("{key} '{value}' is not a number: {e}"))
-                }),
-                None => Ok(default),
-            }
-        };
-        config.small_file_limit = long(
-            &format!("{PARAM_PREFIX}small.file.limit"),
-            config.small_file_limit,
-        )?;
-        let max_bytes_key = format!("{PARAM_PREFIX}max.bytes.per.group");
-        config.max_bytes_per_group = long(&max_bytes_key, config.max_bytes_per_group)?;
-        // The runner reads it as a byte budget, which cannot be negative.
-        if config.max_bytes_per_group < 0 {
-            return Err(CoreError::InvalidValue(format!(
-                "{max_bytes_key} '{}' is not a count",
-                config.max_bytes_per_group
-            )));
-        }
-        config.target_file_max_bytes = long(
-            &format!("{PARAM_PREFIX}target.file.max.bytes"),
-            config.target_file_max_bytes,
-        )?;
-        config.parquet_max_file_size =
-            long("hoodie.parquet.max.file.size", config.parquet_max_file_size)?;
-        if config.target_file_max_bytes <= 0 {
-            return Err(CoreError::InvalidValue(format!(
-                "{PARAM_PREFIX}target.file.max.bytes must be positive, got {}",
-                config.target_file_max_bytes
-            )));
-        }
-
-        let boolean = |key: &str, default: bool| -> Result<bool> {
-            match get(key) {
-                Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-                Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-                Some(value) => Err(CoreError::InvalidValue(format!(
-                    "{key} '{value}' is not true or false"
-                ))),
-                None => Ok(default),
-            }
-        };
-        config.single_group_clustering_enabled = boolean(
-            &format!("{PARAM_PREFIX}single.group.clustering.enabled"),
-            config.single_group_clustering_enabled,
-        )?;
-        config.incremental = boolean(INCREMENTAL_TABLE_SERVICES, config.incremental)?;
-        // Java reads the older key only when the current one is absent.
-        let aliased =
-            |key: &str, alias: &str| boolean(if get(key).is_some() { key } else { alias }, false);
-        config.inline = aliased(
-            "hoodie.clustering.inline",
-            "hoodie.datasource.clustering.inline.enable",
-        )?;
-        let schedule_inline = boolean("hoodie.clustering.schedule.inline", false)?;
-        if config.inline && schedule_inline {
+impl ClusteringOptions {
+    /// Refuse options no plan can carry.
+    fn validate(&self) -> Result<()> {
+        if self.target_file_bytes == 0 {
             return Err(CoreError::InvalidValue(
-                "hoodie.clustering.inline and hoodie.clustering.schedule.inline cannot both \
-                 be true"
-                    .to_string(),
+                "target_file_bytes must be positive".to_string(),
             ));
         }
-        config.async_or_schedule_inline = aliased(
-            "hoodie.clustering.async.enabled",
-            "hoodie.datasource.clustering.async.enable",
-        )? || schedule_inline;
-        let count = |key: &str, default: usize| -> Result<usize> {
-            match get(key) {
-                Some(value) => value.parse().map_err(|e| {
-                    CoreError::InvalidValue(format!(
-                        "{key} '{value}' is not a non-negative number: {e}"
-                    ))
-                }),
-                None => Ok(default),
-            }
-        };
-        config.inline_max_commits = count("hoodie.clustering.inline.max.commits", 4)?;
-        config.async_max_commits = count("hoodie.clustering.async.max.commits", 4)?;
-
-        let sort_by_key = format!("{PARAM_PREFIX}file.slices.sort.by");
-        if let Some(fields) = get(&sort_by_key) {
-            config.file_slices_sort_by = fields
-                .split(',')
-                .map(|field| match field.trim().to_ascii_uppercase().as_str() {
-                    "SIZE" => Ok(FileSliceSortBy::Size),
-                    "INSTANT_TIME" => Ok(FileSliceSortBy::InstantTime),
-                    other => Err(CoreError::InvalidValue(format!(
-                        "{sort_by_key} names unknown field '{other}'"
-                    ))),
-                })
-                .collect::<Result<_>>()?;
+        // The plan joins the names with commas.
+        if let Some(column) = self
+            .sort_columns
+            .iter()
+            .find(|column| column.trim().is_empty() || column.contains(','))
+        {
+            return Err(CoreError::InvalidValue(format!(
+                "clustering sort column '{column}' is empty or holds a comma"
+            )));
         }
-
-        config.max_num_groups = count(
-            &format!("{PARAM_PREFIX}max.num.groups"),
-            config.max_num_groups,
-        )?;
-        config.sort_columns = get(SORT_COLUMNS).map(str::to_string);
-        if let Some(class) = get(EXECUTION_STRATEGY_CLASS) {
-            config.execution_strategy_class = class.to_string();
-        }
-        config.partition_selected =
-            get(&format!("{PARAM_PREFIX}partition.selected")).map(|selected| {
-                // Java's `split(",")`, which drops trailing empty strings.
-                let mut paths: Vec<String> = selected.split(',').map(str::to_string).collect();
-                while paths.last().is_some_and(String::is_empty) {
-                    paths.pop();
-                }
-                paths
-            });
-        Ok(config)
+        Ok(())
     }
+}
 
-    /// The plan settings of `table`'s options.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::from_options`].
-    pub fn from_table(table: &Table) -> Result<Self> {
-        Self::from_options(&table.hudi_configs.as_options())
+/// Refuse options no plan can carry, a sort column the table does not have,
+/// and what [`check_configs`] refuses.
+pub(crate) async fn check_options(table: &Table, clustering: &ClusteringOptions) -> Result<()> {
+    clustering.validate()?;
+    check_configs(table)?;
+    // A table without commits has no schema, and nothing to cluster.
+    if !table.timeline.completed_commits.is_empty() {
+        crate::write::resolve_sort_columns(table, &clustering.sort_columns)
+            .await
+            .map_err(|reason| CoreError::Unsupported(format!("cannot cluster: {reason}")))?;
     }
+    Ok(())
+}
+
+/// Refuse a table with a consistent hashing bucket index, whose bucket
+/// metadata a clustering would have to rewrite, and warn about clustering
+/// configs set on the table, which are not read.
+pub(crate) fn check_configs(table: &Table) -> Result<()> {
+    let options = table.hudi_configs.as_options();
+    let is = |key: &str, value: &str| {
+        options
+            .get(key)
+            .is_some_and(|set| set.trim().eq_ignore_ascii_case(value))
+    };
+    if is("hoodie.index.type", "BUCKET") && is("hoodie.index.bucket.engine", "CONSISTENT_HASHING") {
+        return Err(CoreError::Unsupported(
+            "clustering a table with a consistent hashing bucket index is not implemented"
+                .to_string(),
+        ));
+    }
+    let unread = unread_configs(options.keys().map(String::as_str));
+    if !unread.is_empty() {
+        log::warn!(
+            "clustering does not apply these configs, pass its options instead: {}",
+            unread.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The clustering configs of other engines among `keys`, sorted.
+fn unread_configs<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut unread: Vec<&str> = keys
+        .filter(|key| {
+            key.starts_with("hoodie.clustering.")
+                || key.starts_with("hoodie.datasource.clustering.")
+                || matches!(
+                    *key,
+                    "hoodie.layout.optimize.strategy" | "hoodie.table.services.incremental.enabled"
+                )
+        })
+        .collect();
+    unread.sort_unstable();
+    unread
 }
 
 /// What the plan strategy reads of a table.
 #[derive(Clone, Debug, Default)]
-pub struct ClusteringSnapshot {
+pub(crate) struct ClusteringSnapshot {
     /// The table's base path, which prefixes the paths in the plan.
     pub base_path: String,
     /// The latest file slices of committed file groups that are not replaced.
     pub file_slices: Vec<FileSlice>,
     /// The scheduling window: the partitions written since the last
     /// completed clustering plus those its plan left out, or every partition
-    /// when incremental scheduling is off or no clustering is on the active
-    /// timeline.
+    /// when no clustering is on the active timeline.
     pub window_partitions: Vec<String>,
     /// `(partition, file id)` of file groups under a pending compaction, log
     /// compaction or clustering, which are not eligible.
     pub excluded_file_groups: HashSet<(String, String)>,
-    /// Completed commits requested after the latest clustering in any state,
-    /// or all of them without one; compared with the inline and async
-    /// clustering thresholds.
-    pub commits_since_last_clustering: usize,
 }
 
 /// The base file size the strategy counts for a slice.
-fn counted_size(slice: &FileSlice, config: &ClusteringPlanConfig) -> i64 {
+fn counted_size(slice: &FileSlice) -> i64 {
     if slice.base_file.is_some() {
         base_file_size(slice).unwrap_or(0)
     } else {
-        config.parquet_max_file_size
+        NEW_BASE_FILE_BYTES
     }
 }
 
@@ -487,32 +334,6 @@ fn base_file_size(slice: &FileSlice) -> Option<i64> {
         .map(|metadata| metadata.size as i64)
 }
 
-/// Java `ClusteringFileSliceComparator`; ties keep their input order, as
-/// Java's stable sort does.
-fn compare_slices(
-    a: &FileSlice,
-    b: &FileSlice,
-    config: &ClusteringPlanConfig,
-) -> std::cmp::Ordering {
-    let commit_time = |slice: &FileSlice| {
-        slice
-            .base_file
-            .as_ref()
-            .map(|base| base.commit_time.clone())
-            .unwrap_or_default()
-    };
-    for field in &config.file_slices_sort_by {
-        let ordering = match field {
-            FileSliceSortBy::InstantTime => commit_time(a).cmp(&commit_time(b)),
-            FileSliceSortBy::Size => counted_size(b, config).cmp(&counted_size(a, config)),
-        };
-        if ordering.is_ne() {
-            return ordering;
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
 /// Java `PartitionAwareClusteringPlanStrategy.getNumberOfOutputFileGroups`.
 fn number_of_output_file_groups(group_size: i64, target_file_size: i64) -> i32 {
     (group_size as f64 / target_file_size as f64).ceil() as i32
@@ -554,7 +375,7 @@ fn slice_info(base_path: &str, slice: &FileSlice) -> ClusteringSliceInfo {
 }
 
 /// Java `FileSliceMetricUtils.addFileSliceCommonMetrics`.
-fn group_metrics(slices: &[&FileSlice], config: &ClusteringPlanConfig) -> BTreeMap<String, f64> {
+fn group_metrics(slices: &[&FileSlice]) -> BTreeMap<String, f64> {
     let (mut num_logs, mut log_bytes, mut read_bytes, mut write_bytes) = (0i64, 0i64, 0i64, 0i64);
     for slice in slices {
         num_logs += slice.log_files.len() as i64;
@@ -566,11 +387,7 @@ fn group_metrics(slices: &[&FileSlice], config: &ClusteringPlanConfig) -> BTreeM
             .sum::<i64>();
         let base = base_file_size(slice).unwrap_or(0);
         read_bytes += base;
-        write_bytes += if base > 0 {
-            base
-        } else {
-            config.parquet_max_file_size
-        };
+        write_bytes += if base > 0 { base } else { NEW_BASE_FILE_BYTES };
     }
     let read_mb = (read_bytes + log_bytes) / MIB;
     let write_mb = write_bytes / MIB;
@@ -583,96 +400,163 @@ fn group_metrics(slices: &[&FileSlice], config: &ClusteringPlanConfig) -> BTreeM
     ])
 }
 
-/// One partition's groups, and whether the max-groups limit stopped the
-/// packing before every eligible slice was placed (Java
-/// `buildClusteringGroupsForPartition`).
-fn groups_for_partition(
-    base_path: &str,
-    slices: Vec<&FileSlice>,
-    config: &ClusteringPlanConfig,
-) -> (Vec<ClusteringGroup>, bool) {
-    let mut sorted = slices;
-    sorted.sort_by(|a, b| compare_slices(a, b, config));
+/// A group of one partition's file slices, rewritten together.
+struct PackedGroup<'a> {
+    partition: &'a str,
+    slices: Vec<&'a FileSlice>,
+    num_outputs: i32,
+}
 
-    let mut packed: Vec<(Vec<&FileSlice>, i32)> = Vec::new();
+impl PackedGroup<'_> {
+    /// Bytes on storage of the files the group reads.
+    fn input_bytes(&self) -> u64 {
+        self.slices
+            .iter()
+            .map(|slice| slice.total_size_bytes())
+            .sum()
+    }
+
+    /// Whether rewriting the group unsorted would only copy one base file.
+    fn copies_one_file(&self) -> bool {
+        self.slices.len() == 1 && self.num_outputs == 1 && !self.slices[0].has_log_file()
+    }
+
+    fn to_plan(&self, base_path: &str) -> ClusteringGroup {
+        ClusteringGroup {
+            slices: Some(
+                self.slices
+                    .iter()
+                    .map(|slice| slice_info(base_path, slice))
+                    .collect(),
+            ),
+            metrics: Some(group_metrics(&self.slices)),
+            num_output_file_groups: Some(self.num_outputs),
+            extra_metadata: None,
+            version: Some(1),
+        }
+    }
+}
+
+/// One partition's groups: its slices, largest base file first, packed until
+/// the next one would take a group past `max_group_bytes` (Java
+/// `buildClusteringGroupsForPartition`).
+fn pack_partition<'a>(
+    partition: &'a str,
+    mut slices: Vec<&'a FileSlice>,
+    max_group_bytes: i64,
+    target_file_bytes: i64,
+) -> Vec<PackedGroup<'a>> {
+    // Stable, as Java's sort is: ties keep their input order.
+    slices.sort_by_key(|slice| std::cmp::Reverse(counted_size(slice)));
+    let mut groups = Vec::new();
     let mut current: Vec<&FileSlice> = Vec::new();
     let mut size_so_far = 0i64;
-    let mut partial = false;
-    for slice in sorted {
-        let size = counted_size(slice, config);
-        if size_so_far + size > config.max_bytes_per_group && !current.is_empty() {
-            let outputs = number_of_output_file_groups(size_so_far, config.target_file_max_bytes);
-            packed.push((std::mem::take(&mut current), outputs));
+    let mut close = |slices: Vec<&'a FileSlice>, size: i64| {
+        groups.push(PackedGroup {
+            partition,
+            slices,
+            num_outputs: number_of_output_file_groups(size, target_file_bytes),
+        });
+    };
+    for slice in slices {
+        let size = counted_size(slice);
+        if size_so_far + size > max_group_bytes && !current.is_empty() {
+            close(std::mem::take(&mut current), size_so_far);
             size_so_far = 0;
-            if packed.len() >= config.max_num_groups {
-                partial = true;
-                break;
-            }
         }
         current.push(slice);
         size_so_far += size;
     }
     if !current.is_empty() {
-        let outputs = number_of_output_file_groups(size_so_far, config.target_file_max_bytes);
-        packed.push((current, outputs));
+        close(current, size_so_far);
     }
-
-    let groups = packed
-        .into_iter()
-        .filter(|(slices, outputs)| {
-            slices.len() > 1 || *outputs > 1 || config.single_group_clustering_enabled
-        })
-        .map(|(slices, outputs)| ClusteringGroup {
-            slices: Some(
-                slices
-                    .iter()
-                    .map(|slice| slice_info(base_path, slice))
-                    .collect(),
-            ),
-            metrics: Some(group_metrics(&slices, config)),
-            num_output_file_groups: Some(outputs),
-            extra_metadata: None,
-            version: Some(1),
-        })
-        .collect();
-    (groups, partial)
+    groups
 }
 
-/// The clustering plan Java's default strategy schedules for `snapshot`, or
-/// `None` when it schedules none (Java
-/// `PartitionAwareClusteringPlanStrategy.generateClusteringPlan`).
-pub fn build_clustering_plan(
-    snapshot: &ClusteringSnapshot,
-    config: &ClusteringPlanConfig,
-) -> Option<ClusteringPlan> {
-    // Java `ClusteringPlanActionExecutor.createClusteringPlan`.
-    let commits = snapshot.commits_since_last_clustering;
-    if (config.inline && commits < config.inline_max_commits)
-        || (config.async_or_schedule_inline && commits < config.async_max_commits)
-    {
-        return None;
+/// The groups that fit `max_input_bytes`, in order, and the partitions of
+/// those that do not.
+///
+/// When some do not fit, a group whose rewrite would only copy one file is
+/// left out too: it would use up the limit and be planned again by the next
+/// clustering, so repeated calls would not get to the rest.
+///
+/// # Errors
+///
+/// [`CoreError::InvalidValue`] when there are groups and none is taken.
+fn fit_groups<'a>(
+    groups: Vec<PackedGroup<'a>>,
+    max_input_bytes: Option<u64>,
+    sorted: bool,
+) -> Result<(Vec<PackedGroup<'a>>, BTreeSet<String>)> {
+    let Some(limit) = max_input_bytes else {
+        return Ok((groups, BTreeSet::new()));
+    };
+    let total: u64 = groups.iter().map(PackedGroup::input_bytes).sum();
+    if total <= limit {
+        return Ok((groups, BTreeSet::new()));
     }
+    let mut remaining = limit;
+    let mut left_out = BTreeSet::new();
+    let mut taken = Vec::new();
+    for group in groups {
+        let bytes = group.input_bytes();
+        if bytes <= remaining && (sorted || !group.copies_one_file()) {
+            remaining -= bytes;
+            taken.push(group);
+        } else {
+            left_out.insert(group.partition.to_string());
+        }
+    }
+    if taken.is_empty() {
+        return Err(CoreError::InvalidValue(format!(
+            "no group of small files fits max_input_bytes {limit}, of {total} bytes to cluster; \
+             raise the limit, or cluster with a distributed engine"
+        )));
+    }
+    Ok((taken, left_out))
+}
+
+/// The clustering plan of `snapshot`, or `None` when no file group is to be
+/// clustered (Java `PartitionAwareClusteringPlanStrategy.generateClusteringPlan`).
+/// A group reads at most `max_group_bytes` of base files, unless one file is
+/// larger.
+///
+/// The partitions `options` leaves out are recorded as
+/// `missingSchedulePartitions`, which the next clustering, of any engine,
+/// takes up.
+///
+/// # Errors
+///
+/// [`CoreError::InvalidValue`] for options no plan can carry, and when no
+/// group fits [`ClusteringOptions::max_input_bytes`].
+pub(crate) fn build_clustering_plan(
+    snapshot: &ClusteringSnapshot,
+    options: &ClusteringOptions,
+    max_group_bytes: i64,
+) -> Result<Option<ClusteringPlan>> {
+    options.validate()?;
+    let signed = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+    let small_file_bytes = signed(options.small_file_bytes);
+    let target_file_bytes = signed(options.target_file_bytes);
+    // A group larger than the limit could never be taken.
+    let max_group_bytes = max_group_bytes.min(options.max_input_bytes.map_or(i64::MAX, signed));
+
     let base_path = snapshot.base_path.trim_end_matches('/');
-    let mut window_missing: Vec<String> = Vec::new();
-    let mut partitions: Vec<String> = match &config.partition_selected {
-        None => snapshot.window_partitions.clone(),
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let partitions: BTreeSet<&String> = match &options.partitions {
+        None => snapshot.window_partitions.iter().collect(),
         Some(selected) => {
-            if config.incremental {
-                let chosen: HashSet<&String> = selected.iter().collect();
-                window_missing = snapshot
+            let selected: BTreeSet<&String> = selected.iter().collect();
+            missing.extend(
+                snapshot
                     .window_partitions
                     .iter()
-                    .filter(|partition| !chosen.contains(partition))
-                    .cloned()
-                    .collect();
-            }
-            selected.clone()
+                    .filter(|partition| !selected.contains(partition))
+                    .cloned(),
+            );
+            selected
         }
     };
-    partitions.sort();
-    if partitions.is_empty() {
-        return None;
-    }
 
     let mut by_partition: HashMap<&str, Vec<&FileSlice>> = HashMap::new();
     let mut listed: HashMap<&str, (Vec<&str>, Vec<&str>)> = HashMap::new();
@@ -687,7 +571,7 @@ pub fn build_clustering_plan(
         let excluded = snapshot
             .excluded_file_groups
             .contains(&(slice.partition_path.clone(), slice.file_id().to_string()));
-        let small = base_file_size(slice).unwrap_or(0) < config.small_file_limit;
+        let small = base_file_size(slice).unwrap_or(0) < small_file_bytes;
         if !excluded && small {
             by_partition
                 .entry(slice.partition_path.as_str())
@@ -709,53 +593,47 @@ pub fn build_clustering_plan(
         slices.sort_by_key(|slice| position.get(slice.file_id()).copied());
     }
 
-    let mut skipped: BTreeSet<String> = BTreeSet::new();
-    let mut collected: Vec<ClusteringGroup> = Vec::new();
-    for partition in &partitions {
+    let mut groups = Vec::new();
+    for partition in partitions {
         let slices = by_partition.remove(partition.as_str()).unwrap_or_default();
-        let (mut groups, partial) = groups_for_partition(base_path, slices, config);
-        if groups.len() > config.max_num_groups {
-            groups.truncate(config.max_num_groups);
-            skipped.insert(partition.clone());
-        } else if partial {
-            skipped.insert(partition.clone());
-        }
-        collected.extend(groups);
+        groups.extend(pack_partition(
+            partition,
+            slices,
+            max_group_bytes,
+            target_file_bytes,
+        ));
     }
-
-    // Groups past the limit leave their partition for the next schedule.
-    for group in collected.iter().skip(config.max_num_groups) {
-        if let Some((partition, _)) = group.file_group_ids().next() {
-            skipped.insert(partition);
-        }
-    }
-    let mut groups = collected;
-    groups.truncate(config.max_num_groups);
+    let (groups, left_out) = fit_groups(
+        groups,
+        options.max_input_bytes,
+        !options.sort_columns.is_empty(),
+    )?;
     if groups.is_empty() {
-        return None;
+        return Ok(None);
     }
+    missing.extend(left_out);
 
-    let missing = config.incremental.then(|| {
-        skipped.extend(window_missing);
-        skipped.into_iter().collect::<Vec<_>>()
-    });
-    let strategy_params = config
-        .sort_columns
-        .iter()
-        .map(|columns| (SORT_COLUMNS.to_string(), columns.clone()))
-        .collect();
-    Some(ClusteringPlan {
-        input_groups: Some(groups),
+    let mut strategy_params = BTreeMap::new();
+    if !options.sort_columns.is_empty() {
+        strategy_params.insert(SORT_COLUMNS.to_string(), options.sort_columns.join(","));
+    }
+    Ok(Some(ClusteringPlan {
+        input_groups: Some(
+            groups
+                .iter()
+                .map(|group| group.to_plan(base_path))
+                .collect(),
+        ),
         strategy: Some(ClusteringStrategy {
-            strategy_class_name: Some(config.execution_strategy_class.clone()),
+            strategy_class_name: Some(EXECUTION_STRATEGY.to_string()),
             strategy_params: Some(strategy_params),
             version: Some(1),
         }),
         extra_metadata: Some(BTreeMap::new()),
         version: Some(ClusteringPlan::VERSION_1),
         preserve_hoodie_metadata: Some(true),
-        missing_schedule_partitions: missing,
-    })
+        missing_schedule_partitions: Some(missing.into_iter().collect()),
+    }))
 }
 
 /// A pending or completed instant's requested clustering plan, if it is a
@@ -789,18 +667,14 @@ impl ClusteringSnapshot {
     /// handle loaded the timeline, and the pending table services listed now.
     ///
     /// `instant_time` is the instant the plan would be scheduled at, which
-    /// bounds the incremental window; `None` admits every completed commit.
+    /// bounds the incremental window.
     ///
     /// # Errors
     ///
     /// [`CoreError::Unsupported`] for a table with bootstrap skeleton base
     /// files, whose bootstrap sources are not read; otherwise when the file
     /// slices, the timeline or a pending plan cannot be read.
-    pub async fn from_table(
-        table: &Table,
-        config: &ClusteringPlanConfig,
-        instant_time: Option<&str>,
-    ) -> Result<Self> {
+    pub(crate) async fn from_table(table: &Table, instant_time: &str) -> Result<Self> {
         let base_path: String = table
             .hudi_configs
             .get_or_default(HudiTableConfig::BasePath)
@@ -823,7 +697,6 @@ impl ClusteringSnapshot {
         let names: HashSet<&str> = listing.files.iter().map(|f| f.name.as_str()).collect();
 
         let mut excluded_file_groups = HashSet::new();
-        let mut last_pending_clustering: Option<String> = None;
         let dir = timeline_dir(table);
         for pending in timeline_listing(&listing.files).pending {
             match pending.action.as_str() {
@@ -859,7 +732,6 @@ impl ClusteringSnapshot {
                                 pending.timestamp
                             ))
                         })?);
-                        last_pending_clustering = Some(pending.timestamp);
                     }
                 }
                 _ => {}
@@ -867,26 +739,8 @@ impl ClusteringSnapshot {
         }
 
         let last_completed = last_completed_clustering(table, &names).await?;
-        // Java's scheduling threshold counts from the latest clustering in any
-        // state, its incremental window from the latest completed one.
-        let last_any = match (&last_completed, &last_pending_clustering) {
-            (Some((completed, _)), Some(pending)) => Some(std::cmp::max(
-                completed.requested_time.as_str(),
-                pending.as_str(),
-            )),
-            (Some((completed, _)), None) => Some(completed.requested_time.as_str()),
-            (None, Some(pending)) => Some(pending.as_str()),
-            (None, None) => None,
-        };
-        let commits_since_last_clustering = table
-            .timeline
-            .completed_commits
-            .iter()
-            .filter(|instant| last_any.is_none_or(|last| instant.requested_time.as_str() > last))
-            .count();
-
-        let window = match (&last_completed, config.incremental) {
-            (Some((instant, plan)), true) => {
+        let window = match &last_completed {
+            Some((instant, plan)) => {
                 match incremental_window(table, instant, plan, instant_time).await {
                     Ok(window) => Some(window),
                     // Java falls back to every partition when the incremental
@@ -900,7 +754,7 @@ impl ClusteringSnapshot {
                     }
                 }
             }
-            _ => None,
+            None => None,
         };
         let window_partitions = match window {
             Some(window) => window,
@@ -912,7 +766,6 @@ impl ClusteringSnapshot {
             file_slices,
             window_partitions,
             excluded_file_groups,
-            commits_since_last_clustering,
         })
     }
 }
@@ -983,7 +836,7 @@ async fn incremental_window(
     table: &Table,
     last: &Instant,
     plan: &ClusteringPlan,
-    instant_time: Option<&str>,
+    instant_time: &str,
 ) -> Result<Vec<String>> {
     let left = last.requested_time.as_str();
     let data_action = if table.is_mor() {
@@ -1004,14 +857,12 @@ async fn incremental_window(
             // is past the window. Layout 1 reads completion from a file's
             // modification time, which carries no such guarantee.
             || (instant.completion_time.is_some()
-                && instant_time.is_some_and(|right| instant.requested_time.as_str() >= right))
+                && instant.requested_time.as_str() >= instant_time)
         {
             continue;
         }
         let (completed, metadata) = completion_and_metadata(table, instant).await?;
-        if completed.as_str() < left
-            || instant_time.is_some_and(|right| completed.as_str() >= right)
-        {
+        if completed.as_str() < left || completed.as_str() >= instant_time {
             continue;
         }
         partitions.extend(
@@ -1023,37 +874,62 @@ async fn incremental_window(
     Ok(partitions.into_iter().collect())
 }
 
-/// Preview the clustering plan Java's default strategy would schedule on
-/// `table` now, with the table's clustering options, or `None` when it would
-/// schedule none. Nothing is written.
-///
-/// # Errors
-///
-/// As [`ClusteringPlanConfig::from_options`] for unsupported or invalid
-/// options, and when the timeline or a pending plan cannot be read.
-///
-/// # Example
-///
-/// ```no_run
-/// # async fn example() -> hudi_core::error::Result<()> {
-/// use hudi_core::table::Table;
-/// use hudi_core::write::clustering::plan_clustering;
-///
-/// let table = Table::new("/tmp/trips").await?;
-/// if let Some(plan) = plan_clustering(&table).await? {
-///     println!("{} groups", plan.input_groups.unwrap_or_default().len());
-/// }
-/// # Ok(())
-/// # }
-/// ```
-pub async fn plan_clustering(table: &Table) -> Result<Option<ClusteringPlan>> {
-    let config = ClusteringPlanConfig::from_table(table)?;
-    // Java plans at the instant it is about to create, which bounds the
-    // incremental window on the right.
-    let instant_time = crate::write::append::generate_instant_time(
-        &crate::write::metadata::timeline_timezone(&table.hudi_configs),
-    )
-    .await;
-    let snapshot = ClusteringSnapshot::from_table(table, &config, Some(&instant_time)).await?;
-    Ok(build_clustering_plan(&snapshot, &config))
+impl Table {
+    /// The clustering plan of this table now, without writing it; `None` when
+    /// no file group is to be clustered.
+    ///
+    /// The plan rewrites small file groups together, a partition at a time,
+    /// into files of about [`ClusteringOptions::target_file_bytes`]. File
+    /// groups under a pending compaction or clustering are left out.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] for a zero target file size, a sort column
+    /// that is empty or holds a comma, and when no group fits
+    /// [`ClusteringOptions::max_input_bytes`]; [`CoreError::Unsupported`] for a
+    /// table with a consistent hashing bucket index or bootstrap skeleton base
+    /// files; and errors reading the timeline, a pending plan or the file
+    /// slices.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example() -> hudi_core::error::Result<()> {
+    /// use hudi_core::table::{ClusteringOptions, Table};
+    ///
+    /// let table = Table::new("/tmp/trips").await?;
+    /// let options = ClusteringOptions {
+    ///     sort_columns: vec!["city".to_string()],
+    ///     ..Default::default()
+    /// };
+    /// if let Some(plan) = table.plan_clustering(&options).await? {
+    ///     println!("{} groups", plan.input_groups.unwrap_or_default().len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn plan_clustering(
+        &self,
+        options: &ClusteringOptions,
+    ) -> Result<Option<ClusteringPlan>> {
+        // The instant the plan would be stored at, which bounds the
+        // incremental window on the right.
+        let instant_time = crate::write::append::generate_instant_time(
+            &crate::write::metadata::timeline_timezone(&self.hudi_configs),
+        )
+        .await;
+        check_options(self, options).await?;
+        plan_clustering_at(self, &instant_time, options).await
+    }
+}
+
+/// [`Table::plan_clustering`] for the clustering instant `instant_time`, with
+/// options [`check_options`] accepted.
+pub(crate) async fn plan_clustering_at(
+    table: &Table,
+    instant_time: &str,
+    options: &ClusteringOptions,
+) -> Result<Option<ClusteringPlan>> {
+    let snapshot = ClusteringSnapshot::from_table(table, instant_time).await?;
+    build_clustering_plan(&snapshot, options, MAX_GROUP_BYTES)
 }

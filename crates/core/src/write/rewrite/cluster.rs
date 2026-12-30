@@ -19,9 +19,9 @@
 
 //! Clustering in the steps of Java's table service client.
 //!
-//! [`schedule_clustering`] plans with Java's default plan strategy under the
-//! table lock and stores the plan in a `.clustering.requested` instant, as
-//! Java's `ClusteringPlanActionExecutor` does on timeline layout 2.
+//! [`schedule_clustering`] plans under the table lock and stores the plan in a
+//! `.clustering.requested` instant, as Java's `ClusteringPlanActionExecutor`
+//! does on timeline layout 2.
 //! [`run_clustering`] runs a requested plan, whichever engine scheduled it, as
 //! Java's `SparkSortAndSizeExecutionStrategy` does: it moves the instant to
 //! inflight, reads each planned file slice merged, sorts each group's rows by
@@ -35,7 +35,8 @@ use crate::file_group::file_slice::FileSlice;
 use crate::metadata::clustering::{ClusteringPlan, ClusteringSliceInfo};
 use crate::storage::file_metadata::FileMetadata;
 use crate::write::clustering::{
-    ClusteringPlanConfig, ClusteringSnapshot, SORT_COLUMNS, build_clustering_plan,
+    ClusteringOptions, MAX_GROUP_BYTES, SORT_COLUMNS, check_configs, check_options,
+    plan_clustering_at,
 };
 use crate::write::markers::Marker;
 
@@ -62,9 +63,6 @@ const SORT_AND_SIZE_STRATEGIES: [&str; 2] = [
     "org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy",
 ];
 
-/// Java `hoodie.layout.optimize.strategy`, how sort columns order rows.
-const LAYOUT_OPTIMIZE_STRATEGY: &str = "hoodie.layout.optimize.strategy";
-
 /// Refuse a clustering this crate cannot run on `table`.
 fn ensure_clusterable(table: &Table) -> Result<()> {
     if table.is_mor() {
@@ -84,13 +82,16 @@ fn ensure_clusterable(table: &Table) -> Result<()> {
 }
 
 /// [`Table::schedule_clustering`].
-pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<String>> {
+pub(crate) async fn schedule_clustering(
+    table: &mut Table,
+    options: &ClusteringOptions,
+) -> Result<Option<String>> {
     ensure_clusterable(table)?;
-    // A plan stored with settings its run cannot read would be skipped by
-    // every run, so they are refused before anything is stored.
-    group_admission(table, 1)?;
     table.reload_timeline_for_clustering().await?;
-    let scheduled = schedule(table).await?;
+    // A plan no run could take would be skipped by every run, so its options
+    // are refused before anything is stored.
+    check_options(table, options).await?;
+    let scheduled = schedule(table, options).await?;
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
     // that takes it up; Java keeps none for a requested clustering.
     if let Some(instant) = &scheduled {
@@ -101,18 +102,19 @@ pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<Stri
 
 /// Java `ClusteringPlanActionExecutor`: under the table lock, mint the
 /// instant, plan for it from the timeline listed now and store the plan.
-/// `None`, with no instant stored, when the strategy plans nothing.
+/// `None`, with no instant stored, when nothing is to be clustered.
 ///
 /// The plan leaves out the file groups of pending compactions and
 /// clusterings, and its incremental window ends at the instant, so both the
 /// listing and the minting happen under the lock: a plan made from an older
 /// listing could read a file group another service planned since.
-pub(super) async fn schedule(table: &mut Table) -> Result<Option<String>> {
-    let config = ClusteringPlanConfig::from_table(table)?;
+pub(super) async fn schedule(
+    table: &mut Table,
+    options: &ClusteringOptions,
+) -> Result<Option<String>> {
     let schedule = crate::write::table_service::lock_for_schedule(table).await?;
     let instant = schedule.new_instant_time(table).await;
-    let snapshot = ClusteringSnapshot::from_table(table, &config, Some(&instant)).await?;
-    let Some(plan) = build_clustering_plan(&snapshot, &config) else {
+    let Some(plan) = plan_clustering_at(table, &instant, options).await? else {
         return Ok(None);
     };
     schedule
@@ -131,21 +133,40 @@ pub(super) async fn schedule(table: &mut Table) -> Result<Option<String>> {
 /// gone, run the pending clusterings oldest first, leaving one that another
 /// handle or process runs and one this build cannot run, then schedule one and
 /// run it. Returns the result of the latest clustering run.
-pub(crate) async fn cluster_table(table: &mut Table) -> Result<ClusteringResult> {
+///
+/// `max_input_bytes` of `options` is what all of them read between them: a
+/// pending plan over what is left stays pending.
+pub(crate) async fn cluster_table(
+    table: &mut Table,
+    options: &ClusteringOptions,
+) -> Result<ClusteringResult> {
     ensure_clusterable(table)?;
-    group_admission(table, 1)?;
     table.reload_timeline_for_clustering().await?;
+    check_options(table, options).await?;
     crate::write::rollback::resume_orphaned_clustering_rollbacks(table).await?;
     let mut result = ClusteringResult::default();
+    let mut options = options.clone();
     // The listing only orders the candidates: each is claimed again before it
     // runs, since another runner may take one meanwhile.
     for instant in crate::write::rollback::pending_clusterings(table).await? {
-        if let Some(ran) = run_pending(table, &instant, Claim::Pending, true).await? {
+        let limit = options.max_input_bytes;
+        if let Some((ran, input_bytes)) =
+            run_pending(table, &instant, Claim::Pending, limit, true).await?
+        {
             result = ran;
+            options.max_input_bytes = limit.map(|limit| limit.saturating_sub(input_bytes));
         }
     }
-    if let Some(instant) = schedule(table).await?
-        && let Some(ran) = run_pending(table, &instant, Claim::Scheduled, true).await?
+    let scheduled = match schedule(table, &options).await {
+        // The pending clusterings left no room for another group.
+        Err(CoreError::InvalidValue(reason)) if result.requested_time.is_some() => {
+            log::info!("no clustering is scheduled after the pending ones: {reason}");
+            None
+        }
+        scheduled => scheduled?,
+    };
+    if let Some(instant) = scheduled
+        && let Some((ran, _)) = run_pending(table, &instant, Claim::Scheduled, None, true).await?
     {
         result = ran;
     }
@@ -153,11 +174,17 @@ pub(crate) async fn cluster_table(table: &mut Table) -> Result<ClusteringResult>
 }
 
 /// [`Table::run_clustering`].
-pub(crate) async fn run_clustering(table: &mut Table, instant: &str) -> Result<ClusteringResult> {
+pub(crate) async fn run_clustering(
+    table: &mut Table,
+    instant: &str,
+    max_input_bytes: Option<u64>,
+) -> Result<ClusteringResult> {
     ensure_clusterable(table)?;
+    check_configs(table)?;
     table.reload_timeline_for_clustering().await?;
-    run_pending(table, instant, Claim::Pending, false)
+    run_pending(table, instant, Claim::Pending, max_input_bytes, false)
         .await?
+        .map(|(ran, _)| ran)
         .ok_or_else(|| CoreError::Write(format!("clustering {instant} was not run")))
 }
 
@@ -173,14 +200,16 @@ enum Claim {
 /// Java `cluster(instant)`: claim the clustering, revert it to requested when
 /// a crash left it inflight, then run its plan. With `skip_unrunnable`, a
 /// clustering another runner holds, one that is no longer pending, and a plan
-/// this build cannot run are logged and give `None`; without, they fail the
-/// call.
+/// this build cannot run or that reads more than `max_input_bytes` are logged
+/// and give `None`; without, they fail the call. Returns the result with the
+/// bytes on storage the plan read.
 async fn run_pending(
     table: &mut Table,
     instant: &str,
     claim: Claim,
+    max_input_bytes: Option<u64>,
     skip_unrunnable: bool,
-) -> Result<Option<ClusteringResult>> {
+) -> Result<Option<(ClusteringResult, u64)>> {
     if claim == Claim::Pending {
         match crate::write::rollback::claim_pending_clustering(table, instant).await {
             Ok(()) => {}
@@ -197,7 +226,7 @@ async fn run_pending(
     // `isPreCommitRequired` is false, a clustering is not checked against the
     // commits that completed since it was planned: writers into its file
     // groups are refused instead (`PendingClustering`).
-    let result = run_claimed(table, instant, skip_unrunnable).await;
+    let result = run_claimed(table, instant, max_input_bytes, skip_unrunnable).await;
     // As for a compaction: the heartbeat of a clustering that failed stops, so
     // the next run may roll it back at once, unless another runner holds it.
     if !matches!(result, Ok(Some(_))) {
@@ -209,8 +238,9 @@ async fn run_pending(
 async fn run_claimed(
     table: &mut Table,
     instant: &str,
+    max_input_bytes: Option<u64>,
     skip_unrunnable: bool,
-) -> Result<Option<ClusteringResult>> {
+) -> Result<Option<(ClusteringResult, u64)>> {
     let storage = table.file_system_view.storage.clone();
     let requested = crate::write::requested_instant(instant, &Action::Clustering)?
         .relative_path_with_base(&timeline_dir(table))?;
@@ -227,7 +257,7 @@ async fn run_claimed(
         })?;
     // Checked before the revert, so a plan this build cannot run keeps what
     // was written for it, for a runner that can.
-    let runnable = match planned_groups(table, instant, &plan).await {
+    let runnable = match planned_groups(table, instant, &plan, max_input_bytes).await {
         Ok(runnable) => runnable,
         Err(
             CoreError::Unsupported(reason)
@@ -242,9 +272,9 @@ async fn run_claimed(
     crate::write::rollback::revert_clustering_to_requested(table, instant).await?;
     table.timeline.reload_completed_commits().await?;
     table.clear_read_caches();
-    execute_clustering(table, instant, &plan, runnable)
-        .await
-        .map(Some)
+    let input_bytes = runnable.input_bytes;
+    let ran = execute_clustering(table, instant, &plan, runnable).await?;
+    Ok(Some((ran, input_bytes)))
 }
 
 /// One planned group: the slices it reads, all of one partition, and how
@@ -255,16 +285,23 @@ struct PlannedGroup {
     num_output_file_groups: usize,
 }
 
+impl PlannedGroup {
+    /// Bytes on storage of the files the group reads.
+    fn input_bytes(&self) -> u64 {
+        self.slices.iter().map(FileSlice::total_size_bytes).sum()
+    }
+}
+
 /// How `plan` is run: its sort columns and each group's file slices, with
 /// their files sized from storage. Refused with [`CoreError::Unsupported`]
-/// for an execution strategy, layout, sort column or slice this build cannot
-/// run, with [`CoreError::FileGroup`] for a slice whose files are gone, and
-/// with [`CoreError::InvalidValue`] for a clustering parallelism or group size
-/// that does not parse.
+/// for an execution strategy, sort column or slice this build cannot run, with
+/// [`CoreError::FileGroup`] for a slice whose files are gone, and with
+/// [`CoreError::InvalidValue`] when they hold more than `max_input_bytes`.
 async fn planned_groups(
     table: &Table,
     instant: &str,
     plan: &ClusteringPlan,
+    max_input_bytes: Option<u64>,
 ) -> Result<RunnablePlan> {
     let refusal = |reason: String| {
         CoreError::Unsupported(format!("clustering {instant} cannot run: {reason}"))
@@ -290,27 +327,9 @@ async fn planned_groups(
                 .collect()
         })
         .unwrap_or_default();
-    let sorts = !sort_columns.is_empty();
-    if let Some(layout) = table
-        .hudi_configs
-        .as_options()
-        .get(LAYOUT_OPTIMIZE_STRATEGY)
-        && sorts
-        && !layout.trim().eq_ignore_ascii_case("linear")
-    {
-        return Err(refusal(format!(
-            "{LAYOUT_OPTIMIZE_STRATEGY} '{layout}' is not implemented; only linear is"
-        )));
-    }
-    let sort_columns = if sorts {
-        let schema = table.data_schema_for_read().await?;
-        sort_columns
-            .iter()
-            .map(|column| resolve_sort_column(&schema, column).map_err(refusal))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        sort_columns
-    };
+    let sort_columns = resolve_sort_columns(table, &sort_columns)
+        .await
+        .map_err(refusal)?;
     let storage = table.file_system_view.storage.clone();
     let mut sizes: HashMap<String, HashMap<String, u64>> = HashMap::new();
     let mut groups = Vec::new();
@@ -351,15 +370,38 @@ async fn planned_groups(
             num_output_file_groups,
         });
     }
-    // Read here, before the instant moves to inflight, so a value that does
-    // not parse leaves the plan requested rather than failing every run.
-    let (parallelism, budget) = group_admission(table, groups.len())?;
+    let input_bytes = groups.iter().map(PlannedGroup::input_bytes).sum();
+    if let Some(limit) = max_input_bytes
+        && input_bytes > limit
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "clustering {instant} reads {input_bytes} bytes, over max_input_bytes {limit}; \
+             raise the limit, or run it with a distributed engine"
+        )));
+    }
     Ok(RunnablePlan {
         groups,
         sort_columns,
-        parallelism,
-        budget,
+        input_bytes,
     })
+}
+
+/// The table's columns that `columns` name, or why one of them names none.
+pub(crate) async fn resolve_sort_columns(
+    table: &Table,
+    columns: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let schema = table
+        .data_schema_for_read()
+        .await
+        .map_err(|e| format!("the table's schema cannot be read: {e}"))?;
+    columns
+        .iter()
+        .map(|column| resolve_sort_column(&schema, column))
+        .collect()
 }
 
 /// The table column the plan's sort column `column` names, resolved as
@@ -397,10 +439,8 @@ struct RunnablePlan {
     groups: Vec<PlannedGroup>,
     /// The plan's sort columns, named as the table's columns are.
     sort_columns: Vec<String>,
-    /// How many groups are rewritten at once, and the KiB of files on storage
-    /// those groups read between them ([`group_admission`]).
-    parallelism: usize,
-    budget: u32,
+    /// Bytes on storage of the files the plan reads.
+    input_bytes: u64,
 }
 
 /// The file slice `info` names, with its files sized from `listed`.
@@ -509,8 +549,7 @@ async fn execute_clustering(
     let RunnablePlan {
         groups,
         sort_columns,
-        parallelism,
-        budget,
+        input_bytes: _,
     } = runnable;
     crate::write::table_service::start(table, instant, Action::Clustering).await?;
     let storage = table.file_system_view.storage.clone();
@@ -578,7 +617,7 @@ async fn execute_clustering(
 
     let mut replaced_paths = Vec::new();
     let mut partition_to_replace_file_ids: HashMap<String, Vec<String>> = HashMap::new();
-    let admitted = std::sync::Arc::new(tokio::sync::Semaphore::new(budget as usize));
+    let admitted = std::sync::Arc::new(tokio::sync::Semaphore::new(GROUP_BUDGET_KIB as usize));
     let mut tasks = Vec::with_capacity(groups.len());
     for (group, files) in groups.into_iter().zip(outputs) {
         for slice in &group.slices {
@@ -591,7 +630,7 @@ async fn execute_clustering(
                 replaced_paths.push(slice.log_file_relative_path(log)?);
             }
         }
-        let weight = group_weight(&group, budget);
+        let weight = group_weight(group.input_bytes());
         let admitted = admitted.clone();
         let rewrite = rewrite_group_task(ctx.clone(), group, files);
         tasks.push(Box::pin(async move {
@@ -604,7 +643,8 @@ async fn execute_clustering(
             as futures::future::BoxFuture<'static, Result<Vec<WrittenFile>>>);
     }
     let num_replaced_file_groups = partition_to_replace_file_ids.values().map(Vec::len).sum();
-    let results = crate::write::run_write_tasks(tasks, parallelism).await;
+    let results =
+        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
 
     let mut written = Vec::new();
     let mut failure = None;
@@ -742,40 +782,20 @@ async fn failed_run(
 }
 
 const KIB: u64 = 1024;
-const MAX_PARALLELISM: &str = "hoodie.clustering.max.parallelism";
-const MAX_BYTES_PER_GROUP: &str = "hoodie.clustering.plan.strategy.max.bytes.per.group";
-
-/// How many of `groups` groups are rewritten at once, and the budget, in KiB
-/// of their files on storage, that the groups rewritten at once share.
+/// The KiB of files on storage that the groups rewritten at once read between
+/// them.
 ///
 /// A group is held in memory whole while it is sorted, where Java spreads its
-/// groups' jobs over executors. So beside Java's `max.parallelism` (default
-/// 15) and the write task parallelism, the groups at once read at most as
-/// many bytes as the plan let one group read (`max.bytes.per.group`, default
-/// 2 GiB); a larger group runs alone.
-fn group_admission(table: &Table, groups: usize) -> Result<(usize, u32)> {
-    let options = table.hudi_configs.as_options();
-    let parse = |key: &str, default: u64| -> Result<u64> {
-        options.get(key).map_or(Ok(default), |value| {
-            value.trim().parse::<u64>().map_err(|e| {
-                CoreError::InvalidValue(format!("{key} '{value}' is not a count: {e}"))
-            })
-        })
-    };
-    let parallelism = (parse(MAX_PARALLELISM, 15)?.max(1) as usize)
-        .min(crate::write::write_task_parallelism(table))
-        .min(groups.max(1));
-    let budget = parse(MAX_BYTES_PER_GROUP, 2 * 1024 * 1024 * KIB)?
-        .div_ceil(KIB)
-        .clamp(1, u64::from(u32::MAX)) as u32;
-    Ok((parallelism, budget))
-}
+/// groups' jobs over executors. So the groups at once read at most what a plan
+/// lets one group read; a larger group runs alone.
+const GROUP_BUDGET_KIB: u32 = (MAX_GROUP_BYTES as u64 / KIB) as u32;
 
-/// The share of `budget` the group takes while it is rewritten: its files'
-/// size on storage in KiB, at least one and at most the whole budget.
-fn group_weight(group: &PlannedGroup, budget: u32) -> u32 {
-    let bytes: u64 = group.slices.iter().map(FileSlice::total_size_bytes).sum();
-    bytes.div_ceil(KIB).clamp(1, u64::from(budget)) as u32
+/// The share of [`GROUP_BUDGET_KIB`] a group reading `input_bytes` takes while
+/// it is rewritten: at least one, at most all of it.
+pub(super) fn group_weight(input_bytes: u64) -> u32 {
+    input_bytes
+        .div_ceil(KIB)
+        .clamp(1, u64::from(GROUP_BUDGET_KIB)) as u32
 }
 
 /// Rewrite one group: read each of its slices merged, as the file group

@@ -42,7 +42,11 @@ async fn scheduled_with_files_only(
 ) {
     let mut table = clusterable(dir, TableTypeValue::CopyOnWrite, &FILES_ONLY).await;
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let log = dir.join(format!(
         ".hoodie/metadata/files/.files-0000-0_{instant}.log.1_0-0-0"
     ));
@@ -84,7 +88,7 @@ async fn test_run_clustering_overtaken_after_its_check_keeps_the_winners_metadat
                 let path = Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant));
                 std::fs::remove_file(path).unwrap();
                 let mut other = Table::new(&uri).await.unwrap();
-                other.run_clustering(&instant).await.unwrap();
+                other.run_clustering(&instant, None).await.unwrap();
                 *winner_log.lock().unwrap() = Some(std::fs::read(&log).unwrap());
             }
         }),
@@ -95,7 +99,7 @@ async fn test_run_clustering_overtaken_after_its_check_keeps_the_winners_metadat
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     let winner_log = winner_log.lock().unwrap().clone().unwrap();
@@ -162,14 +166,14 @@ async fn test_run_clustering_expired_leaves_the_heartbeat_of_the_runner_holding_
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     assert!(heartbeat.exists(), "the other runner's heartbeat stays");
     assert_eq!(std::fs::read(&log).unwrap(), b"theirs");
 
     let mut third = Table::new(&uri).await.unwrap();
-    let refused = third.run_clustering(&instant).await.unwrap_err();
+    let refused = third.run_clustering(&instant, None).await.unwrap_err();
     assert!(
         matches!(refused, CoreError::WriteConflict { .. }),
         "{refused}"
@@ -228,13 +232,13 @@ async fn test_run_clustering_dropped_after_expiry_reads_the_new_claim_as_live() 
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
     tokio::select! {
-        result = stalled.run_clustering(&instant) => panic!("the run ended: {result:?}"),
+        result = stalled.run_clustering(&instant, None) => panic!("the run ended: {result:?}"),
         claimed = claimed_rx => claimed.unwrap(),
     }
     assert!(!store.is_armed());
     assert!(heartbeat.exists(), "the other runner's heartbeat stays");
 
-    let refused = stalled.run_clustering(&instant).await.unwrap_err();
+    let refused = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(
         matches!(refused, CoreError::WriteConflict { .. }),
         "{refused}"
@@ -250,7 +254,11 @@ async fn test_run_clustering_dropped_after_expiry_reads_the_new_claim_as_live() 
 async fn test_claim_waits_for_a_pending_stop_outside_the_table_lock() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let instant = instant.as_str();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let store = crate::storage::fault::BeforeRequestStore::before_delete(
@@ -307,7 +315,11 @@ async fn test_run_clustering_refused_for_a_metadata_log_removes_the_others_it_st
         &[("hoodie.metadata.enable", "true")],
     )
     .await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let metadata = dir.path().join(".hoodie/metadata");
     let log = metadata.join(format!("files/.files-0000-0_{instant}.log.1_0-0-0"));
     let store = crate::storage::fault::BeforeRequestStore::before_put(
@@ -332,7 +344,7 @@ async fn test_run_clustering_refused_for_a_metadata_log_removes_the_others_it_st
         .build()
         .await
         .unwrap();
-    let error = runner.run_clustering(&instant).await.unwrap_err();
+    let error = runner.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     assert_eq!(std::fs::read(&log).unwrap(), b"theirs");
@@ -389,7 +401,11 @@ async fn refused_runner_keeps_the_winners_logs(same_bytes: bool) {
     )
     .await;
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let metadata = dir.path().join(".hoodie/metadata");
     let suffix = format!("_{instant}.log.1_0-0-0");
     // The stalled runner's logs other than the files partition's, which it
@@ -457,7 +473,7 @@ async fn refused_runner_keeps_the_winners_logs(same_bytes: bool) {
                 let path = Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant));
                 std::fs::remove_file(path).unwrap();
                 let mut other = Table::new(&uri).await.unwrap();
-                other.run_clustering(&instant).await.unwrap();
+                other.run_clustering(&instant, None).await.unwrap();
                 if same_bytes {
                     std::fs::write(&partition_stats, &refused_bytes).unwrap();
                 }
@@ -478,7 +494,7 @@ async fn refused_runner_keeps_the_winners_logs(same_bytes: bool) {
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     let winner_logs = winner_logs.lock().unwrap().clone().unwrap();
@@ -524,7 +540,11 @@ async fn test_run_clustering_refused_while_another_runner_holds_it_keeps_the_log
         &[("hoodie.metadata.enable", "true")],
     )
     .await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let metadata = dir.path().join(".hoodie/metadata");
     let files_log = metadata.join(format!("files/.files-0000-0_{instant}.log.1_0-0-0"));
     let partition_stats_log = metadata.join(format!(
@@ -582,7 +602,7 @@ async fn test_run_clustering_refused_while_another_runner_holds_it_keeps_the_log
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     let bytes = held_bytes.lock().unwrap().clone().unwrap();
@@ -600,7 +620,11 @@ async fn scheduled_clustering(dir: &Path) -> (Table, String) {
         &[("hoodie.metadata.enable", "true")],
     )
     .await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     (table, instant)
 }
 
@@ -640,7 +664,7 @@ async fn test_run_clustering_removes_a_stale_runners_log_its_commit_does_not_nam
         .build()
         .await
         .unwrap();
-    running.run_clustering(&instant).await.unwrap();
+    running.run_clustering(&instant, None).await.unwrap();
     assert!(!store.is_armed());
     assert!(!stray.exists(), "the stale log was committed");
     assert_metadata_commit_logs_exist(dir.path(), &instant);
@@ -710,7 +734,7 @@ async fn test_run_clustering_refused_after_a_takeover_removes_its_uncommitted_lo
                 )
                 .unwrap();
                 let mut other = Table::new(&uri).await.unwrap();
-                other.run_clustering(&instant).await.unwrap();
+                other.run_clustering(&instant, None).await.unwrap();
                 // The other runner never wrote this file group: its log
                 // and its write stat go, and the stalled runner's log
                 // lands there after the instant completed.
@@ -751,7 +775,7 @@ async fn test_run_clustering_refused_after_a_takeover_removes_its_uncommitted_lo
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("already exists"), "{error}");
     let log = uncommitted.lock().unwrap().clone().unwrap();
@@ -805,7 +829,7 @@ async fn fails_to_remove_a_stray_file(data_file: bool) {
         .build()
         .await
         .unwrap();
-    running.run_clustering(&instant).await.unwrap_err();
+    running.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert_eq!(
         data_files_of(dir.path(), &instant).len(),
@@ -929,7 +953,7 @@ async fn ends_after_a_takeover_at_its_column_stats_log(definitions_fail: bool) {
                 )
                 .unwrap();
                 let mut other = Table::new(&uri).await.unwrap();
-                other.run_clustering(&instant).await.unwrap();
+                other.run_clustering(&instant, None).await.unwrap();
                 // The other runner never wrote the held file group: its log
                 // and write stat go, so the stalled put lands there.
                 let log = metadata.join("column_stats").join(&held_name);
@@ -965,7 +989,7 @@ async fn ends_after_a_takeover_at_its_column_stats_log(definitions_fail: bool) {
         .await
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert_eq!(definitions.is_armed(), !definitions_fail);
     assert_eq!(
@@ -1061,7 +1085,7 @@ async fn test_run_clustering_expired_keeps_the_metadata_logs_of_the_runner_holdi
                     heartbeats.lock().unwrap().clone().unwrap();
                 stalled.expire_for_test(&instant);
                 std::fs::remove_file(&heartbeat).unwrap();
-                let run = tokio::spawn(async move { other.run_clustering(&instant).await });
+                let run = tokio::spawn(async move { other.run_clustering(&instant, None).await });
                 *other_run.lock().unwrap() = Some(run);
                 paused_rx.await.unwrap();
                 *other_log.lock().unwrap() = Some(std::fs::read(&log).unwrap());
@@ -1075,7 +1099,7 @@ async fn test_run_clustering_expired_keeps_the_metadata_logs_of_the_runner_holdi
         .unwrap();
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
 
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(error.to_string().contains("heartbeat expired"), "{error}");
     let other_log = other_log.lock().unwrap().clone().unwrap();
@@ -1114,7 +1138,10 @@ async fn test_cluster_resumes_a_crashed_revert_of_a_clustering() {
             .build()
             .await
             .unwrap();
-    reverting.cluster().await.unwrap_err();
+    reverting
+        .cluster(&ClusteringOptions::default())
+        .await
+        .unwrap_err();
     assert!(!store.is_armed());
     let pending_rollback = timeline_names(dir.path())
         .into_iter()
@@ -1122,7 +1149,7 @@ async fn test_cluster_resumes_a_crashed_revert_of_a_clustering() {
         .unwrap();
 
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let result = table.cluster().await.unwrap();
+    let result = table.cluster(&ClusteringOptions::default()).await.unwrap();
     assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
     let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
     assert_eq!(rollbacks, 1);
@@ -1164,7 +1191,10 @@ async fn test_cluster_rolls_back_again_a_clustering_whose_revert_left_it_infligh
             .build()
             .await
             .unwrap();
-    reverting.cluster().await.unwrap_err();
+    reverting
+        .cluster(&ClusteringOptions::default())
+        .await
+        .unwrap_err();
     assert!(!store.is_armed());
     assert_eq!(completed_rollbacks_of(dir.path(), &crashed), 1);
     let inflight = dir
@@ -1177,7 +1207,7 @@ async fn test_cluster_rolls_back_again_a_clustering_whose_revert_left_it_infligh
     }
 
     let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
-    let result = table.cluster().await.unwrap();
+    let result = table.cluster(&ClusteringOptions::default()).await.unwrap();
     assert_eq!(result.requested_time.as_deref(), Some(crashed.as_str()));
     assert_eq!(completed_rollbacks_of(dir.path(), &crashed), 2);
     assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
@@ -1262,10 +1292,14 @@ async fn finishes_the_rollback_without_a_plan(
 
     let uri = dir.path().to_str().unwrap();
     if let Some(store) = interrupting {
-        open_over(uri, store).await.cluster().await.unwrap_err();
+        open_over(uri, store)
+            .await
+            .cluster(&ClusteringOptions::default())
+            .await
+            .unwrap_err();
     }
     let mut table = Table::new(uri).await.unwrap();
-    let result = table.cluster().await.unwrap();
+    let result = table.cluster(&ClusteringOptions::default()).await.unwrap();
     let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
     assert_eq!(rollbacks, 1);
     assert!(
@@ -1292,7 +1326,7 @@ async fn finishes_the_rollback_without_a_plan(
 /// A table at `uri` over `store` whose clusterings rewrite one group at a time.
 async fn open_over(uri: &str, store: Arc<dyn object_store::ObjectStore>) -> Table {
     crate::table::builder::TableBuilder::from_base_uri(uri)
-        .with_option("hoodie.clustering.max.parallelism", "1")
+        .with_option("hoodie.write.task.parallelism", "1")
         .with_object_store(store)
         .build()
         .await
@@ -1309,7 +1343,11 @@ async fn test_run_clustering_expired_before_its_revert_keeps_the_winners_files()
     let uri = dir.path().to_str().unwrap().to_string();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let heartbeats = Arc::new(std::sync::Mutex::new(None));
     let winner = Arc::new(std::sync::Mutex::new(None));
     let (committing_tx, committing_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1345,7 +1383,7 @@ async fn test_run_clustering_expired_before_its_revert_keeps_the_winners_files()
                 );
                 *winner.lock().unwrap() = Some(tokio::spawn(async move {
                     let mut other = open_over(&uri, committing).await;
-                    other.run_clustering(&instant).await
+                    other.run_clustering(&instant, None).await
                 }));
                 committing_rx.await.unwrap();
             }
@@ -1355,7 +1393,7 @@ async fn test_run_clustering_expired_before_its_revert_keeps_the_winners_files()
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
     let mut run = tokio::spawn({
         let instant = instant.clone();
-        async move { stalled.run_clustering(&instant).await }
+        async move { stalled.run_clustering(&instant, None).await }
     });
     // The winner commits under the table lock, so the stalled runner either
     // waits for it or, taking no lock, ends first.
@@ -1405,7 +1443,7 @@ async fn test_run_clustering_expired_during_its_revert_deletes_nothing() {
     );
     let mut stalled = open_over(&uri, store.clone()).await;
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&crashed).await.unwrap_err();
+    let error = stalled.run_clustering(&crashed, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
     assert_eq!(data_files_of(dir.path(), &crashed), crashed_files);
@@ -1416,7 +1454,7 @@ async fn test_run_clustering_expired_during_its_revert_deletes_nothing() {
     )
     .unwrap();
     let mut table = Table::new(&uri).await.unwrap();
-    table.run_clustering(&crashed).await.unwrap();
+    table.run_clustering(&crashed, None).await.unwrap();
     assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
 }
 
@@ -1431,7 +1469,11 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
     let uri = dir.path().to_str().unwrap().to_string();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let heartbeats = Arc::new(std::sync::Mutex::new(None));
     let data_puts = BeforeRequestStore::before_put(
         Arc::new(object_store::local::LocalFileSystem::new()),
@@ -1467,7 +1509,7 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
                     },
                 );
                 let mut other = open_over(&uri, failing.clone()).await;
-                other.run_clustering(&instant).await.unwrap_err();
+                other.run_clustering(&instant, None).await.unwrap_err();
                 assert!(!failing.is_armed());
                 assert_eq!(data_files_of(Path::new(&uri), &instant).len(), 1);
             }
@@ -1475,13 +1517,13 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
     );
     let mut stalled = open_over(&uri, store.clone()).await;
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
     assert!(data_puts.is_armed(), "the overtaken runner put a data file");
 
     let mut table = Table::new(&uri).await.unwrap();
-    table.run_clustering(&instant).await.unwrap();
+    table.run_clustering(&instant, None).await.unwrap();
     assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
     // Listed from storage, where a file no commit names would show.
     let listed = Table::new_with_options(&uri, [("hoodie.metadata.enable", "false")])
@@ -1504,7 +1546,11 @@ async fn test_run_clustering_overtaken_by_a_clone_leaves_the_clones_heartbeat() 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let heartbeat = dir
         .path()
         .join(crate::write::heartbeat::heartbeat_path(&instant));
@@ -1538,7 +1584,7 @@ async fn test_run_clustering_overtaken_by_a_clone_leaves_the_clones_heartbeat() 
     );
     let mut stalled = open_over(&uri, store).await;
     *clone.lock().unwrap() = Some(stalled.clone());
-    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!claiming.is_armed());
     assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
 
@@ -1574,7 +1620,11 @@ async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes(
     let options = [("hoodie.metadata.enable", "false")];
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let is_data_file =
         |location: &object_store::path::Path| location.as_ref().ends_with(".parquet");
     let local = || Arc::new(object_store::local::LocalFileSystem::new());
@@ -1618,7 +1668,10 @@ async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes(
                 )
                 .unwrap();
                 *winner.lock().unwrap() = Some(tokio::spawn(async move {
-                    open_over(&uri, gated).await.run_clustering(&instant).await
+                    open_over(&uri, gated)
+                        .await
+                        .run_clustering(&instant, None)
+                        .await
                 }));
                 writing_rx.await.unwrap();
             }
@@ -1628,7 +1681,7 @@ async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes(
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
     let run = tokio::spawn({
         let instant = instant.clone();
-        async move { stalled.run_clustering(&instant).await }
+        async move { stalled.run_clustering(&instant, None).await }
     });
     removing_rx.await.unwrap();
     run.abort();
@@ -1661,7 +1714,11 @@ async fn test_run_clustering_finishing_a_rollback_of_a_requested_one_keeps_its_h
         let options = [("hoodie.metadata.enable", metadata)];
         let mut table = clusterable(dir.path(), table_type.clone(), &options).await;
         let before = without_files(&snapshot(&table).await);
-        let instant = table.schedule_clustering().await.unwrap().unwrap();
+        let instant = table
+            .schedule_clustering(&ClusteringOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
         leave_pending_rollback(dir.path(), &instant, &[]).await;
 
         let claimed = Arc::new(std::sync::Mutex::new(None));
@@ -1691,7 +1748,7 @@ async fn test_run_clustering_finishing_a_rollback_of_a_requested_one_keeps_its_h
             }),
         );
         let mut running = open_over(&uri, store).await;
-        running.run_clustering(&instant).await.unwrap();
+        running.run_clustering(&instant, None).await.unwrap();
 
         assert_eq!(completed_rollbacks_of(dir.path(), &instant), 1);
         assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
@@ -1713,10 +1770,14 @@ async fn test_run_clustering_removes_a_stray_file_where_it_writes_no_rows() {
     let mut table = clusterable(dir.path(), TableTypeValue::MergeOnRead, &[]).await;
     table.delete("city = 'ny'").await.unwrap();
     let before = without_files(&snapshot(&table).await);
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let stray = dir.path().join(format!("city=ny/stray_{instant}.parquet"));
     std::fs::write(&stray, b"stale runner's").unwrap();
-    let result = table.run_clustering(&instant).await.unwrap();
+    let result = table.run_clustering(&instant, None).await.unwrap();
     assert_eq!(result.num_replaced_file_groups, 4);
     assert_eq!(result.num_new_file_groups, 1);
     assert!(!stray.exists());

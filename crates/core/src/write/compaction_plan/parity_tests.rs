@@ -109,12 +109,11 @@ fn rewind(dir: &Path, before: &str, layout_two: bool) {
 }
 
 /// The plan Spark wrote at `instant`, and the plan this crate builds for the
-/// rewound copy of `fixture` at the same instant with `options`.
+/// rewound copy of `fixture` at the same instant with default options.
 async fn plans(
     fixture: &str,
     instant: &str,
     layout_two: bool,
-    options: &[(&str, &str)],
 ) -> (CompactionPlan, Option<CompactionPlan>) {
     let timeline = if layout_two {
         ".hoodie/timeline"
@@ -128,16 +127,16 @@ async fn plans(
     let dir = temp.path().join("table");
     copy_dir(Path::new(fixture), &dir);
     rewind(&dir, instant, layout_two);
-    let mut table_options = vec![("hoodie.metadata.enable", "false")];
-    table_options.extend_from_slice(options);
-    let mut table = Table::new_with_options(dir.to_str().unwrap(), table_options)
+    let options = [("hoodie.metadata.enable", "false")];
+    let mut table = Table::new_with_options(dir.to_str().unwrap(), options)
         .await
         .unwrap();
-    let config = CompactionScheduleConfig::from_options(&table.hudi_configs.as_options()).unwrap();
-    let snapshot = CompactionSnapshot::from_table(&mut table, instant)
-        .await
-        .unwrap();
-    let ours = plan_compaction(&snapshot, instant, &config, java.extra_metadata.as_ref()).unwrap();
+    let snapshot = CompactionSnapshot::from_table(&mut table).await.unwrap();
+    let mut ours = plan_compaction(&snapshot, instant, &CompactionOptions::default()).unwrap();
+    // The writer's own entries, which are not part of the planning.
+    if let Some(plan) = &mut ours {
+        plan.extra_metadata = java.extra_metadata.clone();
+    }
     // The Avro bytes this crate writes read back as the same plan.
     if let Some(plan) = &ours {
         let bytes = plan.to_avro_bytes().unwrap();
@@ -146,44 +145,31 @@ async fn plans(
     (java, ours)
 }
 
-async fn assert_parity(fixture: &str, instant: &str, layout_two: bool, options: &[(&str, &str)]) {
-    let (java, ours) = plans(fixture, instant, layout_two, options).await;
+async fn assert_parity(fixture: &str, instant: &str, layout_two: bool) {
+    let (java, ours) = plans(fixture, instant, layout_two).await;
     assert_eq!(ours.as_ref(), Some(&java), "plan of {fixture} at {instant}");
 }
 
-/// Table version 6, timeline layout 1, non-partitioned: two delta commits,
-/// so Spark scheduled with `max.delta.commits` at most 2.
+/// Table version 6, timeline layout 1, non-partitioned, two delta commits.
 #[tokio::test]
 async fn test_plan_matches_spark_v6_pending_compaction() {
     let fixture = QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro();
-    let options = [("hoodie.compact.inline.max.delta.commits", "2")];
-    assert_parity(&fixture, "20261107230653491", false, &options).await;
-    // One more required delta commit and Java's trigger does not fire.
-    let (_, ours) = plans(
-        &fixture,
-        "20261107230653491",
-        false,
-        &[("hoodie.compact.inline.max.delta.commits", "3")],
-    )
-    .await;
-    assert_eq!(ours, None);
+    assert_parity(&fixture, "20261107230653491", false).await;
 }
 
-/// Table version 8, partitioned, with Java's default
-/// trigger: five delta commits and no earlier compaction. Three file groups,
+/// Table version 8, partitioned, no earlier compaction: three file groups,
 /// ordered by total log size.
 #[tokio::test]
 async fn test_plan_matches_spark_v8_trips() {
     let fixture = QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro();
-    assert_parity(&fixture, "20251220210129235", true, &[]).await;
+    assert_parity(&fixture, "20251220210129235", true).await;
 }
 
 /// Table version 9, non-partitioned, three delta commits.
 #[tokio::test]
 async fn test_plan_matches_spark_v9_compacted_incremental() {
     let fixture = QuickstartTripsTable::V9MorCompactedIncremental.path_to_mor_avro();
-    let options = [("hoodie.compact.inline.max.delta.commits", "3")];
-    assert_parity(&fixture, "20260807223529164", true, &options).await;
+    assert_parity(&fixture, "20260807223529164", true).await;
 }
 
 /// Table version 9, partitioned, a clustering before the compaction: only
@@ -191,21 +177,21 @@ async fn test_plan_matches_spark_v9_compacted_incremental() {
 #[tokio::test]
 async fn test_plan_matches_spark_v9_txns_simple() {
     let fixture = SampleTable::V9TxnsSimpleMeta.path_to_mor_avro();
-    assert_parity(&fixture, "20260307162618152", true, &[]).await;
+    assert_parity(&fixture, "20260307162618152", true).await;
 }
 
 /// Table version 9, complex key generator, partitioned.
 #[tokio::test]
 async fn test_plan_matches_spark_v9_txns_complex() {
     let fixture = SampleTable::V9TxnsComplexMeta.path_to_mor_avro();
-    assert_parity(&fixture, "20260307162648587", true, &[]).await;
+    assert_parity(&fixture, "20260307162648587", true).await;
 }
 
 /// Table version 9, non-partitioned, five log files in one file group.
 #[tokio::test]
 async fn test_plan_matches_spark_v9_txns_nonpart() {
     let fixture = SampleTable::V9TxnsNonpartMeta.path_to_mor_avro();
-    assert_parity(&fixture, "20260307162714722", true, &[]).await;
+    assert_parity(&fixture, "20260307162714722", true).await;
 }
 
 /// Planning lists the timeline once on both layouts, so the pending file
@@ -241,9 +227,7 @@ async fn test_planning_lists_the_timeline_once() {
         };
         let before = timeline_lists();
         assert!(before > 0, "{fixture}: {:?}", requests.listed_prefixes());
-        CompactionSnapshot::from_table(&mut table, "20990101000000000")
-            .await
-            .unwrap();
+        CompactionSnapshot::from_table(&mut table).await.unwrap();
         assert_eq!(timeline_lists() - before, 1, "{fixture}");
     }
 }

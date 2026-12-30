@@ -125,26 +125,43 @@ None
 
 ## Clustering
 
-`schedule_clustering()` plans a clustering with Apache Hudi's default size-based strategy and
-the table's `hoodie.clustering.*` options, as `plan_clustering()` previews it, and stores the plan
-as a requested clustering instant. It returns the instant time, or `None` when there is nothing
-to cluster. The clustering API is marked experimental.
+`schedule_clustering()` plans to rewrite small file groups together, as `plan_clustering()`
+previews it, and stores the plan as a requested clustering instant. It returns the instant time,
+or `None` when there is nothing to cluster. The clustering API is marked experimental.
 
 `run_clustering(instant)` runs a pending plan, whichever engine scheduled it: it reads each
-planned file slice merged, sorts the rows of each group by
-`hoodie.clustering.plan.strategy.sort.columns` when set, writes them into the plan's number of
-new file groups and completes the instant as a replace commit that retires the planned file
-groups. Rows keep their commit time, so clustering adds nothing to
-[incremental reads](incremental-reads.md). `cluster()` works as Hudi's Java client clusters
-inline: it runs any clustering left pending, then schedules one and runs it.
+planned file slice merged, sorts the rows of each group by the plan's sort columns, writes them
+into the plan's number of new file groups and completes the instant as a replace commit that
+retires the planned file groups. Rows keep their commit time, so clustering adds nothing to
+[incremental reads](incremental-reads.md). `cluster()` runs any clustering left pending, then
+schedules one and runs it.
 
 ```python
-instant = table.schedule_clustering()
+instant = table.schedule_clustering(sort_columns=["city", "ts"])
 result = table.run_clustering(instant)
 print(result.num_replaced_file_groups, result.num_new_file_groups)
 
-table.cluster()
+while table.cluster(max_input_bytes=20 * 1024**3).requested_time:
+    pass
 ```
+
+`plan_clustering()`, `schedule_clustering()` and `cluster()` take the same keyword arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `sort_columns` | none | Columns to sort each group's rows by |
+| `partitions` | those written since the last clustering, and those it left out | Partitions to cluster, by relative path |
+| `small_file_bytes` | 300 MiB | Take only file groups whose base file is smaller |
+| `target_file_bytes` | 1 GiB | Size of the input each new file is written for |
+| `max_input_bytes` | 100 GiB | The most stored bytes one clustering reads; `None` sets no limit |
+
+A clustering takes the groups that fit `max_input_bytes` and records the partitions of the rest,
+which the next clustering takes up. If none fits, it fails before writing anything. The table's
+`hoodie.clustering.*` configs are not applied; a warning names the ones that are set.
+
+`cluster()` counts the pending plans it runs against `max_input_bytes` too, and leaves one that
+does not fit pending. `run_clustering()` takes `max_input_bytes` as well and refuses a plan that
+reads more.
 
 A clustering that crashed is rolled back and run again from its plan once its heartbeat
 expires. A commit another process makes to one of the planned file groups after the plan was made,
@@ -152,7 +169,7 @@ such as by a write that started before it, does not stop the clustering, which d
 change, as Spark's does with a single writer. Only the default sort-and-size execution strategy is
 implemented, with linear sort order; a plan of another strategy is refused and stays pending
 for Spark. Each output group is written as one Parquet file, where Spark rolls over to a new
-file at `hoodie.clustering.plan.strategy.target.file.max.bytes`.
+file at its target file size.
 
 ## Timeline archival
 
