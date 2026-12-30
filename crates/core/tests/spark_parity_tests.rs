@@ -16,18 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Spark-in-the-loop parity harness.
-//!
-//! Gated behind `HUDI_SPARK_PARITY=1` (needs a local Spark + Hudi bundle; see
-//! `scripts/parity/README.md`). Run with `make parity`.
-//!
-//! Scenarios: hudi-rs writes → Spark reads; Spark writes → rs reads;
-//! Spark table services on rs-written tables; interleaved writers; Java index
-//! lookups and Spark SQL DML on rs-written tables.
-//!
-//! MDT HFile interop is exercised here too: whenever Spark reads or compacts
-//! an rs-written table with metadata enabled, its native HFile reader parses
-//! the rs-written MDT base files and log blocks.
+//! Spark-in-the-loop parity tests: hudi-rs and Spark read, write and service the same tables.
+//! Run with `make parity`; `scripts/parity/README.md` has the requirements and most scenarios.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -369,9 +359,7 @@ fn row(id: &str, part: Option<&str>, ts: i64, value: i64) -> Row {
     (id.to_string(), part.map(str::to_string), ts, value)
 }
 
-// ---------------------------------------------------------------------------
-// Scenario A: hudi-rs writes → Spark reads.
-// ---------------------------------------------------------------------------
+// Scenario A: hudi-rs writes, Spark reads.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_a_rs_writes_spark_reads() {
@@ -422,9 +410,7 @@ async fn parity_a_rs_writes_spark_reads() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scenario B: Spark writes → hudi-rs reads.
-// ---------------------------------------------------------------------------
+// Scenario B: Spark writes, hudi-rs reads.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_b_spark_writes_rs_reads() {
@@ -486,9 +472,7 @@ async fn parity_b_spark_writes_rs_reads() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scenario C: Spark table services on hudi-rs-written tables.
-// ---------------------------------------------------------------------------
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_c_spark_services_on_rs_tables() {
@@ -612,9 +596,7 @@ async fn parity_c_spark_services_on_rs_tables() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scenario M: rs writes while a Spark clustering is pending, then Spark runs it.
-// ---------------------------------------------------------------------------
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_m_rs_writes_around_a_pending_spark_clustering() {
@@ -744,9 +726,7 @@ async fn parity_m_rs_writes_around_a_pending_spark_clustering() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scenario D: interleaved writers.
-// ---------------------------------------------------------------------------
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_d_interleaved_writers() {
@@ -842,10 +822,8 @@ async fn parity_d_interleaved_writers() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scenario G: Spark data skipping over column_stats / partition_stats that rs
-// wrote, alone and mixed with Spark's own stats in one partition.
-// ---------------------------------------------------------------------------
+// Scenario G: Spark data skipping over the column_stats and partition_stats rs wrote, alone and
+// mixed with Spark's own stats in one partition.
 fn spark_read_where(env: &SparkEnv, path: &Path, filter: &str) -> Vec<Row> {
     spark_read_mode(env, path, &["--where", filter])
 }
@@ -913,11 +891,8 @@ async fn parity_g_data_skipping_on_rs_stats() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scenario E: mixed-operation workload with enough commits for timeline
-// archival, 5 partitions, tens of file groups — verified across snapshot,
-// time-travel, and incremental queries in both engines.
-// ---------------------------------------------------------------------------
+// Scenario E: a mixed workload with enough commits for timeline archival, checked with snapshot,
+// time-travel and incremental queries in both engines.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_e_mixed_workload_archival_and_query_types() {
@@ -1091,11 +1066,7 @@ async fn parity_e_mixed_workload_archival_and_query_types() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scenario F: CDC-enabled Spark table — rs snapshot reads must tolerate CDC
-// artifacts; Spark CDC read sanity-checked. (rs-side CDC-format incremental
-// queries are not yet implemented.)
-// ---------------------------------------------------------------------------
+// Scenario F: a CDC-enabled Spark table. rs snapshot reads must tolerate the CDC files.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_f_cdc_enabled_spark_table() {
@@ -1148,9 +1119,7 @@ async fn parity_f_cdc_enabled_spark_table() {
         "rs snapshot must tolerate CDC artifacts"
     );
 
-    // Spark CDC read sanity: the raw CDC dump must be non-empty (update +
-    // delete after `begin`). Row shape differs from the harness Row type, so
-    // only presence is asserted here.
+    // A CDC row does not have the shape of `Row`, so only its presence is asserted.
     let out = path.with_extension("spark_cdc.json");
     run_spark(
         &env,
@@ -1174,10 +1143,7 @@ async fn parity_f_cdc_enabled_spark_table() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Scenario H: append on a table version 6 table (timeline layout v1) →
-// Spark reads.
-// ---------------------------------------------------------------------------
+// Scenario H: append on a table version 6 table (timeline layout 1), read by Spark.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_h_append_table_version_6_spark_reads() {
@@ -1226,11 +1192,8 @@ async fn parity_h_append_table_version_6_spark_reads() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Scenario I: Java index lookups on rs-written tables. Spark upserts with each
-// index type must find every key rs wrote (base files, rs inserts, rs updates)
-// and re-insert a key rs deleted, without duplicating any of them.
-// ---------------------------------------------------------------------------
+// Scenario I: Spark upserts with each index type find every key rs wrote and re-insert a key rs
+// deleted, without duplicates.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_i_java_index_lookups_on_rs_tables() {
@@ -1311,9 +1274,8 @@ async fn parity_i_java_index_lookups_on_rs_tables() {
         }
     }
 
-    // Java's bloom index tests a key against the footer range with
-    // String.compareTo; these keys sort differently in UTF-8. With small-file
-    // packing off, a missed lookup writes a duplicate instead of merging.
+    // Java's bloom index compares a key with the footer range by `String.compareTo`, which orders
+    // these keys differently than UTF-8. With packing off, a missed lookup writes a duplicate.
     let dir = tempdir().unwrap();
     let path = dir.path().join("t");
     let mut table = rs_create_with(&path, TableTypeValue::CopyOnWrite, true, &[BLOOM_FOOTER]).await;
@@ -1350,10 +1312,7 @@ async fn parity_i_java_index_lookups_on_rs_tables() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Scenario J: Spark SQL UPDATE, DELETE and INSERT on rs-written tables from a
-// non-default database, then rs writes on top of Spark's commits.
-// ---------------------------------------------------------------------------
+// Scenario J: Spark SQL DML on rs-written tables in a non-default database, then rs writes.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_j_spark_sql_dml_on_rs_tables() {
@@ -1446,11 +1405,8 @@ async fn parity_j_spark_sql_dml_on_rs_tables() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scenario K: rs compaction of rs-written MOR tables, read and written by
-// Spark; a compaction plan rs left pending is readable by Spark and rolled
-// back by the next rs compaction.
-// ---------------------------------------------------------------------------
+// Scenario K: rs compaction of an rs-written MOR table that Spark reads and writes too, also with
+// an rs compaction plan pending.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_k_rs_compaction_spark_interop() {
@@ -1461,9 +1417,8 @@ async fn parity_k_rs_compaction_spark_interop() {
     let dir = tempdir().unwrap();
     let path = dir.path();
     rs_create(path, TableTypeValue::MergeOnRead, true).await;
-    // rs handles compact the metadata table every two delta commits, so the
-    // Spark reads below, which run with and without the metadata table, read
-    // rs-compacted metadata base files.
+    // Compacts the metadata table every two delta commits, so the Spark reads below use metadata
+    // base files that rs compacted.
     let open = || async {
         Table::new_with_options(path.to_str().unwrap(), [(MDT_COMPACT_EVERY, "2")])
             .await
@@ -1531,9 +1486,8 @@ async fn parity_k_rs_compaction_spark_interop() {
         "spark read after its upsert on the compacted table"
     );
 
-    // rs compacts Spark's log files along with its own. A file slice without
-    // log files is a small-file candidate Spark rewrites as a new base file,
-    // so rs logs to the sf group first and Spark's update then appends a log.
+    // Spark rewrites a file slice without log files as a small file, so rs logs to the sf group
+    // first and Spark's update then appends a log.
     let mut table = open().await;
     table
         .upsert([batch(&[row("a", Some("sf"), 4, 13)])])
@@ -1584,9 +1538,7 @@ async fn parity_k_rs_compaction_spark_interop() {
         "spark read after rs compacted its logs"
     );
 
-    // A compaction rs requested and never completed, as a crash leaves it:
-    // Spark reads through the pending plan, and the next rs compaction rolls
-    // it back before compacting.
+    // A compaction that rs requested and never completed, as a crash leaves it.
     table
         .upsert([batch(&[row("e", Some("sf"), 3, 52)])])
         .await
@@ -1701,10 +1653,8 @@ async fn rs_writes_spark_reads_variant() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Scenario L: rs archives on a table that Spark compacts the metadata table
-// of, then Spark archives the metadata timeline.
-// ---------------------------------------------------------------------------
+// Scenario L: rs archival on a table whose metadata table Spark compacts, then a Spark write
+// that archives the metadata timeline.
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_l_rs_archival_keeps_commits_the_metadata_table_needs() {
@@ -1811,10 +1761,7 @@ fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Scenario N: savepoints across engines. N2: rs lists a Spark savepoint and
-// its archival stops at it.
-// ---------------------------------------------------------------------------
+// Scenario N: rs lists a Spark savepoint, and its archival stops at it.
 
 fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
     let path = path.to_string_lossy().to_string();

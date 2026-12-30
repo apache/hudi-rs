@@ -15,22 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `fg-gen` — generate a copy-on-write Hudi table of a target size.
-//!
-//! Exists because the memory benchmark needs roughly a gigabyte spread over
-//! several file groups, and a gigabyte cannot be committed to the repository —
-//! the checked-in fixtures are tens of kilobytes. So the data is produced on
-//! demand and thrown away.
-//!
-//! The table is **table version 6, timeline layout 1**, whose commit metadata is
-//! JSON. Version 8 encodes it as Avro, which a generator would have to
-//! reimplement; the read path under test does not depend on which, so the
-//! simpler one is the honest choice.
-//!
-//! ```text
-//! cargo run --release -p fg-bench --bin fg-gen -- \
-//!     --out /tmp/bench_table --files 10 --total-bytes 1073741824
-//! ```
+//! `fg-gen`: generates a table version 6 Hudi table, whose commit metadata is JSON, not Avro.
+//! Example: `fg-gen --out /tmp/bench_table --files 10 --total-bytes 1073741824`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -108,13 +94,7 @@ fn be64(n: u64) -> [u8; 8] {
     n.to_be_bytes()
 }
 
-/// One Hudi log file holding a single Avro data block.
-///
-/// Framing, read off the decoder rather than guessed: the outer block is
-/// `#HUDI#`, an 8-byte length, version 1, block type 3 (`AvroData`), the header
-/// map, an 8-byte content length, the content, a footer count and a trailing
-/// total length. The content itself is a 4-byte log-block version (V3 = 3), a
-/// 4-byte record count, then each record length-prefixed.
+/// Write one Hudi log file holding a single Avro data block, and return its size in bytes.
 fn write_log_file(path: &Path, start_key: u64, records: usize) -> u64 {
     use apache_avro::types::Value;
 
@@ -214,9 +194,7 @@ fn schema() -> Arc<Schema> {
     ]))
 }
 
-/// One row is about this many bytes on disk once written. Measured from the
-/// first file rather than assumed, so `--total-bytes` lands close on any
-/// platform and compression setting.
+/// `rows` rows whose keys count up from `from`.
 fn batch(from: u64, rows: usize) -> RecordBatch {
     let keys: Vec<String> = (0..rows)
         .map(|i| format!("uuid{:012}", from + i as u64))
@@ -305,10 +283,8 @@ fn run(args: &Args) -> Result<(), String> {
                 args.log_records,
             );
             log_bytes += this_log;
-            // `baseFile` as well as `path`: schema resolution reads the first
-            // write stat's `path`, gets nothing from a `.log.` extension, and
-            // falls through to the base file. Without it a generated table has
-            // no resolvable schema once the delta commit becomes the latest.
+            // Schema resolution cannot read a `.log.` path, so it falls back to the `baseFile` of
+            // the first write stat.
             log_stats.push(format!(
                 r#"{{"fileId":"{file_id}","path":"{log_name}","baseFile":"{name}",
                    "prevCommit":"{INSTANT}","numWrites":{records},"numDeletes":0,
@@ -344,12 +320,8 @@ fn run(args: &Args) -> Result<(), String> {
     );
     fs::write(root.join(format!(".hoodie/{INSTANT}.commit")), commit).map_err(|e| e.to_string())?;
 
-    // The log blocks carry LOG_INSTANT, and a read through `Table` gates a log
-    // block on its instant having completed. Writing only the base commit left
-    // the generated table readable through a standalone `FileGroupReader` --
-    // which has no timeline and so admits every block -- while `Table::read`
-    // silently dropped every log record. The delta commit is what makes the two
-    // paths agree.
+    // A read through `Table` drops log blocks whose instant has not completed, so the log files
+    // need a delta commit at LOG_INSTANT.
     if !log_stats.is_empty() {
         let delta_commit = format!(
             r#"{{"partitionToWriteStats":{{"":[{}]}},"compacted":false,

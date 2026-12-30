@@ -29,10 +29,8 @@ use crate::internal::{PythonError, rt};
 use hudi::HudiDataSource as InternalDataFusionHudiDataSource;
 use hudi::SCHEMA_FORCE_VIEW_TYPES;
 
-/// Extract the `FFI_LogicalExtensionCodec` from a DataFusion session object.
-///
-/// The session object is expected to have a `__datafusion_logical_extension_codec__`
-/// method that returns a PyCapsule containing the codec.
+/// Extract the codec from the capsule a DataFusion session's
+/// `__datafusion_logical_extension_codec__` method returns, or from the capsule itself.
 fn extract_codec(session: Bound<PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
     let capsule_obj = if session.hasattr("__datafusion_logical_extension_codec__")? {
         session
@@ -42,9 +40,7 @@ fn extract_codec(session: Bound<PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
         session
     };
     let capsule = capsule_obj.cast::<PyCapsule>()?;
-    // `pointer_checked` is the name check and the pointer read in one step: it
-    // refuses any capsule not carrying exactly this name. An unnamed capsule no
-    // longer passes, where the previous name-then-read pair let one through.
+    // `pointer_checked` refuses a capsule that has no name or another one.
     let codec = capsule
         .pointer_checked(Some(c"datafusion_logical_extension_codec"))
         .map_err(|e| {
@@ -100,10 +96,8 @@ impl HudiDataFusionDataSource {
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let provider = Arc::new(self.table.clone());
         let codec = extract_codec(session)?;
-        // datafusion-python polls the provider's stream on its own tokio runtime,
-        // which this extension's copy of tokio cannot see. Hand over the binding's
-        // runtime so datafusion-ffi enters it around execution and every poll;
-        // Lance's I/O scheduler spawns onto the current runtime and aborts without one.
+        // datafusion-python polls the stream on a tokio runtime this extension cannot see, and the
+        // Lance reader's I/O aborts without one, so datafusion-ffi enters ours on every poll.
         let runtime = Some(rt().handle().clone());
         let ffi_provider = FFI_TableProvider::new_with_ffi_codec(provider, false, runtime, codec);
         PyCapsule::new_with_value(py, ffi_provider, c"datafusion_table_provider")

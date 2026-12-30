@@ -16,40 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Every fixture, both file group reader versions, against what Hudi returns.
-//!
-//! Each fixture ships a `gold_data/` snapshot produced by Spark reading the same
-//! table. This walks the whole corpus and reads each one twice — once with the
-//! table twice — once with file group reader version 1, once with version 2 — and compares both
-//! against that snapshot.
-//!
-//! The point is the second column. Individual tests assert values we wrote down
-//! ourselves; this asserts agreement with the reference implementation, across
-//! the version / keygen / partitioning / log-format grid rather than the handful
-//! of fixtures that happened to get attention.
-//!
-//! # The option matrix
-//!
-//! A `SELECT *` snapshot only proves the two versions agree when nothing is asked of
-//! them. Projection is where they differ structurally — it reaches the base file
-//! read, the log-block decode and the post-merge trim by different routes — and
-//! read-optimized and incremental change which files are even considered. So a
-//! fixture may additionally ship `gold_options/`: one Spark snapshot per read
-//! option case, plus a manifest naming the cases.
-//!
-//! That manifest is written by the generator that produces the snapshots
-//! (`crates/test/data/quickstart_trips_table/mor/avro/gold_options.scala`) and
-//! is only *read* here. A case is therefore never spelled out twice, so this
-//! test and the generator cannot come to disagree about what a case means. Which
-//! cases a fixture ships depends on the fixture — a table declaring no ordering
-//! field has no `drop_ordering` case — so nothing here may assume a fixed set.
-//!
-//! # Skipping
-//!
-//! A fixture with no `gold_data/` is skipped, and so is one with no
-//! `gold_options/`. Skipping silently is how a corpus ends up looking covered
-//! when it is not, so both sets are asserted against a written-down expectation
-//! rather than merely printed.
+//! Reads every fixture with both file group reader versions and compares the rows with the
+//! snapshot Spark produced, for the full read and for each read-option case the fixture ships.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,51 +35,40 @@ use strum::IntoEnumIterator;
 /// every read before this port.
 const READER_VERSIONS: [&str; 2] = ["1", "2"];
 
-/// Rendered stand-in for a NULL, at any depth.
-///
-/// Rendering with an explicit token is what lets a null be told apart from an
-/// empty value: with the default options both a NULL cell and `""` render to
-/// `""`, and — the case that matters for the container fixtures — so do a null
-/// list element and an empty one. `FormatOptions` is handed to nested child
-/// formatters too, so this reaches inside lists, maps and structs, where a
-/// positional `is_null` check cannot.
+/// Text a NULL renders to at any depth, so it differs from an empty string also inside a list,
+/// map or struct.
 const NULL_TOKEN: &str = "<null>";
 
-/// Fixtures shipping no `gold_data/`, and why.
-///
-/// Lance fixtures have no Spark snapshot; `table_hfile_log_block` was dumped
-/// against a reader with no HFile support, so what it should assert is still an
-/// open question; `v9_metadata_only_bootstrap` is refused rather than read. The
-/// schema-on-read fixtures are asserted directly in `table_read_tests`: a
-/// renamed column is refused, so there is no read to compare. Asserted rather
-/// than printed so a fixture cannot quietly stop being compared.
+/// Fixtures with no `gold_data/`, asserted so that none is skipped unnoticed. Each entry or group
+/// says why it has none.
 const EXPECTED_WITHOUT_GOLD: &[&str] = &[
+    // `harness_hfile_log_block_merges` asserts its rows, decoded from the input files.
     "table_hfile_log_block [MorAvro]",
     // Partition-pruning fixture, like the timestamp ones below.
     "v6_customkeygen_hivestyle [Cow]",
+    // Asserted in `table_read_tests`.
     "v6_schema_on_read_add_column [Cow]",
+    // A schema-on-read rename is refused, so there is no read to compare.
     "v6_schema_on_read_rename [Cow]",
     "v6_schema_on_read_rename [MorAvro]",
-    // Partition-pruning fixtures. They exist to pin the on-disk partition path shape a
-    // hive-style timestamp or custom key generator produces, which is asserted directly in
-    // table_read_tests, so they carry no Hudi read snapshot.
+    // Partition path fixtures: `table_read_tests` asserts what their key generators produce.
     "v6_timebasedkeygen_hivestyle_day [Cow]",
     "v6_timebasedkeygen_hivestyle_hour [Cow]",
     "v9_customkeygen_hivestyle [Cow]",
+    // No Spark snapshot exists for the Lance fixtures.
     "v9_lance_nonhivestyle [MorAvro]",
     "v9_lance_nonpartitioned [Cow]",
     "v9_lance_txns_nonpart [Cow]",
     "v9_lance_txns_simple [Cow]",
+    // Skeleton slices of a metadata-only bootstrap are refused; `table_read_tests` asserts it.
     "v9_metadata_only_bootstrap [Cow]",
     "v9_metadata_only_bootstrap [MorAvro]",
+    // Lance, as above.
     "v9_trips_lance [Cow]",
     "v9_trips_lance [MorAvro]",
 ];
 
-/// Fixtures shipping a `gold_options/` manifest.
-///
-/// The option matrix currently covers the merge-on-read corpus; a fixture that
-/// stops shipping a manifest, or one that starts, has to be reflected here.
+/// Fixtures shipping a `gold_options/` manifest: merge-on-read tables only.
 const EXPECTED_OPTION_FIXTURES: &[&str] = &[
     "table_all_data_types [MorAvro]",
     "table_column_projection [MorAvro]",
@@ -148,9 +105,8 @@ struct Fixture {
     table_path: String,
     gold_dir_owned: String,
     options_dir_owned: String,
-    /// The snapshot Hudi returns when merging by record position, for the one
-    /// fixture where that differs from merging by key. Absent means the two
-    /// agree and `gold_dir_owned` is the answer for both.
+    /// What Hudi returns when merging by record position; `None` when it is the same as
+    /// `gold_dir_owned`.
     gold_positions_dir: Option<String>,
 }
 
@@ -257,9 +213,8 @@ async fn read_with(
             arrow_schema::Schema::empty(),
         )));
     }
-    // `concat_batches` panics rather than erroring when a batch has fewer
-    // columns than the schema it is handed, so check first: a reader returning
-    // batches of differing shape is a finding, not a crash.
+    // `concat_batches` panics on a batch with fewer columns than the schema, so report batches
+    // of differing shape as an error first.
     let schema = batches[0].schema();
     let shape = |s: &arrow_schema::Schema| -> Vec<(String, arrow_schema::DataType)> {
         s.fields()
@@ -283,12 +238,8 @@ async fn read_with(
     concat_batches(&schema, &batches).map_err(|e| format!("concat failed: {e}"))
 }
 
-/// Compare one fixture's full read under one reader version, returning a failure
-/// description.
-///
-/// Rows are compared as a multiset — every user column rendered, then both
-/// sides sorted — rather than positionally against a key. Several fixtures
-/// carry duplicate record keys, so there is no column that identifies a row.
+/// Compare one fixture's full read under one reader version. Rows compare as a sorted multiset,
+/// since record keys can repeat.
 async fn compare_owned(
     table_path: &str,
     gold_dir: &str,
@@ -298,9 +249,7 @@ async fn compare_owned(
     let actual = read_with(reader_version, merge_by_position, table_path, None).await?;
     let gold = match hudi_test::gold::read_gold_parquet(gold_dir) {
         Ok(gold) => gold,
-        // Spark writes a snapshot with no row groups for an empty table, which
-        // the gold reader reports as producing no batches. An empty table and
-        // an empty read agree.
+        // Spark writes no row groups for an empty table, so the gold reader finds no batches.
         Err(e) if e.contains("produced no batches") && actual.num_rows() == 0 => return Ok(()),
         Err(e) => return Err(e),
     };
@@ -316,17 +265,8 @@ async fn compare_owned(
     compare_rows(&actual, &gold, &columns)
 }
 
-/// Compare one read-option case under one reader version.
-///
-/// When the case projects, the column *set* is itself under test: the
-/// projection is the exact contract, so both sides must have precisely those
-/// columns in precisely that order. Comparing only the columns gold happens to
-/// carry would let a reader that fails to strip an internal column — the record
-/// key it merged on, say — pass unnoticed, which is the main thing the
-/// projection cases exist to catch.
-///
-/// A case that does not project (read-optimized, incremental) has no such
-/// contract, so its columns come from gold the way the full read's do.
+/// Compare one read-option case under one reader version. With a projection both sides must have
+/// exactly those columns in that order, so an internal column that leaks into the output fails.
 async fn compare_option_case_owned(
     table_path: &str,
     options_dir: String,
@@ -407,9 +347,7 @@ fn compare_rows(
 
 /// Every row rendered to a comparable string, sorted.
 fn render_rows(batch: &RecordBatch, columns: &[String], side: &str) -> Result<Vec<String>, String> {
-    // One formatter per column, built with an explicit null token so a NULL is
-    // never conflated with an empty value — at the top level or nested inside a
-    // list, map or struct.
+    // The explicit null token keeps a NULL apart from an empty value, also inside a container.
     let format_options = FormatOptions::new().with_null(NULL_TOKEN);
     let mut formatters = Vec::with_capacity(columns.len());
     for name in columns {
@@ -426,9 +364,7 @@ fn render_rows(batch: &RecordBatch, columns: &[String], side: &str) -> Result<Ve
         let mut cells = Vec::with_capacity(formatters.len());
         for formatter in &formatters {
             let rendered = formatter.value(row).to_string();
-            // A timestamp carrying a zone renders with a trailing `Z` and one
-            // without does not, for the same instant. The zone is schema
-            // metadata, not a value difference.
+            // A timestamp with a zone renders with a trailing `Z`; the zone is schema metadata.
             cells.push(rendered.strip_suffix('Z').unwrap_or(&rendered).to_string());
         }
         rows.push(cells.join(" | "));
@@ -480,22 +416,13 @@ enum CaseScope {
     SelectStar,
     /// One named option case.
     Case(&'static str),
-    /// Every comparison for this fixture.
-    ///
-    /// Deliberate blanket coverage, and only defensible when the reader fails
-    /// on the fixture *whatever* is asked of it — every case failing for the one
-    /// cause. Where a fixture fails only for some cases, name them with
-    /// [`CaseScope::Case`] instead: a blanket there would absorb a later
-    /// regression in the cases that pass today, which is the hole this ratchet
-    /// exists to close.
+    /// Every comparison for this fixture. Use it only when the reader fails whatever is asked of
+    /// it: it would hide a later regression in a case that passes.
     Any,
 }
 
-/// A disagreement we have already explained.
-///
-/// The reader version is part of the identity: nearly every entry below describes
-/// a *version 1* failure, and without naming the version the same entry would
-/// quietly absorb a version 2 regression on that fixture too.
+/// A disagreement with a known cause. It names the reader version, so an entry for version 1
+/// does not hide a version 2 regression.
 struct Known {
     fixture: &'static str,
     scope: CaseScope,
@@ -516,34 +443,18 @@ impl Known {
     }
 }
 
-/// Known disagreements, each with a cause. The sweep is a ratchet: a new
-/// disagreement fails the build, and one that starts passing has to be removed
-/// from here, so this list cannot quietly go stale.
+/// Known disagreements, each with a cause. The sweep fails on a disagreement that is not listed
+/// and on an entry that matches nothing.
 const KNOWN: &[Known] = &[
-    // Version 1 only: it applies no completed/inflight check to log blocks, so
-    // the blocks of a delta commit that never completed still reach the merge.
-    // The fixture exists to pin that version 2 does check; this records that
-    // version 1 does not, which is the divergence itself rather than a fixture
-    // flaw. Only the version 6 fixture separates the two readers: on version 9
-    // the log file is dropped when the slice is built, which both of them share.
-    //
-    // Unlike the other version 1 entries here, which record a narrower or
-    // differently-shaped answer, this one records a wrong one: rows that were
-    // never committed. It is accepted rather than fixed because version 2 is the
-    // default and version 1 is on its way out. Two things would reopen that: a
-    // version 1 read reachable without asking for it, or version 1 outliving the
-    // migration. Fixing it means giving `LogFileScanner` the instant state its
-    // `scan` has no notion of, which reaches the metadata table reader too.
+    // Version 1 returns rows that were never committed, accepted because version 2 is the default.
+    // On version 9 the log file is dropped when the slice is built, so only version 6 differs.
     Known {
         fixture: "table_uncommitted_log_v6",
         scope: CaseScope::Any,
         reader_version: "1",
         reason: "version 1 admits blocks from an instant that never completed",
     },
-    // Version 1 only: the partition column comes back as Utf8 from one file slice
-    // and Int64 from another, so the batches cannot be concatenated. The
-    // version 2 reads both as Int64 now that it takes the table's
-    // schema rather than each base file's.
+    // Version 1 reads the partition column as Utf8 from one file slice and Int64 from another.
     Known {
         fixture: "v9_timebasedkeygen_epochmillis",
         scope: CaseScope::SelectStar,
@@ -556,20 +467,15 @@ const KNOWN: &[Known] = &[
         reader_version: "1",
         reason: "batches of differing shape",
     },
-    // Version 1 only, all fixed in version 2: it concatenates a
-    // partial-update log block onto a wider base batch without checking and
-    // panics; it models an avro map's entries field differently between base
-    // and log; and it keeps a superseded row.
+    // Version 1 concatenates a partial-update log block onto a wider base batch and panics.
     Known {
         fixture: "table_partial_update",
         scope: CaseScope::Any,
         reader_version: "1",
         reason: "version 1 panics on a partial-update block",
     },
-    // The same version 1 limitation as the fixture above, reached by the same
-    // route: the partial block's narrower schema is concatenated onto the base
-    // batch positionally, so the key column meets the ordering column. Version 2
-    // folds both blocks correctly, which is what this fixture exists to pin.
+    // Version 1 concatenates the partial block's narrower schema by position, so the key column
+    // meets the ordering column.
     Known {
         fixture: "table_partial_update_event_time",
         scope: CaseScope::Any,
@@ -600,10 +506,8 @@ const KNOWN: &[Known] = &[
         reader_version: "1",
         reason: "version 1 cannot widen a promoted column",
     },
-    // Version 1 only, and only partly: it never sees the column a later writer
-    // added, so the full read comes back without it and any projection naming it
-    // fails outright. The cases that don't name `extra` read correctly, so they
-    // are held to account rather than blanketed.
+    // Version 1 never sees `extra`, the column a later writer added. Entries name single cases
+    // because a projection without `extra` reads correctly.
     Known {
         fixture: "table_evo_add_col",
         scope: CaseScope::SelectStar,
@@ -654,10 +558,8 @@ const KNOWN: &[Known] = &[
         reader_version: "1",
         reason: "version 1 returns a stale row",
     },
-    // Version 1 only: it merges whole batches by sorting and de-duplicating on
-    // record key, so a file group holding a key more than once collapses to one
-    // row per key. Hudi keeps every base row. Version 2 matches
-    // Hudi both by key and by position.
+    // Version 1 merges by de-duplicating on the record key, so repeated keys collapse to one row.
+    // Hudi keeps every base row.
     Known {
         fixture: "table_duplicate_keys",
         scope: CaseScope::Any,
@@ -666,9 +568,8 @@ const KNOWN: &[Known] = &[
     },
 ];
 
-/// Run one comparison on its own task, so a reader that panics is reported like
-/// any other disagreement rather than aborting the sweep and hiding every
-/// fixture after it.
+/// Run one comparison on its own task, so that a reader that panics is reported as a failure and
+/// the sweep goes on.
 async fn record<F>(failures: &mut Vec<Failure>, compared: &mut usize, failure: Failure, work: F)
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -687,12 +588,7 @@ where
     }
 }
 
-/// A null *inside* a container must not render the same as an empty value.
-///
-/// This is the one thing the sweep cannot prove by passing: if both sides render
-/// a null element and an empty one to the same text, a genuine null-vs-empty
-/// divergence compares equal and the container fixtures pass vacuously. The
-/// check has to be made directly, on two batches that differ only in that way.
+/// If both rendered the same, the container fixtures would pass on a null-vs-empty difference.
 #[test]
 fn a_null_list_element_renders_differently_from_an_empty_one() {
     use arrow_array::Array;
@@ -745,12 +641,8 @@ struct SweepResult {
     with_options: Vec<String>,
 }
 
-/// Read every fixture that ships gold under each of `reader_versions`, where an
-/// entry is a reader version and whether it merges by record position.
-///
-/// Option cases run only for an entry that merges by key: a case's gold is a
-/// single Spark snapshot taken without record positions, so there is nothing to
-/// compare a position-merged option read against.
+/// Read every fixture that ships gold under each `(reader version, merge by position)` pair.
+/// Option cases run only when merging by key: their gold was taken without record positions.
 async fn sweep(reader_versions: &[(&'static str, bool)]) -> SweepResult {
     let fixtures = all_fixtures();
     let mut without_gold: Vec<String> = Vec::new();
@@ -791,9 +683,7 @@ async fn sweep(reader_versions: &[(&'static str, bool)]) -> SweepResult {
             .await;
         }
 
-        // Option cases compare against snapshots taken without record positions,
-        // so they run once per key-merging version and not at all under position
-        // merge.
+        // The option snapshots were taken without record positions.
         if fixture.has_option_cases() && reader_versions.iter().any(|&(_, positions)| !positions) {
             with_options.push(fixture.label());
             let manifest = match read_option_manifest(&fixture.options_dir_owned) {
@@ -837,11 +727,7 @@ async fn sweep(reader_versions: &[(&'static str, bool)]) -> SweepResult {
         all_failures.extend(failures.into_iter().map(|f| (fixture.format, f)));
     }
 
-    // Match each disagreement against the known list, tracking which entries
-    // actually spoke for something. An entry that matches nothing describes a
-    // disagreement that no longer happens, and has to go — otherwise the list
-    // accumulates explanations for behaviour that has since been fixed, and
-    // stops being a description of what is actually wrong.
+    // An entry that matches nothing describes a disagreement that is gone, so it has to go too.
     let mut entry_used = vec![false; KNOWN.len()];
     let mut reported: Vec<String> = Vec::new();
     for (format, failure) in &all_failures {
@@ -938,20 +824,8 @@ async fn every_fixture_matches_hudi_on_both_reader_versions() {
     );
 }
 
-/// The two merge strategies are not the same read.
-///
-/// Everywhere else in the corpus they agree, which means the position sweep
-/// below would still pass if position merge quietly fell back to key merge. This
-/// is the fixture that can tell them apart: one file group holding `k1` twice
-/// and `k2` three times, an upsert of `k1` and a delete of `k2`. Hudi's writer
-/// tags an incoming record with every base row its index matches, so those
-/// become two and three log records; keyed by record key they collapse to one
-/// entry each and only the first base row of each key is merged.
-///
-/// Both expected answers are Hudi's own, taken from the same table with only
-/// `hoodie.merge.use.record.positions` differing. Asserting they differ is what
-/// keeps the fixture honest: if a regenerated one ever made them equal, the
-/// position sweep would go back to proving nothing and this would say so.
+/// The fixture that tells the two merges apart: without it the position sweep would still pass
+/// if position merge fell back to key merge. Both expected answers are Hudi's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn merging_by_position_and_by_key_disagree_on_duplicate_record_keys() {
     let fixture = QuickstartTripsTable::MorLayoutDuplicateKeys;
@@ -992,18 +866,8 @@ async fn merging_by_position_and_by_key_disagree_on_duplicate_record_keys() {
         .expect("version 2 merging by position must match Hudi merging by position");
 }
 
-/// The same corpus read with `hoodie.merge.use.record.positions` on.
-///
-/// Position-based merge matches a log record to the base row it updates by that
-/// row's index in the base file rather than by record key, and several of these
-/// fixtures were written by Hudi with `RECORD_POSITIONS` headers in their log
-/// blocks — so this is the path actually running, not a configuration that gets
-/// ignored. None of these tables has duplicate record keys inside one file
-/// group, which is the only case where the two strategies can disagree, so the
-/// answer must be the one Hudi gives either way.
-///
-/// Only version 2 is swept: version 1 has no position-based merge and ignores
-/// the setting.
+/// Only version 2 runs, since version 1 has no position-based merge. The duplicate-key fixture
+/// compares with its `gold_positions/` snapshot, every other one with `gold_data/`.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_fixture_matches_hudi_when_merging_by_record_position() {
     // No entry on the known list describes a position-merged read, so anything

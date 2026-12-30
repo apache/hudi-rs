@@ -16,10 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Integration tests for reading Hudi tables.
-//!
-//! This module contains tests for snapshot and time-travel queries,
-//! organized by table version (v6, v8+) and query type.
+//! Integration tests for reading Hudi tables, by table version (v6, v8 and later) and by query:
+//! snapshot, time travel, incremental, streaming and metadata table reads.
 
 use arrow::compute::concat_batches;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
@@ -41,9 +39,8 @@ async fn collect_stream_batches(
     Ok(batches)
 }
 
-/// Without `_hoodie_commit_time` nothing tells which rows of a rewritten file a
-/// commit changed, so every incremental entry point refuses a table that does not
-/// populate meta fields, while a snapshot read of it stays supported.
+/// Without `_hoodie_commit_time` nothing tells which rows of a rewritten file a commit changed, so
+/// every incremental entry point refuses the table. A snapshot read stays supported.
 async fn assert_incremental_refused_without_meta_fields(table: SampleTable) -> Result<()> {
     fn assert_refused(result: Result<()>, entry_point: &str, url: &url::Url) {
         match result {
@@ -194,9 +191,7 @@ fn sorted_uuid_fares(batches: &[RecordBatch]) -> Vec<(String, String)> {
     rows
 }
 
-/// Versions number the completed commits oldest first, the compaction among
-/// them, and a read as of a version reads what a read as of its requested
-/// time does.
+/// Versions number the completed commits oldest first, the compaction among them.
 #[tokio::test]
 async fn history_versions_read_as_their_requested_times() -> Result<()> {
     let table = Table::new(&QuickstartTripsTable::V8Trips8I3U1D.path_to_mor_avro()).await?;
@@ -275,9 +270,8 @@ fn sorted_keys_and_commit_times(batches: &[RecordBatch]) -> Vec<(String, String)
     rows
 }
 
-/// On timeline layout 1 (table version 6) versions follow requested time up to
-/// the earliest pending instant, and a version reads what its requested time
-/// reads. Versions from the pending instant on carry none and are refused.
+/// On timeline layout 1 versions follow requested time up to the earliest pending instant, and
+/// commits after that instant carry none.
 #[tokio::test]
 async fn v6_versions_follow_requested_time_up_to_a_pending_instant() -> Result<()> {
     let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
@@ -335,9 +329,8 @@ async fn v6_versions_follow_requested_time_up_to_a_pending_instant() -> Result<(
     Ok(())
 }
 
-/// Java archives a version-6 table's commits into `.commits_.archive.*` logs
-/// under `.hoodie/{hoodie.archivelog.folder}`; once one exists, versions are
-/// not counted and a version read is refused.
+/// Java archives a version-6 table's commits into `.commits_.archive.*` logs under
+/// `.hoodie/{hoodie.archivelog.folder}`. One such log leaves the versions uncounted.
 #[tokio::test]
 async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
@@ -363,10 +356,8 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     Ok(())
 }
 
-/// A version-6 window bounds requested times and its start is exclusive, so a
-/// window starting at the earliest active instant would leave that commit out.
-/// The refusal of a window reaching archived commits names only the snapshot
-/// route there.
+/// A version-6 window start is exclusive and bounds requested times. A window starting at the
+/// earliest active instant would leave that commit out, so the error must not suggest it.
 #[tokio::test]
 async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
     let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
@@ -390,10 +381,8 @@ async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
     Ok(())
 }
 
-/// Java creates a version-9 table's `.hoodie/timeline/history` with the table,
-/// and an object store can list the folder's marker object as a file named
-/// `history`. Only LSM timeline files mean commits were archived, so versions
-/// stay counted and read.
+/// Java creates the folder with the table, and an object store can list its marker object as a
+/// file named `history`. Only LSM timeline files mean that commits were archived.
 #[tokio::test]
 async fn v9_history_folder_without_lsm_files_leaves_versions_counted() -> Result<()> {
     let path = SampleTable::V9TxnsSimpleOverwrite.path_to_cow_fresh();
@@ -441,9 +430,8 @@ fn sorted_ids(batches: &[RecordBatch]) -> Vec<String> {
     ids
 }
 
-/// Two commits that completed in the same millisecond take consecutive
-/// versions in requested order, and the earlier of those versions leaves the
-/// later commit out even though both completed at its completion time.
+/// Versions that share a completion time follow requested order, so the earlier of the two leaves
+/// the later commit out.
 #[tokio::test]
 async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
     use hudi_core::config::table::TableTypeValue;
@@ -539,11 +527,8 @@ async fn versions_sharing_a_completion_time_read_apart() -> Result<()> {
     Ok(())
 }
 
-/// On timeline layout 2 a replacecommit requested before a commit and
-/// completing after it takes the later version: the commit's version still
-/// reads the file groups the replacecommit replaces, and the replacecommit's
-/// version reads its own rows and the commit's, whose file group it did not
-/// replace.
+/// On timeline layout 2 versions follow completion time, so the later commit's version still reads
+/// the file groups that the replacecommit replaces.
 #[tokio::test]
 async fn a_replacecommit_completing_after_a_later_commit_takes_the_next_version() -> Result<()> {
     use arrow_schema::{DataType, Field, Schema};
@@ -767,10 +752,8 @@ async fn read_metadata_table_without_schema_names_the_data_table() {
     }
 }
 
-/// A metadata table opened as a table, here one written by Spark whose commits record a schema,
-/// refuses to be planned or read, with an error naming the data table and the metadata read on
-/// it. Without its partition field the read returned no rows; with it, the read failed on the
-/// HFile log blocks.
+/// The metadata table is one that Spark wrote and whose commits record a schema. It is refused
+/// with and without its partition field set.
 #[tokio::test]
 async fn read_metadata_table_directly_names_the_data_table() -> Result<()> {
     let data_path = SampleTable::V9TxnsNonpartMeta.path_to_mor_avro();
@@ -1168,9 +1151,8 @@ mod v6_tables {
         }
     }
 
-    /// Delta commits written while a compaction is pending land in log files
-    /// named on the compaction's instant, which has not completed. Hudi reads
-    /// them as part of the file slice before the compaction.
+    /// On table version 6, delta commits written while a compaction is pending go to log files
+    /// named on its instant. Hudi reads them as part of the file slice before the compaction.
     mod pending_compaction_queries {
         use super::*;
         use std::path::PathBuf;
@@ -1239,9 +1221,8 @@ mod v6_tables {
             Ok(())
         }
 
-        /// The pending compaction takes a version below the delta commits
-        /// requested after it once it completes, so those carry no version and
-        /// a read as of one is refused.
+        /// Once it completes, the pending compaction takes a version below the delta commits
+        /// requested after it, so those carry none while it is pending.
         #[tokio::test]
         async fn test_delta_commits_after_a_pending_compaction_have_no_version() -> Result<()> {
             let path = QuickstartTripsTable::MorPendingCompactionV6.path_to_mor_avro();
@@ -1276,9 +1257,8 @@ mod v6_tables {
             Ok(())
         }
 
-        /// An inflight compaction has written a partial base file at its
-        /// instant. The partial file is excluded, and the logs named by the
-        /// compaction instant still merge into the prior slice.
+        /// The partial base file is at the compaction's instant. The logs named on that instant
+        /// still merge into the prior slice.
         #[tokio::test]
         async fn test_excludes_the_partial_base_file_of_an_inflight_compaction() -> Result<()> {
             let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
@@ -1314,9 +1294,8 @@ mod v6_tables {
             Ok(())
         }
 
-        /// A delta commit against the pending compaction that never completed
-        /// stays excluded: `b`'s update is dropped, `c`'s still applies. Only
-        /// reader version 2 checks each log block's instant.
+        /// The update of `b` never completed and is dropped. Only reader version 2 checks the
+        /// instant of each log block.
         #[tokio::test]
         async fn test_excludes_a_failed_write_against_a_pending_compaction() -> Result<()> {
             let zip = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
@@ -1646,12 +1625,8 @@ mod v8_tables {
         #[tokio::test]
         async fn test_file_group_reader_read_file_slice_mor_applies_filters_and_projection_after_merge()
         -> Result<()> {
-            // Direct FileGroupReader path on a MOR slice with log files. The
-            // reader merges base + log records first; only afterwards does
-            // `apply_eager_options` apply `filters` (as a row mask) and
-            // `projection` (column narrowing). Verifies the post-merge
-            // hand-off is wired correctly: schema narrows, rows are filtered,
-            // and the count matches the table-level read with the same options.
+            // The reader merges base and log records first, and `apply_eager_options` then filters
+            // the rows and narrows the columns.
             let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
             let hudi_table = Table::new(base_url.as_str()).await?;
             let all_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
@@ -2124,9 +2099,8 @@ mod v9_tables {
             Ok(())
         }
 
-        /// Spark-written and ordered by the nested `meta.ts`: a stale update
-        /// and a stale delete both lose to the base row, as in Hudi's own read,
-        /// on both readers and merging by key or by record position.
+        /// Written by Spark and ordered by the nested `meta.ts`. A stale update and a stale delete
+        /// both lose to the base row, as in Hudi's own read.
         #[tokio::test]
         async fn test_nested_ordering_field_mor_snapshot() -> Result<()> {
             let base_url = SampleTable::V9NestedOrderingField.url_to_mor_avro();
@@ -2270,10 +2244,8 @@ mod v9_tables {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
             let hudi_table = open_table(base_url.as_str()).await?;
 
-            // An incremental window bounds COMPLETION times, so the bounds come
-            // from the completion half of each instant rather than its requested
-            // half — a requested time as a bound excludes its own commit,
-            // because the commit completed strictly after it.
+            // A layout 2 window is `(start, end]` over completion times. A commit's requested time
+            // as a bound would leave the commit out at the end and include it at the start.
             let commit_timestamps = hudi_table
                 .timeline
                 .completed_commits
@@ -2604,8 +2576,7 @@ mod v9_tables {
 
         #[tokio::test]
         async fn test_read_snapshot_stream_mor_with_log_files() -> Result<()> {
-            // Test MOR table with log files in snapshot mode (non read-optimized)
-            // so streaming falls back to collect+merge.
+            // Test MOR table with log files in snapshot mode (non read-optimized).
             let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_mor_avro();
             let hudi_table = open_table(base_url.as_str()).await?;
 
@@ -2617,11 +2588,8 @@ mod v9_tables {
                 "Expected at least one MOR file slice with log files"
             );
 
-            // This table's log records carry a decimal and a timestamp. Both used
-            // to stop the read — the decimal had no Avro-to-Arrow conversion, and
-            // the timestamp came back without the UTC zone its parquet base file
-            // has, so the two could not be concatenated. This asserted that
-            // failure; it now asserts the read.
+            // The log records carry a decimal and a timestamp, whose Arrow types have to match
+            // those of the base file.
             let options = ReadOptions::new();
             let stream = hudi_table.read_stream(&options).await?;
             let batches = collect_stream_batches(stream).await?;
@@ -2650,11 +2618,8 @@ mod v9_tables {
         }
     }
 
-    /// A METADATA_ONLY bootstrap leaves the data columns in the source dataset,
-    /// which this crate does not read, so every read reaching a slice whose base
-    /// file is still a bootstrap skeleton is refused. A file group rewritten into
-    /// a new base file since the bootstrap holds ordinary data and stays
-    /// readable; one with only a log file over its skeleton does not.
+    /// A METADATA_ONLY bootstrap leaves the data columns in the source dataset, which this crate
+    /// does not read. Since then the `us` file group was rewritten (COW) or got a log file (MOR).
     mod metadata_only_bootstrap {
         use super::*;
         use arrow_array::Array;
@@ -2922,7 +2887,7 @@ mod streaming_queries {
 
     #[tokio::test]
     async fn test_read_snapshot_stream_mor_with_log_files() -> Result<()> {
-        // Test MOR table with log files - should still work (falls back to collect+merge)
+        // Test MOR table with log files - should still work
         let base_url = QuickstartTripsTable::V6Trips8I1U.url_to_mor_avro();
         let hudi_table = Table::new(base_url.as_str()).await?;
 
@@ -3066,9 +3031,7 @@ mod streaming_queries {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.as_str()).await?;
 
-        // Filter on `isActive` but project only `id` (filter column NOT projected).
-        // The filter must still apply at row level — implementation augments the
-        // read projection internally with filter columns, then projects down.
+        // The filter column is read for the row mask and then projected away.
         let options = ReadOptions::new()
             .with_projection(["id"])
             .with_filters([("isActive", "=", "true")])?;
@@ -3101,9 +3064,8 @@ mod streaming_queries {
 
     #[tokio::test]
     async fn test_read_snapshot_stream_with_as_of_timestamp() -> Result<()> {
-        // Cross-validate streaming time-travel against the eager API. The
-        // fixture intentionally has fewer rows at the first commit than at the
-        // latest commit, so a stream that silently reads latest would diverge.
+        // The first commit has fewer rows than the latest, so a stream that reads the latest
+        // snapshot differs from the eager read.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.as_str()).await?;
         let first_commit = hudi_table
@@ -3137,10 +3099,7 @@ mod streaming_queries {
 
     #[tokio::test]
     async fn test_filter_on_unknown_column_errors() -> Result<()> {
-        // A typo on a filter column should error rather than silently no-op,
-        // across all three dispatch paths (eager snapshot, eager incremental,
-        // streaming snapshot). Streaming surfaces the error synchronously,
-        // before the stream is constructed, so callers don't have to poll.
+        // Every dispatch path reports the typo, and streaming does so before it builds the stream.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new().with_filters([("rider_idd", "=", "x")])?;
@@ -3172,9 +3131,8 @@ mod streaming_queries {
 
     #[tokio::test]
     async fn test_file_group_reader_filter_on_unknown_column_errors() -> Result<()> {
-        // FileGroupReader-direct reads bypass table-level filter validation; the
-        // reader must reject typoed filter fields itself rather than silently
-        // skipping them in `filters_to_row_mask`.
+        // A direct `FileGroupReader` read skips the table-level filter validation, so the reader
+        // has to reject the unknown field itself.
         use hudi_core::file_group::reader::FileGroupReader;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.as_str()).await?;
@@ -3216,11 +3174,8 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_file_group_reader_stream_projection_widens_for_commit_time_filter() -> Result<()>
     {
-        // Regression: when commit-time filtering is active (StartTimestamp set
-        // and PopulatesMetaFields true), the streaming path must widen the parquet read
-        // projection to include `_hoodie_commit_time` even if the user's projection
-        // omits it. The widened column is dropped by the existing final-projection step
-        // so the user-visible schema still matches `options.projection`.
+        // Commit time filtering, which the start timestamp turns on, reads `_hoodie_commit_time`
+        // even when the projection leaves it out. The final projection drops the column.
         use hudi_core::file_group::reader::FileGroupReader;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let hudi_table = Table::new(base_url.as_str()).await?;
@@ -3277,9 +3232,8 @@ mod streaming_queries {
         Ok(())
     }
 
-    /// Regression: filters on Hudi meta fields (e.g. `_hoodie_record_key`) must
-    /// be accepted by the table-level validation. Returned batches include meta
-    /// fields, and the row-level mask applies the filter against them.
+    /// The returned batches hold the meta fields and the data schema does not, yet a filter may
+    /// name one.
     #[tokio::test]
     async fn test_table_read_accepts_meta_field_filter() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
@@ -3305,9 +3259,7 @@ mod streaming_queries {
         Ok(())
     }
 
-    /// Regression: `with_batch_size(0)` must error at the builder so callers
-    /// catch the misuse synchronously, not when the parquet stream reader
-    /// silently yields zero rows.
+    /// The error comes from the builder, before any read.
     #[tokio::test]
     async fn test_batch_size_zero_errors() -> Result<()> {
         let err = ReadOptions::new().with_batch_size(0).unwrap_err();
@@ -3318,24 +3270,8 @@ mod streaming_queries {
         Ok(())
     }
 
-    /// Both reader versions return the same rows when streamed, and differ in
-    /// shape.
-    ///
-    /// Version 2 emits one chunk per base-source batch plus a tail chunk for
-    /// log-only inserts, so peak memory tracks a row group rather than the file.
-    /// Version 1 sorts and de-duplicates whole batches at once, has no
-    /// incremental form, and yields the slice as a single batch.
-    ///
-    /// Deliberately does NOT assert a chunk count for version 2. Its cadence
-    /// follows the base read's own batch size, not `batch_size` —
-    /// `FileGroupMergeStream::new_buffered` no longer takes one. These fixtures
-    /// are a single row group smaller than that bound, so one chunk is the
-    /// correct answer for them, and asserting more would pin the fixture's
-    /// size rather than the reader's behavior.
-    ///
-    /// What is worth pinning here is that splitting the read into batches does
-    /// not change what comes back: nothing else at table level compares the
-    /// streaming output against the eager output row for row.
+    /// No chunk count is asserted for version 2: a merge reads at least 1024 base rows at a time,
+    /// whatever the batch size, so one chunk is correct. Version 1 merges the whole slice at once.
     #[tokio::test]
     async fn test_streaming_agrees_with_eager_on_both_reader_versions() -> Result<()> {
         let base_url = QuickstartTripsTable::MorLayoutCorruptTailBlock.url_to_mor_avro();
@@ -3346,11 +3282,8 @@ mod streaming_queries {
         let slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
         assert_eq!(slices.len(), 1, "expected a single-slice fixture");
 
-        // Read-optimized is its own axis, not a variation on the same code: the
-        // eager path hands version 2 an empty log list and merges through its
-        // engine, while the streaming path returns before the version is
-        // consulted and reads the base file directly. Nothing else compares the
-        // *values* those two produce.
+        // Read-optimized takes its own paths: the eager read hands version 2 an empty log list,
+        // and the streaming read returns the base file stream before it consults the version.
         for (reader_version, read_optimized) in
             [("2", false), ("1", false), ("2", true), ("1", true)]
         {
@@ -3405,14 +3338,8 @@ mod streaming_queries {
     }
 }
 
-/// Regression tests: manual `get_file_slices` + `create_file_group_reader_with_options`
-/// + `read_file_slice` must produce the same results as `table.read()`.
-///
-/// Before the fix, `create_file_group_reader_with_options` passed caller options
-/// directly to `FileGroupReader` without resolving `AsOfTimestamp` → `EndTimestamp`
-/// (snapshot) or filling default `StartTimestamp` / `EndTimestamp` (incremental).
-/// For MOR non-read-optimized time-travel, log files could be read without the
-/// intended upper bound.
+/// Reading by hand through `get_file_slices`, `create_file_group_reader_with_options` and
+/// `read_file_slice` must resolve the options as `table.read()` does.
 mod manual_reader_matches_table_read {
     use super::*;
     use arrow::compute::concat_batches;
@@ -3915,25 +3842,8 @@ mod lance_tables {
         Ok(())
     }
 
-    /// A Lance MOR read whose table names no base file format, served by each
-    /// reader version, on both the eager and the streaming path.
-    ///
-    /// Version 2 resolves the base file format from the file's path. With
-    /// `hoodie.table.base.file.format` stripped, the extension is the only thing
-    /// that names the format — which is why this fixture discriminates and the
-    /// ones that set the config do not: they pass whether or not the path
-    /// reaches the resolution. With the resolution reverted to config alone,
-    /// this fails with `Invalid Parquet file. Corrupt footer`.
-    ///
-    /// Merge-on-read rather than copy-on-write, so the log blocks merge over a
-    /// Lance base file rather than the base file being returned alone. The
-    /// streaming path is covered too: it reaches version 2 through a separate
-    /// entry point (`read_stream`), and before this change it served Lance from
-    /// version 1 collected into one batch.
-    ///
-    /// Every shape is compared against the others as well as against literal
-    /// rows, so a shape that starts returning something different fails here
-    /// rather than in whichever downstream test happens to notice.
+    /// With `hoodie.table.base.file.format` stripped, only the file extension names the format,
+    /// and the log blocks have to merge over the Lance base file.
     #[tokio::test]
     async fn test_v9_lance_nonhivestyle_mor_read_resolves_format_from_path_per_reader_version()
     -> Result<()> {
@@ -3958,8 +3868,6 @@ mod lance_tables {
         let hudi_table = Table::new(&table_path).await?;
 
         /// One projected row: event id, payload, ordering value, partition value.
-        /// Named so the cross-shape accumulator below reads as a list of reads
-        /// rather than as nested tuples.
         type MergedRow = (String, String, i64, String);
 
         let mut per_shape: Vec<(String, Vec<MergedRow>)> = Vec::new();
@@ -4011,9 +3919,7 @@ mod lance_tables {
                     .iter()
                     .map(|(id, payload, ts, date)| (id.clone(), (payload, ts, date)))
                     .collect();
-                // A log update, not a base-file value: this is what proves the
-                // log blocks merged over the Lance base file rather than being
-                // dropped.
+                // The value comes from a log block, so it proves the merge over the Lance file.
                 assert_eq!(
                     by_id.get("evt-001").unwrap().0,
                     r#"{"page": "/home", "session": "sess-abc123"}"#,
@@ -4024,10 +3930,8 @@ mod lance_tables {
                     1700000000001,
                     "{shape}: the log's ordering value must win"
                 );
-                // The partition column, asserted rather than merely projected.
-                // This table is non-hive-style, and a reader that null-filled the
-                // column would pass every assertion above: a null renders as an
-                // empty string here. Checked on every row, not one.
+                // A null renders as an empty string here, so this catches a partition column that
+                // was filled with nulls.
                 assert!(
                     rows.iter().all(|(_, _, _, date)| !date.is_empty()),
                     "{shape}: no row may lose its partition column value"
@@ -4053,17 +3957,8 @@ mod lance_tables {
         Ok(())
     }
 
-    /// The same Lance MOR fixture read read-optimized, per reader version.
-    ///
-    /// A read-optimized read consults no merger and returns base rows, so it
-    /// reaches version 2 through the base-file-only shape rather than the merge
-    /// path — a different branch of the capability gate, and one that served
-    /// Lance from version 1 before this change. The format config is stripped
-    /// again, so the extension is the only thing naming the format.
-    ///
-    /// Asserted as version-1-versus-version-2 agreement rather than against
-    /// literal rows: what matters is that swapping the engine under a Lance base
-    /// file does not change what a read-optimized scan returns.
+    /// A read-optimized read consults no merger, so it reaches version 2 as a base-file-only read.
+    /// The format config is stripped, so only the file extension names the format.
     #[tokio::test]
     async fn test_v9_lance_nonhivestyle_mor_read_optimized_agrees_across_reader_versions()
     -> Result<()> {
@@ -4133,11 +4028,8 @@ mod mdt_enabled_tables {
     mod snapshot_queries {
         use super::*;
 
-        /// Test reading a V9 MOR non-partitioned table with MDT enabled.
-        /// Verifies:
-        /// 1. Table can be read correctly via MDT file listing
-        /// 2. MDT partition key normalization ("." -> "") works correctly
-        /// 3. File slices are retrieved correctly from MDT
+        /// The partition of a non-partitioned table is "." in the metadata table and "" in a file
+        /// slice.
         #[tokio::test]
         async fn test_v9_nonpartitioned_with_mdt() -> Result<()> {
             let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
@@ -4195,10 +4087,8 @@ mod mdt_enabled_tables {
             Ok(())
         }
 
-        /// Test MDT partition key normalization for non-partitioned tables.
-        /// The metadata table stores "." as partition key, but external API should see "".
-        /// For non-partitioned tables, we use a fast path that directly fetches "." without
-        /// going through __all_partitions__ lookup.
+        /// The metadata table stores "." as the partition key, and the external API returns "". A
+        /// non-partitioned table fetches "." directly, without the `__all_partitions__` record.
         #[tokio::test]
         async fn test_v9_nonpartitioned_mdt_partition_normalization() -> Result<()> {
             let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
@@ -4241,35 +4131,21 @@ mod mdt_enabled_tables {
     }
 }
 
-/// A base file written by compaction carries records from every commit it
-/// merged, so an incremental read that admits the file must still drop the
-/// records outside its window.
-///
-/// The fixture's compacted base file holds `a@…526409`, `b@…528666` and
-/// `c`/`d@…522627`. The window admits that file, but `d` has never been touched
-/// inside the window and must not come back. A reader that decides per file
-/// rather than per row returns it, which is the regression this pins.
-///
-/// Bounds are completion times, so the window opens at `c1`'s completion rather
-/// than at its requested time — see [`C1_INSERT_ALL_COMPLETED`].
+/// The compacted base file holds `a` as of …526409, `b` as of …528666, and `c` and `d` as of
+/// …522627. The window admits the file, so only a decision per row leaves `d` out.
 mod incremental_over_a_compacted_base_file {
     use super::*;
 
-    /// `c1` inserted a, b, c and d; it completed at …524868. An incremental
-    /// window bounds completion times, so starting here excludes c1 — which is
-    /// what leaves `d` untouched inside the window.
+    /// `c1` inserted a, b, c and d. This is its completion time, so an exclusive window start here
+    /// leaves it out.
     const C1_INSERT_ALL_COMPLETED: &str = "20260807223524868";
-    /// Between `c`'s update completing (…530767) and `d`'s completing (…531886),
-    /// so the window admits the former and not the latter without landing on
-    /// either boundary.
+    /// Between the completion of `c`'s update (…530767) and the completion of `d`'s (…531886).
     const AFTER_C_BEFORE_D: &str = "20260807223531000";
 
     async fn read_window(reader_version: &str) -> Result<Vec<(String, String, f64)>> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
         let table = Table::new(base_url.as_str()).await?;
 
-        // The reader version has to travel with the read: `Table::build` strips
-        // every `hoodie.read.*` key from the table's own configs.
         let records = table
             .read(
                 &ReadOptions::new()
@@ -4314,9 +4190,8 @@ mod incremental_over_a_compacted_base_file {
         Ok(())
     }
 
-    /// An incremental read still reads `_hoodie_commit_time` when the caller
-    /// projects it away: `d` is left out only by the row-level commit time
-    /// filter, which needs the column, and the column is not handed back.
+    /// `d` is left out only by the row-level commit time filter, which has to read the column that
+    /// the projection leaves out.
     #[tokio::test]
     async fn a_projection_without_commit_time_still_drops_d() -> Result<()> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
@@ -4348,13 +4223,8 @@ mod incremental_over_a_compacted_base_file {
     }
 }
 
-/// Incremental reads over a merge-on-read table whose delta commits only append.
-///
-/// Every update to a merge-on-read table writes a log file and nothing else, and
-/// such a write stat records an empty `baseFile`. Reading one used to fail
-/// outright with `Failed to parse file name '' for base file.`, so no
-/// merge-on-read table could be read incrementally at all — unnoticed because
-/// every other incremental test here reads a copy-on-write table.
+/// Incremental reads over delta commits that wrote only log files. Such a write stat records an
+/// empty `baseFile`.
 mod incremental_over_append_only_delta_commits {
     use super::*;
 
@@ -4385,13 +4255,8 @@ mod incremental_over_append_only_delta_commits {
     }
 }
 
-/// Incremental windows checked against what Hudi's own reader returns.
-///
-/// The gold files under the fixture's `gold_incremental/<window>` were produced
-/// by Spark 3.5.3 / Hudi 1.2.0-SNAPSHOT reading the same table with
-/// `hoodie.datasource.read.begin.instanttime` / `end.instanttime`. Comparing
-/// against them checks this crate against the reference implementation rather
-/// than against its own incumbent reader.
+/// The gold files under the fixture's `gold_incremental/<window>` are what Spark 3.5.3 with Hudi
+/// 1.2.0-SNAPSHOT returned for the same table and window.
 mod incremental_windows_match_hudi {
     use super::*;
     use hudi_core::cdc::CdcFileSplit;
@@ -4404,8 +4269,6 @@ mod incremental_windows_match_hudi {
     async fn read_window(reader_version: &str, start: &str, end: &str) -> Result<RecordBatch> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
         let table = Table::new(base_url.as_str()).await?;
-        // The reader version has to travel with the read: `Table::build` strips
-        // every `hoodie.read.*` key from the table's own configs.
         let records = table
             .read(
                 &ReadOptions::new()
@@ -4515,15 +4378,8 @@ mod incremental_windows_match_hudi {
         .await
     }
 
-    /// Regression test: a window whose bounds fall between one commit's requested and
-    /// completion times must return that commit.
-    ///
-    /// Both readers range `(start, end]`; what they compare used to differ. Hudi
-    /// compares the commit's **completion** time (…529143, inside the window, so
-    /// `b` is returned); this crate compared its **requested** time (…528666,
-    /// which is the window's own exclusive start, so nothing was). A commit that
-    /// completes inside a window but was requested before it is the normal shape
-    /// of a slow or contended write, and skipping it lost the change silently.
+    /// `b` was requested at the window's exclusive start (…528666) and completed at its inclusive
+    /// end (…529143), so only bounds on completion time return it.
     #[tokio::test]
     async fn a_window_between_requested_and_completion_time_matches_hudi() -> Result<()> {
         assert_matches_gold("only_b", "20260807223528666", "20260807223529143").await?;
@@ -4533,21 +4389,8 @@ mod incremental_windows_match_hudi {
     }
 }
 
-/// Incremental windows whose bounds land on a commit's requested or completion
-/// time, checked against what Hudi returns for the same window.
-///
-/// Requires a table version 8 or later: only timeline layout v2 names completed
-/// instants `{requested}_{completion}`, so only there can the two disagree.
-///
-/// Measured against Hudi 1.2.0-SNAPSHOT, both readers now range `(start, end]`
-/// over the commit's **completion** time, so all four boundary positions agree.
-///
-/// They used to differ in that one input — this crate compared the *requested*
-/// time — which meant they agreed only when a window's bounds fell in the gaps
-/// between commits, and disagreed exactly when a bound landed between one
-/// commit's requested and completion times. Hudi's config docs describe the start
-/// as inclusive (`completion_time >= START_COMMIT`); the observed behaviour is
-/// exclusive, which `starting_on_a_completion_time` pins.
+/// Windows whose bounds land on a commit's requested or completion time, against what Spark 3.5.3
+/// with Hudi 1.2.0-SNAPSHOT returned. Only timeline layout v2 records both times.
 mod incremental_window_boundaries {
     use super::*;
 
@@ -4562,8 +4405,6 @@ mod incremental_window_boundaries {
     async fn uuids_in_window(reader_version: &str, start: &str, end: &str) -> Result<Vec<String>> {
         let base_url = QuickstartTripsTable::V8MorBoundaryWindows.url_to_mor_avro();
         let table = Table::new(base_url.as_str()).await?;
-        // The reader version has to travel with the read: `Table::build` strips
-        // every `hoodie.read.*` key from the table's own configs.
         let records = table
             .read(
                 &ReadOptions::new()
@@ -4614,9 +4455,7 @@ mod incremental_window_boundaries {
         Ok(())
     }
 
-    /// Starting on c3's *completion* time excludes c3 from both readers — Hudi
-    /// because its start is exclusive on completion time, this crate because
-    /// c3's requested time is earlier still. Agreement by different routes.
+    /// The window start is exclusive on completion time, so c3 is left out.
     #[tokio::test]
     async fn starting_on_a_completion_time_agrees_with_hudi() -> Result<()> {
         let hudi = hudi_uuids("start_on_completion")?;
@@ -4630,12 +4469,7 @@ mod incremental_window_boundaries {
         Ok(())
     }
 
-    /// Regression test: starting on c3's *requested* time keeps c3, because it
-    /// completed after the window opened.
-    ///
-    /// The window's start is exclusive on completion time, and c3's completion is
-    /// strictly after its requested time — so bounding on the requested time
-    /// dropped a commit Hudi returns.
+    /// c3 completed after the window opened, so it is returned.
     #[tokio::test]
     async fn starting_on_a_requested_time_agrees_with_hudi() -> Result<()> {
         let hudi = hudi_uuids("start_on_requested")?;
@@ -4650,11 +4484,7 @@ mod incremental_window_boundaries {
         Ok(())
     }
 
-    /// Regression test: a window from c3's requested time to its completion time
-    /// contains exactly that one commit.
-    ///
-    /// The narrowest case of the same thing: the window brackets one commit's
-    /// requested→completion span, and only completion-time bounds see it.
+    /// From c3's requested time to its completion time, so the window holds only that commit.
     #[tokio::test]
     async fn a_window_spanning_one_commit_agrees_with_hudi() -> Result<()> {
         let hudi = hudi_uuids("requested_to_completion")?;
@@ -4673,9 +4503,8 @@ mod incremental_window_boundaries {
 mod hive_style_keygen_partition_pruning {
     use super::*;
 
-    /// Partition paths a set of file slices actually resolves to, sorted and deduplicated.
-    /// Asserting on these rather than on row counts is what distinguishes real pruning from
-    /// a full scan that happens to be filtered afterwards at row level.
+    /// Partition paths the file slices resolve to, sorted and deduplicated. Row counts would not
+    /// tell pruning from a full scan that is filtered by row.
     fn partitions_of(slices: &[hudi_core::file_group::file_slice::FileSlice]) -> Vec<String> {
         let mut p: Vec<String> = slices
             .iter()
@@ -4687,13 +4516,8 @@ mod hive_style_keygen_partition_pruning {
         p
     }
 
-    /// Day-granularity hive-style table written by Hudi 0.15.0. Its paths are
-    /// `ts_str=2024-03-01`, so the reader must build the same shape to prune at all.
-    ///
-    /// The 0.15 writer does not persist `hoodie.keygen.timebased.timestamp.type`
-    /// (it is set at write time only), so the table is opened with it supplied as
-    /// a read option — without it the keygen cannot be built and the transform
-    /// never engages.
+    /// Written by Hudi 0.15.0, which does not persist `hoodie.keygen.timebased.timestamp.type`, so
+    /// the test supplies it. Without it the filter is not transformed into a partition path.
     #[tokio::test]
     async fn day_granularity_selects_only_the_requested_days() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleDay.url_to_cow();
@@ -4721,11 +4545,8 @@ mod hive_style_keygen_partition_pruning {
         ])?;
         let selected = hudi_table.get_file_slices(&opts).await?;
 
-        // Partition pruning alone widens the upper bound to the boundary partition, since
-        // the transform has discarded the time of day and `ts_str=2024-03-03` could still
-        // hold matching rows. File-level column statistics on the source column then drop
-        // that file, because its actual range does not intersect the predicate. The two
-        // stages compose and the observable result is the tighter of the two.
+        // Partition pruning keeps `ts_str=2024-03-03`, because the path has no time of day. The
+        // column statistics of its file then rule it out.
         assert_eq!(
             partitions_of(&selected),
             vec!["ts_str=2024-03-01", "ts_str=2024-03-02"],
@@ -4735,9 +4556,7 @@ mod hive_style_keygen_partition_pruning {
         Ok(())
     }
 
-    /// A predicate no partition can satisfy must select nothing at all. With the
-    /// transform engaged this is a genuine partition-path mismatch: the literal
-    /// names 1900-01-01, no partition carries that path, and none is read.
+    /// The literal names a day whose path no partition carries.
     #[tokio::test]
     async fn impossible_predicate_selects_no_files() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleDay.url_to_cow();
@@ -4759,9 +4578,8 @@ mod hive_style_keygen_partition_pruning {
         Ok(())
     }
 
-    /// `output.dateformat` of `yyyy/MM/dd/HH` produces ONE hive prefix followed by nested
-    /// directories, i.e. `ts_str=2024/03/01/08`: the declared field once, over the whole
-    /// formatted value, and no column name derived from the format tokens.
+    /// An `output.dateformat` of `yyyy/MM/dd/HH` gives one hive prefix over nested directories,
+    /// and no column name from the format tokens.
     #[tokio::test]
     async fn hour_granularity_keeps_one_hive_prefix_over_nested_directories() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleHour.url_to_cow();
@@ -4796,11 +4614,8 @@ mod hive_style_keygen_partition_pruning {
         Ok(())
     }
 
-    /// A 1.x-written table persists `timestamp.type` in `hoodie.properties`, so the
-    /// keygen transform engages from table config alone. Its `input.dateformat` is
-    /// stored through `Properties.store` as `yyyy-MM-dd'T'HH\:mm\:ss.SSSZ`; read
-    /// back without unescaping, any filter on the timestamp source column would
-    /// fail with `TimestampParsingError` instead of pruning.
+    /// A 1.x table persists `timestamp.type`, and stores its `input.dateformat` escaped, as
+    /// `yyyy-MM-dd'T'HH\:mm\:ss.SSSZ`. Without unescaping, the filter fails to parse.
     #[tokio::test]
     async fn v9_table_prunes_through_its_persisted_keygen_config() -> Result<()> {
         let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
@@ -4822,9 +4637,8 @@ mod hive_style_keygen_partition_pruning {
             ("ts_str", ">=", "2024-01-16T00:00:00.000Z"),
             ("ts_str", "<", "2024-01-18T00:00:00.000Z"),
         ])?;
-        // The widened bounds retain the boundary hours; file-level column
-        // statistics on the source column drop their files, whose rows all fall
-        // outside the predicate.
+        // Partition pruning keeps the boundary hours, and the column statistics of their files
+        // then rule them out.
         assert_eq!(
             partitions_of(&hudi_table.get_file_slices(&opts).await?),
             vec!["2024/01/16/09", "2024/01/17/14"]
@@ -4861,7 +4675,7 @@ mod hive_style_keygen_partition_pruning {
         got.sort();
 
         // Rows 1 and 2 fall on 2024-03-01; row 3 is on 2024-03-02, whose partition is
-        // retained by the widened bound but whose rows the row-level filter removes.
+        // retained by the widened bound but whose file the column statistics rule out.
         assert_eq!(got, vec![1, 2]);
         Ok(())
     }
@@ -5029,10 +4843,8 @@ mod schema_on_write_evolution {
         Ok(ids)
     }
 
-    /// `v` was an int when the first file group and its column stats were
-    /// written (9, 50, 100) and is a string since (`"7"`); as text, "9" sorts
-    /// after "100", so those stats bound nothing. Pruning reads the metadata
-    /// table's column stats, or the base file footers with it disabled.
+    /// The first file group's statistics hold `v` as an int (9, 50, 100) and bound nothing for a
+    /// string. With the metadata table disabled, pruning reads the base file footers.
     #[tokio::test]
     async fn test_stats_written_before_int_to_string_do_not_prune() -> Result<()> {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5065,9 +4877,8 @@ mod schema_on_write_evolution {
     }
 }
 
-/// Debezium sends a placeholder for a large (TOAST) column that an update did
-/// not change. Hudi Java names that placeholder in the table config, and the
-/// merge keeps the stored value.
+/// Debezium sends a placeholder for a large (TOAST) column that an update did not change. The
+/// table config names the placeholder, and the merge keeps the stored value.
 mod postgres_debezium_tables {
     use super::*;
     use arrow::compute::concat_batches;
@@ -5160,10 +4971,8 @@ mod postgres_debezium_tables {
     }
 }
 
-/// Time travel to an instant the cleaner has already cleaned.
-///
-/// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the
-/// same reads of these fixtures.
+/// The expected outcomes are what Hudi 1.1.1's Spark reader returns for the same reads of these
+/// fixtures.
 mod time_travel_over_cleaned_commits {
     use super::*;
 
@@ -5210,9 +5019,8 @@ mod time_travel_over_cleaned_commits {
         }
     }
 
-    /// The clean after the third commit retains from that commit on and deleted
-    /// id 1's base file from the first, so every earlier as-of read is refused,
-    /// on each planning entry point and on both timeline layouts.
+    /// The clean after the third commit retains from that commit on, and it deleted id 1's base
+    /// file from the first.
     #[tokio::test]
     async fn test_time_travel_before_earliest_commit_to_retain_errors() -> Result<()> {
         for table in [
@@ -5263,12 +5071,8 @@ mod time_travel_over_cleaned_commits {
         Ok(())
     }
 
-    /// File-version cleaning records no earliest commit to retain, so only an
-    /// instant before the active timeline's first commit is refused. Hudi admits
-    /// the first commit itself and returns only id 2, whose base file from it
-    /// survived the clean. A read as of a version is refused instead when it
-    /// leaves out a commit requested before the clean, and reads in full
-    /// otherwise, including a version that leaves out only a later commit.
+    /// File-version cleaning records no earliest commit to retain. Hudi admits a read as of the
+    /// first commit and returns only id 2, whose base file from that commit survived the clean.
     #[tokio::test]
     async fn test_time_travel_under_file_version_cleaning_checks_first_active_commit() -> Result<()>
     {
@@ -5360,15 +5164,8 @@ mod time_travel_over_cleaned_commits {
     }
 }
 
-/// A custom key generator combines an identity partition field with a
-/// time-derived one, so the on-disk shape is `region=eu/ts_str=2024-03-01`. The
-/// reader does not transform filters through `CustomKeyGenerator` — no keygen
-/// rewrite runs — but plain partition-column predicates must still prune.
-///
-/// The pair also pins how each table version spells `partition.fields`: version
-/// 6 records bare names and persists no per-field types at all, while version 9
-/// records `region:SIMPLE,ts_str:TIMESTAMP`, which must not leak the annotation
-/// into schema lookups.
+/// `CustomKeyGenerator` combines an identity field with a time-derived one. Version 6 records bare
+/// partition field names, and version 9 records `region:SIMPLE,ts_str:TIMESTAMP`.
 mod custom_keygen_partition_paths {
     use super::*;
     use hudi_core::table::{ReadOptions, Table};
@@ -5443,9 +5240,8 @@ mod custom_keygen_partition_paths {
         Ok(())
     }
 
-    /// `ts_str:TIMESTAMP` is written as the formatted day, while its rows hold the raw
-    /// timestamp. A raw-timestamp filter therefore cannot be compared with the path and
-    /// must reach the rows instead, without pruning the partition that holds them.
+    /// The path holds the formatted day and the rows hold the raw timestamp, so the filter is left
+    /// to the rows.
     #[tokio::test]
     async fn timestamp_field_filter_is_evaluated_on_rows_v9() -> Result<()> {
         let (hudi_table, _) = table_and_partitions(SampleTable::V9CustomkeygenHivestyle).await?;
@@ -5468,10 +5264,8 @@ mod custom_keygen_partition_paths {
     }
 }
 
-/// A Lance 2.0 base file stores no struct nulls: a null struct reads back as one
-/// whose children are all null. In this Java-written table, whose BLOB fields are
-/// all nullable, the null `reference` of an inline BLOB row is such a struct; it
-/// must read as null.
+/// Written by Spark with Hudi 1.2.1. A Lance 2.0 file stores no struct nulls, so the null
+/// `reference` of an inline BLOB row is stored as a struct of nulls, and must read as null.
 #[cfg(feature = "lance")]
 #[tokio::test]
 async fn test_lance_base_file_restores_null_structs() {
@@ -5518,11 +5312,8 @@ async fn test_lance_base_file_restores_null_structs() {
     assert_eq!(out_of_line(6), Some((1000, 3000)));
 }
 
-/// An engine's Arrow stream reader can poll a slice's stream again after it
-/// ended, as one that pulls the first batch up front does for a slice whose
-/// merge yields no rows. The cases read each planned slice the way such an
-/// engine does, and the table through `read_stream`, and poll each stream
-/// twice past its end.
+/// An engine's Arrow stream reader can poll a stream again after it ended, as one that pulls the
+/// first batch up front does for a slice whose merge yields no rows.
 mod streams_polled_past_their_end {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -5633,9 +5424,7 @@ mod streams_polled_past_their_end {
         }
     }
 
-    /// The shape of the engine failure: a second file group's only record
-    /// deleted, which leaves its slice a base file and a delete log that merge
-    /// to nothing. Compaction then drops the slice's log.
+    /// The delete leaves the second file group a base file and a delete log that merge to nothing.
     #[tokio::test]
     async fn mor_file_group_whose_records_are_all_deleted() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();

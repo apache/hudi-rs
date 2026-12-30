@@ -16,9 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Instant lifecycle and MDT fencing semantics (Java 1.0.2 timeline layout v2):
-//! completion times minted at completion, instant state contents, one MDT
-//! deltacommit per data instant, and MDT reads fenced by the data timeline.
+//! Instant lifecycle on timeline layout 2, and metadata table reads fenced by the data timeline.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -238,9 +236,8 @@ async fn test_orphan_mdt_commit_is_fenced_from_reads() {
     table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
     table.append([batch(vec![("b", "sf", 2)])]).await.unwrap();
 
-    // Simulate a crash between MDT completion and data completion: delete the
-    // second data commit's completed file, keeping its fencing markers and its
-    // completed MDT deltacommit + log blocks (an "orphan" MDT commit).
+    // A crash after the metadata delta commit completed and before the data commit did: the second
+    // data instant is pending again.
     let data_timeline = dir.path().join(".hoodie/timeline");
     let commits = completed_times(&data_timeline, ".commit");
     assert_eq!(commits.len(), 2);
@@ -287,13 +284,8 @@ async fn test_orphan_mdt_commit_is_fenced_from_reads() {
     assert_eq!(result.num_updates, 0);
 }
 
-/// Java parity for the valid-instant set: a metadata delta commit with NO data
-/// instant at all is admitted (`HoodieTableMetadataUtil.getValidInstantTimestamps`
-/// excludes only commits whose data instant is *pending*), because that is the
-/// shape of an async indexing commit on a Spark-written table. Fencing it would
-/// silently drop every record such a commit indexed. The writer never produces
-/// this shape itself: it fences the data instant before touching the metadata
-/// table, and rollback removes the metadata commit together with the fencing.
+/// Such a commit has the shape of an async indexing commit on a Spark-written table. Java
+/// admits it: `HoodieTableMetadataUtil#getValidInstantTimestamps` leaves out pending ones only.
 #[tokio::test]
 async fn test_mdt_commit_without_any_data_instant_is_read_like_java() {
     let dir = tempdir().unwrap();
@@ -301,9 +293,7 @@ async fn test_mdt_commit_without_any_data_instant_is_read_like_java() {
     table.append([batch(vec![("a", "sf", 1)])]).await.unwrap();
     table.append([batch(vec![("b", "sf", 2)])]).await.unwrap();
 
-    // Remove EVERY trace of the second instant from the data timeline —
-    // completed AND fencing files — leaving a completed MDT deltacommit with
-    // no data instant at all: indistinguishable from an indexing commit.
+    // Remove every file of the second data instant, completed and pending.
     let data_timeline = dir.path().join(".hoodie/timeline");
     let commits = completed_times(&data_timeline, ".commit");
     assert_eq!(commits.len(), 2);
@@ -314,9 +304,8 @@ async fn test_mdt_commit_without_any_data_instant_is_read_like_java() {
         }
     }
     let _ = orphan_completion;
-    // A later data commit keeps the orphan inside the snapshot a reader opens
-    // on: a handle reads no metadata commit newer than every instant on the
-    // data timeline it listed, since a write it cannot see looks the same.
+    // A handle reads no metadata commit newer than every data instant it listed, so a later data
+    // commit keeps the orphan in the snapshot.
     table.append([batch(vec![("c", "ny", 3)])]).await.unwrap();
     let mdt_timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
     assert!(
@@ -354,9 +343,8 @@ fn sf_files(
     records["city=sf"].active_file_names().len()
 }
 
-/// A reader handle opens the metadata table once and serves every later read
-/// from that handle: once the first read has opened it, the metadata table's
-/// own `hoodie.properties` is not read again.
+/// The metadata table's `hoodie.properties` is moved away after the first read, so a read that
+/// opens the metadata table again fails.
 #[tokio::test]
 async fn test_reader_handle_opens_metadata_table_once() {
     let dir = tempdir().unwrap();
@@ -386,9 +374,7 @@ async fn test_reader_handle_opens_metadata_table_once() {
     }
 }
 
-/// A handle that reads, writes, and reads again sees its own write through the
-/// metadata table: the write drops the metadata-table handle the first read
-/// opened.
+/// The write must drop the metadata table handle that the read before it opened.
 #[tokio::test]
 async fn test_writing_handle_reads_its_own_writes_through_metadata_table() {
     let dir = tempdir().unwrap();
@@ -458,9 +444,8 @@ async fn read_window(base_uri: &str, window: &ReadOptions) -> Vec<(String, i64)>
     rows
 }
 
-/// `(partition, file id, instants of its files)` for every slice `window`
-/// plans, through the entry point the DataFusion scan and the Python binding
-/// call.
+/// `(partition, file id, instants of its files)` for every slice `window` plans, through
+/// `Table::get_file_slices`.
 async fn plan_window(base_uri: &str, window: &ReadOptions) -> Vec<(String, String, Vec<String>)> {
     let table = Table::new(base_uri).await.unwrap();
     let mut planned: Vec<_> = table
@@ -498,25 +483,16 @@ enum LateCommit {
     Upsert,
     /// Replaces the file group the insert wrote.
     PartitionOverwrite,
-    /// Compacts `a`'s file group after a delta commit inside the window
-    /// updated it. Guards against leaving out too much: without the late
-    /// compaction, the slice must still carry that delta commit's log.
+    /// Compacts `a`'s file group after a delta commit inside the window updated it: the slice
+    /// must still carry that delta commit's log.
     Compaction,
     /// Deletes `a` on a table with the record-level index, which then no
     /// longer names `a`'s file group for a lookup of `a`.
     Delete,
 }
 
-/// A commit requested inside an incremental window but completed after its end
-/// is outside the window, so the window's answer is the same before and after
-/// that commit completes. Concurrent writers and table services complete out of
-/// requested order this way.
-///
-/// `x` is requested before `c3` and completes after it. The window ends at
-/// `c3`'s completion, so it admits every commit but `x`: it plans the file
-/// slices it planned while `x` was inflight, and none of `x`'s files. `x`'s
-/// late completion is simulated by rewriting its completed instant file with a
-/// later completion time, as the reader decides from the timeline alone.
+/// `x` is requested before `c3` and completes after it, and the window ends at `c3`'s completion.
+/// Rewriting `x`'s completed instant file with a later completion time simulates that.
 #[tokio::test]
 async fn test_incremental_window_ignores_a_commit_completing_after_its_end() {
     use LateCommit::{Compaction, Delete, PartitionOverwrite, Upsert};

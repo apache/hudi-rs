@@ -553,9 +553,7 @@ async fn append_only_accepts_cleared_metadata_partitions_property() -> Result<()
     Ok(())
 }
 
-/// The version 6 append path writes a Parquet base file too, which a table
-/// whose base file format is lance never lists, so it is refused before
-/// anything is written.
+/// This path writes a Parquet base file, which a table with the lance format never lists.
 #[tokio::test]
 async fn append_only_version_6_refuses_a_lance_table() -> Result<()> {
     let temp_dir = tempdir()?;
@@ -777,10 +775,8 @@ async fn append_only_version_6_commits_support_time_travel_and_refuse_incrementa
     Ok(())
 }
 
-/// A `FileGroupReader` built from options has no `Table` in front of it to
-/// refuse the read, and that is how the Python, C++ and FFI bindings build one.
-/// With meta fields off it used to return every row of the file for a start
-/// timestamp, so the reader has to refuse it itself.
+/// The Python, C++ and FFI bindings build a `FileGroupReader` without a `Table` to refuse the
+/// read, so the reader has to refuse it itself.
 #[tokio::test]
 async fn file_group_reader_refuses_a_start_timestamp_without_meta_fields() -> Result<()> {
     use futures::TryStreamExt;

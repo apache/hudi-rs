@@ -16,17 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Reads of Spark-written tables with Variant columns.
-//!
-//! `variant_cow`, `variant_mor_*` and `variant_shredded_mixed_cow` are Hudi's own
-//! backward-compatibility fixtures (see the fixture README). `variant_multi_*` and
-//! `variant_shredded_*` hold a top-level Variant, one inside a struct and one inside
-//! an array. Hudi defines the Variant record once and refers to it by name after
-//! that, through Java Avro's null-namespace lookup, so these tables only open if
-//! that reference resolves. `variant_multi_*` come from Hudi 1.2 on Spark 4.0 and
-//! are unshredded; `variant_shredded_*` come from Hudi 1.3 on Spark 4.2 with every
-//! base file shredding `v` and `s.nv`. Their expected values are the writer's
-//! inputs: Spark 4.0 with Hudi 1.2.1 cannot read the nested Variants back itself.
+//! Reads of Spark-written Variant columns; the fixture README names the writers. Expected values
+//! are the writer's inputs: Spark 4.0 with Hudi 1.2.1 cannot read nested Variants back.
 
 use std::collections::BTreeMap;
 use std::path::Path;

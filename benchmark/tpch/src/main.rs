@@ -501,11 +501,8 @@ fn load_query(query_num: usize, scale_factor: f64) -> std::result::Result<String
     Ok(sql.replace("${Q11_FRACTION}", &q11_fraction))
 }
 
-/// Names of the TPC-H tables that cannot be opened under `base_dir`.
-///
-/// Opens each through the same `HudiDataSource` the benchmark uses, so a table
-/// that passes here is one the benchmark can actually read, not merely a
-/// directory that exists.
+/// Names of the TPC-H tables under `base_dir` that the benchmark's own `HudiDataSource`
+/// cannot open.
 async fn missing_hudi_tables(base_dir: &str) -> Result<Vec<String>> {
     let resolved = resolve_path(base_dir).map_err(datafusion::error::DataFusionError::Plan)?;
 
@@ -560,10 +557,8 @@ async fn register_parquet_tables(ctx: &SessionContext, base_dir: &str) -> Result
     }
 
     for table_name in TPCH_TABLES {
-        // The trailing slash is what marks the path as a directory to list. A
-        // local path can be stat'ed, but an object store prefix cannot, so
-        // without it each table reads as a single file and is rejected for not
-        // ending in the parquet extension.
+        // The trailing slash marks a directory to list: an object store prefix cannot be stat'ed,
+        // and without it the table reads as a single file and is rejected.
         let table_path = if is_cloud_url(&resolved) {
             format!("{}/{table_name}/", resolved.trim_end_matches('/'))
         } else {
@@ -962,10 +957,8 @@ fn run_parse_spark_output(
     Ok(())
 }
 
-/// Parse JSON lines from the PySpark bench script.
-///
-/// Each line is: {"query": N, "elapsed_ms": X.X}
-/// Warmup iterations are already excluded by the Python script.
+/// Parse `{"query": N, "elapsed_ms": X.X}` lines from the PySpark bench script, which leaves
+/// warmup iterations out.
 fn parse_spark_timings(reader: Box<dyn BufRead>) -> Vec<QueryResult> {
     let mut all_timings: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
 

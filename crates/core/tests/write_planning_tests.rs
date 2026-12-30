@@ -17,9 +17,8 @@
  * under the License.
  */
 
-//! What an engine plans before it writes with the staged write handles: where
-//! keys live, new file IDs, write tokens and partition paths, checked against
-//! what Java writers produce.
+//! What an engine plans before it writes with the staged write handles: key locations, file IDs,
+//! write tokens and partition paths, checked against what Java writers produce.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -84,8 +83,7 @@ fn tagged(location: &Option<RecordLocation>) -> Option<Location> {
     })
 }
 
-/// Each row's key, and the location Java tags it with, from the meta fields the
-/// Java writer stamped: `_hoodie_file_name` is the row's latest base file,
+/// Each row's key and the location Java tags it with, from the row's `_hoodie_file_name`:
 /// `{file id}_{write token}_{commit time}.parquet`.
 fn java_base_file_locations(snapshot: &RecordBatch) -> Vec<(HoodieKey, Location)> {
     let record_keys = values(snapshot, "_hoodie_record_key");
@@ -108,13 +106,8 @@ fn java_base_file_locations(snapshot: &RecordBatch) -> Vec<(HoodieKey, Location)
         .collect()
 }
 
-/// The table's index tags each key with the location Java's index returns
-/// (`HoodieIndex#tagLocation`): the simple index with the latest base file's
-/// file ID and commit time, also when the slice carries logs, and the global
-/// record index wherever the key is stored. A key only in the log of a
-/// log-only file group, which Java's simple index does not tag since it reads
-/// base files only, is tagged with the earliest log's instant, Java
-/// `FileSlice#getBaseInstantTime`.
+/// Expected locations are Java's (`HoodieIndex#tagLocation`), except in a log-only file group:
+/// Java's simple index reads base files only, and here the key gets the earliest log's instant.
 #[tokio::test]
 async fn test_tag_location_returns_java_record_locations() {
     // Simple index over a Java-written table whose file groups were rewritten
@@ -142,9 +135,8 @@ async fn test_tag_location_returns_java_record_locations() {
     }
     assert_eq!(locations[&missing], None);
 
-    // Merge-on-read file groups whose base files are from the first commit and
-    // whose logs, written by the latest commit, update half the keys: the
-    // instant is still the base file's.
+    // The base files are from the first commit, and the logs of the latest commit update half the
+    // keys: the instant is still the base file's.
     let table = Table::new(&QuickstartTripsTable::V9Mor8I4UCommitTime.path_to_mor_avro())
         .await
         .unwrap();
@@ -292,9 +284,8 @@ async fn test_new_file_id_and_write_token_name_files_as_java() {
     );
 }
 
-/// The partition path of every row of a Java-written table, rebuilt from its
-/// data columns, equals the `_hoodie_partition_path` Java stored; tables whose
-/// key generator the writer does not reproduce are refused.
+/// The expected value is the `_hoodie_partition_path` Java stored. A key generator the writer
+/// does not reproduce is refused.
 #[tokio::test]
 async fn test_partition_path_column_matches_java_written_tables() {
     for table in [
@@ -337,9 +328,8 @@ async fn test_partition_path_column_matches_java_written_tables() {
     }
 }
 
-/// Java `KeyGenUtils.getRecordPartitionPath` for the simple, complex and
-/// non-partitioned key generators, with hive-style partitioning and URL
-/// encoding each on and off.
+/// Expected paths follow Java `KeyGenUtils#getRecordPartitionPath` for the simple, complex and
+/// non-partitioned key generators.
 #[test]
 fn test_partition_path_column_hive_style_and_url_encoding() {
     let batch = RecordBatch::try_from_iter([

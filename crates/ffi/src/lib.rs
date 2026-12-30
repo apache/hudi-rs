@@ -147,11 +147,8 @@ fn set_error(message: impl Into<String>) {
     LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(encoded));
 }
 
-/// Run `body`, turning any error or panic into a null return plus a message.
-///
-/// Every exported function goes through this. A panic that unwinds across the C
-/// ABI aborts the process, so catching it here is what keeps a Rust bug from
-/// killing the process that called us.
+/// Run `body`, turning any error or panic into a null return plus a message: a panic that
+/// unwinds across the C ABI aborts the process.
 fn guard<T>(what: &str, body: impl FnOnce() -> Result<*mut T, Failure>) -> *mut T {
     guard_or(what, std::ptr::null_mut(), body)
 }
@@ -162,9 +159,8 @@ fn guard_status(what: &str, body: impl FnOnce() -> Result<(), Failure>) -> c_int
 }
 
 fn guard_or<R>(what: &str, failed: R, body: impl FnOnce() -> Result<R, Failure>) -> R {
-    // The previous call's message dies here, so `hudi_ffi_last_error` means
-    // "the last call failed", not "some call once failed" — a binding that
-    // checks the message rather than the return value must not see a stale one.
+    // Cleared first, so `hudi_ffi_last_error` means that this call failed, for a binding that
+    // checks the message rather than the return value.
     LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
     LAST_WRITE_CONFLICT.set(HUDI_FFI_NO_WRITE_CONFLICT);
     match catch_unwind(AssertUnwindSafe(body)) {
@@ -201,11 +197,8 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     Ok(RUNTIME.get_or_init(|| built))
 }
 
-/// Run `free`, keeping a panic in a destructor on this side of the ABI.
-///
-/// Unlike [`guard`], this leaves the last error in place unless `free`
-/// panics, so a caller can free a handle before it reads why a call on it
-/// failed.
+/// Run `free`, keeping a panic in a destructor on this side of the ABI. The last error stays
+/// unless `free` panics, so a caller can free a handle before it reads why a call failed.
 fn release(what: &str, free: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(free)).is_err() {
         set_error(format!("{what} panicked"));
@@ -402,11 +395,8 @@ pub unsafe extern "C" fn hudi_ffi_read_slice(
             ))
             .map_err(|e| Failure::core(format_args!("failed to read {base_file_path}"), e))?;
 
-        // Eager, matching what the cxx bridge does today: one batch wrapped as a
-        // stream. `read_file_slice_from_paths_stream` exists and would avoid
-        // materialising the slice, but driving an async stream from inside the
-        // stream's synchronous `get_next` callback needs care that belongs in its
-        // own change.
+        // Eager: one batch wrapped as a stream. Streaming it would mean driving the async read
+        // from inside the stream's synchronous `get_next` callback.
         let schema = batch.schema();
         let iterator = RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema);
         Ok(Box::into_raw(Box::new(FFI_ArrowArrayStream::new(
@@ -474,12 +464,7 @@ pub extern "C" fn hudi_ffi_panic_for_test() -> *mut FFI_ArrowArrayStream {
 mod tests {
     use super::*;
 
-    /// A panic inside a guarded body becomes null plus a message, not an abort.
-    ///
-    /// This is the whole of the panic-safety contract on the Rust side: a panic
-    /// unwinding across `extern "C"` aborts the process, so every export routes
-    /// through `guard`. Removing the `catch_unwind` fails this test by aborting
-    /// the test binary, which is the loudest possible failure.
+    /// A panic inside a guarded body becomes null plus a message.
     #[test]
     fn a_panic_becomes_a_null_and_a_message() {
         let ptr = guard::<u8>("boom", || panic!("deliberate"));
@@ -542,12 +527,8 @@ mod tests {
         }
     }
 
-    /// A successful call clears the previous failure's message.
-    ///
-    /// `hudi_ffi_last_error` documents "null if the last call succeeded", and a
-    /// binding that checks the message rather than the return value relies
-    /// on it: without the clear, one failure makes every later success look
-    /// like that same failure.
+    /// A successful call clears the previous failure's message, which a binding may check instead
+    /// of the return value.
     #[test]
     fn a_success_clears_the_previous_failure() {
         let _ = guard::<u8>("first", || Err("first failed".to_string().into()));
@@ -565,11 +546,7 @@ mod tests {
         );
     }
 
-    /// Freeing null is a no-op, on every free.
-    ///
-    /// A caller's cleanup (a JVM `finally`, a C++ destructor) runs whether or
-    /// not the call succeeded, so it will free a null handle on the failure path.
-    /// That has to be safe or the error path becomes a crash.
+    /// A caller's cleanup also runs on the failure path, where the handle is null.
     #[test]
     fn freeing_null_is_a_no_op() {
         unsafe {

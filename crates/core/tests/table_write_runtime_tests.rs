@@ -16,10 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! How write tasks use the tokio runtime.
-//!
-//! This file holds its own test binary because it installs a global allocator
-//! that counts allocations made on a marked thread.
+//! How write tasks use the tokio runtime. A test binary of its own, because it installs a global
+//! allocator that counts allocations made on a marked thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -69,14 +67,8 @@ fn batch(ids: &[String], value: i64) -> RecordBatch {
     .unwrap()
 }
 
-/// A copy-on-write upsert runs its merge off the async workers.
-///
-/// On a one-worker runtime the worker thread is marked and its allocations are
-/// counted during the upsert. The merge builds an owned key per stored and
-/// incoming row, so a merge on the worker allocates several times per row,
-/// while the worker's own share (the async read and the put) allocates per
-/// batch. Allocation counts do not depend on scheduling, so the check holds on
-/// a loaded machine.
+/// A merge on the worker allocates several times per row, the worker's own share per batch.
+/// Counts do not depend on scheduling, so the check holds on a loaded machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cow_upsert_merge_runs_off_the_async_worker() {
     const GROUPS: usize = 2;

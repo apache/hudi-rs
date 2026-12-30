@@ -16,9 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Merge-on-read reads of log blocks built byte by byte, for block shapes no
-//! checked-in fixture carries: an older log block version and an Avro `enum`
-//! column that the base file stores as a string.
+//! Merge-on-read reads of log blocks built byte by byte: an older log block version, and an Avro
+//! `enum` column that the base file stores as a string.
 
 use std::fs;
 use std::path::Path;
@@ -238,9 +237,8 @@ async fn test_mor_read_merges_enum_column_from_log_block() -> Result<()> {
     Ok(())
 }
 
-/// Writers before table version 6 stamp their Avro data blocks V2. A table
-/// upgraded from one keeps those blocks until compaction, and they merge the
-/// same as V3.
+/// Writers before table version 6 stamp their Avro data blocks V2, and an upgraded table keeps
+/// those blocks until compaction.
 #[tokio::test]
 async fn test_mor_read_merges_block_version_2_avro_data_block() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();

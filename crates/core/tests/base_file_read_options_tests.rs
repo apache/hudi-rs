@@ -31,10 +31,8 @@ use hudi_core::storage::Storage;
 use parquet::arrow::ArrowWriter;
 use url::Url;
 
-/// Every field of `BaseFileReadOptions` is public and the struct is not
-/// `#[non_exhaustive]`, so a caller may build it with a literal that names
-/// them all. A field added to the struct, public or private, stops this test
-/// compiling, as it would that caller.
+/// A caller may build the struct with a literal that names every field, so a field added to it,
+/// public or private, stops this test compiling.
 #[tokio::test]
 async fn a_literal_naming_every_field_builds_read_options() {
     let options = BaseFileReadOptions {

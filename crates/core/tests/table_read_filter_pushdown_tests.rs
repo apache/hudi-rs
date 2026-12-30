@@ -16,9 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Filters pushed into the parquet reader must not change what a read returns,
-//! on copy-on-write and on merge-on-read tables whose log files update the
-//! filtered columns.
+//! Filters pushed into the parquet reader must not change what a read returns, also when log files
+//! update the filtered columns.
 
 use std::sync::Arc;
 
@@ -126,9 +125,8 @@ async fn test_pushed_filters_return_the_same_rows_on_copy_on_write() {
     assert_eq!(rows(&table, &filters(&[("id", "=", "zz")])).await, vec![]);
 }
 
-/// A log file changes `value`; a filter on `value` must see the merged row,
-/// so it cannot drop base rows before the merge, while a filter on the key
-/// can.
+/// A filter on `value`, which a log file changes, cannot drop base rows before the merge. A filter
+/// on the key can.
 #[tokio::test]
 async fn test_pushed_filters_see_merged_rows_on_merge_on_read() {
     let dir = tempdir().unwrap();
@@ -161,9 +159,8 @@ async fn test_pushed_filters_see_merged_rows_on_merge_on_read() {
     );
 }
 
-/// With an ordering field a log record can lose to the base row. A filter on
-/// the column it would have changed must then see the base value, which a
-/// filter pushed below the merge would have dropped.
+/// The log record loses to the base row by ordering. A filter on `value` pushed below the merge
+/// could drop the base row and let the losing record through.
 #[tokio::test]
 async fn test_a_losing_log_record_does_not_leak_through_a_pushed_filter() {
     let dir = tempdir().unwrap();

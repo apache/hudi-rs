@@ -16,18 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Reader concurrency repros: a reader racing a writer, or other reads on the
-//! same handle.
-//!
-//! The `#[ignore]`d ones are probes: they print what the reader does without
-//! asserting anything, which would pass whatever happened, so they do not belong
-//! in the suite. (An `#[ignore]` documenting an unfixed divergence would also
-//! belong here — there are none at present.) Run them with
-//! `cargo test -p hudi-core --test reader_concurrency_tests -- --ignored --nocapture`.
-//!
-//! A divergence that gets fixed should leave this file, or become an ordinary
-//! test that pins the fixed behavior. An `#[ignore]` reason describing something
-//! that no longer happens is worse than no note at all.
+//! Reads racing a writer, or other reads on the same handle. The `#[ignore]`d tests are probes
+//! that print what the reader does: run them with `-- --ignored --nocapture`.
 
 use hudi_core::table::{ReadOptions, Table};
 use std::path::{Path, PathBuf};
@@ -80,9 +70,8 @@ async fn probe_with_reader_version(zip: &str, label: &str, reader_version: &str)
     let table = Table::new(table_dir.to_str().unwrap()).await.unwrap();
     let before = rows(&table.read(&opts).await.unwrap());
 
-    // One tick below the latest commit: above the archival boundary (so it reads
-    // as pending, not as archived) and at or below the snapshot bound (so the
-    // as-of filter does not exclude it either). That is an in-flight commit.
+    // One tick below the latest commit: within the snapshot bound, and above the archival
+    // boundary, so the instant counts as pending and not as archived.
     let latest_ts = table
         .get_timeline()
         .get_latest_commit_time()
@@ -105,17 +94,8 @@ async fn probe_with_reader_version(zip: &str, label: &str, reader_version: &str)
     );
 }
 
-/// Regression test: a base file whose commit never completed is not readable, on
-/// either timeline layout and under either reader version.
-///
-/// This began as an `#[ignore]`d probe recording a divergence: readability was
-/// decided by finding a completion timestamp, and layout v1 records none, so
-/// nothing was filtered there and a snapshot returned rows from commits that
-/// never completed — 4 rows became 7 on the v6 fixtures. The fix landed in the
-/// same commit that added the probe (`CompletionTimeView` gained
-/// `completed_requests`, populated for both layouts, plus the archival
-/// boundary), and the note was never updated. It is an ordinary test now,
-/// because the thing it documented no longer happens.
+/// Timeline layout v1 records no completion times, so finding one cannot be the test for a
+/// completed commit.
 #[tokio::test]
 async fn test_a_base_file_from_an_uncommitted_instant_is_not_readable() {
     // Instant sits between the fixture's two commits, so it is <= the snapshot
@@ -151,24 +131,8 @@ const V9_INSTANTS: &[(&str, &str)] = &[
     ("20260307162620509", "20260307162621330"),
 ];
 
-/// An incremental read admits a commit by its COMPLETION time, as Hudi does.
-///
-/// Java's `CompletionTimeQueryViewV2.getInstantTimes` filters
-/// `instantTime -> completionTime` by the window, and deliberately loads
-/// instants from a day BEFORE the window start so a long transaction requested
-/// earlier is still found. Ranging on requested time instead diverged whenever a
-/// window straddled one commit's requested/completion pair — the divergence this
-/// used to document, before it was fixed.
-///
-/// The window below is chosen to tell the two apart: it contains instant #2's
-/// completion time and no instant's requested time. Both halves are asserted, so
-/// the test cannot pass by ranging on neither: the discriminating window must
-/// return the commit, and a window around the same commit's *requested* time
-/// must return nothing.
-///
-/// The window's discriminating power is asserted too. If a regenerated fixture
-/// ever made the two measures agree here, this would go back to proving nothing,
-/// and it says so instead.
+/// The window holds one instant's completion time and no instant's requested time. The control
+/// window holds only the requested time of the same commit.
 #[tokio::test]
 async fn incremental_admits_a_commit_by_completion_time_not_requested_time() {
     use hudi_core::config::read::HudiReadConfig;
@@ -256,13 +220,8 @@ async fn incremental_admits_a_commit_by_completion_time_not_requested_time() {
     }
 }
 
-/// Does filtering uncommitted files also discard files from ARCHIVED commits?
-///
-/// Java's guard is `containsInstant(ts) || isBeforeTimelineStarts(ts)`
-/// (`BaseHoodieTimeline.java:494`). The second disjunct is what keeps a file
-/// written by a commit that has since been archived visible: it is committed,
-/// it is just no longer in the active timeline. A membership-only test would
-/// drop it.
+/// Prints whether a file of an archived commit stays visible, as it does in Java
+/// (`BaseHoodieTimeline#containsOrBeforeTimelineStarts`).
 #[ignore = "probe: archived-commit visibility"]
 #[tokio::test]
 async fn probe_archived_commit_file_visibility() {
@@ -349,9 +308,8 @@ async fn probe_commit_times_in_window_slice() {
     }
 }
 
-/// Concurrent reads on one handle plan independently: a read whose filter
-/// prunes most file groups by column stats must not shrink what an unfiltered
-/// read on the same handle (or a clone of it) returns.
+/// A read whose filter prunes most file groups must not shrink what an unfiltered read returns on
+/// the same handle or a clone of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_reads_on_one_handle_plan_independently() {
     use arrow_array::{Int64Array, RecordBatch, StringArray};

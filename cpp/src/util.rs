@@ -40,11 +40,8 @@ mod tests {
     use arrow_array::{Int32Array, StringArray};
     use std::sync::Arc;
 
-    /// The C++ caller only ever sees batches as a C Data Interface stream, so an
-    /// arrow upgrade that changed how that stream is exported would break the
-    /// binding without failing anything else: running the C++ side needs Arrow
-    /// C++, which the Rust test suite does not have. Importing the exported
-    /// pointer back keeps the surface covered here instead.
+    /// Importing the exported pointer back covers the stream the C++ caller sees, which the Rust
+    /// test suite cannot run.
     #[test]
     fn exported_stream_round_trips_through_the_c_data_interface() {
         let schema = Arc::new(Schema::new(vec![

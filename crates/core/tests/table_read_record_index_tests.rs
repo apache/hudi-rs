@@ -28,9 +28,8 @@ use hudi_core::index::HoodieKey;
 use hudi_core::table::{ReadOptions, Table};
 use tempfile::tempdir;
 
-/// Ten keys `k{group + 3i}` with values `base + i`: the three groups' key
-/// ranges overlap, so footer min/max statistics cannot tell them apart and
-/// only the index can.
+/// Ten keys `k{group + 3i}` with values `base + i`. The key ranges of the groups overlap, so only
+/// the index can tell them apart, and not the footer statistics.
 fn batch(group: usize, base: i64) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -294,9 +293,8 @@ fn strings(batches: &[RecordBatch], column: &str) -> Vec<String> {
     values
 }
 
-/// A commit still pending when the reader opened is not part of its
-/// snapshot, so its index entries are not either, even when it completes
-/// before the read.
+/// A commit that was pending when the reader opened is not part of its snapshot, and neither are
+/// its index entries.
 #[tokio::test]
 async fn test_a_commit_pending_when_the_reader_opened_is_not_read_from_the_index() {
     let dir = tempdir().unwrap();
@@ -337,10 +335,8 @@ async fn test_a_commit_pending_when_the_reader_opened_is_not_read_from_the_index
     assert_eq!(ids, vec!["k04".to_string()]);
 }
 
-/// A delete requested before an upsert and completing after it takes the
-/// later version. The index already reflects the delete, so a key filter on
-/// the upsert's version reads every file group instead of asking it, while the
-/// latest version still asks it.
+/// The delete completes after the upsert and takes the later version. The index already reflects
+/// it, so a read of the upsert's version cannot ask the index.
 #[tokio::test]
 async fn test_a_version_leaving_out_a_later_completed_commit_does_not_use_the_index() {
     let dir = tempdir().unwrap();
@@ -393,10 +389,8 @@ async fn test_a_version_leaving_out_a_later_completed_commit_does_not_use_the_in
     );
 }
 
-/// Spark-written partitioned tables whose metadata table holds an instant
-/// newer than the latest data commit (an indexing action). Footer statistics
-/// already narrow the copy-on-write read; the merge-on-read one, whose slices
-/// carry logs, narrows only through the index.
+/// The metadata table holds an indexing instant newer than the latest data commit. Only the
+/// merge-on-read case proves index use: file statistics already narrow the copy-on-write one.
 #[tokio::test]
 async fn test_key_filter_on_spark_written_tables() {
     use hudi_test::{SampleTable, TableFormat};
@@ -495,9 +489,7 @@ async fn test_key_filter_with_a_complex_key_generator_below_version_9() {
     );
 }
 
-/// The index describes merged rows, so a read-optimized read, which reads
-/// base files only, does not narrow by it: a key deleted in a log file is
-/// still in its base file.
+/// The index describes merged rows, and a key deleted in a log file is still in its base file.
 #[tokio::test]
 async fn test_a_read_optimized_read_does_not_use_the_index() {
     let dir = tempdir().unwrap();
@@ -693,9 +685,8 @@ async fn test_an_open_table_uses_the_index_after_later_writes() {
     }
 }
 
-/// Spark leaves the instant of a `create index` on the metadata table's timeline,
-/// below compactions that it has archived. The record index still finds every key
-/// in the base files of those compactions, for reads and for writes.
+/// Spark leaves the instant of a `create index` on the metadata table's timeline, below
+/// compactions that it has archived.
 #[tokio::test]
 async fn test_an_active_index_build_hides_no_key_of_an_archived_compaction() {
     let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

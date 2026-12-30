@@ -75,11 +75,8 @@ fn batch(group: usize) -> RecordBatch {
     .unwrap()
 }
 
-/// A caller that blocks on a read, as the Python binding does, must not decode
-/// the file slices on its own thread: that serializes every slice onto one
-/// core. Measured by the bytes the calling thread allocates during the read:
-/// decoding there costs several times the batches read, while planning alone
-/// stays well below them.
+/// Decoding on the calling thread would serialize every slice onto one core. It would allocate
+/// several times the batches read there, while planning alone stays well below them.
 #[test]
 fn test_read_decodes_file_slices_off_the_calling_thread() {
     let rt = tokio::runtime::Builder::new_multi_thread()

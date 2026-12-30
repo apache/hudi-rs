@@ -17,9 +17,8 @@
  * under the License.
  */
 
-//! Lifecycle write tests:
-//! append → upsert → delete → overwrite, with on-disk file-layout assertions
-//! (base vs log) and metadata-table consistency checks.
+//! Write lifecycles (append, upsert, delete, overwrite), with checks of the file layout on disk
+//! and of the metadata table.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1184,9 +1183,8 @@ fn walkdir_count_parquet(root: &std::path::Path) -> usize {
     n
 }
 
-/// Keys spread over every record index shard, so a lookup has to route each
-/// key to its shard and honour later log blocks and delete blocks over
-/// earlier ones.
+/// Each key has to route to its shard, where later log blocks and delete blocks win over earlier
+/// ones.
 #[tokio::test]
 async fn test_record_index_lookup_across_shards_blocks_and_tombstones() {
     let dir = tempdir().unwrap();

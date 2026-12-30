@@ -16,9 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! LSM timeline archival: active-timeline pruning, history layout
-//! (`manifest_N` + `_version_` + level-0 parquet), and reads that keep
-//! working after both the data and MDT timelines have archived instants.
+//! LSM timeline archival: what stays on the active timeline, the layout of the history files, and
+//! reads after commits are archived.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -198,17 +197,8 @@ async fn test_archival_prunes_active_timeline_and_keeps_reads_working() {
     assert_eq!(result.num_inserts, 0);
 }
 
-/// The SAME handle that ran the writes must keep seeing rows from archived
-/// commits.
-///
-/// Regression: `reload_completed_commits` (run before every write) refreshed
-/// the completed set but not the archival boundary upstream's `is_committed`
-/// keys on. Once archival (inside a write) raised the real boundary, the
-/// handle's stale boundary left newly-archived instants looking uncommitted:
-/// reads on the handle dropped their file groups, and later writes planned on
-/// the same view could silently miss the rows they were meant to rewrite.
-/// A reopened table was never affected, which is why the test above could not
-/// catch it.
+/// Reads through the handle that ran the writes, not a reopened one: its archival boundary has to
+/// move when its own write archives commits.
 #[tokio::test]
 async fn test_stale_write_handle_sees_archived_commits() {
     let dir = tempdir().unwrap();
@@ -281,9 +271,8 @@ async fn test_archival_honors_configured_history_path() {
     assert!(!timeline.join("history").exists());
 }
 
-/// Snapshot reads of an MDT-enabled table never consult the archived timeline:
-/// a history file that cannot be parsed must not fail a snapshot read, the MDT
-/// file listing, or a stats-pruned read. Incremental reads do consult it.
+/// A history file that cannot be parsed must not fail a snapshot read, the metadata table's file
+/// listing or a stats-pruned read.
 #[tokio::test]
 async fn test_reads_do_not_depend_on_archived_history() {
     let dir = tempdir().unwrap();
@@ -349,9 +338,8 @@ async fn test_reads_do_not_depend_on_archived_history() {
     assert_eq!(filtered.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
 }
 
-/// Repeated archival runs must roll the manifest version, keep every L0 file
-/// listed in the newest manifest, and prune manifests beyond the retention
-/// window (3 versions).
+/// Every archival run adds a manifest version. The newest one lists every level-0 file, and at
+/// most three versions are kept.
 #[tokio::test]
 async fn test_repeated_archival_rotates_manifests_and_retains_three() {
     let dir = tempdir().unwrap();
@@ -433,11 +421,8 @@ fn next_instant(ts: &str) -> String {
     format!("{:017}", ts.parse::<u64>().unwrap() + 1)
 }
 
-/// Plants a pending instant (`{ts}.{pending_suffix}`) right after the first
-/// commit, with a stray base file in a new file group stamped with that
-/// instant (the partial output of a table service that never completed),
-/// then commits enough to trigger archival. Returns the first commit's
-/// instant and whether its completed file is still on the active timeline.
+/// Commits once, plants a pending instant with a stray base file in a new file group, and commits
+/// until archival runs. Returns the first commit and whether it is still on the active timeline.
 async fn plant_pending_then_archive(
     dir: &Path,
     table_type: TableTypeValue,
@@ -506,10 +491,8 @@ async fn read_row_count(dir: &Path) -> usize {
         .sum()
 }
 
-/// A pending clustering plan must keep the last completed commit before it on
-/// the active timeline. Archiving that commit moves the reader's archival
-/// boundary past the pending instant, and the plan's partial output (a new
-/// file group) reads as committed.
+/// Archiving the commit before the pending plan would move the archival boundary past the plan,
+/// and the plan's partial output would read as committed.
 #[tokio::test]
 async fn test_archival_retains_commit_before_pending_clustering() {
     let dir = tempdir().unwrap();
@@ -588,10 +571,8 @@ fn value_for_key(batches: &[RecordBatch], key: &str) -> Option<i64> {
     None
 }
 
-/// An archived deltacommit has no completion time on the active timeline, so
-/// its log must still sort before logs of newer active deltacommits in the same
-/// file slice and merge in instant order, both via the metadata table and via
-/// storage listing.
+/// An archived delta commit has no completion time on the active timeline, and its log must
+/// still sort before the newer one.
 #[tokio::test]
 async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
     for metadata_table_enabled in [true, false] {
@@ -697,11 +678,8 @@ async fn test_archived_deltacommit_log_sorts_and_merges_before_newer_log() {
     }
 }
 
-/// An incremental read cannot see archived commits, so a window that starts
-/// before the active timeline, or has no start, is refused, naming the boundary.
-/// A window starting at the boundary reads the active commits, and a snapshot
-/// read followed by an incremental read from the latest completion time reads
-/// every row once.
+/// An incremental read does not see archived commits, so a window that reaches them is refused
+/// with an error that names the boundary.
 #[tokio::test]
 async fn test_incremental_window_before_the_active_timeline_is_refused() {
     use hudi_core::error::CoreError;
@@ -780,9 +758,8 @@ async fn test_incremental_window_before_the_active_timeline_is_refused() {
     let inside = incremental().with_start_timestamp(&completion_times[6]);
     assert_eq!(rows(table.read(&inside).await.unwrap()), 1);
 
-    // The way to read the whole table: a snapshot read, then incremental reads
-    // from the latest completion time of the same handle. A commit made in
-    // between is read once, and nothing the snapshot returned comes back.
+    // The way to read the whole table: a snapshot read, then incremental reads from the latest
+    // completion time of the same handle.
     let checkpoint = table.timeline.get_latest_completion_time().unwrap();
     assert_eq!(rows(table.read(&ReadOptions::new()).await.unwrap()), 8);
     let mut writer = Table::new(base_uri).await.unwrap();
@@ -795,9 +772,8 @@ async fn test_incremental_window_before_the_active_timeline_is_refused() {
     assert_eq!(rows(after.read(&changes).await.unwrap()), 2);
 }
 
-/// Commits stay active until a metadata table compaction holds their changes:
-/// once another engine archives the metadata timeline to match, a reader would
-/// skip the metadata log files of an archived commit.
+/// A reader skips the metadata log blocks of a commit that is on neither active timeline, so a
+/// commit stays active until a metadata table compaction holds its changes.
 #[tokio::test]
 async fn test_archival_waits_for_a_metadata_table_compaction() {
     let dir = tempdir().unwrap();

@@ -24,9 +24,8 @@ use hudi_core::error::CoreError;
 use hudi_core::table::Table;
 use hudi_test::SampleTable;
 
-/// A savepoint Spark wrote lists on both timeline layouts, with a completion
-/// time only where the layout records one. An inflight one is not listed, and
-/// one that cannot be read fails the listing by name.
+/// The savepoint file is one Spark wrote with Hudi 1.2.1. Only timeline layout 2 records a
+/// completion time.
 #[tokio::test]
 async fn test_lists_spark_savepoints_on_both_timeline_layouts() {
     let bytes = include_bytes!("data/savepoint/java_1_2_1.savepoint");
