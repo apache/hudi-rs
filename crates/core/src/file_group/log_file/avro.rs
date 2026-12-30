@@ -266,7 +266,7 @@ impl AvroBlockDecoder {
     }
 }
 
-/// Spell a UTC timestamp's zone the way the parquet reader does.
+/// Spell a UTC timestamp's zone the way the parquet reader does, at any depth.
 ///
 /// `arrow-avro` writes the zone of an Avro `timestamp-*` as the offset
 /// `+00:00`; parquet writes `UTC`. They denote the same zone, but Arrow
@@ -275,51 +275,78 @@ impl AvroBlockDecoder {
 ///
 /// Only the field's type label changes — the values are already UTC instants,
 /// so this rebinds metadata rather than converting anything.
-///
-/// Top-level fields only. A timestamp nested in a struct, list or map keeps
-/// arrow-avro's spelling; no fixture in the corpus has one, so recursing here
-/// would be untested code standing in for a case nothing can currently
-/// exercise. Not yet implemented, deliberately.
 fn normalize_utc_timestamps(batch: RecordBatch) -> Result<RecordBatch> {
-    fn is_utc_alias(tz: &str) -> bool {
-        matches!(tz, "+00:00" | "+0000" | "00:00" | "Z" | "z")
-    }
-
-    let needs_fix = batch
-        .schema()
+    let schema = batch.schema();
+    if !schema
         .fields()
         .iter()
-        .any(|f| matches!(f.data_type(), DataType::Timestamp(_, Some(tz)) if is_utc_alias(tz)));
-    if !needs_fix {
+        .any(|f| has_utc_alias_timestamp(f.data_type()))
+    {
         return Ok(batch);
     }
 
     let mut fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
-    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-        match field.data_type() {
-            DataType::Timestamp(unit, Some(tz)) if is_utc_alias(tz) => {
-                // Relabeled, not converted: same instants, different spelling
-                // of the same zone.
-                let relabeled = cast(column, &DataType::Timestamp(*unit, Some("UTC".into())))
-                    .map_err(CoreError::ArrowError)?;
-                fields.push(
-                    Field::new(
-                        field.name(),
-                        relabeled.data_type().clone(),
-                        field.is_nullable(),
-                    )
-                    .with_metadata(field.metadata().clone()),
-                );
-                columns.push(relabeled);
-            }
-            _ => {
-                fields.push(field.as_ref().clone());
-                columns.push(column.clone());
-            }
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        if has_utc_alias_timestamp(field.data_type()) {
+            // Relabeled, not converted: same instants, different spelling
+            // of the same zone.
+            let target = normalized_utc_field(field);
+            let relabeled = cast(column, target.data_type()).map_err(CoreError::ArrowError)?;
+            fields.push(target);
+            columns.push(relabeled);
+        } else {
+            fields.push(field.as_ref().clone());
+            columns.push(column.clone());
         }
     }
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(CoreError::ArrowError)
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        columns,
+    )
+    .map_err(CoreError::ArrowError)
+}
+
+fn is_utc_alias(tz: &str) -> bool {
+    matches!(tz, "+00:00" | "+0000" | "00:00" | "Z" | "z")
+}
+
+fn has_utc_alias_timestamp(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(_, Some(tz)) => is_utc_alias(tz),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| has_utc_alias_timestamp(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => has_utc_alias_timestamp(f.data_type()),
+        _ => false,
+    }
+}
+
+fn normalized_utc_field(field: &Field) -> Field {
+    field
+        .clone()
+        .with_data_type(normalized_utc(field.data_type()))
+}
+
+fn normalized_utc(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Timestamp(unit, Some(tz)) if is_utc_alias(tz) => {
+            DataType::Timestamp(*unit, Some("UTC".into()))
+        }
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|f| normalized_utc_field(f)).collect())
+        }
+        DataType::List(f) => DataType::List(Arc::new(normalized_utc_field(f))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(normalized_utc_field(f))),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(Arc::new(normalized_utc_field(f)), *n)
+        }
+        DataType::Map(f, sorted) => DataType::Map(Arc::new(normalized_utc_field(f)), *sorted),
+        other => other.clone(),
+    }
 }
 
 /// Unpack every dictionary column, at any depth, to its value type.
@@ -815,5 +842,133 @@ mod variant_tests {
         let (data, schema) = arrow::ffi::to_ffi(&array.to_data()).unwrap();
         let imported = unsafe { arrow::ffi::from_ffi(data, &schema) }.unwrap();
         assert_eq!(array.to_data(), imported);
+    }
+
+    #[test]
+    fn normalizes_nested_utc_timestamps_in_struct_list_and_map() {
+        use super::normalize_utc_timestamps;
+        use arrow::array::{
+            Array, ArrayRef, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+            TimestampMicrosecondArray,
+        };
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let utc_alias = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let ts_meta = HashMap::from([("unit_note".to_string(), "keep".to_string())]);
+
+        let struct_fields = vec![
+            Field::new("at", utc_alias.clone(), true).with_metadata(ts_meta.clone()),
+            Field::new("label", DataType::Utf8, false),
+        ];
+        let struct_array = StructArray::new(
+            struct_fields.clone().into(),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(1_700_000_000_000_000)])
+                        .with_timezone("+00:00"),
+                ) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ],
+            None,
+        );
+
+        let list_item =
+            Arc::new(Field::new("item", utc_alias.clone(), true).with_metadata(ts_meta.clone()));
+        let list_array = ListArray::new(
+            list_item,
+            OffsetBuffer::new(vec![0i32, 2].into()),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Some(10), Some(20)]).with_timezone("+00:00"),
+            ),
+            None,
+        );
+
+        let map_entries = StructArray::new(
+            vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", utc_alias.clone(), true).with_metadata(ts_meta.clone()),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(vec![Some(30)]).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+            None,
+        );
+        let map_field = Arc::new(Field::new(
+            "entries",
+            map_entries.data_type().clone(),
+            false,
+        ));
+        let map_array = MapArray::new(
+            map_field,
+            OffsetBuffer::new(vec![0i32, 1].into()),
+            map_entries,
+            None,
+            false,
+        );
+
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("event", struct_array.data_type().clone(), true),
+                Field::new("times", list_array.data_type().clone(), true),
+                Field::new("by_key", map_array.data_type().clone(), true),
+            ],
+            HashMap::from([("schema_key".to_string(), "schema_val".to_string())]),
+        ));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(struct_array),
+                Arc::new(list_array),
+                Arc::new(map_array),
+            ],
+        )
+        .unwrap();
+
+        let normalized = normalize_utc_timestamps(batch).unwrap();
+        assert_eq!(
+            normalized
+                .schema()
+                .metadata()
+                .get("schema_key")
+                .map(String::as_str),
+            Some("schema_val")
+        );
+
+        match normalized.schema().field(0).data_type() {
+            DataType::Struct(fields) => {
+                assert_eq!(fields[0].data_type(), &utc);
+                assert!(fields[0].is_nullable());
+                assert_eq!(fields[0].metadata(), &ts_meta);
+                assert_eq!(fields[1].data_type(), &DataType::Utf8);
+                assert!(!fields[1].is_nullable());
+            }
+            other => panic!("expected Struct, got {other}"),
+        }
+        match normalized.schema().field(1).data_type() {
+            DataType::List(item) => {
+                assert_eq!(item.data_type(), &utc);
+                assert!(item.is_nullable());
+                assert_eq!(item.metadata(), &ts_meta);
+            }
+            other => panic!("expected List, got {other}"),
+        }
+        match normalized.schema().field(2).data_type() {
+            DataType::Map(entries, false) => match entries.data_type() {
+                DataType::Struct(fields) => {
+                    assert_eq!(fields[1].data_type(), &utc);
+                    assert!(fields[1].is_nullable());
+                    assert_eq!(fields[1].metadata(), &ts_meta);
+                }
+                other => panic!("expected Struct map entries, got {other}"),
+            },
+            other => panic!("expected Map, got {other}"),
+        }
     }
 }
