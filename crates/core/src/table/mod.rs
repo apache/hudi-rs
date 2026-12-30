@@ -622,6 +622,21 @@ impl Table {
         (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone())
     }
 
+    /// Fail unless the table service running on this handle still holds its
+    /// `instant`; see [`crate::write::heartbeat::HeartbeatClient::ensure_held`].
+    pub(crate) fn ensure_holds(&self, instant: &str) -> Result<()> {
+        self.heartbeats
+            .ensure_held(instant, self.current_write_scope().as_ref())
+    }
+
+    /// [`crate::write::heartbeat::HeartbeatClient::stop_if_unexpired`] for the
+    /// table service running on this handle.
+    pub(crate) async fn stop_holding(&self, instant: &str) {
+        self.heartbeats
+            .stop_if_unexpired(instant, self.current_write_scope().as_ref())
+            .await;
+    }
+
     /// Run `f` on the reads of the write in progress, or return `None` when
     /// no write is in progress, including one whose verb was dropped.
     fn with_write_reads<R>(&self, f: impl FnOnce(&mut WriteReads) -> R) -> Option<R> {

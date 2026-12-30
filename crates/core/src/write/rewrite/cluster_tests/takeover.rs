@@ -148,11 +148,9 @@ async fn test_run_clustering_expired_leaves_the_heartbeat_of_the_runner_holding_
                 stalled.expire_for_test(&instant);
                 std::fs::remove_file(&heartbeat).unwrap();
                 let other = Table::new(&uri).await.unwrap();
-                assert!(
-                    crate::write::rollback::claim_pending_clustering(&other, &instant)
-                        .await
-                        .unwrap()
-                );
+                crate::write::rollback::claim_pending_clustering(&other, &instant)
+                    .await
+                    .unwrap();
                 std::fs::write(&log, b"theirs").unwrap();
                 *holder.lock().await = Some(other);
             }
@@ -214,11 +212,9 @@ async fn test_run_clustering_dropped_after_expiry_reads_the_new_claim_as_live() 
                 stalled.expire_for_test(&instant);
                 std::fs::remove_file(&heartbeat).unwrap();
                 let other = Table::new(&uri).await.unwrap();
-                assert!(
-                    crate::write::rollback::claim_pending_clustering(&other, &instant)
-                        .await
-                        .unwrap()
-                );
+                crate::write::rollback::claim_pending_clustering(&other, &instant)
+                    .await
+                    .unwrap();
                 *holder.lock().await = Some(other);
                 claimed_tx.send(()).unwrap();
                 std::future::pending::<()>().await;
@@ -295,7 +291,7 @@ async fn test_claim_waits_for_a_pending_stop_outside_the_table_lock() {
     let (claimed, ()) = tokio::join!(claim, other_writer);
     assert!(!store.is_armed());
     // The stop deleted the dropped run's heartbeat, so the claim takes it.
-    assert!(claimed.unwrap());
+    claimed.unwrap();
 }
 
 /// A runner refused for one metadata log, after it stored others the
@@ -1433,4 +1429,73 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
     let markers = dir.path().join(format!(".hoodie/.temp/{instant}"));
     let left = std::fs::read_dir(markers).map_or(0, |entries| entries.count());
     assert_eq!(left, 0, "markers left");
+}
+
+/// A clone of a handle claims a clustering its overtaken run is cleaning up
+/// after: the run's end leaves the clone's heartbeat, so no third runner takes
+/// the instant and reverts the clone's files. A run that lost its heartbeat
+/// anyway neither reverts nor starts the clustering.
+#[tokio::test]
+async fn test_run_clustering_overtaken_by_a_clone_leaves_the_clones_heartbeat() {
+    use crate::storage::fault::BeforeRequestStore;
+    use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let heartbeat = dir
+        .path()
+        .join(crate::write::heartbeat::heartbeat_path(&instant));
+    let clone = Arc::new(std::sync::Mutex::new(None::<Table>));
+    let is_data_file = {
+        let suffix = format!("_{instant}.parquet");
+        move |location: &object_store::path::Path| location.as_ref().ends_with(&suffix)
+    };
+    let claiming = BeforeRequestStore::before_delete(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        is_data_file.clone(),
+        Box::pin({
+            let (clone, instant) = (clone.clone(), instant.clone());
+            async move {
+                let runner = clone.lock().unwrap().clone().unwrap();
+                claim_pending_clustering(&runner, &instant).await.unwrap();
+            }
+        }),
+    );
+    let store = BeforeRequestStore::before_put(
+        claiming.clone(),
+        is_data_file,
+        Box::pin({
+            let (clone, instant, heartbeat) = (clone.clone(), instant.clone(), heartbeat.clone());
+            async move {
+                let runner = clone.lock().unwrap().clone().unwrap();
+                runner.heartbeats.expire_for_test(&instant);
+                std::fs::remove_file(heartbeat).unwrap();
+            }
+        }),
+    );
+    let mut stalled = open_over(&uri, store).await;
+    *clone.lock().unwrap() = Some(stalled.clone());
+    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    assert!(!claiming.is_armed());
+    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+
+    assert!(heartbeat.exists(), "the clone's heartbeat is left");
+    let third = Table::new(&uri).await.unwrap();
+    let refused = claim_pending_clustering(&third, &instant).await;
+    assert!(
+        matches!(refused, Err(CoreError::WriteConflict { .. })),
+        "{refused:?}"
+    );
+    let runner = clone.lock().unwrap().take().unwrap();
+    runner.heartbeats.stop(&instant).await;
+    for lost in [
+        revert_clustering_to_requested(&runner, &instant).await,
+        crate::write::table_service::start(&runner, &instant, Action::Clustering).await,
+    ] {
+        assert!(
+            matches!(lost, Err(CoreError::WriteConflict { .. })),
+            "{lost:?}"
+        );
+    }
 }

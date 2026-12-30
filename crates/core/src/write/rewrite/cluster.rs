@@ -94,7 +94,7 @@ pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<Stri
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
     // that takes it up; Java keeps none for a requested clustering.
     if let Some(instant) = &scheduled {
-        table.heartbeats.stop(instant).await;
+        table.stop_holding(instant).await;
     }
     Ok(scheduled)
 }
@@ -181,21 +181,18 @@ async fn run_pending(
     claim: Claim,
     skip_unrunnable: bool,
 ) -> Result<Option<ClusteringResult>> {
-    let started_here = match claim {
-        Claim::Scheduled => true,
-        Claim::Pending => {
-            match crate::write::rollback::claim_pending_clustering(table, instant).await {
-                Ok(started) => started,
-                Err(refusal @ (CoreError::WriteConflict { .. } | CoreError::InvalidValue(_)))
-                    if skip_unrunnable =>
-                {
-                    log::info!("pending clustering {instant} is not run here: {refusal}");
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
+    if claim == Claim::Pending {
+        match crate::write::rollback::claim_pending_clustering(table, instant).await {
+            Ok(()) => {}
+            Err(refusal @ (CoreError::WriteConflict { .. } | CoreError::InvalidValue(_)))
+                if skip_unrunnable =>
+            {
+                log::info!("pending clustering {instant} is not run here: {refusal}");
+                return Ok(None);
             }
+            Err(error) => return Err(error),
         }
-    };
+    }
     // Like Java's default conflict resolution strategy, whose
     // `isPreCommitRequired` is false, a clustering is not checked against the
     // commits that completed since it was planned: writers into its file
@@ -203,8 +200,8 @@ async fn run_pending(
     let result = run_claimed(table, instant, skip_unrunnable).await;
     // As for a compaction: the heartbeat of a clustering that failed stops, so
     // the next run may roll it back at once, unless another runner holds it.
-    if started_here && !matches!(result, Ok(Some(_))) {
-        table.heartbeats.stop_if_unexpired(instant).await;
+    if !matches!(result, Ok(Some(_))) {
+        table.stop_holding(instant).await;
     }
     result
 }

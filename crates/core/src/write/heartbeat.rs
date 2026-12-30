@@ -220,8 +220,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl HeartbeatClient {
     /// Store the heartbeat of `instant` and refresh it every interval (Java
-    /// `start`), returning whether this call started it. A heartbeat already
-    /// running for `instant` is left as is. `scope` is the write verb that owns
+    /// `start`), returning whether this call started it. One `scope` already
+    /// runs for `instant` is left as is, and one another write verb on a clone
+    /// of this handle ran is replaced. `scope` is the write verb that owns
     /// the instant, which stops the heartbeat when it ends; with `None` the
     /// heartbeat runs until [`Self::stop`] or until the client is dropped,
     /// which stops refreshing and leaves the file to expire, as Java's `close`
@@ -238,8 +239,11 @@ impl HeartbeatClient {
         self.settle(instant).await;
         {
             let mut state = locked(&self.state);
-            if state.running.contains_key(instant) {
-                return Ok(false);
+            match state.running.get(instant) {
+                Some(heartbeat) if heartbeat.owned_by(scope.as_ref()) => return Ok(false),
+                // A clone's run, which lost the instant to this claim.
+                Some(_) => drop(state.running.remove(instant)),
+                None => {}
             }
             // Started again, the instant is no longer the dropped write's.
             state.abandoned.remove(instant);
@@ -292,19 +296,23 @@ impl HeartbeatClient {
     /// here passes. Reads only this handle's record of its last refresh.
     pub(crate) fn ensure_not_expired(&self, instant: &str) -> Result<()> {
         let state = locked(&self.state);
-        let Some(heartbeat) = state.running.get(instant) else {
-            return Ok(());
-        };
-        let since = heartbeat.since_last_beat();
-        if since > heartbeat.expiry {
-            return Err(CoreError::instant_lost(format!(
-                "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
-                 more than the {} ms another writer waits before rolling the instant back",
-                since.as_millis(),
-                heartbeat.expiry.as_millis()
-            )));
+        state
+            .running
+            .get(instant)
+            .map_or(Ok(()), |heartbeat| heartbeat.ensure_not_expired(instant))
+    }
+
+    /// Fail unless `owner`, the write verb running a table service, still
+    /// runs the heartbeat of `instant` and it has not expired. The clones of a
+    /// handle share this client, so a record may be another verb's that has
+    /// claimed the instant since.
+    pub(crate) fn ensure_held(&self, instant: &str, owner: Option<&Weak<()>>) -> Result<()> {
+        match locked(&self.state).running.get(instant) {
+            Some(heartbeat) if heartbeat.owned_by(owner) => heartbeat.ensure_not_expired(instant),
+            _ => Err(CoreError::instant_lost(format!(
+                "this run no longer holds the heartbeat of instant {instant}"
+            ))),
         }
-        Ok(())
     }
 
     /// Whether the heartbeat of `instant` is live by this handle's own
@@ -357,20 +365,31 @@ impl HeartbeatClient {
     /// expires on its own. The stop runs as its own task, so it finishes
     /// even if the caller is dropped while it waits.
     pub(crate) async fn stop(&self, instant: &str) {
-        self.stop_deleting(instant, Delete::Always).await;
+        let heartbeat = locked(&self.state).running.remove(instant);
+        Self::stop_deleting(heartbeat, instant, Delete::Always).await;
     }
 
     /// [`Self::stop`] for a table service instant, which another runner claims
     /// again once it finds the heartbeat expired, storing the same file, since
     /// it is named by the instant alone. An expired heartbeat's file may then
     /// be that runner's, so it is left; within the expiry no one can have
-    /// claimed over it, so it is this handle's to delete.
-    pub(crate) async fn stop_if_unexpired(&self, instant: &str) {
-        self.stop_deleting(instant, Delete::UnlessExpired).await;
+    /// claimed over it, so it is this handle's to delete. A heartbeat `owner`
+    /// does not run is left running.
+    pub(crate) async fn stop_if_unexpired(&self, instant: &str, owner: Option<&Weak<()>>) {
+        let heartbeat = {
+            let mut state = locked(&self.state);
+            let owned = |heartbeat: &Heartbeat| heartbeat.owned_by(owner);
+            state
+                .running
+                .get(instant)
+                .is_some_and(owned)
+                .then(|| state.running.remove(instant))
+                .flatten()
+        };
+        Self::stop_deleting(heartbeat, instant, Delete::UnlessExpired).await;
     }
 
-    async fn stop_deleting(&self, instant: &str, delete: Delete) {
-        let heartbeat = locked(&self.state).running.remove(instant);
+    async fn stop_deleting(heartbeat: Option<Heartbeat>, instant: &str, delete: Delete) {
         if let Some(heartbeat) = heartbeat {
             let _ = tokio::spawn(heartbeat.stop_and_delete(instant.to_string(), delete)).await;
         }
@@ -522,6 +541,29 @@ enum Delete {
 }
 
 impl Heartbeat {
+    /// Whether the write verb `owner` runs the heartbeat, or, with `None`, no
+    /// verb does.
+    fn owned_by(&self, owner: Option<&Weak<()>>) -> bool {
+        match (&self.scope, owner) {
+            (Some(scope), Some(owner)) => scope.ptr_eq(owner),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn ensure_not_expired(&self, instant: &str) -> Result<()> {
+        let since = self.since_last_beat();
+        if since > self.expiry {
+            return Err(CoreError::instant_lost(format!(
+                "Heartbeat for instant {instant} has expired, last heartbeat {} ms ago, \
+                 more than the {} ms another writer waits before rolling the instant back",
+                since.as_millis(),
+                self.expiry.as_millis()
+            )));
+        }
+        Ok(())
+    }
+
     /// How long ago this heartbeat was last stored.
     fn since_last_beat(&self) -> Duration {
         locked(&self.last_beat).elapsed()
@@ -718,7 +760,7 @@ mod tests {
         for (age, deleted) in [(55, true), (100, false), (150, false)] {
             let instant = format!("20260101000000{age}");
             started_aged(&client, dir.path(), &instant, age).await;
-            client.stop_if_unexpired(&instant).await;
+            client.stop_if_unexpired(&instant, None).await;
             assert_eq!(
                 dir.path().join(heartbeat_path(&instant)).exists(),
                 !deleted,

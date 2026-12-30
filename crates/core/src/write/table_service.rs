@@ -122,7 +122,7 @@ impl ScheduleLock {
                     // The heartbeat, named by the instant time alone, is the
                     // other writer's too when it holds the same instant time.
                     StorageError::AlreadyExists(..) => table.heartbeats.release(instant),
-                    _ => table.heartbeats.stop_if_unexpired(instant).await,
+                    _ => table.stop_holding(instant).await,
                 }
             }
             return Err(instant_conflict(error));
@@ -132,21 +132,13 @@ impl ScheduleLock {
 }
 
 /// Move the service's `instant` from requested to inflight: store its empty
-/// inflight file of `action`, with its heartbeat running.
+/// inflight file of `action`, while this handle still holds the instant.
 ///
 /// Refused when the requested file is gone, as Java's transition checks the
 /// state it moves from: another writer rolled the instant back.
 pub(crate) async fn start(table: &Table, instant: &str, action: Action) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
-    table
-        .heartbeats
-        .start(
-            storage.clone(),
-            instant,
-            HeartbeatSettings::from_configs(&table.hudi_configs)?,
-            table.current_write_scope(),
-        )
-        .await?;
+    table.ensure_holds(instant)?;
     let timeline = timeline_dir(table);
     let requested = requested_instant(instant, &action)?.relative_path_with_base(&timeline)?;
     if !storage.exists(&requested).await? {
@@ -246,7 +238,7 @@ async fn check_still_inflight(
     let listing =
         crate::write::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     if let Some((_, action)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
-        table.heartbeats.stop_if_unexpired(instant).await;
+        table.stop_holding(instant).await;
         return Err(CoreError::instant_lost(format!(
             "{} {instant} was not completed because {action} {instant} completed it already",
             pending_action.as_ref()
@@ -264,7 +256,7 @@ async fn check_still_inflight(
         .contains(instant)
     {
         "a pending rollback of another writer targets it"
-    } else if table.heartbeats.ensure_not_expired(instant).is_err() {
+    } else if table.ensure_holds(instant).is_err() {
         "its heartbeat expired, so another writer may roll it back"
     } else {
         return Ok(());
@@ -274,13 +266,9 @@ async fn check_still_inflight(
     // completed by the second.
     let held_elsewhere = held_by_another_runner(table, storage.as_ref(), instant).await?
         || completed(table, storage.as_ref(), instant).await?;
-    if held_elsewhere {
-        table.heartbeats.release(instant);
-    } else {
-        // Without the lock another runner can claim between the read above
-        // and this stop, which then must not delete its file.
-        table.heartbeats.stop_if_unexpired(instant).await;
-    }
+    // Another runner may hold the instant, or claim it between the read above
+    // and this stop, which leaves that runner's heartbeat and its file.
+    table.stop_holding(instant).await;
     if wrote_metadata && !held_elsewhere && table.is_metadata_table_enabled() {
         crate::write::rollback::rollback_orphan_mdt_writes(storage.as_ref(), instant).await?;
     }
@@ -300,7 +288,7 @@ async fn completed(table: &Table, storage: &Storage, instant: &str) -> Result<bo
 /// heartbeat file this handle's own heartbeat cannot account for was stored by
 /// a runner that claimed the instant after this one expired.
 async fn held_by_another_runner(table: &Table, storage: &Storage, instant: &str) -> Result<bool> {
-    if table.heartbeats.is_live_here(instant) == Some(true) {
+    if table.ensure_holds(instant).is_ok() {
         return Ok(false);
     }
     let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();

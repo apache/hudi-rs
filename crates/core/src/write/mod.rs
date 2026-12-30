@@ -1659,7 +1659,7 @@ pub(crate) async fn complete_updated_write(
                 // As on a refusal: what this attempt wrote goes, and the
                 // stopped heartbeat lets the next run roll the instant back
                 // from its markers at once.
-                table.heartbeats.stop_if_unexpired(instant).await;
+                table.stop_holding(instant).await;
                 for path in written_paths {
                     let _ = storage.delete_file(path).await;
                 }
@@ -1682,6 +1682,8 @@ pub(crate) async fn complete_updated_write(
     table.heartbeats.mark_completing(instant);
     let task_table = table.clone();
     let task_storage = storage.clone();
+    // Read here: a dropped caller ends the scope while the task runs on.
+    let owner = table.current_write_scope();
     let instant_owned = instant.to_string();
     let written_paths_owned = written_paths.to_vec();
     let commit_bytes_for_put = commit_bytes.clone();
@@ -1766,7 +1768,14 @@ pub(crate) async fn complete_updated_write(
             Err(error) => {
                 // A staged commit stays open for recommit when a step fails,
                 // so keep its heartbeat running even if the caller stopped waiting.
-                if !is_staged {
+                // A table service another runner claimed since keeps that
+                // runner's.
+                if is_table_service {
+                    let heartbeats = &task_table.heartbeats;
+                    heartbeats
+                        .stop_if_unexpired(&instant_owned, owner.as_ref())
+                        .await;
+                } else if !is_staged {
                     task_table.heartbeats.stop(&instant_owned).await;
                 }
                 Err(error)

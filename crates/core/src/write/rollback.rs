@@ -250,13 +250,11 @@ pub(crate) async fn pending_clusterings(table: &Table) -> Result<Vec<String>> {
 /// when it is not pending with a plan, or when its heartbeat is live because
 /// another handle or process runs it, and start its heartbeat. Checking and
 /// starting in one critical section keeps two runners from both taking it.
-/// Returns whether this call started the heartbeat, which only then is this
-/// handle's to stop.
 ///
 /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
 /// clustering with a plan, and with [`CoreError::WriteConflict`] when its
 /// heartbeat is live.
-pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Result<bool> {
+pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Result<()> {
     // A stop of this handle's dropped run of the instant can wait on a slow
     // refresh; waited for under the lock, it would hold up every writer.
     table.heartbeats.settle(instant).await;
@@ -295,7 +293,8 @@ pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Re
             HeartbeatSettings::from_configs(&table.hudi_configs)?,
             table.current_write_scope(),
         )
-        .await
+        .await?;
+    Ok(())
 }
 
 /// Make the pending clustering `instant`, which this handle has claimed, ready
@@ -305,7 +304,7 @@ pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Re
 /// pending on it is resumed. A requested one is left as is.
 ///
 /// It runs under the table lock, where claims and completions run, and only
-/// while this handle's heartbeat of `instant` has not expired: another runner
+/// while this run still holds the heartbeat of `instant`, unexpired: another runner
 /// may have claimed the instant since, and the markers and the inflight file
 /// are then that runner's. The heartbeat is read again right before the
 /// deletes. The lock spans one process, so a runner that stalls past its
@@ -313,7 +312,7 @@ pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Re
 /// runner in another process.
 pub(crate) async fn revert_clustering_to_requested(table: &Table, instant: &str) -> Result<()> {
     let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
-    table.heartbeats.ensure_not_expired(instant)?;
+    table.ensure_holds(instant)?;
     let storage = table.file_system_view.storage.clone();
     let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     rollback_pending_instants(table, PendingKind::Clustering, listing, Some(instant)).await?;
@@ -921,8 +920,8 @@ async fn rollback_instant(
     }
     // The runner that claimed the clustering reverts it, so it must hold it
     // still: see `revert_clustering_to_requested`.
-    if reverts_to_requested(&target.action) {
-        table.heartbeats.ensure_not_expired(failed_ts)?;
+    if reverts_to_requested(&target.action) && pending.is_some() {
+        table.ensure_holds(failed_ts)?;
     }
     // A surviving file must fail the rollback before the instant is unfenced.
     // Otherwise it can appear committed once archival passes the instant.
@@ -1331,7 +1330,7 @@ mod pending_clustering_tests {
             "{refused:?}"
         );
         assert!(!heartbeats.join(overwrite).exists());
-        assert!(claim_pending_clustering(&table, clustering).await.unwrap());
+        claim_pending_clustering(&table, clustering).await.unwrap();
         assert!(heartbeats.join(clustering).exists());
         table.heartbeats.stop(clustering).await;
     }
