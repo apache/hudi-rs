@@ -45,7 +45,7 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State};
+use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -203,6 +203,62 @@ fn active_instants_selector(hudi_configs: Arc<HudiConfigs>) -> Result<TimelineSe
         None,
         None,
     )
+}
+
+/// The action `action` compares as in Java's `InstantComparatorV2.getComparableAction`:
+/// a table service that completes under another action compares as that action.
+fn comparable_action(action: &Action) -> &Action {
+    match action {
+        Action::Compaction => &Action::Commit,
+        Action::LogCompaction => &Action::DeltaCommit,
+        Action::Clustering => &Action::ReplaceCommit,
+        action => action,
+    }
+}
+
+/// Java's `InstantComparatorV2` order: by requested time, then comparable
+/// action, then state. Instants share a requested time when a savepoint
+/// shares the time of the commit it saves, and the action comes before the
+/// state, so a pending savepoint follows its completed commit.
+fn java_instant_order(a: &Instant, b: &Instant) -> std::cmp::Ordering {
+    instant_time_sort_key(&a.requested_time)
+        .cmp(&instant_time_sort_key(&b.requested_time))
+        .then_with(|| {
+            comparable_action(&a.action)
+                .as_ref()
+                .cmp(comparable_action(&b.action).as_ref())
+        })
+        .then_with(|| a.state.cmp(&b.state))
+}
+
+/// The file of each instant in its latest state, in the order of `instants`.
+///
+/// Java's `TimelineLayout.filterHoodieInstantsByLatestState`: one instant per
+/// requested time and comparable action, where a compaction compares as a
+/// commit, a log compaction as a delta commit and a clustering as a replace
+/// commit (`InstantComparatorV2.getComparableAction`). Distinct actions can
+/// share a requested time, as a savepoint shares the time of the commit it
+/// saves, so the action is part of the key.
+fn latest_state_of_each(instants: Vec<Instant>) -> Vec<Instant> {
+    let mut latest: HashMap<(&str, &str), usize> = HashMap::new();
+    for (index, instant) in instants.iter().enumerate() {
+        let key = (
+            instant.requested_time.as_str(),
+            comparable_action(&instant.action).as_ref(),
+        );
+        match latest.get(&key) {
+            Some(&kept) if instants[kept].state >= instant.state => {}
+            _ => {
+                latest.insert(key, index);
+            }
+        }
+    }
+    let mut kept: Vec<usize> = latest.into_values().collect();
+    kept.sort_unstable();
+    let mut instants: Vec<Option<Instant>> = instants.into_iter().map(Some).collect();
+    kept.into_iter()
+        .filter_map(|index| instants[index].take())
+        .collect()
 }
 
 impl Timeline {
@@ -626,6 +682,46 @@ impl Timeline {
             }
         }
         Ok(clustering_instants)
+    }
+
+    /// Get the [Instant]s of the active timeline with any of `actions`, in any
+    /// of `states`. An empty slice admits every action, or every state.
+    ///
+    /// Each instant is listed once, in the latest state it reached, as Java's
+    /// active timeline lists it. A table service that completes under another
+    /// action counts as one instant with it: a compaction completes as a
+    /// commit, a log compaction as a delta commit, and a clustering as a
+    /// replace commit, so only a pending one is listed under its own action.
+    /// On timeline layout 1 a pending clustering is a pending replace commit.
+    /// Timeline files of actions [`Action`] does not name, such as indexing,
+    /// are not listed.
+    ///
+    /// # Arguments
+    ///
+    /// * `actions` - The actions to list, or every action when empty.
+    /// * `states` - The states to list, or every state when empty.
+    /// * `desc` - If true, the [Instant]s are sorted in descending order.
+    pub async fn get_instants(
+        &self,
+        actions: &[Action],
+        states: &[State],
+        desc: bool,
+    ) -> Result<Vec<Instant>> {
+        // Every action and state: an instant's latest state, and the action a
+        // table service completed under, are only known from all its files.
+        let selector =
+            TimelineSelector::actions_in_range(&[], &[], self.hudi_configs.clone(), None, None)?;
+        let instants = self.load_instants_inner(&selector, desc).await?;
+        let mut instants: Vec<Instant> = latest_state_of_each(instants)
+            .into_iter()
+            .filter(|instant| actions.is_empty() || actions.contains(&instant.action))
+            .filter(|instant| states.is_empty() || states.contains(&instant.state))
+            .collect();
+        instants.sort_by(|a, b| {
+            let order = java_instant_order(a, b);
+            if desc { order.reverse() } else { order }
+        });
+        Ok(instants)
     }
 
     /// The commit metadata of `instant`, served from the listing's cache when
@@ -1878,6 +1974,408 @@ mod tests {
             .map(|i| i.requested_time.as_str())
             .collect();
         assert_eq!(completed, vec!["20240102000000000", "20240103000000000"]);
+    }
+
+    /// The instants Java's active timeline lists for a table-services
+    /// fixture, as `(instant time, action, state)`.
+    fn java_active_instants(table: &SampleTable) -> Vec<(String, String, String)> {
+        java_instants(table, hudi_test::TableFormat::MorAvro, "instants.tsv")
+    }
+
+    /// The rows of `file` in the table's `gold_timeline/`: requested time,
+    /// action and state of each instant Java's active timeline lists.
+    fn java_instants(
+        table: &SampleTable,
+        format: hudi_test::TableFormat,
+        file: &str,
+    ) -> Vec<(String, String, String)> {
+        let dir = table.gold_timeline_dir(format);
+        std::fs::read_to_string(Path::new(&dir).join(file))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                (
+                    fields[0].to_string(),
+                    fields[1].to_string(),
+                    fields[2].to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The completion time Java's `HoodieInstant.getCompletionTime()` gives each
+    /// instant a pending-writes fixture lists, as `(instant time, completion
+    /// time)`; the fourth column of `file`, empty when Java gives none.
+    fn java_completion_times(
+        table: &SampleTable,
+        format: hudi_test::TableFormat,
+        file: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let dir = table.gold_timeline_dir(format);
+        std::fs::read_to_string(Path::new(&dir).join(file))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let completion = Some(fields[3]).filter(|time| !time.is_empty());
+                (fields[0].to_string(), completion.map(str::to_string))
+            })
+            .collect()
+    }
+
+    /// `value` without its null object fields and write-stat `runtimeStats`,
+    /// at every depth.
+    fn comparable_to_java(value: Value) -> Value {
+        match value {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .filter(|(name, value)| !value.is_null() && name != "runtimeStats")
+                    .map(|(name, value)| (name, comparable_to_java(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(comparable_to_java).collect())
+            }
+            value => value,
+        }
+    }
+
+    fn as_rows(instants: &[Instant]) -> Vec<(String, String, String)> {
+        instants
+            .iter()
+            .map(|instant| {
+                let state = match instant.state {
+                    State::Completed => "completed",
+                    ref state => state.as_ref(),
+                };
+                (
+                    instant.requested_time.clone(),
+                    instant.action.as_ref().to_string(),
+                    state.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every instant, once, in the latest state it reached: the listing Java's
+    /// active timeline gives, in its order, on timeline layouts 1 and 2,
+    /// savepoints included. The fixtures hold completed compactions and
+    /// clusterings whose requested files carry another action than their
+    /// completed one.
+    #[tokio::test]
+    async fn test_get_instants_lists_what_java_lists() {
+        for table in [SampleTable::V6TableServices, SampleTable::V9TableServices] {
+            let timeline = create_test_timeline(table.url(hudi_test::TableFormat::MorAvro)).await;
+            let expected = java_active_instants(&table);
+            assert!(
+                expected.iter().any(|(_, action, _)| action == "savepoint"),
+                "{table:?}: no savepoint to list"
+            );
+            let ascending = timeline.get_instants(&[], &[], false).await.unwrap();
+            // Java's order, savepoints after the commit whose time they share.
+            assert_eq!(as_rows(&ascending), expected, "{table:?}");
+            let descending = timeline.get_instants(&[], &[], true).await.unwrap();
+            assert!(descending.iter().rev().eq(ascending.iter()), "{table:?}");
+        }
+    }
+
+    /// Writes that never completed are listed as Java lists them: a write left
+    /// requested, a write left inflight (named `{time}.inflight` on layout 1),
+    /// and an insert_overwrite left inflight as a replace commit. The metadata
+    /// table, whose writes all completed, lists as Java lists it too. Their
+    /// files are read in `test_get_instant_metadata_in_json_reads_every_file_as_java_does`.
+    ///
+    /// On layout 2 each instant's completion time is the one Java gives it.
+    /// Layout 1 is not a parity check: its file names carry no completion time
+    /// and hudi-rs gives none, while Java gives the file's modification time.
+    #[tokio::test]
+    async fn test_get_instants_lists_pending_writes_as_java_does() {
+        use hudi_test::TableFormat;
+        for (table, format, write) in [
+            (
+                SampleTable::V6PendingWrites,
+                TableFormat::Cow,
+                Action::Commit,
+            ),
+            (
+                SampleTable::V9PendingWrites,
+                TableFormat::MorAvro,
+                Action::DeltaCommit,
+            ),
+        ] {
+            let base_url = table.url(format);
+            let metadata_url =
+                Url::from_file_path(Path::new(&table.path(format)).join(".hoodie/metadata"))
+                    .unwrap();
+            for (url, gold) in [
+                (base_url.clone(), "instants.tsv"),
+                (metadata_url, "metadata_instants.tsv"),
+            ] {
+                let timeline = create_test_timeline(url).await;
+                let listed = timeline.get_instants(&[], &[], false).await.unwrap();
+                assert_eq!(
+                    as_rows(&listed),
+                    java_instants(&table, format, gold),
+                    "{table:?} {gold}"
+                );
+                let completion: Vec<_> = listed
+                    .iter()
+                    .map(|i| (i.requested_time.clone(), i.completion_time.clone()))
+                    .collect();
+                let java = java_completion_times(&table, format, gold);
+                if matches!(table, SampleTable::V6PendingWrites) {
+                    // Java gives every layout-1 instant, pending ones too, its
+                    // file's modification time; hudi-rs does not mirror it yet.
+                    assert!(java.iter().all(|(_, time)| time.is_some()), "{gold}");
+                    assert!(completion.iter().all(|(_, time)| time.is_none()), "{gold}");
+                } else {
+                    assert_eq!(completion, java, "{table:?} {gold}");
+                }
+            }
+
+            let timeline = create_test_timeline(base_url).await;
+            let pending = timeline
+                .get_instants(
+                    &[Action::Commit, Action::DeltaCommit, Action::ReplaceCommit],
+                    &[State::Requested, State::Inflight],
+                    false,
+                )
+                .await
+                .unwrap();
+            let pending_kinds: Vec<_> = pending.iter().map(|i| (&i.action, &i.state)).collect();
+            assert_eq!(
+                pending_kinds,
+                [
+                    (&write, &State::Inflight),
+                    (&Action::ReplaceCommit, &State::Inflight),
+                    (&write, &State::Requested),
+                ],
+                "{table:?}"
+            );
+        }
+    }
+
+    /// A log compaction completes as a delta commit, which no fixture writes;
+    /// the files of one instant also arrive in descending order when listed so.
+    #[test]
+    fn test_latest_state_of_each_folds_log_compaction_into_its_delta_commit() {
+        let instant = |requested_time: &str, action: Action, state: State| Instant {
+            requested_time: requested_time.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        let latest = latest_state_of_each(vec![
+            instant("20240102000000000", Action::LogCompaction, State::Inflight),
+            instant("20240102000000000", Action::LogCompaction, State::Requested),
+            instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            instant("20240101000000000", Action::LogCompaction, State::Inflight),
+            instant("20240101000000000", Action::LogCompaction, State::Requested),
+        ]);
+        assert_eq!(
+            latest,
+            vec![
+                instant("20240102000000000", Action::LogCompaction, State::Inflight),
+                instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            ]
+        );
+    }
+
+    /// Instants that share a requested time are ordered by comparable action
+    /// before state, as Java orders them: an inflight savepoint follows the
+    /// completed delta commit it saves, and a pending compaction compares as a
+    /// commit, before a delta commit.
+    #[test]
+    fn test_java_instant_order_compares_action_before_state() {
+        let instant = |requested_time: &str, action: Action, state: State| Instant {
+            requested_time: requested_time.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+        let mut instants = vec![
+            instant("20240102000000000", Action::Clean, State::Requested),
+            instant("20240101000000000", Action::Savepoint, State::Inflight),
+            instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            instant("20240101000000000", Action::Compaction, State::Requested),
+        ];
+        instants.sort_by(java_instant_order);
+        assert_eq!(
+            instants,
+            vec![
+                instant("20240101000000000", Action::Compaction, State::Requested),
+                instant("20240101000000000", Action::DeltaCommit, State::Completed),
+                instant("20240101000000000", Action::Savepoint, State::Inflight),
+                instant("20240102000000000", Action::Clean, State::Requested),
+            ]
+        );
+    }
+
+    /// The filters apply to an instant's latest state and the action it holds
+    /// in it, so a completed compaction or clustering is not pending.
+    #[tokio::test]
+    async fn test_get_instants_filters_by_latest_state_and_action() {
+        for (table, pending_clustering_action) in [
+            (SampleTable::V6TableServices, Action::ReplaceCommit),
+            (SampleTable::V9TableServices, Action::Clustering),
+        ] {
+            let timeline = create_test_timeline(table.url(hudi_test::TableFormat::MorAvro)).await;
+            let java = java_active_instants(&table);
+            let expect = |actions: &[Action], states: &[&str]| -> Vec<(String, String, String)> {
+                java.iter()
+                    .filter(|(_, action, state)| {
+                        actions.iter().any(|a| a.as_ref() == action)
+                            && states.contains(&state.as_str())
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let get = |actions: Vec<Action>, states: Vec<State>| {
+                let timeline = &timeline;
+                async move {
+                    let mut rows = as_rows(
+                        &timeline
+                            .get_instants(&actions, &states, false)
+                            .await
+                            .unwrap(),
+                    );
+                    rows.sort();
+                    rows
+                }
+            };
+
+            let pending = [State::Requested, State::Inflight];
+            let compactions = get(vec![Action::Compaction], vec![]).await;
+            assert_eq!(compactions.len(), 1, "{table:?}: {compactions:?}");
+            assert_eq!(
+                compactions,
+                expect(
+                    &[Action::Compaction],
+                    &["requested", "inflight", "completed"]
+                )
+            );
+            let clusterings = get(vec![pending_clustering_action.clone()], pending.to_vec()).await;
+            assert_eq!(clusterings.len(), 1, "{table:?}: {clusterings:?}");
+            assert_eq!(
+                clusterings,
+                expect(&[pending_clustering_action], &["requested", "inflight"])
+            );
+
+            let services = [Action::Clean, Action::Rollback, Action::Restore];
+            let completed = get(services.to_vec(), vec![State::Completed]).await;
+            assert_eq!(completed.len(), 3, "{table:?}: {completed:?}");
+            assert_eq!(completed, expect(&services, &["completed"]));
+            assert!(
+                get(services.to_vec(), pending.to_vec()).await.is_empty(),
+                "{table:?}"
+            );
+        }
+    }
+
+    /// Each timeline file reads as Java reads it: an Avro record with every
+    /// field it holds, a layout-1 commit as its stored JSON, and a requested or
+    /// inflight file with no contents as an empty string. Commit metadata on
+    /// layout 2 goes through a typed decoder that writes `null` for fields the
+    /// file does not hold and does not read a write stat's `runtimeStats`, so
+    /// both are dropped before the values are compared.
+    #[tokio::test]
+    async fn test_get_instant_metadata_in_json_reads_every_file_as_java_does() {
+        use hudi_test::TableFormat;
+        // Each fixture's files, as `{action}.{kind}` and `{action}.{state}.{kind}`,
+        // that must be among those compared.
+        let table_services: &[&str] = &[
+            "clean.avro",
+            "rollback.avro",
+            "restore.avro",
+            "compaction.avro",
+            "clean.empty",
+            "deltacommit.empty",
+            "savepoint.avro",
+            "savepoint.empty",
+        ];
+        let cases: [(SampleTable, TableFormat, &[&str], &[&str]); 4] = [
+            (
+                SampleTable::V6TableServices,
+                TableFormat::MorAvro,
+                table_services,
+                &["replacecommit.avro"],
+            ),
+            (
+                SampleTable::V9TableServices,
+                TableFormat::MorAvro,
+                table_services,
+                &["clustering.avro"],
+            ),
+            (
+                SampleTable::V6PendingWrites,
+                TableFormat::Cow,
+                &[
+                    "commit.completed.text",
+                    "commit.inflight.text",
+                    "commit.requested.empty",
+                    "replacecommit.inflight.text",
+                ],
+                // Java writes this plan with every field null, so it pins that
+                // the file decodes, not what a requested replace commit holds.
+                &["replacecommit.requested.avro"],
+            ),
+            (
+                SampleTable::V9PendingWrites,
+                TableFormat::MorAvro,
+                &[
+                    "deltacommit.completed.avro",
+                    "deltacommit.inflight.avro",
+                    "deltacommit.requested.empty",
+                    "replacecommit.inflight.avro",
+                ],
+                &["replacecommit.requested.avro"],
+            ),
+        ];
+        for (table, format, required, plans) in cases {
+            let timeline = create_test_timeline(table.url(format)).await;
+            let gold = Path::new(&table.gold_timeline_dir(format)).join("files.jsonl");
+            let mut compared = HashMap::<String, usize>::new();
+            for line in std::fs::read_to_string(gold).unwrap().lines() {
+                let java: Value = serde_json::from_str(line).unwrap();
+                let file = java["file"].as_str().unwrap();
+                let body = java["body"].as_str().unwrap();
+                let instant = Instant::from_str(file).unwrap();
+                let json = timeline
+                    .get_instant_metadata_in_json(&instant)
+                    .await
+                    .unwrap_or_else(|e| panic!("{table:?} {file}: {e}"));
+                let kind = java["kind"].as_str().unwrap();
+                match kind {
+                    "empty" => assert_eq!(json, "", "{table:?} {file}"),
+                    "text" => assert_eq!(json, body, "{table:?} {file}"),
+                    _ => {
+                        let actual: Value = serde_json::from_str(&json).unwrap();
+                        let expected: Value = serde_json::from_str(body).unwrap();
+                        assert_eq!(
+                            comparable_to_java(actual),
+                            comparable_to_java(expected),
+                            "{table:?} {file}"
+                        );
+                    }
+                }
+                let action = instant.action.as_ref();
+                let state = match instant.state {
+                    State::Completed => "completed",
+                    ref state => state.as_ref(),
+                };
+                *compared.entry(format!("{action}.{kind}")).or_default() += 1;
+                *compared
+                    .entry(format!("{action}.{state}.{kind}"))
+                    .or_default() += 1;
+            }
+            for key in required.iter().chain(plans) {
+                assert!(compared.contains_key(*key), "{table:?}: no {key} file");
+            }
+        }
     }
 
     /// An active partition build of the metadata table does not hide archived

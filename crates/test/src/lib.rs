@@ -705,6 +705,26 @@ pub enum SampleTable {
     V6SimplekeygenNonhivestyle,
     V6SimplekeygenNonhivestyleOverwritetable,
     V6TimebasedkeygenNonhivestyle,
+    /// Merge-on-read tables whose active timeline holds an instant of every
+    /// table service and recovery action, written by `table_services.scala`
+    /// beside the zip: cleans, a savepoint, a restore to it, a rollback, a
+    /// completed and a pending compaction, and a completed and a pending
+    /// clustering. Version 6 is timeline layout 1, where a pending clustering
+    /// is a pending replace commit; version 9 is layout 2. `gold_timeline/`
+    /// holds what Hudi's Java timeline lists, and each timeline file as Java
+    /// reads it. See [`Self::gold_timeline_dir`].
+    V6TableServices,
+    /// Tables, with the metadata table on, whose active timeline ends with
+    /// writes that never completed: an upsert and an insert_overwrite left
+    /// inflight, and a write only requested. Written by `pending_writes.scala`
+    /// in `cow/`. Version 6 is copy-on-write on timeline layout 1, where an
+    /// inflight commit is named `{time}.inflight`; version 9 is merge-on-read
+    /// on layout 2. `gold_timeline/` holds what Hudi's Java timeline lists for
+    /// the table (`instants.tsv`) and its metadata table
+    /// (`metadata_instants.tsv`), with the completion time Java gives each
+    /// instant as a fourth column, and each timeline file as Java reads it. See
+    /// [`Self::gold_timeline_dir`].
+    V6PendingWrites,
     V6TimebasedkeygenHivestyleDay,
     V6TimebasedkeygenHivestyleHour,
     V6CustomkeygenHivestyle,
@@ -722,6 +742,10 @@ pub enum SampleTable {
     V9CleanKeepLatestFileVersions,
     V9NestedOrderingField,
     V9NonpartitionedRollback,
+    /// The version-9 counterpart of [`Self::V6TableServices`].
+    V9TableServices,
+    /// The version-9 merge-on-read counterpart of [`Self::V6PendingWrites`].
+    V9PendingWrites,
     V9TimebasedkeygenEpochmillis,
     V9TimebasedkeygenNonhivestyle,
     V9TimebasedkeygenUnixtimestamp,
@@ -783,6 +807,7 @@ impl SampleTable {
     pub fn available_formats(&self) -> &'static [TableFormat] {
         match self {
             Self::V6CleanKeepLatestCommits
+            | Self::V6PendingWrites
             | Self::V6MetadataTable
             | Self::V6SchemaOnReadAddColumn
             | Self::V6TimebasedkeygenNonhivestyle
@@ -807,6 +832,9 @@ impl SampleTable {
             Self::V6NonpartitionedRollback => MOR_PARQUET,
 
             Self::V9NestedOrderingField
+            | Self::V6TableServices
+            | Self::V9TableServices
+            | Self::V9PendingWrites
             | Self::V9NonpartitionedRollback
             | Self::V9LanceNonhivestyle => MOR_AVRO,
 
@@ -857,6 +885,23 @@ impl SampleTable {
         let zip_path = self.zip_path_for(format);
         extract_test_table(zip_path.as_ref())
             .join("gold_options")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Where a table-services or pending-writes fixture keeps Hudi's view of
+    /// its timeline: `instants.tsv`, the instant time, action and state of
+    /// each instant Java's active timeline lists (the pending-writes fixtures
+    /// add Java's completion time as a fourth column, and the same rows for
+    /// the metadata table in `metadata_instants.tsv`), and `files.jsonl`, each
+    /// timeline file's name, whether Java reads it as Avro, text or empty, and
+    /// its contents (the first Avro record as `GenericData.toString` renders
+    /// it).
+    pub fn gold_timeline_dir(&self, format: TableFormat) -> String {
+        let zip_path = self.zip_path_for(format);
+        extract_test_table(zip_path.as_ref())
+            .join("gold_timeline")
             .to_str()
             .unwrap()
             .to_string()
