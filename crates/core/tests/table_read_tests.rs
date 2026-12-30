@@ -5077,11 +5077,10 @@ mod legacy_payload_tables {
 
     type Row = (String, i64, Option<i32>);
 
-    fn extract(table: &str) -> String {
+    fn extract(table: &str) -> hudi_test::FreshTable {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../test/data/legacy_payloads/{table}.zip"));
-        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
-        path.to_str().unwrap().to_string()
+        hudi_test::extract_test_table_fresh(&zip).join(table)
     }
 
     async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<Row>> {
