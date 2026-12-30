@@ -58,11 +58,21 @@ impl TableBuilder {
   `ignore`, which is not compiled at all.
   A sketch on an item not reachable outside the crate (for example in a `pub(crate)` module)
   goes in a `text` block.
+- **Other comments stay short.** An item that is not published (not reachable from outside the
+  crate: private, `pub(crate)`, or `pub` inside a private module) may carry one or two lines. So
+  may a test. Longer reasoning goes in `docs/reader-design.md` or `docs/writer-design.md`. A
+  `// SAFETY:` comment is as long as its argument needs.
+- **A module doc (`//!`) on a private module** is one or two lines: what the module holds and, if
+  useful, which design doc section explains it.
+- **Java parity.** A comment may name the Java class and method it mirrors
+  (`HoodieTimeline#containsInstant`). The explanation goes in the design doc. No line numbers; add
+  the release tag only where releases differ.
 
 ## Testing
 
 Unit tests are colocated under `#[cfg(test)] mod tests`; use `#[tokio::test]` for async.
-Naming: `test_<function>_<scenario>_<expected>`. Shared fixtures in `crates/test`.
+Naming: `test_<function>_<scenario>_<expected>`. Shared fixtures in `crates/test`. The test name
+says the scenario; a test may carry one or two lines of comment, not a paragraph.
 
 ## Style
 

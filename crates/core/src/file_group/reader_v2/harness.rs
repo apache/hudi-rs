@@ -17,11 +17,8 @@
  * under the License.
  */
 
-//! Declarative e2e harness for `HoodieFileGroupReader`.
-//!
-//! A test = [`FgReaderCase`]: fixture × read config × expected data.
-//! All cases run through [`try_run_case`]; assertions validate the FULL
-//! output dataset (never just counts). Adding coverage = adding a case.
+//! Declarative end-to-end harness for `HoodieFileGroupReader`. A case is a fixture, a read
+//! config and the expected data, and it checks the full output, never just counts.
 
 use std::sync::Arc;
 
@@ -63,12 +60,8 @@ pub enum SchemaSpec {
     },
     /// Builder path: schemas live on `ReaderContext.schema_handler`.
     BuilderProjection(SchemaRef),
-    /// Full FFI mirror: data/requested schemas given as Avro JSON, set on the
-    /// schema handler as BOTH arrow and JSON — exactly what
-    /// `new_file_group_reader_with_context` does. This is the only arm that
-    /// arms `reader_schema_json`, i.e. the avro resolution / extended-
-    /// promotion branches of the log-block decoder. Use it for
-    /// schema-evolution cases.
+    /// Schemas as Avro JSON, set on the schema handler as Arrow and as JSON. Only this arm makes
+    /// the log-block decoder resolve schemas, so schema evolution cases need it.
     ExplicitJson {
         data_json: &'static str,
         requested_json: &'static str,
@@ -77,10 +70,8 @@ pub enum SchemaSpec {
 
 /// What the output must contain. Full-data assertions only.
 pub enum Expected {
-    /// Exact rows: sort output by `sort_key` (which must be unique), render each
-    /// listed column with `arrow_cast::display::array_value_to_string`, compare
-    /// cell-by-cell. A NULL cell is asserted with the [`NULL_SENTINEL`] token
-    /// (`"<null>"`) so it is never conflated with the empty string `""`.
+    /// Exact rows, compared cell by cell after sorting by `sort_key`, which must be unique.
+    /// A NULL cell is written as [`NULL_SENTINEL`].
     Rows {
         sort_key: &'static str,
         columns: &'static [&'static str],
@@ -89,13 +80,8 @@ pub enum Expected {
     /// Compare against the fixture's gold parquet (Spark `SELECT *` snapshot),
     /// sorted by "key", skipping `_hoodie_*` columns.
     GoldParquet,
-    /// Typed escape hatch for shapes string rendering can't capture
-    /// (e.g. NULL elements inside containers). `rows` is the expected row count,
-    /// enforced by the harness BEFORE `validate` runs, so a validator can never
-    /// vacuously pass on an empty or short batch.
-    ///
-    /// Invariant: validators must not panic — use `ok_or()?`/`Err` so failures
-    /// surface as harness errors with case-name context.
+    /// For shapes that string rendering cannot capture. The harness checks `rows` first.
+    /// A validator returns `Err` instead of panicking, so that the failure names the case.
     Custom {
         rows: usize,
         validate: fn(&RecordBatch) -> std::result::Result<(), String>,
@@ -104,10 +90,8 @@ pub enum Expected {
     ErrContains(&'static str),
 }
 
-/// Predicate of a [`RowFilterSpec`]: a comparison against one literal, or a
-/// membership test against a literal set. Literals are `&str` so the case
-/// table stays `'static`; they are parsed per the column's arrow type (see
-/// [`compare_column_predicate`] for the supported types and literal formats).
+/// Comparison of a column with `&str` literals, so that the case table stays `'static`.
+/// [`compare_column_predicate`] parses them by the column's type.
 #[derive(Clone, Copy)]
 pub enum FilterPredicate {
     Eq(&'static str),
@@ -118,26 +102,14 @@ pub enum FilterPredicate {
     In(&'static [&'static str]),
 }
 
-/// Declarative row filter compiled into a [`RowFilterBuilder`] by the harness.
-///
-/// Closures can't live in a `const` case table, so a case declares its filter
-/// declaratively and [`build_row_filter_builder`] compiles it. The compiled
-/// builder is installed via the `with_row_filter_builder` /
-/// `with_mor_pk_safe` builder methods, exercising the same Rust-reachable
-/// channel Gluten/FFI uses (D-P2-1).
+/// A row filter as data, since a `const` case table cannot hold a closure.
+/// [`build_row_filter_builder`] compiles it.
 pub struct RowFilterSpec {
     /// Column the predicate references, by name. Located in the parquet
     /// `SchemaDescriptor` the reader hands the builder.
     pub column: &'static str,
     pub predicate: FilterPredicate,
-    /// Marks the filter PK-safe. Mirrors Java's
-    /// `SparkFileFormatInternalRowReaderContext.filterIsSafeForPrimaryKey`:
-    /// only record-key filters are safe to push under merge, because PKs are
-    /// immutable across upserts. Sets `builder.with_mor_pk_safe`; the reader's
-    /// per-split gate (`base_read_pushdown_is_safe`) decides whether the
-    /// filter is actually installed on the base parquet + parquet log blocks —
-    /// a slice with no log files pushes whatever this says, because nothing
-    /// merges.
+    /// Whether the filter reads only the record key, so that it is safe to push below a merge.
     pub mor_pk_safe: bool,
 }
 
@@ -145,9 +117,7 @@ pub struct RowFilterSpec {
 /// closure) keeps the case table `'static`; returns `Err(msg)` to fail the case.
 pub type StatsCheck = fn(&HoodieReadStats) -> std::result::Result<(), String>;
 
-/// Construct with struct-update syntax (`..Default::default()`); defaults are
-/// safe-by-failure (a case that forgets to set its fields fails loudly rather
-/// than vacuously passing).
+/// One read and what it must return. The default expects no rows, so an incomplete case fails.
 pub struct FgReaderCase {
     pub name: &'static str,
     pub fixture: QuickstartTripsTable,
@@ -161,37 +131,18 @@ pub struct FgReaderCase {
     pub expect_output_columns: Option<&'static [&'static str]>,
     /// Override the merge mode (default "COMMIT_TIME_ORDERING").
     pub merge_mode: Option<&'static str>,
-    /// Override the latest-commit-time watermark (default far-future sentinel
-    /// [`MAX_INSTANT_TIME`]). Matches Java: log blocks whose INSTANT_TIME
-    /// header is `> latest_commit_time` are future blocks and excluded.
+    /// Overrides the watermark (default [`MAX_INSTANT_TIME`]). Later log blocks are left out.
     pub latest_commit_time: Option<&'static str>,
-    /// Instant range applied to the read; the harness invokes the fn and sets
-    /// `reader_context.instant_range`. Stored as `fn()` so the case table stays
-    /// `'static`-friendly. Matches Java: blocks whose INSTANT_TIME is outside
-    /// the range are skipped, and base rows are filtered by `_hoodie_commit_time`.
+    /// Instant range of the read, as a `fn` so that the case table stays `'static`.
     pub instant_range: Option<fn() -> InstantRange>,
     /// Reader parameters override (default `ReaderParameters::default()`).
     pub reader_parameters: Option<ReaderParameters>,
-    /// Extra `hoodie_reader_config` entries merged onto the reader context
-    /// before the read. This is the SAME map the FFI/gluten adapter populates
-    /// and that `SpillConfig::from_config` reads, so a case can drive real
-    /// config-string behavior end-to-end (e.g. the merge spill budget
-    /// `hoodie.memory.merge.max.size` or the hard peak cap
-    /// `hoodie.memory.merge.max.peak.size`) through the actual reader path
-    /// rather than by constructing a `SpillConfig` directly.
+    /// Extra `hoodie_reader_config` entries, for settings that the read parses from strings.
     pub reader_config: &'static [(&'static str, &'static str)],
-    /// Declarative parquet `RowFilter` pushdown. When `Some`, the case is
-    /// FORCED through the builder/`BuilderProjection` construction path
-    /// regardless of its `schema` arm (the only path that threads a
-    /// `row_filter_builder` onto the base parquet read — `HoodieFileGroupReader::new`
-    /// has no filter param, and the unprojected base read skips pushdown).
-    /// The harness derives the requested schema from the case's
-    /// `expect_output_columns` (required) so the projected base read engages.
+    /// Row filter to push down. Such a case is read through the builder, and its requested schema
+    /// comes from `expect_output_columns`, which it must set.
     pub row_filter: Option<RowFilterSpec>,
-    /// Optional post-read assertion on the reader's [`HoodieReadStats`]
-    /// (corrupt/rollback/log-block counters). Invoked AFTER a successful read +
-    /// expected-data validation; an `Err(msg)` fails the case with the message.
-    /// Skipped for `Expected::ErrContains` cases (no successful read to inspect).
+    /// Check of the read statistics, run after the data check. Skipped for `ErrContains`.
     pub expect_stats: Option<StatsCheck>,
     pub expected: Expected,
 }
@@ -245,28 +196,14 @@ fn join_partition(partition: &str, file: &str) -> String {
     }
 }
 
-/// Compile a [`RowFilterSpec`] into a [`RowFilterBuilder`] closure.
-///
-/// The closure mirrors what the FFI layer (`cpp/src/predicate.rs`) does, but
-/// without the substrait wire format: it locates the predicate column in the
-/// parquet `SchemaDescriptor` the reader passes in, builds a single-root
-/// `ProjectionMask` for it, and installs one `ArrowPredicateFn` that compares
-/// the column against the literal (parsed per the arrow column type) using
-/// arrow-ord-style element-wise comparison. Returns `None` if the column is
-/// absent from the parquet schema (gold-parity: drop the pushdown, never fail
-/// the read), which keeps the builder honest for evolved/added columns.
-///
-/// Supported column types: Utf8/LargeUtf8, Int32, Int64, Float32, Float64,
-/// Boolean, Date32, Timestamp, Decimal128. Literal formats are documented on
-/// [`compare_column_predicate`].
+/// Compile a [`RowFilterSpec`] into a [`RowFilterBuilder`] closure. It returns `None` when the
+/// file lacks the column, and the read then goes on without the filter.
 fn build_row_filter_builder(spec: &RowFilterSpec) -> RowFilterBuilder {
     let column = spec.column.to_string();
     let pred = spec.predicate;
 
     Arc::new(move |parquet_schema, _projected| {
-        // _projected = the storage-layer's already-projected arrow schema; column lookup uses
-        // parquet_schema (full file schema) instead, so it's unused here.
-        // Locate the predicate column as a top-level (root) parquet column.
+        // The column is looked up in the full file schema, not in the projected one.
         let root = parquet_schema.root_schema();
         let root_idx = root.get_fields().iter().position(|f| f.name() == column)?;
         let mask = ProjectionMask::roots(parquet_schema, [root_idx]);
@@ -290,9 +227,8 @@ fn parse_literal<T: std::str::FromStr>(s: &str, ty: &str) -> std::result::Result
         .map_err(|_| ArrowError::ComputeError(format!("cannot parse '{s}' as {ty}")))
 }
 
-/// Parse a decimal literal (e.g. "300.30") into the i128 representation of a
-/// `Decimal128(_, scale)` column. Fails on too many fraction digits rather
-/// than rounding, so a case literal always matches the column exactly.
+/// Parse a decimal literal into the unscaled value of a `Decimal128(_, scale)` column.
+/// Too many fraction digits is an error, not a rounding.
 fn parse_decimal_literal(s: &str, scale: i8) -> std::result::Result<i128, ArrowError> {
     let err = |m: &str| ArrowError::ComputeError(format!("decimal literal '{s}': {m}"));
     let (neg, digits) = match s.strip_prefix('-') {
@@ -317,9 +253,7 @@ fn parse_decimal_literal(s: &str, scale: i8) -> std::result::Result<i128, ArrowE
     Ok(if neg { -v } else { v })
 }
 
-/// Evaluate `predicate` element-wise over a typed view of the column. The
-/// caller parses each literal into `T` once via `parse`; `is_null`/`value`
-/// adapt the concrete arrow array. Nulls never match (SQL WHERE semantics).
+/// Evaluate `predicate` over each value of a typed column. A null never matches.
 fn eval_predicate<T: PartialOrd + Copy>(
     len: usize,
     is_null: impl Fn(usize) -> bool,
@@ -353,17 +287,8 @@ fn eval_predicate<T: PartialOrd + Copy>(
         .collect())
 }
 
-/// Element-wise `column <predicate>`, parsing literals per the column's arrow
-/// type. Nulls compare false (dropped — SQL WHERE semantics).
-///
-/// Literal formats per column type:
-/// - Utf8/LargeUtf8: the string itself
-/// - Int32/Int64/Float32/Float64: standard numeric literals
-/// - Boolean: "true" / "false"
-/// - Date32: raw days since epoch (e.g. "19754" = 2024-02-01)
-/// - Timestamp(any unit/tz): raw i64 in the column's native unit
-///   (e.g. "1709251203000000" for a microsecond column)
-/// - Decimal128(p, s): decimal string (e.g. "300.30"), scaled to the column
+/// Evaluate `predicate` over a column, parsing its literals by the column's type. A date is given
+/// in days since the epoch, a timestamp as the raw value in the column's own unit.
 fn compare_column_predicate(
     col: &Arc<dyn Array>,
     predicate: &FilterPredicate,
@@ -508,10 +433,7 @@ fn eval_str_predicate<'a>(
         .collect())
 }
 
-/// Build the base `ReaderContext` shared by every construction path, honoring
-/// the case's optional read-config overrides (merge mode, watermark, instant
-/// range). Defaults preserve the prior behavior: COMMIT_TIME_ORDERING merge and
-/// the far-future [`MAX_INSTANT_TIME`] watermark sentinel.
+/// The `ReaderContext` that every construction path starts from, with the case's overrides.
 fn base_reader_context(case: &FgReaderCase, has_log_files: bool) -> ReaderContext {
     let mut reader_context = ReaderContext::empty();
     reader_context.latest_commit_time = case
@@ -542,11 +464,7 @@ fn reader_parameters(case: &FgReaderCase) -> ReaderParameters {
     case.reader_parameters.clone().unwrap_or_default()
 }
 
-/// Run a case through the reader, returning the merged `RecordBatch` plus a
-/// snapshot of the reader's [`HoodieReadStats`] (cloned after `read()`, so the
-/// reader can be dropped while the caller still inspects stats).
-///
-/// Matches on [`SchemaSpec`] to replicate the reader's construction paths.
+/// Read a case, constructing the reader as its [`SchemaSpec`] says.
 async fn read_case(
     case: &FgReaderCase,
     table_path: &str,
@@ -564,12 +482,7 @@ async fn read_case(
         .map(|lf| join_partition(case.partition, lf))
         .collect();
 
-    // Derive the base file's instant from its name, as the adapter and the FFI
-    // (cpp/src/lib.rs) both do. Position-based merge needs it to check that a log
-    // block's positions were recorded against this base file; leaving it unset
-    // would make every harness case decline that path regardless of what it asked
-    // for, and a case written to exercise position merge would pass while
-    // exercising key merge.
+    // Without the base file's instant, every case would silently decline to merge by position.
     let base_file_commit_time = case
         .base_file
         .parse::<crate::file_group::base_file::BaseFile>()
@@ -585,12 +498,7 @@ async fn read_case(
 
     let has_log_files = !case.log_files.is_empty();
 
-    // Filtered cases route through the builder path: it is the only
-    // construction that threads a `row_filter_builder` onto the base parquet
-    // read (`HoodieFileGroupReader::new` has no filter param, and the
-    // unprojected base read explicitly skips pushdown).
-    // The requested schema (driving the projected base read that engages the
-    // filter) is derived from `expect_output_columns`.
+    // A filtered case takes its requested schema from `expect_output_columns`.
     if let Some(spec) = &case.row_filter {
         return read_case_with_filter(case, storage, input_split, base_path, has_log_files, spec)
             .await;
@@ -681,11 +589,7 @@ async fn read_case(
             data_json,
             requested_json,
         } => {
-            // Full FFI mirror (new_file_group_reader_with_context): both the
-            // arrow schemas AND the avro JSONs land on the schema handler, so
-            // prepare_required_schema computes `reader_schema_json` and the
-            // log-block decoder takes the avro resolution / extended-promotion
-            // branches instead of the legacy writer-only decode.
+            // With the Avro JSON set too, the log-block decoder resolves the writer schema.
             let data_arrow: SchemaRef = Arc::new(
                 crate::schema::resolver::avro_json_to_arrow_schema(data_json)?,
             );
@@ -712,11 +616,7 @@ async fn read_case(
     }
 }
 
-/// Construct + read a filtered case via the builder, installing the compiled
-/// `RowFilterBuilder` and `mor_pk_safe` flag through the Rust-reachable channel
-/// (`with_row_filter_builder` / `with_mor_pk_safe`). Schemas live on the
-/// `ReaderContext.schema_handler` (FFI-style), with the requested schema
-/// derived from the case's `expect_output_columns`.
+/// Read a filtered case through the builder, with the schemas on `ReaderContext.schema_handler`.
 async fn read_case_with_filter(
     case: &FgReaderCase,
     storage: Arc<Storage>,
@@ -767,14 +667,7 @@ async fn read_case_with_filter(
     let mut reader_context = base_reader_context(case, has_log_files);
     reader_context.schema_handler = schema_handler;
 
-    // `hoodie.table.type` reaches the reader from `hoodie.properties` on the
-    // engine path; the harness's `ReaderContext::empty()` has none, so set it
-    // here. Every fixture these cases read is a MERGE_ON_READ table, and that is
-    // what goes in — a base-only slice of one is no longer declared
-    // COPY_ON_WRITE to unlock pushdown. The reader decides that per split now
-    // (`base_read_pushdown_is_safe`): no log files, no merge, so nothing can
-    // flip a predicate's outcome. Faking the table type would hide whether that
-    // decision works.
+    // Every fixture is a merge-on-read table. The reader decides per split what to push down.
     reader_context.table_config.insert(
         HudiTableConfig::TableType.as_ref().to_string(),
         "MERGE_ON_READ".to_string(),
@@ -792,17 +685,10 @@ async fn read_case_with_filter(
     Ok((batch, reader.read_stats().clone()))
 }
 
-/// Expected-cell token that asserts a NULL. `array_value_to_string` renders
-/// both NULL and the empty string `""` as `""`, so a case must spell NULL out
-/// explicitly to distinguish the two; [`render_cell`] returns this token for a
-/// null cell and the rendered value (never this token) for a non-null cell.
+/// Expected-cell token for a NULL, which `array_value_to_string` renders like an empty string.
 pub const NULL_SENTINEL: &str = "<null>";
 
-/// Sort a `RecordBatch` ascending by `sort_key`, then verify the key is unique.
-///
-/// `sort_to_indices` is not stable, so rows that share a sort-key value can be
-/// permuted arbitrarily; a non-unique key would make positional row comparison
-/// unreliable. Enforcing uniqueness keeps the row assertions honest.
+/// Sort by `sort_key` and check that it is unique, since rows with equal keys have no fixed order.
 fn sort_batch(batch: &RecordBatch, sort_key: &str) -> std::result::Result<RecordBatch, String> {
     let idx = batch
         .schema()
@@ -909,11 +795,7 @@ fn validate_rows(
     Ok(())
 }
 
-/// Compare actual reader output against the fixture's gold parquet snapshot.
-///
-/// Delegates to [`hudi_test::gold`], the single source of truth for gold
-/// comparison shared with the cpp consumer tests (sorted by `key`, skips
-/// `_hoodie_*` columns, normalizes differing timestamp representations).
+/// Compare the output with the fixture's gold parquet snapshot, through [`hudi_test::gold`].
 fn validate_gold(batch: &RecordBatch, gold_dir: &str) -> std::result::Result<(), String> {
     let gold = hudi_test::gold::read_gold_parquet(gold_dir)?;
     hudi_test::gold::compare_against_gold(batch, &gold)
@@ -1004,9 +886,7 @@ macro_rules! fg_case_test {
             $crate::file_group::reader_v2::harness::run_case($case).await;
         }
     };
-    // Variant for cases documenting a known gap: the case body stays intact
-    // (never weakened) but the test is `#[ignore]`d with the gap as its
-    // reason, so `cargo test -- --ignored` still exercises it on demand.
+    // For a known gap: the case stays whole, and the test is ignored with the gap as its reason.
     ($name:ident, $case:expr, ignore = $reason:literal) => {
         #[tokio::test]
         #[ignore = $reason]

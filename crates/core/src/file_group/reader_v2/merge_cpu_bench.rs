@@ -16,61 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! How much CPU one merged chunk costs.
-//!
-//! ```text
-//! cargo test -p hudi-core --release --lib merge_cpu_bench -- --ignored --nocapture
-//! ```
-//!
-//! Release only — a debug build says nothing about production CPU.
-//!
-//! # Why this number matters
-//!
-//! The merge is driven by whoever consumes the merged output, and where that consumer
-//! runs decides how long a thread may be held. A tokio worker must not be blocked for
-//! more than tens of microseconds; a blocking-pool thread may be held for as long as the
-//! work takes. So "how long does one chunk take" is not a performance curiosity — it
-//! decides which thread the merge is allowed to run on.
-//!
-//! # Method
-//!
-//! The base source is an in-memory `RecordBatchIterator`, so a `next()` performs no I/O
-//! at all and every microsecond measured is merge CPU. Three details keep it honest:
-//!
-//! - **Log updates are strided uniformly** across the base key space. Clustering them at
-//!   the start makes early chunks do all the work and leaves the median measuring chunks
-//!   that merged nothing. `p95` landing near the median is the check that they did not.
-//! - **The merge map stays in memory.** It holds roughly 20 MB against a 1 GiB default
-//!   `hoodie.memory.merge.max.size`, so no spill I/O is counted as CPU. A case large
-//!   enough to spill would be measuring RocksDB, not merging.
-//! - **Every log key exists in the base**, so the output row count equals the base row
-//!   count exactly. That is asserted: a fixture that silently stopped merging would
-//!   otherwise report an impressively low cost for doing nothing.
-//!
-//! The result is a floor, not a ceiling. Parquet decode, schema evolution and the output
-//! converter all run on the same thread in production and none of them are here.
-//!
-//! # Baseline
-//!
-//! Apple M2 Max, release, 2026-08-18, against the synchronous merge iterator:
-//!
-//! ```text
-//!  cols rows/chunk     log%    median µs       p95 µs      ns/row
-//!     3       1024      10%         55.0         64.3        53.7
-//!     3       8192      10%        383.2        427.8        46.8
-//!     3      65536      10%       3038.3       3449.9        46.4
-//!    12       1024      10%        135.1        157.8       131.9
-//!    12       8192      10%        991.7       1129.9       121.1
-//!    12      65536      10%       8556.5       9500.0       130.6
-//!    12     131072      10%      18856.6      18856.6       143.9
-//!    12       8192       1%        274.8        317.0        33.5
-//!    12       8192      50%       3980.5       4277.7       485.9
-//! ```
-//!
-//! Cost is linear in rows per chunk and roughly linear in column count — about 10 ns per
-//! row per column on top of a 20-40 ns/row key probe. Compare against the same machine
-//! when the merge surface changes; the figure to compare is µs per chunk, whatever shape
-//! the consumer takes.
+//! CPU cost of one merged chunk, without I/O. Run it in release mode:
+//! `cargo test -p hudi-core --release --lib merge_cpu_bench -- --ignored --nocapture`
 
 use crate::config::table::HudiTableConfig;
 use crate::file_group::log_file::log_block::{
@@ -119,10 +66,7 @@ fn wide_schema(n_extra: usize) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-/// A batch carrying exactly the given key indices, at ordering value `ts`.
-///
-/// The log side needs arbitrary indices rather than a range, so its updates can be
-/// spread across the base key space — see the module docs on striding.
+/// A batch of exactly these keys, so that log updates can be spread over the base's key space.
 fn batch_for_keys(schema: &SchemaRef, idx: &[usize], ts: i64) -> RecordBatch {
     let n = idx.len();
     let keys: Vec<String> = idx.iter().map(|i| format!("k{i:09}")).collect();
@@ -222,9 +166,6 @@ fn run(case: &Case) -> Measurement {
     let batches: Vec<RecordBatch> = (0..TOTAL_ROWS / case.rows_per_chunk)
         .map(|c| contiguous_batch(&schema, c * case.rows_per_chunk, case.rows_per_chunk, 1))
         .collect();
-    // The base source is handed to the stream rather than set on the buffer:
-    // one batch per simulated parquet row group, so the merge pulls them the way
-    // a streaming read would.
     use futures::StreamExt;
     let base: crate::file_group::reader_v2::merge_iterator::BaseBatchStream =
         futures::stream::iter(batches.into_iter().map(Ok)).boxed();
@@ -238,14 +179,7 @@ fn run(case: &Case) -> Measurement {
         new_stream_stats_handle(),
     );
 
-    // Timed per call, not in aggregate: the per-chunk figure is the one that decides
-    // which thread may run the merge.
-    //
-    // `block_on` per chunk because the merge is a stream now, not an iterator.
-    // The measurement is a comparison across cases and the parking cost is the
-    // same in each, so it shifts every number by the same small constant rather
-    // than changing which case is dearer. There is no I/O in this fixture, so the
-    // future is always immediately ready and never actually parks.
+    // Timed per call, because the cost of one chunk decides which thread may run the merge.
     let mut per_chunk_us: Vec<f64> = Vec::new();
     let mut rows = 0usize;
     loop {
@@ -277,9 +211,8 @@ fn run(case: &Case) -> Measurement {
 #[test]
 #[ignore = "benchmark; run explicitly with --release --ignored"]
 fn merge_cpu_per_chunk() {
-    // Width and chunk size are the two things a chunk's cost scales with. Real parquet
-    // row groups run to 100k rows and beyond, so the large chunks are the realistic
-    // ones; the small ones show where the worker budget is crossed.
+    // Real parquet row groups run to 100k rows. The small chunks show how short a poll can get,
+    // see section 14.3 of docs/reader-design.md.
     let cases = [
         Case {
             cols: 3,

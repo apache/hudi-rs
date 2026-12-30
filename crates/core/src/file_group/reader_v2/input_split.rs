@@ -17,18 +17,12 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.InputSplit`.
-//!
-//! Describes the data to be read from a file group: an optional base file,
-//! a list of log files, and the partition path context.
+//! What a file group read covers. Mirrors `org.apache.hudi.common.table.read.InputSplit`.
 
 use crate::file_group::log_file::LogFile;
 use std::str::FromStr;
 
-/// Describes the input data for a file group read.
-///
-/// Carries the base file (if any), the list of log files to scan,
-/// the partition path, and the byte range to read from the base file.
+/// The base file, the log files and the partition of a file group read.
 #[derive(Debug, Clone)]
 pub struct InputSplit {
     /// Path to the base file (relative to table root), if present.
@@ -48,10 +42,7 @@ pub struct InputSplit {
     pub base_file_size: Option<u64>,
 }
 
-/// CDC log-file suffix. Mirrors Java's `HoodieCDCUtils.CDC_LOGFILE_SUFFIX` (".cdc").
-/// CDC log files carry change-data-capture blocks and must be excluded from a
-/// normal snapshot read — gold drops them in `InputSplit`'s constructor
-/// (`InputSplit.java:57`).
+/// Suffix of change-data-capture log files, as in Java's `HoodieCDCUtils.CDC_LOGFILE_SUFFIX`.
 const CDC_LOGFILE_SUFFIX: &str = ".cdc";
 
 impl InputSplit {
@@ -61,12 +52,7 @@ impl InputSplit {
         log_file_paths: Vec<String>,
         partition_path: String,
     ) -> Self {
-        // Filter out CDC log files, then sort ascending by
-        // deltaCommitTime → logVersion → writeToken. This mirrors Java's
-        // InputSplit constructor (InputSplit.java:56-58), which sorts via
-        // HoodieLogFile.getLogFileComparator() and filters file names ending in
-        // HoodieCDCUtils.CDC_LOGFILE_SUFFIX. The C++ side may send log files in
-        // descending order (from FileSlice's reverse TreeSet), so we re-sort.
+        // The scan needs the log files oldest first, and a caller may pass them newest first.
         let log_file_paths = Self::filter_cdc_log_files(log_file_paths);
         let log_file_paths = Self::sort_log_file_paths(log_file_paths);
         Self {
@@ -84,12 +70,7 @@ impl InputSplit {
         self
     }
 
-    /// Drop CDC log files from the scan list.
-    ///
-    /// Mirrors Java's `InputSplit` constructor filter
-    /// (`InputSplit.java:57`): `!logFile.getFileName().endsWith(CDC_LOGFILE_SUFFIX)`.
-    /// The match is on the file-name portion (after the last `/`), matching Java's
-    /// `getFileName()` semantics.
+    /// Drop the CDC log files, which hold change records and not rows of the table.
     fn filter_cdc_log_files(paths: Vec<String>) -> Vec<String> {
         paths
             .into_iter()
@@ -100,10 +81,8 @@ impl InputSplit {
             .collect()
     }
 
-    /// Sort log file paths ascending by deltaCommitTime → logVersion → writeToken.
-    ///
-    /// Mirrors Java's `InputSplit` constructor which sorts via
-    /// `HoodieLogFile.getLogFileComparator()`.
+    /// Sort by delta commit time, log version and write token, ascending, as Java's
+    /// `HoodieLogFile.getLogFileComparator` does.
     fn sort_log_file_paths(mut paths: Vec<String>) -> Vec<String> {
         if paths.len() <= 1 {
             return paths;
@@ -135,9 +114,6 @@ impl InputSplit {
 mod tests {
     use super::*;
 
-    /// Java's InputSplit sorts log files ascending by deltaCommitTime → logVersion → writeToken
-    /// (via HoodieLogFile.getLogFileComparator()). The C++ side sends them in descending order
-    /// (from FileSlice's reverse TreeSet). InputSplit must re-sort to ascending.
     #[test]
     fn test_log_file_paths_sorted_ascending() {
         // Log files in DESCENDING deltaCommitTime order (as C++ sends them)
@@ -197,10 +173,6 @@ mod tests {
         assert!(split.log_file_paths[1].contains("20260408194651210"));
     }
 
-    /// CDC log files (`.cdc` suffix) must be dropped from the scan list, mirroring
-    /// Java's `InputSplit` constructor filter (`InputSplit.java:57`,
-    /// `HoodieCDCUtils.CDC_LOGFILE_SUFFIX`). A normal snapshot read must not pull
-    /// in change-data-capture blocks.
     #[test]
     fn test_cdc_log_files_filtered_out() {
         let log_files = vec![

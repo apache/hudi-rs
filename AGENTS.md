@@ -33,7 +33,8 @@ Point users and coding agents at these; the Java Hudi docs cover Spark and Flink
   [docs.rs/hudi-datafusion](https://docs.rs/hudi-datafusion).
 - Python API reference: the docstrings in [`python/hudi/_internal.pyi`](./python/hudi/_internal.pyi).
 - Runnable Rust example: [`crates/core/examples/table_writes.rs`](./crates/core/examples/table_writes.rs).
-- Reader semantics: [`docs/reader-spec.md`](./docs/reader-spec.md). Writer design:
+- Reader usage: [`docs/reader-spec.md`](./docs/reader-spec.md). Reader design:
+  [`docs/reader-design.md`](./docs/reader-design.md). Writer design:
   [`docs/writer-design.md`](./docs/writer-design.md).
 - Writer spec: [`docs/writer-spec.md`](./docs/writer-spec.md).
 - Packages: [PyPI](https://pypi.org/project/hudi/), [crates.io](https://crates.io/crates/hudi).
@@ -126,8 +127,16 @@ unique purpose.
    Example: `feat(core): add support for MOR table reads`.
 2. **Diff size**: `max(added, deleted) < 1000 lines` or justify in the description.
 3. **Tests required** for new features and bug fixes.
-4. **Comments**: comment non-obvious WHY only (constraints, invariants, workarounds). Don't
-   reference internal plans or external roadmaps; for unimplemented work prefer "not yet implemented".
+4. **Comments**: keep code slim. Avoid comments as much as possible, except API and type docs
+   that are published: public Rust items (docs.rs), Python docstrings and stubs, and the exported
+   functions of `crates/ffi`. Elsewhere a comment of one or two lines may stay in place, in product
+   and in test code, but not paragraphs of text. Key design and reasoning (the why, invariants,
+   gotchas, Java parity) go in
+   [`docs/reader-design.md`](./docs/reader-design.md) or
+   [`docs/writer-design.md`](./docs/writer-design.md), in the same PR. The specs,
+   [`docs/reader-spec.md`](./docs/reader-spec.md) and [`docs/writer-spec.md`](./docs/writer-spec.md),
+   are concise and for usage only. Don't reference internal plans or external roadmaps; for
+   unimplemented work prefer "not yet implemented".
 5. **Cross-binding impact**: changes to `crates/core` public API may cascade to `crates/datafusion`,
    `python/`, and `cpp/`. Verify all bindings still build; document breaking changes.
 6. **No secrets**. Cloud credentials come from env vars (`AWS_*`, `AZURE_*`, `GOOGLE_*`) or table
@@ -135,34 +144,16 @@ unique purpose.
 
 ## Reader semantics
 
-### Commit visibility
+Two rules that a change on the read path must keep. The reasoning is in
+[`docs/reader-design.md`](./docs/reader-design.md).
 
-A data file is readable only when the commit that wrote it is committed —
-`CompletionTimeView::is_committed`, which mirrors Java's
-`containsInstant(ts) || isBeforeTimelineStarts(ts)`. Both halves are load-bearing:
-membership in the active completed set, **or** below the archival boundary
-(`Timeline::earliest_active_non_build`), since archival only ever moves completed
-instants. The boundary leaves out the instants that build a metadata table
-partition, which sort before every other, so a pending build or compaction below
-it is refused by name. Testing for a completion timestamp instead is wrong twice over — layout
-v1 records none, and the completion map is built from the active timeline, so it
-also discards files from archived commits.
-
-### Incremental windows bound completion time
-
-On timeline layout v2, `hoodie.read.start/end.timestamp` bound a commit's
-**completion** time (Hudi 1.x parity). Layout v1 has no completion times and bounds
-requested times. The translation happens in exactly one place,
-`Table::resolve_incremental_window`, which resolves the window to the instant times
-it admits and re-expresses the bounds over those commits' *requested* times —
-because everything below the row mask (which base file, which log blocks) is a
-requested-time decision. Translating twice selects nothing; that is the bug the
-single translation point exists to prevent.
-
-It also carries the end bound as given, which limits the commits that count as
-completed when the window's file slices are planned: a commit requested before the
-re-expressed end can complete after the window. That is not a second translation,
-because it reads the caller's bound, not the re-expressed requested-time one.
+- **Commit visibility**: a data file is readable only when the commit that wrote it is committed
+  (`CompletionTimeView::is_committed`): in the active completed set, or below the archival
+  boundary and not pending. A completion timestamp is not the test. See
+  [Commit visibility](./docs/reader-design.md#2-commit-visibility).
+- **Incremental windows**: on timeline layout v2 a window bounds completion times, and it is
+  translated to requested times in one place only, `Table::resolve_incremental_window`. See
+  [Snapshot, time travel and incremental windows](./docs/reader-design.md#3-snapshot-time-travel-and-incremental-windows).
 
 ## Cloud storage & config
 

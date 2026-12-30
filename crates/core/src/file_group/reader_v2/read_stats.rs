@@ -17,10 +17,7 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.HoodieReadStats`.
-//!
-//! Mutable accumulator for read statistics, written during log scanning
-//! and buffer processing, read by the caller after the read completes.
+//! Statistics of a file group read. Mirrors `org.apache.hudi.common.table.read.HoodieReadStats`.
 
 /// Mutable accumulator for file group read statistics.
 #[derive(Debug, Clone, Default)]
@@ -38,73 +35,33 @@ pub struct HoodieReadStats {
     /// output do without them (the record key under a position-based merge).
     pub base_columns_skipped: u64,
 
-    // ── Stage timings (perf harness) ───────────────────────
-    // Cheap monotonic `Instant`-based accumulators wired at the matching
-    // code sites. Always-on, accumulated per block/batch (never per row).
-    // Used by `benchmark/filegroup` (fg-bench) to attribute wall time across
-    // the read pipeline. Zero behavioral effect — instrumentation only.
-    //
-    /// Wall us spent reading + projecting the base parquet file
-    /// (`HoodieFileGroupReader::make_base_file_batches`).
+    /// Wall us spent opening the base file. Its row groups are decoded later, while the merge
+    /// pulls them, and that time is not counted.
     pub base_read_us: u64,
     /// Wall us spent reading log-block metadata + bytes off storage during the
     /// log scan Pass-1 (`BaseHoodieLogRecordReader::scan_internal`).
     pub log_block_read_us: u64,
-    /// Wall us spent fetching admitted log blocks' content off storage
-    /// (`fetch_window`, Pass 3's batched prefetch).
-    ///
-    /// Separate from `log_block_read_us`, which is Pass 1's headers-only walk.
-    ///
-    /// **Zero is the expected reading on a small log file**, and does not mean the
-    /// content was free. When the walk's window already covered a block's content
-    /// the walk keeps those bytes, so there is nothing left for Pass 3 to fetch and
-    /// the transfer is charged to `log_block_read_us` instead. A before-and-after
-    /// comparison across that change reads as the fetch becoming free when it has
-    /// only moved.
+    /// Wall us spent fetching the content of admitted log blocks (`fetch_window`). Zero when the
+    /// header walk already held it, which counts in `log_block_read_us`.
     pub log_block_fetch_us: u64,
-    /// Wall us spent decoding fetched log-block bytes into arrow batches
-    /// (`LogBlock::decode_fetched`, called from `merge_blocks`).
-    ///
-    /// Timed where the decode happens. It used to be timed in the record buffer,
-    /// around a span that had become empty when the fetch moved into Pass 3, so
-    /// the counter read zero however long a decode took.
+    /// Wall us spent decoding fetched log blocks into Arrow batches (`LogBlock::decode_fetched`).
     pub log_block_decode_us: u64,
-    /// Wall us spent upserting decoded records into the merge map
-    /// (`process_data_block` / `process_delete_block`).
-    ///
-    /// One of the three parts of `merge_insert_us`, which wraps the whole of Pass
-    /// 3 and therefore spans fetch, decode and upsert together. Subtracting
-    /// `log_block_fetch_us` and `log_block_decode_us` from it leaves this plus the
-    /// per-block dispatch around them; do not read the remainder as upsert.
+    /// Wall us spent adding decoded records to the merge map (`process_data_block` and
+    /// `process_delete_block`).
     pub merge_upsert_us: u64,
-    /// Wall us spent in the whole of Pass 3: fetching admitted blocks' content,
-    /// decoding it, and upserting into the merge map.
-    ///
-    /// `log_block_fetch_us`, `log_block_decode_us` and `merge_upsert_us` are its
-    /// parts. It is kept because their sum is not the total: the per-block dispatch
-    /// around them is real time that belongs to no one of the three.
+    /// Wall us spent fetching, decoding and upserting admitted log blocks. Includes the dispatch
+    /// around the three, so it exceeds their sum.
     pub merge_insert_us: u64,
-    /// Wall us spent in the final base+log merge collect
-    /// (`merge_and_collect_with_stats`).
+    /// Wall us spent merging base batches with the log records and draining the log-only inserts.
     pub final_merge_us: u64,
-    /// Wall us spent building/projecting the output batch
-    /// (`apply_output_converter` + base-only concat path).
+    /// Wall us spent projecting merged chunks to the output schema (`OutputConverter`).
     pub output_build_us: u64,
     /// Peak number of entries held in the merge map during the log scan.
     pub merge_map_peak_entries: u64,
 
-    // ── Spillable merge map ──────────────────────────────
-    /// True if the size-tracked merge map spilled any entry to disk (RocksDB)
-    /// during the scan — i.e. the in-memory budget was exceeded. A low
-    /// `hoodie.memory.merge.max.size` should set it.
+    /// Whether the merge map spilled any entry to disk during the scan.
     pub merge_map_spilled: bool,
-    /// Peak TRUE-retained in-memory bytes the merge map held during the scan:
-    /// the sum of the distinct pinned source batches' `get_array_memory_size`
-    /// plus owned/key/overhead bytes. Counting whole pinned batches rather than
-    /// a per-row share keeps the stat honest for dense spread-key `BatchRef`
-    /// maps, where a per-row share vastly under-counts the retained RSS.
-    /// Bounded by `0.8 × hoodie.memory.merge.max.size − rocksdb reserved` via
-    /// source-batch eviction, so a benchmark can confirm the in-memory
-    /// footprint stayed within budget while the rest spilled.
+    /// Peak bytes that the merge map held in memory. A pinned source batch counts whole, because a
+    /// share per row would understate what is resident.
     pub merge_map_peak_in_memory_bytes: u64,
 }

@@ -18,23 +18,7 @@
  */
 
 //! Mirrors `org.apache.hudi.common.table.read.buffer.KeyBasedFileGroupRecordBuffer`.
-//!
-//! The default record buffer. Deduplicates by record key using a HashMap,
-//! resolves conflicts via ordering value comparison (delta merge).
-//!
-//! ## How it's selected (in `DefaultFileGroupRecordBufferLoader`):
-//! ```text
-//! !is_skip_merge && !sort_outputs && !(use_record_position && base_file_present)
-//!   → KeyBasedFileGroupRecordBuffer (DEFAULT)
-//! ```
-//!
-//! ## Method mapping (Java → Rust):
-//! - `processDataBlock` → `process_data_block`
-//! - `processNextDataRecord` → `process_next_data_record`
-//! - `processDeleteBlock` → `process_delete_block`
-//! - `processNextDeletedRecord` → `process_next_deleted_record`
-//! - `doHasNext` → `do_has_next`
-//! - `hasNextBaseRecord` → `has_next_base_record`
+//! Buffers log records in a map by record key and merges base rows against it.
 
 use crate::Result;
 use crate::file_group::log_file::content::PARTIAL_UPDATE_SCHEMA_KEY;
@@ -74,23 +58,12 @@ use arrow_schema::{Schema, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-// The compaction live-row threshold is a single source of truth in
-// `spillable_map` (shared between over-budget eviction and the
-// end-of-scan safety valve). Re-imported here for the free-function compaction
-// primitive's tests and the trait delegate.
 use crate::file_group::reader_v2::buffer::spillable_map::COMPACTION_LIVE_RATIO;
 
 #[cfg(test)]
 use crate::config::table::HudiTableConfig;
 
-/// How a base-file row is matched to a buffered log record during the merge.
-///
-/// The merge kernels are identical except for the per-row lookup key: key-based
-/// merge looks up the row's record key; position-based merge looks up the row's
-/// physical base-file position (read from the synthetic row-index column). This
-/// enum lets [`KeyBasedFileGroupRecordBuffer`]'s kernels serve both, so the
-/// position buffer reuses them rather than duplicating the vectorized/scalar
-/// merge logic.
+/// How the shared merge kernels match a base-file row to a buffered log record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BaseMatch {
     /// Match by record key (key-based merge).
@@ -100,33 +73,7 @@ pub(super) enum BaseMatch {
     Position,
 }
 
-/// Key-based file group record buffer.
-///
-/// Mirrors Java's `KeyBasedFileGroupRecordBuffer<T>`.
-///
-/// ## Per-record merge during log scanning:
-/// ```text
-/// processDataBlock(batch):
-///   for each row → processNextDataRecord(record, key)
-///     → records.get(key) → deltaMerge(new, existing) → records.put(key, merged)
-///
-/// processDeleteBlock(batch):
-///   for each row → processNextDeletedRecord(deleteRecord, key)
-///     → records.get(key) → deltaMergeDelete(delete, existing) → records.put(key, merged)
-/// ```
-///
-/// ## Base-vs-log merge at read time:
-/// ```text
-/// doHasNext():
-///   while baseIterator.hasNext():
-///     if hasNextBaseRecord(base): return true
-///   return hasNextLogRecord()
-///
-/// hasNextBaseRecord(base):
-///   key = extractKey(base)
-///   logRecord = records.remove(key)
-///   return super.hasNextBaseRecord(base, logRecord)
-/// ```
+/// Key-based record buffer. Mirrors Java's `KeyBasedFileGroupRecordBuffer`.
 #[derive(Debug)]
 pub struct KeyBasedFileGroupRecordBuffer {
     /// Common buffer state.
@@ -140,54 +87,24 @@ pub struct KeyBasedFileGroupRecordBuffer {
     /// Mirrors Java's `readerContext.getRecordContext()`.
     pub record_context: RecordContext,
 
-    /// Partial-update (`FILL_UNAVAILABLE`) sentinel. `Some(v)` when the table's
-    /// payload uses a Debezium-style "unavailable value" marker (e.g. Postgres
-    /// TOAST: `__debezium_unavailable_value`): a winning log column equal to `v`
-    /// is replaced with the prior base value during merge. `None` disables the
-    /// rule (the common case) so non-partial-update reads pay nothing. Read from
-    /// `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value`.
+    /// `FILL_UNAVAILABLE` marker: a winning column equal to it takes the losing record's value.
+    /// `None` turns the rule off.
     unavailable_value: Option<String>,
 
-    /// Partial-update `IGNORE_DEFAULTS` flag. `true` when the table's
-    /// `hoodie.table.partial.update.mode` is `IGNORE_DEFAULTS` (e.g. a table
-    /// written with `PartialUpdateAvroPayload`): a winning full-schema log
-    /// column whose value equals the field's declared default keeps the prior
-    /// (base/older) value during merge instead of overwriting with the default.
-    /// `false` (the common case) disables the rule so non-partial-update reads
-    /// pay nothing. Mirrors Java `PartialUpdateHandler.reconcileDefaultValues`.
+    /// `IGNORE_DEFAULTS`: a winning column that holds its declared default takes the losing
+    /// record's value.
     ignore_defaults: bool,
 
-    /// Per-field IGNORE_DEFAULTS retention rule, keyed by field name, derived
-    /// from the table's declared Avro field defaults (see [`DefaultRetain`]).
-    /// Populated only when [`Self::ignore_defaults`] is set and the Avro schema
-    /// JSON is available; empty otherwise. A field absent from the map falls
-    /// back to [`DefaultRetain::OnNull`] (the behavior for a field with no
-    /// declared default).
+    /// Per-field `IGNORE_DEFAULTS` rule. A field not in the map follows [`DefaultRetain::OnNull`].
     default_retains: HashMap<String, DefaultRetain>,
 
-    /// Base-file positions that have a buffered log record, kept by the
-    /// position-based buffer while it merges by position. The position merge
-    /// kernel looks a base row up in the merge map only when its position is
-    /// here, so the rows no log record touches (almost all of them) cost a
-    /// bitmap probe instead of a decimal-string key and a hash lookup. `None`
-    /// means every row is looked up.
+    /// Base positions that have a buffered log record, while merging by position. With `None`
+    /// every base row is looked up.
     pub(super) position_filter: Option<roaring::RoaringTreemap>,
 }
 
-/// Per-field IGNORE_DEFAULTS retention rule, mirroring Java
-/// `PartialUpdateHandler.reconcileDefaultValues`, whose
-/// `toJavaDefaultValue(field) == newValue` is a *reference* equality (`==`) on
-/// the boxed values `RecordContext.getValue` returns:
-///  - no default, or a null default → retain the prior value when the incoming
-///    value is NULL (`null == null`);
-///  - an integer-family default within the JVM Integer/Long cache
-///    (`-128..=127`) → retain when the incoming value equals it (autoboxing
-///    reuses the cached instance only inside that range, so `==` holds);
-///  - a boolean default → retain when the incoming value equals it (`Boolean`
-///    boxes are always cached);
-///  - anything else — string/bytes/float/double/enum/record/array/map, or an
-///    out-of-cache integer → never retain, because Java's `==` compares two
-///    distinct boxed objects and is always false.
+/// When `IGNORE_DEFAULTS` keeps the losing record's value for a field. Reproduces the reference
+/// comparison (`==`) in Java's `PartialUpdateHandler.reconcileDefaultValues`.
 #[derive(Clone, Debug, PartialEq)]
 enum DefaultRetain {
     /// Retain the prior value when the incoming value is null.
@@ -200,24 +117,15 @@ enum DefaultRetain {
     Never,
 }
 
-/// Reader-config key carrying the Debezium-style partial-update "unavailable
-/// value" sentinel (set by Hudi's `HoodieTableConfig` for payloads like
-/// `PostgresDebeziumAvroPayload`). Mirrors Java's
-/// `RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE`.
+/// Config key of the `FILL_UNAVAILABLE` marker, the value a source writes for a column it could
+/// not capture.
 const PARTIAL_UPDATE_UNAVAILABLE_VALUE: &str =
     "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value";
 
-/// Table-config key carrying the partial-update mode
-/// (`hoodie.table.partial.update.mode`; set by Hudi's `HoodieTableConfig`, e.g.
-/// for `PartialUpdateAvroPayload`). When its value is
-/// [`PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS`], a winning full-schema log column
-/// whose value is the field default keeps the prior value during merge. Mirrors
-/// Java `HoodieTableConfig.PARTIAL_UPDATE_MODE`.
+/// Table config key of the partial-update mode. Mirrors `HoodieTableConfig.PARTIAL_UPDATE_MODE`.
 const PARTIAL_UPDATE_MODE: &str = "hoodie.table.partial.update.mode";
 
-/// `PARTIAL_UPDATE_MODE` value selecting the IGNORE_DEFAULTS blend (a default
-/// column in the incoming record retains the prior value). Mirrors Java
-/// `PartialUpdateMode.IGNORE_DEFAULTS`.
+/// The [`PARTIAL_UPDATE_MODE`] value that turns on the `IGNORE_DEFAULTS` rule.
 const PARTIAL_UPDATE_MODE_IGNORE_DEFAULTS: &str = "IGNORE_DEFAULTS";
 
 impl ReaderContext {
@@ -236,32 +144,17 @@ impl ReaderContext {
     }
 }
 
-/// Name prefix of Hudi's writer-managed meta columns (`_hoodie_record_key`,
-/// `_hoodie_commit_time`, ...). Used to exempt meta columns from the
-/// partial-update blends.
+/// Name prefix of the Hudi meta columns.
 const HOODIE_META_COLUMN_PREFIX: &str = "_hoodie_";
 
-/// True if `name` is a record-key column (member of `key_field_names`) or a
-/// `_hoodie_`-prefixed meta column — the columns the partial-update blends
-/// ([`fill_unavailable_from_base`] / [`reconcile_defaults_from_prior`]) must
-/// never substitute from the prior row.
+/// Whether `name` is a record-key or meta column, which a partial-update fill never replaces.
 fn is_key_or_meta_column(name: &str, key_field_names: &[String]) -> bool {
     name.starts_with(HOODIE_META_COLUMN_PREFIX) || key_field_names.iter().any(|k| k == name)
 }
 
 impl KeyBasedFileGroupRecordBuffer {
-    /// Fill a partial-update merge WINNER's default/unavailable columns from a
-    /// `source` row (the loser or the prior record), dispatching on the table's
-    /// partial-update mode: IGNORE_DEFAULTS → [`reconcile_defaults_from_prior`],
-    /// FILL_UNAVAILABLE → [`fill_unavailable_from_base`]. Mirrors Java
-    /// `PartialUpdateHandler.partialMerge`. A no-op (`Ok((target, false))`) when
-    /// neither mode is configured. `source_idx` selects the row in `source`
-    /// (log-vs-log passes a single-row batch at index 0).
-    ///
-    /// Returns the (possibly rewritten) record and a `bool` that is `true` only
-    /// when a default/sentinel column was actually substituted — callers on the
-    /// base-vs-log kept-row fast path use it to avoid materialising an unchanged
-    /// replacement.
+    /// Fill the winner's default or unavailable columns from the losing row `source_idx` of
+    /// `source`. The flag says whether any column was replaced.
     fn fill_partial(
         &self,
         target: BufferedRecord,
@@ -309,24 +202,9 @@ impl KeyBasedFileGroupRecordBuffer {
         // readerContext.getRecordContext() returning the same instance).
         let record_context = reader_context.get_record_context().clone();
 
-        // Extract reader_schema from schema_handler.required_schema at
-        // construction time. Mirrors Java's FileGroupRecordBuffer constructor:
-        //   this.readerSchema = readerContext.getSchemaHandler().getRequiredSchema()
         let reader_schema = reader_context.schema_handler.required_schema.clone();
 
-        // Get the canonical DeleteContext from the schema handler (single source
-        // of truth). Mirrors Java's `readerContext.getSchemaHandler().getDeleteContext()`.
-        //
-        // The schema handler creates the DeleteContext during
-        // `prepare_required_schema()` and stores it. HoodieFileGroupReader
-        // propagates the prepared schema_handler onto reader_context before
-        // the buffer is created, so `reader_context.schema_handler.delete_context()`
-        // always returns the canonical instance.
-        //
-        // Ordering invariant: the only construction path runs
-        // `prepare_required_schema` first, so a `None` here means an upstream
-        // wiring bug. This constructor already returns `Result`, so surface it
-        // as a typed error rather than panicking in library code.
+        // `prepare_required_schema` creates the delete context, so `None` is a wiring bug.
         let delete_context = reader_context
             .schema_handler
             .delete_context()
@@ -339,24 +217,14 @@ impl KeyBasedFileGroupRecordBuffer {
                 )
             })?;
 
-        // Enrich DeleteContext with reader schema at construction time.
-        // Mirrors Java's: deleteContext = readerContext.getSchemaHandler()
-        //     .getDeleteContext().withReaderSchema(this.readerSchema)
         let delete_context = if let Some(ref schema) = reader_schema {
             delete_context.with_reader_schema(schema.clone())
         } else {
             delete_context
         };
 
-        // Build the size-tracked, RocksDB-spillable merge map from the
-        // reader config. Parses hoodie.memory.merge.max.size / spillable.map.path
-        // / spillable.diskmap.type (BITCASK and ROCKS_DB both → RocksDB backend).
         let spill_config = SpillConfig::from_config(&reader_context.hoodie_reader_config)?;
-        // Diagnostic: the resolved in-memory spill threshold and whether the
-        // merge-memory budget key reached this map. gluten now forwards
-        // `hoodie.memory.merge.max.size` in hoodie_reader_config, so `budget_key_present=true`
-        // and the threshold tracks the operator/computed budget; a `false` here means the budget
-        // was dropped and the threshold fell back to the 0.8×1 GiB default (OOM risk).
+        // `budget_key_present=false` means that the default budget applies.
         log::debug!(
             "[hudi-rs-spill] SpillConfig resolved: max_in_memory_size={} bytes, \
              budget_key_present={} (key '{}')",
@@ -413,17 +281,10 @@ impl KeyBasedFileGroupRecordBuffer {
         );
         base.delete_context = Some(delete_context);
 
-        // Partial-update (FILL_UNAVAILABLE) sentinel, if the table's payload
-        // configures one (Debezium toasted/unavailable values). Checked in the
-        // reader config first, then the table config; empty → disabled.
         let (unavailable_value, ignore_defaults) = reader_context.partial_update_rules();
         let unavailable_value = unavailable_value.map(str::to_owned);
 
-        // Per-field IGNORE_DEFAULTS retention rules from the table's declared Avro
-        // field defaults. Prefer the data (writer/table) schema JSON, which carries
-        // the declared defaults; fall back to the required-schema JSON. Only parsed
-        // when the mode is active; a parse failure / absent JSON yields an empty map
-        // (every field then falls back to OnNull, the no-declared-default behavior).
+        // The data schema carries the declared defaults. Without a schema every field is `OnNull`.
         let default_retains = if ignore_defaults {
             reader_context
                 .schema_handler
@@ -448,31 +309,23 @@ impl KeyBasedFileGroupRecordBuffer {
         })
     }
 
-    /// Whether the table carries a partial-update rule (`IGNORE_DEFAULTS` or an
-    /// unavailable-value sentinel) that reads the prior row when a log record
-    /// wins.
+    /// Whether a partial-update rule has to read the losing row when a record wins.
     pub(super) fn has_partial_update_rules(&self) -> bool {
         self.ignore_defaults || self.unavailable_value.is_some()
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.hasNextBaseRecord(T baseRecord)`.
-    ///
-    /// Looks up the record key in the records map, removes it if found,
-    /// then delegates to `FileGroupRecordBuffer.has_next_base_record(base, log)`.
+    /// Take the log record that matches a base row out of the map and merge the two.
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.hasNextBaseRecord`.
     pub(super) fn has_next_base_record_at(
         &mut self,
         base_batch: &Arc<RecordBatch>,
         row_idx: usize,
         base_match: BaseMatch,
     ) -> Result<bool> {
-        // Key extraction needs a single-row view; slicing here is cheap and the
-        // slice is discarded after key extraction (the stored base record is a
-        // zero-copy BatchRef into the shared batch, not this slice).
+        // Only the key and the ordering value are read from this slice.
         let row = base_batch.slice(row_idx, 1);
         let keys = self.record_context.get_record_keys(&row)?;
-        // The base record always carries its record key (needed for update
-        // stats and any key-based fallback). The map LOOKUP key is the record
-        // key (key-based) or the row's physical position (position-based).
+        // The base record keeps its record key even when the lookup is by position.
         let record_key = keys[0].clone();
         let lookup_key = match base_match {
             BaseMatch::RecordKey => record_key.clone(),
@@ -482,12 +335,7 @@ impl KeyBasedFileGroupRecordBuffer {
         };
         let log_record = self.base.records.remove(&lookup_key)?;
 
-        // Base-record ordering value: EVENT_TIME final_merge compares
-        // base vs log by ordering value, so the base record must carry it —
-        // extracted from the same single-row slice used for the key, the same way
-        // log records get theirs (record_context.get_ordering_values, used by
-        // batch_to_buffered_records). COMMIT_TIME's merger ignores it, so this is
-        // safe (and cheap: single-row) for both modes.
+        // Event-time `final_merge` compares ordering values, so the base record has to carry one.
         let base_ordering = self
             .record_context
             .get_ordering_values(&row)?
@@ -502,11 +350,8 @@ impl KeyBasedFileGroupRecordBuffer {
             .has_next_base_record(&base_record, log_record.as_ref())
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.doHasNext()`, parameterized
-    /// by how base rows are matched to log records ([`BaseMatch`]).
-    ///
-    /// First iterates base file records, merging with log records.
-    /// Then iterates remaining log-only records.
+    /// Find the next merged record: base rows first, then the log records no base row matched.
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.doHasNext`.
     pub(super) fn do_has_next_matched(&mut self, base_match: BaseMatch) -> Result<bool> {
         // Handle merging: iterate base file rows. `?` propagates a base source
         // error instead of ending iteration early (which would drop rows).
@@ -520,9 +365,7 @@ impl KeyBasedFileGroupRecordBuffer {
         self.base.has_next_log_record()
     }
 
-    /// Vectorized base-batch pull + merge, parameterized by [`BaseMatch`]. The
-    /// key-based trait entry point calls this with [`BaseMatch::RecordKey`]; the
-    /// position buffer calls it with [`BaseMatch::Position`].
+    /// Pull the next non-empty batch from the buffer's own base source and merge it.
     pub(super) fn pull_and_merge_next_base_batch(
         &mut self,
         target_schema: &SchemaRef,
@@ -557,24 +400,8 @@ impl KeyBasedFileGroupRecordBuffer {
         }
     }
 
-    /// Vectorized merge of one base RecordBatch against the in-buffer log map.
-    ///
-    /// Walks the keys once, builds a `BooleanArray` keep-mask + a sparse
-    /// `Vec<BufferedRecord>` of log-winning replacements. Returns the kept
-    /// base rows (filtered in one Arrow kernel call) concatenated with the
-    /// replacement rows (decoded via `records_to_batch`).
-    ///
-    /// Per-row allocation is paid only on the rows that actually have a log
-    /// entry — the no-conflict path is one bit and no allocation. This is
-    /// the hot path, vs. the per-row
-    /// `next_base_row` + `has_next_base_record` + 4096-batch
-    /// `concat_batches` chain.
-    ///
-    /// Duplicate-key semantics match the per-row path: `HashMap::remove`
-    /// consumes the log entry on the first base row whose key matches;
-    /// subsequent duplicates within the same base batch find `None` and
-    /// pass through. (Duplicate base keys within a single file group are
-    /// already a writer invariant violation.)
+    /// Merge one base batch against the log map: the kept base rows, then the rows the log won.
+    /// The first base row that matches a log record consumes it.
     pub(super) fn merge_one_base_batch_kernel(
         &mut self,
         base: &RecordBatch,
@@ -586,12 +413,7 @@ impl KeyBasedFileGroupRecordBuffer {
             return Ok(None);
         }
 
-        // Per-row lookup key source. Key-based: borrow keys as `&str` straight
-        // from the contiguous key column (no per-row `String` alloc).
-        // Position-based: read the row's physical position from the row-index
-        // column and use its decimal string as the map key. The ordering column
-        // is resolved once; ordering values are built lazily, only for the rare
-        // conflict rows.
+        // Keys are borrowed from the key column; a position is looked up as its decimal string.
         let key_array = match base_match {
             BaseMatch::RecordKey => Some(self.record_context.record_key_array(base)?),
             BaseMatch::Position => None,
@@ -653,10 +475,8 @@ impl KeyBasedFileGroupRecordBuffer {
         // (1 byte/row) that arrow would then re-pack into a bitmap.
         let mut keep = BooleanBufferBuilder::new(num_rows);
         let mut replacements: Vec<BufferedRecord> = Vec::new();
-        // Schema pointer -> whether a log record carrying that schema is
-        // partial. The map keeps the `Arc` alive so the address cannot be
-        // freed and reused by a later record's schema within this call, which a
-        // spilled batch decoded with its own schema would otherwise allow.
+        // Whether a log schema is partial, by address. Holding the `Arc` keeps a later schema from
+        // reusing the address.
         let mut partial_by_schema: HashMap<usize, (SchemaRef, bool)> = HashMap::new();
         // Tracks whether any base row is actually dropped; drives the all-keep
         // short-circuit below.
@@ -671,9 +491,7 @@ impl KeyBasedFileGroupRecordBuffer {
         let key_field_names = self.record_context.record_key_fields.clone();
 
         for idx in 0..num_rows {
-            // Position-based lookup keys are owned decimal strings; key-based
-            // keys are borrowed from the key column. `position_key_buf` holds the
-            // owned string alive for the borrow within this iteration.
+            // Owns a position's decimal string so that `key` can borrow it.
             let position_key_buf;
             let key: &str = match base_match {
                 BaseMatch::RecordKey => key_array.as_ref().unwrap().value(idx),
@@ -696,12 +514,7 @@ impl KeyBasedFileGroupRecordBuffer {
                     // Build the base ordering value only now — on a conflict row.
                     let base_ordering = orderings.value_at(idx);
 
-                    // A merge mode `pick_winner` cannot express decides through
-                    // the merger, which sees whole records rather than ordering
-                    // values. Falling into `pick_winner`'s ordering branch would
-                    // take the log record whole, dropping whatever the base row
-                    // contributed — for a metadata record that is every file the
-                    // base listed. Mirrors the row path's `has_next_base_record`.
+                    // Any mode that `pick_winner` cannot decide needs whole records.
                     if !pick_winner_decides(merge_mode) {
                         let base_rec = BufferedRecord::new_data(
                             key.to_string(),
@@ -725,11 +538,7 @@ impl KeyBasedFileGroupRecordBuffer {
                     }
 
                     let winner = pick_winner(merge_mode, &log_rec, &base_ordering);
-                    // Mirror the per-record counting the per-row path performs in
-                    // `FileGroupRecordBuffer::has_next_base_record`: a key present
-                    // in both base and log is an update unless the merged result is
-                    // a delete (`Winner::LogDelete`). Base-only rows (the `None`
-                    // arm) are intentionally not counted, matching Java.
+                    // A key in both base and log is an update, or a delete if a delete wins.
                     if !self.emit_delete {
                         self.base.update_processor.process_update(
                             key,
@@ -740,21 +549,8 @@ impl KeyBasedFileGroupRecordBuffer {
                     }
                     match winner {
                         Winner::Base => {
-                            // Base wins the ordering. For a partial-update table
-                            // the winning base row must still be back-filled from
-                            // the LOSING log record: Java's
-                            // `EventTimePartialRecordMerger.finalMerge` fills the
-                            // winner from the loser in BOTH directions (when the
-                            // OLDER/base record wins, `partialMerge(base, log)`).
-                            // A default/sentinel column on the base row therefore
-                            // takes the log record's real value. Non-partial
-                            // tables — and a losing delete tombstone, which has no
-                            // columns to fill from — emit the base row unchanged
-                            // (the common all-keep fast path).
-                            //
-                            // Only those two fix-ups look inside the losing record;
-                            // slicing it out of its batch otherwise costs an
-                            // allocation per row for nothing.
+                            // A partial-update rule fills the winning base row from the loser.
+                            // Without one the loser is not sliced out of its batch.
                             let loser = if ignore_defaults || unavailable_value.is_some() {
                                 log_rec.get_record()
                             } else {
@@ -821,15 +617,7 @@ impl KeyBasedFileGroupRecordBuffer {
                         Winner::LogData => {
                             keep.append(false);
                             any_dropped = true;
-                            // Partial-update (IS_PARTIAL / KEEP_VALUES): a log record
-                            // that carries only a subset of columns overlays its present
-                            // columns onto this base row, keeping the base value for every
-                            // column it omits. Detected by the record's narrow schema.
-                            //
-                            // Partiality is a property of the record's source batch,
-                            // shared by every record from that block, so it is read
-                            // off the batch's schema and remembered per schema rather
-                            // than derived from a one-row slice per record.
+                            // A batch's records share its schema, so ask once per schema.
                             let is_partial = match log_rec.schema() {
                                 Some(schema) => {
                                     let ptr = Arc::as_ptr(&schema) as usize;
@@ -843,9 +631,7 @@ impl KeyBasedFileGroupRecordBuffer {
                                 }
                                 None => false,
                             };
-                            // FILL_UNAVAILABLE: a column equal to the toasted/unavailable
-                            // sentinel keeps the prior base value (Postgres-Debezium). A
-                            // partial record can carry it too, so fill before the overlay.
+                            // A partial record can hold the marker too: fill, then overlay.
                             let log_rec = match unavailable_value.as_deref() {
                                 Some(sentinel) => {
                                     fill_unavailable_from_base(
@@ -859,9 +645,7 @@ impl KeyBasedFileGroupRecordBuffer {
                                 }
                                 None => log_rec,
                             };
-                            // Only a partial record is read as a row here; slicing a
-                            // full one out of its block batch would cost one `Arc`
-                            // clone per column for every winning log record.
+                            // Only a partial record is sliced out of its batch.
                             let partial_row = if is_partial {
                                 log_rec.get_record()
                             } else {
@@ -880,10 +664,7 @@ impl KeyBasedFileGroupRecordBuffer {
                                         log_rec.ordering_value,
                                     )
                                 }
-                                // IGNORE_DEFAULTS, on a full-schema record: a column whose
-                                // value is the field default (null for the common nullable
-                                // columns) keeps the prior base value
-                                // (PartialUpdateAvroPayload).
+                                // `IGNORE_DEFAULTS` applies to a full-schema record only.
                                 _ if ignore_defaults => {
                                     reconcile_defaults_from_prior(
                                         log_rec,
@@ -913,12 +694,7 @@ impl KeyBasedFileGroupRecordBuffer {
             }
         }
 
-        // All-keep fast path: no base row dropped and no log replacements means
-        // the output equals the base batch. Return it directly (an `Arc` clone,
-        // zero row copies) instead of running `filter_record_batch`, which deep-
-        // copies every column even for an all-true mask. This is the common MOR
-        // case where a base batch has no overlapping log keys. The map mutation
-        // and update counting above have already happened, so this is sound.
+        // Nothing was dropped or replaced, so the output is the base batch itself.
         if !any_dropped && replacements.is_empty() {
             return Ok(Some(if base.schema() == *target_schema {
                 base.clone()
@@ -935,10 +711,7 @@ impl KeyBasedFileGroupRecordBuffer {
             ))
         })?;
 
-        // Reconcile kept rows to target_schema if the source's schema disagrees
-        // on nested-type child field names (e.g. Avro "element" vs Parquet
-        // "array"). Common case for projected reads: schema matches exactly,
-        // this is a no-op.
+        // The base batch may still differ from the target in nested child field names.
         let kept = if kept.schema() == *target_schema {
             kept
         } else {
@@ -955,8 +728,7 @@ impl KeyBasedFileGroupRecordBuffer {
             return Ok(Some(kept));
         }
 
-        // ONE concat of two batches (kept + replacements) — vs the per-row
-        // path's concat of 4096 single-row batches per chunk.
+        // One concat of two batches: the kept rows and the replacements.
         let refs: Vec<&RecordBatch> = vec![&kept, &repl_batch];
         arrow::compute::concat_batches(target_schema, refs)
             .map(Some)
@@ -967,14 +739,7 @@ impl KeyBasedFileGroupRecordBuffer {
             })
     }
 
-    /// The schema a log record's partiality is judged against: the schema a
-    /// full record arrives at. Without an Avro reader schema a full block is
-    /// decoded at its writer schema, so that is the data schema, and a projected
-    /// read folds the same pairs the full read does. With one, an Avro or HFile
-    /// block not marked partial is resolved to the required schema, which a full
-    /// record then carries in full. A parquet block is still decoded at its
-    /// writer schema, so on this path one written before a column was added is
-    /// judged against the projection.
+    /// The schema that decides whether a log record is partial (see [`schema_is_partial`]).
     fn log_partial_target(&self) -> Option<&SchemaRef> {
         let handler = &self.reader_context.schema_handler;
         if handler.reader_schema_json.is_some() {
@@ -987,9 +752,8 @@ impl KeyBasedFileGroupRecordBuffer {
         }
     }
 
-    /// One log record into the merge map. `inc_is_partial` says whether the
-    /// record's batch lacks columns of [`Self::log_partial_target`], which the
-    /// caller decides once per batch rather than per record.
+    /// Merge one log record into the map. `inc_is_partial` says whether it is partial, see
+    /// [`schema_is_partial`].
     fn process_data_record(
         &mut self,
         record: BufferedRecord,
@@ -998,28 +762,10 @@ impl KeyBasedFileGroupRecordBuffer {
     ) -> Result<()> {
         self.base.total_log_records += 1;
 
-        // Two log-vs-log fix-ups can rewrite the incoming record before the merge.
-        // Partial is checked first; it also fills a toasted column, which a narrow
-        // record can carry (a projected read, or a block older than an added column):
-        //
-        // Partial-update (IS_PARTIAL / KEEP_VALUES): the incoming record carries only
-        // a subset of columns; fold it together with the prior buffered record for
-        // this key, producing the UNION of their columns. The result stays narrower
-        // than the reader schema until a base row or later update supplies the rest,
-        // so base-vs-log can still fill the gaps. With no prior data record it stays
-        // narrow and is padded at the base/drain step.
+        // Checked first: a partial record takes this fold, not the full-schema fill below.
         if inc_is_partial {
-            // Mirrors Java `DefaultSparkRecordMerger.partialMerge`, which folds in BOTH
-            // directions: the ordering WINNER supplies every column it carries and the
-            // loser only the columns the winner omits. The union takes the winner's
-            // ordering value, so a later update is compared against the winner's
-            // position on the timeline rather than the loser's.
-            //
-            // Single-probe merge (perf): the fold runs inside `merge_in_place`, which
-            // probes `key` once and overwrites the slot in place rather than
-            // get(probe+clone) → merge → insert(probe+clone+probe). A2 semantics
-            // preserved: the merged payload is stored in-memory (IPC serialization
-            // deferred to spill only).
+            // The winner supplies every column it carries, the loser only those the winner lacks.
+            // The result has the winner's ordering value.
             let merger = &self.base.buffered_record_merger;
             let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
             let sentinel = self.unavailable_value.as_deref();
@@ -1054,24 +800,8 @@ impl KeyBasedFileGroupRecordBuffer {
                 }))
             })?;
         } else if self.ignore_defaults || self.unavailable_value.is_some() {
-            // Full-schema partial-update (IGNORE_DEFAULTS or FILL_UNAVAILABLE),
-            // log-vs-log blend. Mirrors Java `EventTimePartialRecordMerger.deltaMerge`,
-            // which fills the merge WINNER from the loser in BOTH directions:
-            //   - new wins      → fill new from the prior (existing), store new.
-            //   - existing wins → fill existing from the new (incoming), store existing.
-            //
-            // Rationale: when ≥2 log updates to a key never touch the base, a
-            // default (IGNORE_DEFAULTS) / sentinel (FILL_UNAVAILABLE) column must be
-            // filled from the OTHER record, or it silently overwrites/retains the
-            // wrong value. Filling only new-from-prior (the
-            // previous behavior) missed the case where the HIGHER-ordering record
-            // arrives FIRST and wins: a later lower-ordering update carrying the real
-            // value was discarded, leaving the winner's default/sentinel column
-            // un-backfilled.
-            //
-            // The fill only rewrites default/sentinel columns and never touches
-            // `ordering_value`, so it cannot change the winner; a same-ordering tie
-            // keeps the incoming (new) as the winner, matching `should_keep_newer_record`.
+            // The winner is filled from the loser, whichever of the two arrived first.
+            // The fill leaves `ordering_value` alone, so it cannot change the winner.
             let stored = match self.base.records.get(&key)? {
                 None => record, // no prior: nothing to fill from; store as-is.
                 Some(prior) => {
@@ -1095,11 +825,6 @@ impl KeyBasedFileGroupRecordBuffer {
             };
             self.base.records.insert(key, stored)?;
         } else {
-            // Plain (non-partial) log-vs-log merge. Single-probe merge (perf): probe
-            // `key` once via `merge_in_place` and overwrite in place. The merger only
-            // reads `existing` by reference. A2 semantics preserved: the merged
-            // BatchRef payload is stored in-memory (IPC serialization deferred to
-            // spill only).
             let merger = &self.base.buffered_record_merger;
             self.base
                 .records
@@ -1119,63 +844,27 @@ impl KeyBasedFileGroupRecordBuffer {
 /// Outcome of a base-vs-log row conflict in [`KeyBasedFileGroupRecordBuffer::merge_one_base_batch_kernel`].
 #[derive(Debug)]
 enum Winner {
-    /// Base row wins; emit base as-is (drop the log entry).
+    /// Base row wins; drop the log entry after any partial-update fill from it.
     Base,
     /// Log data wins; drop the base row, emit the log record.
     LogData,
-    /// Log delete wins; drop both.
+    /// Log delete wins; drop both, or emit the delete when the read asks for deletes.
     LogDelete,
 }
 
-/// Decide the winner of a base-vs-log conflict without constructing a
-/// `BufferedRecord` for the base row.
-///
-/// Mirrors the semantics of `BufferedRecordMerger::final_merge` for SAME-class
-/// ordering values (the only case the writers produce — a file group carries a
-/// single ordering type):
-/// - `COMMIT_TIME_ORDERING` → log always wins (`CommitTimeRecordMerger`).
-/// - Otherwise (e.g. `EVENT_TIME_ORDERING`) → higher ordering value wins,
-///   ties go to the log side (`EventTimeRecordMerger`'s `new >= old`).
-///   Missing ordering on either side → log wins (latest-write-wins fallback).
-///
-/// A CROSS-class comparison (e.g. `Long` base vs `Double` log, as can arise if a
-/// file group's ordering-value type changes across commits) applies the SAME
-/// `is_same_class` guard as `final_merge`/`should_keep_newer_record` and keeps the
-/// log (newer) record, instead of comparing by `OrderingValue`'s arbitrary
-/// cross-variant `Ord` rank. The vectorized kernel and the row path therefore
-/// agree on cross-class handling.
-///
-/// Keeping this inline (rather than calling the merger) avoids the per-row
-/// `BufferedRecord::new_data` + `RecordBatch::slice` cost on the dominant
-/// no-conflict path. For the conflict path the cost is identical — the
-/// `BufferedRecord` only materialises if there *is* a log entry to match.
 /// Whether [`pick_winner`] can decide this merge mode from ordering values alone.
-///
-/// It models exactly the two ordering modes. Anything else — a CUSTOM table's own
-/// merger — has to go through [`BufferedRecordMerger::final_merge`], because the
-/// decision depends on the records' contents and can be a fold rather than a
-/// choice between them. Kept beside `pick_winner` so a mode added to one is
-/// visibly missing from the other.
 fn pick_winner_decides(merge_mode: &str) -> bool {
     matches!(merge_mode, "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING")
 }
 
+/// Decide between a log record and a base row without building a record for the base row.
+/// Must agree with `BufferedRecordMerger::final_merge` for the two ordering modes.
 fn pick_winner(
     merge_mode: &str,
     log: &BufferedRecord,
     base_ordering: &Option<OrderingValue>,
 ) -> Winner {
-    // Deletes follow distinct semantics from data records. Mirrors Java
-    // `BufferedRecordMergerFactory.deltaMergeDeleteRecord` /
-    // `CommitTimeRecordMerger.deltaMerge(DeleteRecord, ...)`:
-    // - COMMIT_TIME → the delete always applies.
-    // - EVENT_TIME  → a delete carrying the DEFAULT (0 / natural-order) ordering
-    //   value always applies (`isCommitTimeOrderingDelete`); a delete with a
-    //   NON-default ordering is obsolete (base kept) only if the base carries a
-    //   same-class ordering value that strictly exceeds the delete's.
-    // The plain `log >= base` data-record test must NOT be used for deletes: a
-    // relocate/CDC delete legitimately carries ordering 0, which would otherwise
-    // lose to any positive base ordering and silently retain a deleted row.
+    // A delete with the default ordering value applies whatever the base row's value is.
     if log.is_delete() {
         let delete_obsolete = merge_mode != "COMMIT_TIME_ORDERING"
             && match (&log.ordering_value, base_ordering) {
@@ -1193,11 +882,7 @@ fn pick_winner(
         true
     } else {
         match (&log.ordering_value, base_ordering) {
-            // Same-class compare by value; cross-class (e.g. a Double base vs a
-            // Long log after a precombine-field type change) keeps the newer
-            // record rather than comparing by the arbitrary cross-variant `Ord`
-            // rank -- mirrors `should_keep_newer_record` so the vectorized kernel
-            // and the row path agree.
+            // Values of different types cannot be compared, so the log record wins.
             (Some(l), Some(b)) => !l.is_same_class(b) || l >= b,
             _ => true,
         }
@@ -1209,10 +894,7 @@ fn pick_winner(
     }
 }
 
-/// True if `arr`'s single (row-0) value is a non-null STRING/BYTES value equal
-/// to the Debezium `sentinel`. Mirrors `PostgresDebeziumAvroPayload`'s
-/// `containsStringToastedValues` / `containsBytesToastedValues` (STRING compares
-/// the text; BYTES compares the UTF-8 bytes). Non-string/bytes types never match.
+/// Whether row 0 of a string or binary array equals the unavailable-value `sentinel`.
 fn array_value_equals_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
     if arr.is_null(0) {
         return false;
@@ -1238,22 +920,8 @@ fn array_value_equals_sentinel(arr: &dyn Array, sentinel: &str) -> bool {
     }
 }
 
-/// Partial-update (`FILL_UNAVAILABLE`) blend for the merge WINNER: each
-/// STRING/BYTES column of `log_rec` whose value equals the toasted `sentinel` (a
-/// column Debezium couldn't capture) is replaced with the loser row's value for
-/// that same-named column. Mirrors
-/// `PostgresDebeziumAvroPayload.mergeToastedValuesIfPresent`.
-///
-/// Direction-agnostic: `log_rec` is the WINNER (kept) record and `base` is the
-/// LOSER row to fill from. The base-vs-log kernel uses it both ways — when the
-/// log wins (`log_rec` = log, `base` = base row) and when the base wins
-/// (`log_rec` = base row, `base` = losing log record). Java's
-/// `EventTimePartialRecordMerger.finalMerge` fills the winner from the loser in
-/// BOTH directions.
-///
-/// Returns `(record, changed)`; the fast path (no toasted column present) returns
-/// `(log_rec, false)` untouched, so a partial-update table pays the rebuild cost
-/// only on the rows that actually carry a sentinel.
+/// `FILL_UNAVAILABLE`: replace each column of the winner `log_rec` that equals `sentinel` with
+/// the value in the losing row. The flag says whether any column changed.
 fn fill_unavailable_from_base(
     log_rec: BufferedRecord,
     base: &RecordBatch,
@@ -1273,10 +941,7 @@ fn fill_unavailable_from_base(
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(log_batch.num_columns());
     for (i, field) in log_schema.fields().iter().enumerate() {
         let log_col = log_batch.column(i);
-        // Skip the record-key column(s) and `_hoodie_` meta columns: base and
-        // log rows are matched BY key, so these are provably equal on both
-        // sides (substitution was a no-op), but the explicit skip documents
-        // the invariant and guards future call sites.
+        // Key and meta columns always stay the winner's own.
         if is_key_or_meta_column(field.name(), key_field_names) {
             cols.push(log_col.clone());
             continue;
@@ -1285,9 +950,7 @@ fn fill_unavailable_from_base(
             && let Ok(bidx) = base_schema.index_of(field.name())
         {
             let base_col = base_row.column(bidx);
-            // Only substitute when the base carries the same-typed column;
-            // otherwise leave the (sentinel) log value rather than risk a
-            // type-mismatched batch.
+            // A column of another type is left alone, so the batch still fits its schema.
             if base_col.data_type() == field.data_type() {
                 cols.push(base_col.clone());
                 changed = true;
@@ -1311,25 +974,8 @@ fn fill_unavailable_from_base(
     ))
 }
 
-/// Partial-update (`IGNORE_DEFAULTS`) blend for the merge WINNER: each column of
-/// `log_rec` whose value equals the field's declared default is replaced with the
-/// `prior` row's value for that same-named column. `default_retains` carries the
-/// per-field rule (see [`DefaultRetain`]); a field absent from it falls back to
-/// `OnNull`. Mirrors Java `PartialUpdateHandler.reconcileDefaultValues`.
-///
-/// Direction-agnostic: `log_rec` is the WINNER (kept) record and `prior` is the
-/// LOSER row to fill from. Used by every merge path:
-///  - log-vs-log: winner is the higher-ordering log record, `prior` the other one;
-///  - base-vs-log, log wins: `log_rec` = log record, `prior` = base row;
-///  - base-vs-log, base wins: `log_rec` = base row, `prior` = losing log record.
-///
-/// Java's `EventTimePartialRecordMerger.finalMerge`/`deltaMerge` fill the winner
-/// from the loser in BOTH directions, so "prior" means the loser on either path,
-/// not specifically the base file.
-///
-/// Returns `(record, changed)`; the fast path (no default-valued column present)
-/// returns `(log_rec, false)` untouched, so a partial-update table pays the
-/// rebuild cost only on rows that actually carry a default column.
+/// `IGNORE_DEFAULTS`: replace each column of the winner `log_rec` that holds its default with
+/// the value in the losing row of `prior`. The flag says whether any column changed.
 fn reconcile_defaults_from_prior(
     log_rec: BufferedRecord,
     prior: &RecordBatch,
@@ -1349,10 +995,7 @@ fn reconcile_defaults_from_prior(
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(log_batch.num_columns());
     for (i, field) in log_schema.fields().iter().enumerate() {
         let log_col = log_batch.column(i);
-        // Skip the record-key column(s) and `_hoodie_` meta columns: prior and
-        // incoming rows are matched BY key, so these are provably equal on
-        // both sides (substitution was a no-op), but the explicit skip
-        // documents the invariant and guards future call sites.
+        // Key and meta columns always stay the winner's own.
         if is_key_or_meta_column(field.name(), key_field_names) {
             cols.push(log_col.clone());
             continue;
@@ -1366,9 +1009,7 @@ fn reconcile_defaults_from_prior(
             && let Ok(pidx) = prior_schema.index_of(field.name())
         {
             let prior_col = prior_row.column(pidx);
-            // Only substitute when the prior carries the same-typed column;
-            // otherwise leave the (default) log value rather than risk a
-            // type-mismatched batch.
+            // A column of another type is left alone, so the batch still fits its schema.
             if prior_col.data_type() == field.data_type() {
                 cols.push(prior_col.clone());
                 changed = true;
@@ -1425,9 +1066,7 @@ fn value_is_default(arr: &dyn Array, retain: &DefaultRetain) -> bool {
     }
 }
 
-/// Build the per-field IGNORE_DEFAULTS retention rules from a record Avro schema
-/// JSON. A field absent from the returned map (or a schema that fails to parse /
-/// isn't a record) is treated as [`DefaultRetain::OnNull`] by the caller.
+/// The `IGNORE_DEFAULTS` rule of each field of an Avro record schema, empty if it cannot be read.
 fn parse_default_retains(avro_json: &str) -> HashMap<String, DefaultRetain> {
     let mut out = HashMap::new();
     let schema = match apache_avro::Schema::parse_str(avro_json) {
@@ -1476,34 +1115,8 @@ fn field_is_integer(schema: &apache_avro::Schema) -> bool {
     }
 }
 
-/// True if `record_schema` is a partial-update (`IS_PARTIAL` / KEEP_VALUES) shape
-/// relative to `target_schema`: it is missing at least one of the target's
-/// fields. Such a record carries only the columns an upsert actually changed;
-/// the absent columns must be filled from the prior (base/older) record at merge
-/// time rather than treated as nulls. Mirrors Java
-/// `SparkRecordMergingUtils.isPartial` (`schema != mergedSchema`), specialized to
-/// "the record is missing at least one of the reader schema's fields" (it may
-/// still carry extra meta columns the reader projection pruned).
-///
-/// A record decoded from an `IS_PARTIAL` block is partial whatever columns it
-/// carries: the decoder marks it with [`PARTIAL_UPDATE_SCHEMA_KEY`], because under
-/// a projected read it can hold every requested column and still need the fold
-/// that takes the columns it omits from the record it merges with. The field-set
-/// check below catches records without that mark: a fold's result that still
-/// lacks a column, and a full block written before a column was added, which is
-/// decoded at its writer schema (only an Avro or HFile block is resolved to the
-/// reader schema, and only when the read supplies a data schema).
-///
-/// Detected by field SET, not field count. An `IS_PARTIAL` block carries Hudi
-/// meta columns (`_hoodie_record_key`, `_hoodie_commit_time`, …) alongside the
-/// updated data columns, while the projected reader (target) schema often prunes
-/// those meta columns. So a partial record can have AS MANY or MORE fields than
-/// the target yet still be missing real data columns (e.g. the `id` key) — a
-/// field-count short-circuit (`record.len() >= target.len() ⇒ not partial`) would
-/// misclassify it as full, skip the overlay, and fail downstream in
-/// `reconcile_batch_to_schema` with "column '<x>' missing". The sound check is
-/// simply "any target field absent from the record"; for full records every
-/// target field is present, so it returns false after a bounded name scan.
+/// Whether a record is partial: its block is marked so, or it lacks a field of the target.
+/// Fields are compared by name, not count, because it can also carry extra meta columns.
 pub(crate) fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) -> bool {
     record_schema
         .metadata()
@@ -1515,41 +1128,18 @@ pub(crate) fn schema_is_partial(record_schema: &Schema, target_schema: &Schema) 
             .any(|f| record_schema.index_of(f.name()).is_err())
 }
 
-/// Overlay a partial-update record's present columns onto a prior row, producing
-/// a full `target_schema` single-row batch: for each target field, take the
-/// PARTIAL record's column when it carries that field, otherwise the PRIOR row's
-/// column (the "keep previous value" semantics of KEEP_VALUES). A field absent
-/// from BOTH (e.g. the prior was itself written with an older schema) becomes a
-/// typed null. Mirrors Java `SparkRecordMergingUtils.mergePartialRecords`.
-///
-/// `partial` and `prior_row` are single-row batches (`prior_row` is the caller's
-/// `prior.slice(idx, 1)`); the result is one row in `target_schema`.
+/// Build one `target_schema` row from the partial record's columns, then the prior row's.
+/// A field that neither has is null. Both inputs hold a single row.
 pub(crate) fn overlay_partial_over_prior(
     partial: &RecordBatch,
     prior_row: &RecordBatch,
     target_schema: &SchemaRef,
 ) -> Result<RecordBatch> {
-    // Reconcile via the kernel's name-metadata reconcile (`reconcile_batch_to_schema`)
-    // rather than an exact `DataType` compare (#66 review). The old exact-compare
-    // mishandled a reconcilable NESTED-type difference (Avro-vs-Parquet child field
-    // names — same physical layout, different `DataType` tag) two ways: a *partial*
-    // column that differed spuriously HARD-ERRORED, and a *prior/base* column that
-    // differed was SILENTLY dropped to null. Name-reconcile keeps such columns; a
-    // genuine physical mismatch (e.g. Int64 vs Int32) still fails loudly inside the
-    // rebuild. (By the D5 design every batch reaching the merge is already required-
-    // typed, so only nested child NAMES legitimately differ here — a scalar type
-    // mismatch is an upstream bug and stays loud, same as the rest of the kernel.)
     let partial_schema = partial.schema();
     let prior_schema = prior_row.schema();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
-        // Present in the partial → overlay it. Exact type: take as-is. A nested
-        // child-NAME-only difference (Avro "item"/"entries" vs Parquet
-        // "element"/"key_value" — same physical layout) is name-reconciled. A
-        // genuine physical mismatch is a LOUD error: a present value must never be
-        // silently dropped OR unsafely reinterpreted (both `reconcile_batch_to_schema`
-        // and `project_batch_to_schema` would reinterpret/narrow an Int64-vs-Int32
-        // buffer — hence the explicit `is_name_reconcilable` gate).
+        // A present value is never dropped, so a real type mismatch here is an error.
         if let Ok(pidx) = partial_schema.index_of(field.name()) {
             let col = partial.column(pidx);
             if col.data_type() == field.data_type() {
@@ -1566,10 +1156,7 @@ pub(crate) fn overlay_partial_over_prior(
             }
             continue;
         }
-        // Absent from the partial → keep the prior row's value. Same rules, except a
-        // genuine prior-side mismatch falls back to a typed null (unchanged
-        // prior-side behavior); a nested child-name-only difference is now
-        // reconciled-and-KEPT (previously silently nulled).
+        // Absent from the partial: keep the prior row's value.
         if let Ok(bidx) = prior_schema.index_of(field.name()) {
             let col = prior_row.column(bidx);
             if col.data_type() == field.data_type() {
@@ -1590,14 +1177,8 @@ pub(crate) fn overlay_partial_over_prior(
     })
 }
 
-/// True iff `source` can be reconciled to `target` by name-metadata ALONE — i.e.
-/// they are structurally identical apart from nested child-FIELD names (arrow-avro
-/// "item"/"entries" vs Parquet "element"/"key_value") or field metadata, so the
-/// underlying buffers are byte-compatible. A primitive or layout difference
-/// (e.g. Int64 vs Int32, List vs LargeList) is NOT reconcilable — reconciling it
-/// would reinterpret or drop bytes — so it returns false and the caller treats it
-/// as a genuine mismatch. Conservative by construction: anything unrecognized is
-/// false.
+/// Whether two types differ only in nested list and map field names or in field metadata, so
+/// that the buffers fit both.
 fn is_name_reconcilable(source: &arrow_schema::DataType, target: &arrow_schema::DataType) -> bool {
     use arrow_schema::DataType::{LargeList, List, Map, Struct};
     if source == target {
@@ -1622,11 +1203,8 @@ fn is_name_reconcilable(source: &arrow_schema::DataType, target: &arrow_schema::
     }
 }
 
-/// Name-reconcile a single source column (`src.column(src_idx)`) to
-/// `target_field`'s type — nested child-field-name differences only (the same
-/// [`reconcile_batch_to_schema`] name-metadata reconcile the drain uses). Callers
-/// MUST gate with [`is_name_reconcilable`] first, since the underlying rebuild
-/// reinterprets buffers and is only byte-safe when the physical layouts match.
+/// Rename the nested fields of one column to those of `target_field`.
+/// Callers check [`is_name_reconcilable`] first.
 fn reconcile_one_column(
     src: &RecordBatch,
     src_idx: usize,
@@ -1646,10 +1224,7 @@ fn reconcile_one_column(
     Ok(recon.column(0).clone())
 }
 
-/// Pad a partial-update record that has NO prior to merge against (a log-only
-/// insert touching only a subset of columns) up to the full `target_schema`,
-/// filling every absent field with a typed null. Equivalent to overlaying onto
-/// an all-null prior row.
+/// Widen a partial record that has no prior row: each absent field becomes null.
 pub(crate) fn pad_partial_to_target(
     partial: &RecordBatch,
     target_schema: &SchemaRef,
@@ -1683,11 +1258,7 @@ pub(crate) fn pad_partial_to_target(
     })
 }
 
-/// Schema union of a partial `incoming` record over a `prior` record: the
-/// prior's fields followed by any incoming field the prior lacks. Used for the
-/// log-vs-log partial merge so the buffered result carries the columns from BOTH
-/// log updates (and stays narrower than the reader schema only if their union
-/// still omits some — letting base-vs-log fill the remainder).
+/// The fields of `prior`, then the fields of `incoming` that `prior` lacks.
 fn union_schema(incoming: &Schema, prior: &Schema) -> SchemaRef {
     let mut fields: Vec<arrow_schema::FieldRef> = prior.fields().iter().cloned().collect();
     for f in incoming.fields() {
@@ -1703,16 +1274,9 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         BufferType::KeyBasedMerge
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processDataBlock(HoodieDataBlock, Option<KeySpec>)`.
-    ///
-    /// Inflates the block on demand (matching Java where inflate/deserialize/deflate
-    /// happens inside the block triggered by `getRecordsIterator`), then iterates
-    /// each record, extracts the key, creates a BufferedRecord, and calls
-    /// `process_next_data_record`.
+    /// Merge each record of a decoded data block into the map.
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processDataBlock`.
     fn process_data_block(&mut self, block: &mut LogBlock) -> Result<()> {
-        // Mirrors Java: getRecordsIterator → getEngineRecordIterator
-        //   → readRecordsFromBlockPayload → inflate → deserializeRecords → deflate
-
         if let LogBlockContent::Records(record_batches) = std::mem::take(&mut block.content) {
             let total_rows: usize = record_batches
                 .data_batches
@@ -1725,16 +1289,9 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 total_rows,
             );
             for batch in record_batches.data_batches {
-                // Intern the decoded block batch into a single `Arc` here
-                // (the one mint point per block batch). Every BufferedRecord
-                // produced from it shares this `Arc`, so the map pins one source
-                // batch per block — and `Arc::as_ptr` is a valid compaction
-                // grouping key. The map then pins only the block batches that
-                // have a surviving key (dropped otherwise when this loop ends).
+                // One `Arc` per block batch: compaction groups the records by its pointer.
                 let batch = Arc::new(batch);
-                // Every record of a block batch shares the batch's schema, so
-                // whether the records are partial is one question per batch,
-                // not a one-row slice per record.
+                // The records of a batch share its schema, so this is asked once per batch.
                 let is_partial = match self.log_partial_target() {
                     Some(target) => schema_is_partial(&batch.schema(), target),
                     None => false,
@@ -1752,24 +1309,13 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 }
             }
         }
-        // No explicit deflate: the `std::mem::take(&mut block.content)` above
-        // already left the content `LogBlockContent::Empty`, which is what
-        // `deflate()` would do.
+        // `take` has already left the content empty, so there is nothing to deflate.
         Ok(())
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processNextDataRecord(BufferedRecord, Serializable)`.
-    ///
-    /// ```java
-    /// BufferedRecord<T> existingRecord = records.get(recordKey);
-    /// totalLogRecords++;
-    /// bufferedRecordMerger.deltaMerge(record, existingRecord)
-    ///     .ifPresent(merged -> records.put(recordKey, merged.toBinary(recordContext)));
-    /// ```
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processNextDataRecord`.
     fn process_next_data_record(&mut self, record: BufferedRecord, key: &str) -> Result<()> {
-        // The record's schema is its batch's, read without slicing the record
-        // out of it. The position-based buffer feeds every log record through
-        // here.
+        // `schema()` does not slice the record out of its batch.
         let inc_is_partial = match (record.schema(), self.log_partial_target()) {
             (Some(schema), Some(target)) => schema_is_partial(&schema, target),
             _ => false,
@@ -1777,10 +1323,8 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         self.process_data_record(record, key.to_string(), inc_is_partial)
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processDeleteBlock(HoodieDeleteBlock)`.
-    ///
-    /// Inflates the block on demand, then iterates delete records and calls
-    /// `process_next_deleted_record` for each.
+    /// Merge each record of a decoded delete block into the map.
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processDeleteBlock`.
     fn process_delete_block(&mut self, block: &mut LogBlock) -> Result<()> {
         if let LogBlockContent::Records(record_batches) = std::mem::take(&mut block.content) {
             let total_deletes: usize = record_batches
@@ -1794,13 +1338,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 total_deletes,
             );
             for (batch, _inst) in record_batches.delete_batches {
-                // Extract key AND ordering value per delete record. EVENT_TIME_ORDERING
-                // delete merge compares the delete's ordering value against the existing
-                // record's: a delete with a lower ordering value must NOT remove the
-                // row. The previous key-only extraction left ordering_value=None,
-                // which made delta_merge_delete fall through to "delete always wins" and
-                // silently dropped records whose ordering value out-ranked a late delete.
-                // partition_path stays empty (cosmetic for single-partition reads).
+                // Under event-time ordering a delete without its ordering value would always win.
                 let delete_entries = self
                     .record_context
                     .delete_batch_to_keys_with_ordering(&batch)?;
@@ -1818,15 +1356,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         Ok(())
     }
 
-    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processNextDeletedRecord(DeleteRecord, Serializable)`.
-    ///
-    /// ```java
-    /// BufferedRecord<T> existingRecord = records.get(recordIdentifier);
-    /// totalLogRecords++;
-    /// bufferedRecordMerger.deltaMerge(deleteRecord, existingRecord)
-    ///     .ifPresent(deleteRec -> records.put(recordIdentifier,
-    ///         BufferedRecords.fromDeleteRecord(deleteRec, recordContext)));
-    /// ```
+    /// Mirrors Java's `KeyBasedFileGroupRecordBuffer.processNextDeletedRecord`.
     fn process_next_deleted_record(
         &mut self,
         delete_record: DeleteRecord,
@@ -1834,9 +1364,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     ) -> Result<()> {
         self.base.total_log_records += 1;
 
-        // Single-probe merge (perf), mirroring process_next_data_record: probe once,
-        // overwrite in place. On "delete wins" the slot becomes the surviving delete
-        // tombstone; on "existing survives" the merger returns None → slot untouched.
+        // `None` from the merger leaves the buffered record in place.
         let merger = &self.base.buffered_record_merger;
         self.base.records.merge_in_place(key, |existing| {
             Ok(merger
@@ -1848,9 +1376,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
 
     #[cfg(test)]
     fn contains_log_record(&self, record_key: &str) -> bool {
-        // A spill-backend (RocksDB) error is treated as "not present" for this
-        // boolean predicate; the authoritative get/remove on the merge path
-        // surfaces such errors as `Result`.
+        // A failed spill read counts as absent here.
         self.base.records.contains_key(record_key).unwrap_or(false)
     }
 
@@ -1880,63 +1406,34 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     }
 
     fn update_stats_snapshot(&self) -> UpdateStats {
-        // Mirrors `merge_and_collect_with_stats`'s drain, but without consuming
-        // the buffer — the streaming iterator owns the buffer and reads the
-        // counts back after exhausting it.
+        // Reads the counts without consuming the buffer.
         self.base.update_processor.read_stats_counts()
     }
 
     fn get_log_records(&self) -> &MergeMap {
-        // Returns the IN-MEMORY tier only (the schema-fallback / log-only callers
-        // just need *some* live record's schema, which the in-memory tier always
-        // has unless every entry spilled — a degenerate case handled by the base
-        // file or required schema). Spilled entries are not materialized here to
-        // avoid an unbounded reload.
+        // In-memory tier only: callers need some record's schema, not every spilled entry.
         self.base.records.in_memory()
     }
 
     #[cfg(test)]
     fn set_reader_schema(&mut self, schema: SchemaRef) {
         self.base.reader_schema = Some(schema.clone());
-        // Phase 2: Enrich DeleteContext with the reader schema.
-        // Mirrors Java's `deleteContext.withReaderSchema(this.readerSchema)`
-        // in FileGroupRecordBuffer constructor.
         if let Some(ctx) = self.base.delete_context.take() {
             self.base.delete_context = Some(ctx.with_reader_schema(schema));
         }
     }
 
     fn set_base_file_source(&mut self, source: Box<dyn arrow_array::RecordBatchReader + Send>) {
-        // The lazy streaming source replaces the eager
-        // `Vec<RecordBatch>`. `next_base_row` pulls one row-group at a time and
-        // interns it into an `Arc` so base records remain zero-copy
-        // `BatchRef`s — one `Arc` per streamed batch keeps `Arc::as_ptr`
-        // identity stable for compaction grouping.
+        // Only the row-wise path (`next_base_row`) and `next_merged_base_batch` read this source.
         self.base.base_file_source = Some(source);
         self.base.current_base_batch = None;
         self.base.base_row_idx = 0;
     }
-    // `set_base_file_iterator(Vec<RecordBatch>)` is now the default impl
-    // on the trait — it just wraps the Vec in a `RecordBatchIterator` and
-    // calls `set_base_file_source`. All existing test sites that use
-    // `buffer.set_base_file_iterator(vec![...])` continue to compile.
 
-    /// Compact the merge map's sparsely-pinned source batches.
-    ///
-    /// See [`HoodieFileGroupRecordBuffer::compact_pinned_batches`]. Operates on
-    /// `self.base.records`, grouping `BatchRef` entries by `Arc::as_ptr`
-    /// (invariant: each decoded block batch is interned to exactly
-    /// one `Arc` in `process_data_block`, so the pointer uniquely identifies a
-    /// source batch). `Owned` and `Delete` payloads are left untouched (they pin
-    /// nothing shared).
+    /// Re-batch the survivors of sparse source batches so that the dead rows are freed.
+    /// See [`HoodieFileGroupRecordBuffer::compact_pinned_batches`].
     fn compact_pinned_batches(&mut self) -> Result<()> {
-        // Delegate to the spillable map's accounting-aware compaction so the
-        // pinned-bytes trackers (and the peak stat) stay in sync. Compaction only
-        // ever touches the in-memory tier (spilled entries are `Owned` and pin
-        // nothing shared). The over-budget eviction already compacts /
-        // spills sparse / dense batches DURING the scan; this end-of-scan pass is
-        // the residual safety valve for sparse batches that never tripped the
-        // budget.
+        // The map does the work, so its count of pinned bytes stays right.
         self.base
             .records
             .compact_sparse_batches(COMPACTION_LIVE_RATIO)
@@ -1957,10 +1454,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         self.base.next_record.take()
     }
 
-    /// Consume the buffer and produce merged output as a RecordBatch.
-    ///
-    /// Drives the `has_next()`/`next()` iterator to completion and
-    /// collects all records into a single batch.
+    /// Drive `has_next`/`next` to the end and collect the output into one batch.
     fn merge_and_collect_with_stats(mut self: Box<Self>) -> Result<(RecordBatch, UpdateStats)> {
         // base_rows is not summed up front: the base
         // file is a lazy stream now, so counting it would force a full decode.
@@ -1971,23 +1465,14 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             self.base.total_log_records,
         );
 
-        // Use reader_schema (= required_schema) as the output schema when set,
-        // since it represents the merge-compatible schema. The base file may be
-        // projected to fewer columns, while log records have the full writer schema.
-        // reader_schema is the common ground that both are reconciled to.
+        // Base and log batches are both reconciled to the reader schema when there is one.
         let schema = if let Some(schema) = &self.base.reader_schema {
             schema.clone()
         } else if let Some(source) = &self.base.base_file_source {
-            // the base file source exposes its schema via
-            // `RecordBatchReader::schema()` without forcing a parquet
-            // row-group decode. This replaces the old `base_file_batches[0]
-            // .schema()` lookup that required the batches to be eagerly
-            // loaded.
+            // The source knows its schema without decoding a batch.
             source.schema()
         } else {
-            // Fallback: find any non-delete record in the buffer's in-memory
-            // tier. HashMap iteration order is non-deterministic, so we must
-            // search all in-memory records — the first entry could be a delete.
+            // Map order is arbitrary and the first entry can be a delete, so search them all.
             let any_data_record = self
                 .base
                 .records
@@ -2012,9 +1497,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
             }
         }
 
-        // Drain the insert / update / delete counts the update processor
-        // accumulated during the merge iteration. Mirrors gold, where
-        // StandardUpdateProcessor increments HoodieReadStats as a side effect.
+        // The update processor kept these counts while the loop ran.
         let stats = self.base.update_processor.read_stats_counts();
 
         log::debug!(
@@ -2030,11 +1513,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         Ok((batch, stats))
     }
 
-    /// Vectorized streaming entry point. Pulls the next non-empty base batch
-    /// from `self.base.base_file_source`, runs the vectorized merge kernel,
-    /// returns the merged batch. `None` when the base source is exhausted —
-    /// caller then calls [`Self::drain_log_only_inserts`] for the final
-    /// flush.
+    /// Pull and merge the next base batch. `None` means the buffer's own source is exhausted.
     fn next_merged_base_batch(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
         self.pull_and_merge_next_base_batch(target_schema, BaseMatch::RecordKey)
     }
@@ -2049,35 +1528,19 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         self.merge_one_base_batch_kernel(base, target_schema, BaseMatch::RecordKey)
     }
 
-    /// Drain any log records that were never matched by a base row, as one
-    /// final batches. The update processor tags or suppresses deletes according
-    /// to the read mode. Idempotent: subsequent calls return `Ok(None)`.
+    /// Return up to `DEFAULT_BATCH_SIZE` rows from the log records that no base row matched.
+    /// Call it until it returns `Ok(None)`.
     fn drain_log_only_inserts(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
-        // Lazily start the drain on the first call: move the (possibly-spilled) map
-        // into a streaming `SpillDrainIter`. Chunking below bounds drain-time memory
-        // to ~one output batch rather than re-materializing the whole spilled map at
-        // once (the drain-time OOM the spill exists to prevent). The
-        // merge iterator stays in its `DrainingLogInserts` state and calls this
-        // repeatedly until it returns `Ok(None)`, so successive chunks stream out.
+        // Draining in chunks keeps a spilled map from coming back into memory in one piece.
         if self.base.log_drain_iter.is_none() {
             if self.base.records.is_empty() {
                 return Ok(None);
             }
-            // `take` leaves `records` empty for the rest of the drain. This assumes no
-            // ingestion (`process_data_block`) is interleaved once the drain has begun:
-            // the merge iterator's `DrainingLogInserts` state is terminal (it only ever
-            // calls this until `Ok(None)`), so nothing repopulates `records` mid-drain.
+            // No block is processed once the drain has begun, so `records` stays empty.
             self.base.log_drain_iter = Some(std::mem::take(&mut self.base.records).drain_iter());
         }
 
-        // Pull up to `DEFAULT_BATCH_SIZE` non-delete records for this chunk. Mirror the
-        // per-record counting the legacy row path performs in
-        // `RecordBuffer::has_next_log_record`: each remaining (log-only) record is an
-        // insert unless it is a delete; deletes are still processed but contribute no
-        // output row (so we keep pulling through them without counting toward the chunk).
-        // `Vec::new()` (not `with_capacity`): the chunk is capped at `DEFAULT_BATCH_SIZE`
-        // but small file groups drain far fewer rows, so grow on demand rather than
-        // eagerly reserving 4096 slots on every call.
+        // Each record counts as an insert or a delete; one that emits no row takes no slot here.
         let mut records: Vec<BufferedRecord> = Vec::new();
         while records.len() < DEFAULT_BATCH_SIZE {
             let next = self
@@ -2096,10 +1559,7 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                         is_delete,
                     )?;
                     if let Some(r) = emitted {
-                        // A log-only partial-update record (IS_PARTIAL insert with no base
-                        // row and no full prior to overlay) is still narrow; pad its absent
-                        // columns to typed nulls so it reconciles to the output schema (the
-                        // omitted columns have no prior value, so null is correct).
+                        // No prior row exists for this key, so the columns it lacks become null.
                         let r = if r
                             .schema()
                             .is_some_and(|schema| schema_is_partial(&schema, target_schema))
@@ -2119,20 +1579,12 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                     }
                 }
                 Some(Err(e)) => {
-                    // A drain error is terminal. Release the iterator so the buffer is
-                    // left in a clean state — a retry would otherwise resume a
-                    // partially-consumed iterator (skipping the errored record) rather
-                    // than surfacing a stable failure.
+                    // Dropped so that a retry cannot skip the failed record and carry on.
                     self.base.log_drain_iter = None;
                     return Err(e);
                 }
                 None => {
-                    // Drain exhausted — release the drain iterator NOW so the
-                    // RocksDB handle + spill temp dir are freed immediately
-                    // (RAII drop), instead of staying pinned as an exhausted
-                    // `Some(..)` until the whole buffer is dropped.
-                    // A subsequent call re-enters with `records` already empty
-                    // and returns `Ok(None)` via the guard above.
+                    // Dropped here so that the spill directory is freed before the buffer is.
                     self.base.log_drain_iter = None;
                     break;
                 }
@@ -2151,29 +1603,8 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
     }
 }
 
-/// Re-batch survivors of any source batch whose live-row ratio is below
-/// `live_ratio_threshold`, releasing the dead-row memory the sparse survivors
-/// pinned.
-///
-/// For each distinct shared source batch in `records`, count how many entries
-/// reference it. If `live_rows / source.num_rows() < live_ratio_threshold`,
-/// build one compact owned batch from exactly the live rows (via the Arrow
-/// `interleave` kernel) and repoint those entries to it as
-/// [`RecordPayload::Owned`]. Once the original `Arc` has no remaining `BatchRef`,
-/// it is dropped and its dead rows freed.
-///
-/// Invariants honored:
-/// - **Arc identity (#2):** grouping by `Arc::as_ptr` is sound because each
-///   decoded block batch is interned to one `Arc` (`process_data_block`).
-/// - **Schema consistency (#3):** survivors of a single source batch all share
-///   that batch's schema, so the single-input `interleave` is uniform.
-/// - **Slice pins parent (#4):** we materialize a fresh `Owned` batch and repoint
-///   rather than slicing, so the parent is actually released.
-///
-/// Test-only: production code now drives compaction through the spillable map's
-/// accounting-aware [`SpillableRecordMap::compact_sparse_batches`]. This
-/// standalone primitive is retained to unit-test the interleave/repoint logic on
-/// a raw map without the surrounding tier accounting.
+/// Test-only compaction of a bare map, without the size accounting of
+/// [`SpillableRecordMap::compact_sparse_batches`].
 #[cfg(test)]
 fn compact_pinned_batches(records: &mut MergeMap, live_ratio_threshold: f64) -> Result<()> {
     // Pass 1: group the keys of each shared source batch (+ keep one Arc handle
@@ -2183,7 +1614,7 @@ fn compact_pinned_batches(records: &mut MergeMap, live_ratio_threshold: f64) -> 
         num_rows: usize,
         keys: Vec<String>,
     }
-    // Grouping key is the source batch pointer (`Arc::as_ptr`); see invariant #2.
+    // Grouping key is the source batch pointer (`Arc::as_ptr`): one `Arc` per source batch.
     let mut groups: HashMap<*const RecordBatch, Group> = HashMap::new();
     for (key, record) in records.iter() {
         if let RecordPayload::BatchRef { batch, .. } = &record.payload {
@@ -2234,9 +1665,7 @@ fn compact_pinned_batches(records: &mut MergeMap, live_ratio_threshold: f64) -> 
         // repointed entries pin exactly this one batch (and drop the original).
         let compact = Arc::new(compact);
 
-        // Repoint each surviving entry to its position in the compact batch.
-        // `group.keys[i]` was the i-th row fed to interleave, so it now lives at
-        // compact row `i`.
+        // `group.keys[i]` was the i-th row given to interleave, so it is compact row `i`.
         for (compact_row, key) in group.keys.iter().enumerate() {
             if let Some(record) = records.get_mut(key) {
                 record.payload = RecordPayload::BatchRef {
@@ -2262,10 +1691,6 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
-    /// `array_value_equals_sentinel` underpins toasted-value detection. It must
-    /// match the sentinel for STRING (Utf8/LargeUtf8) and BYTES
-    /// (Binary/LargeBinary) columns, reject null and non-matching values, and
-    /// never match a non-string/bytes column type.
     #[test]
     fn test_array_value_equals_sentinel_across_types() {
         use arrow_array::{BinaryArray, Float64Array, LargeBinaryArray, LargeStringArray};
@@ -2374,11 +1799,7 @@ mod tests {
         KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
     }
 
-    /// Two log updates to the same key, NO base file: the second update toasts
-    /// `payload` (sentinel). The merged output must carry the prior log record's
-    /// payload, not the sentinel — the log-vs-log analog of the base-vs-log
-    /// toasted blend. Before the fix the blend ran only against the base file, so
-    /// this purely-in-log case leaked the sentinel.
+    /// No base file, so only the log-vs-log blend can fill the sentinel.
     #[test]
     fn test_log_vs_log_toasted_value_filled_from_prior_buffered_record() {
         let mut buffer = build_toasted_buffer();
@@ -2416,9 +1837,6 @@ mod tests {
         );
     }
 
-    /// Sanity counterpart: when the newer update carries a REAL payload (no
-    /// sentinel), it overwrites the prior value as usual — the blend must not
-    /// interfere with ordinary log-vs-log updates.
     #[test]
     fn test_log_vs_log_non_toasted_update_overwrites_normally() {
         let mut buffer = build_toasted_buffer();
@@ -2453,9 +1871,7 @@ mod tests {
         BufferedRecord::new_data(key.to_string(), batch, Some(OrderingValue::Long(ts)))
     }
 
-    /// Build an EVENT_TIME buffer over [`toasted_schema`] with
-    /// `partial.update.mode = IGNORE_DEFAULTS` configured (the PartialUpdateAvroPayload
-    /// path). Mirrors [`build_toasted_buffer`] but selects the default-value blend.
+    /// EVENT_TIME buffer over [`toasted_schema`] with `partial.update.mode = IGNORE_DEFAULTS`.
     fn build_ignore_defaults_buffer() -> KeyBasedFileGroupRecordBuffer {
         let merge_mode = "EVENT_TIME_ORDERING";
         let mut ctx = ReaderContext::empty();
@@ -2487,11 +1903,7 @@ mod tests {
         KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
     }
 
-    /// Buffer over `(_hoodie_record_key, val, _event_lsn)` with
-    /// `partial.update.mode = IGNORE_DEFAULTS` — the PartialUpdateAvroPayload
-    /// shape — under the given `merge_mode`. Mirrors
-    /// [`build_debezium_event_time_buffer`] but selects the default-value blend
-    /// instead of the toasted-sentinel blend.
+    /// IGNORE_DEFAULTS buffer over `(_hoodie_record_key, val, _event_lsn)`.
     fn build_ignore_defaults_buffer_with_mode(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
         let schema: Arc<Schema> = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -2549,20 +1961,12 @@ mod tests {
         .unwrap()
     }
 
-    /// Base-vs-log IGNORE_DEFAULTS through the vectorized kernel (the production
-    /// path — the repro shape): base `(k1,"orig_k1",10)` plus a
-    /// winning log update `(k1, NULL, 20)` that leaves `val` at its default (null).
-    /// The merged row must KEEP the prior base value "orig_k1"; an ordinary
-    /// non-null update (k2) still overwrites wholesale. Mirrors Java
-    /// `PartialUpdateHandler.reconcileDefaultValues`.
+    /// Runs the vectorized kernel. Mirrors `PartialUpdateHandler#reconcileDefaultValues`.
     #[test]
     fn ignore_defaults_null_keeps_prior_base_value_event_time() {
         assert_ignore_defaults_null_keeps_prior("EVENT_TIME_ORDERING");
     }
 
-    /// COMMIT_TIME_ORDERING counterpart — the blend runs in the LogData-winner
-    /// branch and is independent of the ordering mode, but Java covers both, so
-    /// pin it here too. The base file predates the log, so the log always wins.
     #[test]
     fn ignore_defaults_null_keeps_prior_base_value_commit_time() {
         assert_ignore_defaults_null_keeps_prior("COMMIT_TIME_ORDERING");
@@ -2570,9 +1974,7 @@ mod tests {
 
     fn assert_ignore_defaults_null_keeps_prior(merge_mode: &str) {
         let mut buffer = build_ignore_defaults_buffer_with_mode(merge_mode);
-        // Log records carry the newer LSN (20) so they win:
-        //   k1 — default update: `val` is NULL (only `_event_lsn` changed)
-        //   k2 — ordinary update: a real new `val`
+        // Both log rows win in either merge mode: k1 leaves `val` null, k2 sets it.
         let log = ignore_defaults_batch(&[("k1", None, 20), ("k2", Some("updated_k2"), 20)]);
         buffer
             .process_data_block(&mut make_data_block_inline(log, "i1"))
@@ -2644,29 +2046,12 @@ mod tests {
         );
     }
 
-    /// Base-vs-log IGNORE_DEFAULTS where the BASE row WINS the ordering (its
-    /// `_event_lsn` out-ranks the log record's) yet carries a DEFAULT (null)
-    /// column: the winning base value must be BACK-FILLED from the LOSING log
-    /// record. Mirrors Java `EventTimePartialRecordMerger.finalMerge`, which fills
-    /// the winner from the loser in BOTH directions — when the older/base record
-    /// wins it runs `partialMerge(base, log)`.
-    ///
-    /// This is the base-vs-log repro
-    /// (`testPartialUpdateBackfillsWinnerFromLoser`): the ts=2 upsert lands in a
-    /// new base file (null `name`) and out-ranks a later ts=1 log update carrying
-    /// the real value.
-    ///
-    /// Discriminating: before the fix the `Winner::Base` branch emitted the base
-    /// row unchanged, so the winner's null column was never back-filled and the
-    /// merged value stayed null. The base's higher ordering
-    /// is preserved; only its default column takes the loser's real value. A
-    /// control key whose winning base value is non-null is emitted untouched.
+    /// The winner is filled from the loser in both directions, as in Java's
+    /// `EventTimePartialRecordMerger#finalMerge`.
     #[test]
     fn ignore_defaults_base_wins_backfills_default_from_losing_log() {
         let mut buffer = build_ignore_defaults_buffer_with_mode("EVENT_TIME_ORDERING");
-        // Log records carry the LOWER lsn (10) so the base (lsn 20) WINS:
-        //   k1 — base `val` is NULL (default); losing log carries the real value.
-        //   k2 — base `val` is real; losing log value must be ignored (base kept).
+        // The log LSN is lower, so the base rows win: k1 has a null `val`, k2 a real one.
         let log = ignore_defaults_batch(&[
             ("k1", Some("real_from_log"), 10),
             ("k2", Some("stale_log"), 10),
@@ -2741,11 +2126,7 @@ mod tests {
         );
     }
 
-    /// Base-vs-log IGNORE_DEFAULTS with a NON-NULL declared default (the Java
-    /// `TestBufferedRecordMerger` case: `age: [int,null] default 0`). A winning
-    /// log update carrying `age = 0` (the declared default) must retain the prior
-    /// base `age = 25`; a real value (`age = 40`) still overwrites. Exercises the
-    /// `DefaultRetain::OnInt` path parsed from the table's Avro schema JSON.
+    /// `age` declares the default 0, so a winning log row with `age = 0` keeps the base value.
     #[test]
     fn ignore_defaults_nonnull_int_default_keeps_prior_base_value() {
         let avro_json = r#"{"type":"record","name":"TestRecord","fields":[
@@ -2938,10 +2319,7 @@ mod tests {
         assert!(!value_is_default(&zero_i, &DefaultRetain::Never));
     }
 
-    /// Log-vs-log IGNORE_DEFAULTS: two updates to one key, NO base file. The second
-    /// update leaves `payload` null (default); the merged output must carry the
-    /// prior log record's `payload`, not null — the purely-in-log analog (≥2 log
-    /// updates never touch the base), which would otherwise be silently wrong.
+    /// No base file, so only the log-vs-log blend can fill the null.
     #[test]
     fn test_log_vs_log_ignore_defaults_null_filled_from_prior_buffered_record() {
         let mut buffer = build_ignore_defaults_buffer();
@@ -2969,17 +2347,8 @@ mod tests {
         assert_eq!(tss.value(0), 2, "the newer ordering (ts=2) record wins");
     }
 
-    /// Log-vs-log IGNORE_DEFAULTS where the HIGHER-ordering record (carrying a
-    /// DEFAULT/null column) arrives FIRST and WINS, and a later LOWER-ordering record
-    /// carries the REAL value. The winner (existing) must be BACK-FILLED from the
-    /// incoming loser — mirroring Java `EventTimePartialRecordMerger.deltaMerge`,
-    /// which fills the winner from the loser in BOTH directions.
-    ///
-    /// Discriminating: before the fix, hudi-rs filled only new-from-prior and
-    /// returned the winning existing record UNMODIFIED, so the winner's null
-    /// `payload` was never back-filled and the merged output was `null` (silently
-    /// silent-wrong). The winner's ordering (ts=2) is preserved; its default column
-    /// takes the loser's real value.
+    /// The winner is filled from the loser in both directions, as in Java's
+    /// `EventTimePartialRecordMerger#deltaMerge`.
     #[test]
     fn test_log_vs_log_ignore_defaults_existing_winner_backfilled_from_incoming() {
         let mut buffer = build_ignore_defaults_buffer();
@@ -3014,9 +2383,6 @@ mod tests {
         );
     }
 
-    /// Sanity counterpart: when the newer update carries a REAL (non-null) payload,
-    /// it overwrites the prior value as usual — the IGNORE_DEFAULTS blend must not
-    /// interfere with ordinary updates.
     #[test]
     fn test_log_vs_log_ignore_defaults_non_null_update_overwrites_normally() {
         let mut buffer = build_ignore_defaults_buffer();
@@ -3037,13 +2403,7 @@ mod tests {
         assert_eq!(payloads.value(0), "v2", "newer real value wins unchanged");
     }
 
-    /// End-to-end buffer regression (lin/virtual-key-base-read): a VIRTUAL-KEY
-    /// base file (no meta columns, `id INT` primary key) merged with NO log
-    /// records must return every base row. Before the fix the base-merge kernel's
-    /// `record_key_array` downcast the INT key column to `StringArray`, errored,
-    /// and the error propagated out of `merge_one_base_batch_kernel` — dropping the
-    /// entire base batch (0 rows: the gluten `TestInsertTable2` virtual-key
-    /// bulk-insert silent-wrong symptom).
+    /// The table has no meta columns, so the `INT` column `id` is the record key.
     #[test]
     fn test_virtual_key_int_base_only_merge_returns_rows() {
         let merge_mode = "COMMIT_TIME_ORDERING";
@@ -3113,12 +2473,8 @@ mod tests {
         assert_eq!(got, vec![1, 2]);
     }
 
-    /// Build an EVENT_TIME buffer over a VIRTUAL-KEY table
-    /// (`hoodie.populate.meta.fields = false`, key drawn from data column(s)
-    /// named by `key_fields_csv`) with the given partial-update `table_config`
-    /// entries (IGNORE_DEFAULTS mode or a FILL_UNAVAILABLE sentinel) and an
-    /// optional Avro data-schema JSON carrying the declared field defaults.
-    /// The precombine (ordering) field is `ts`.
+    /// EVENT_TIME buffer over a table without meta fields, keyed by the data columns in
+    /// `key_fields_csv`. `avro_json` carries the declared field defaults.
     fn build_virtual_key_partial_update_buffer(
         schema: &Arc<Schema>,
         key_fields_csv: &str,
@@ -3166,9 +2522,7 @@ mod tests {
         KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
     }
 
-    /// Drive a populated-buffer base-vs-log merge through the production
-    /// streaming path (log block → base source → `FileGroupMergeStream`)
-    /// and return the concatenated output in the requested schema.
+    /// Merge one log block with one base batch through `FileGroupMergeStream`.
     fn merge_log_block_with_base_streaming(
         mut buffer: KeyBasedFileGroupRecordBuffer,
         log: RecordBatch,
@@ -3206,11 +2560,6 @@ mod tests {
         arrow::compute::concat_batches(&requested, &batches).unwrap()
     }
 
-    /// IGNORE_DEFAULTS on a VIRTUAL-KEY table (populateMetaFields=false, single
-    /// INT key column `id`): a winning log update carrying `age` at its declared
-    /// Avro default (0) must retain the prior base `age`; the key column is
-    /// untouched (base and log are matched by key, so it is provably equal on
-    /// both sides). A real `age` still overwrites.
     #[test]
     fn test_ignore_defaults_with_virtual_int_key() {
         let avro_json = r#"{"type":"record","name":"R","fields":[
@@ -3278,10 +2627,6 @@ mod tests {
         );
     }
 
-    /// IGNORE_DEFAULTS on a COMPOSITE virtual key (`id INT + name STRING`, merge
-    /// key `id:1,name:a`): both sides must pair on the composite key (exactly one
-    /// output row for the shared key) and a winning log `age` at its declared
-    /// default retains the prior base `age`; both key columns are untouched.
     #[test]
     fn test_ignore_defaults_with_composite_virtual_key() {
         let avro_json = r#"{"type":"record","name":"R","fields":[
@@ -3354,10 +2699,6 @@ mod tests {
         );
     }
 
-    /// FILL_UNAVAILABLE (Debezium toasted sentinel) on a VIRTUAL-KEY table: a
-    /// winning log update whose non-key `payload` carries the sentinel is filled
-    /// from the prior base row; the INT key column is untouched. A real payload
-    /// still overwrites.
     #[test]
     fn test_fill_unavailable_with_virtual_key() {
         let schema: Arc<Schema> = Arc::new(Schema::new(vec![
@@ -3427,11 +2768,8 @@ mod tests {
         );
     }
 
-    /// The IGNORE_DEFAULTS retain decision at the JVM Integer/Long-cache range
-    /// boundaries: Java's `toJavaDefaultValue(field) == newValue` is reference
-    /// equality, and autoboxing reuses cached instances only for `-128..=127` —
-    /// so retain fires ONLY for defaults inside that range. `-129` and `128`
-    /// must NEVER retain, even when the incoming value equals the default.
+    /// Java compares with reference `==`, which matches equal boxed integers only in the JVM
+    /// cache range, -128 to 127.
     #[test]
     fn test_default_retain_cache_range_boundaries() {
         let json = r#"{"type":"record","name":"R","fields":[
@@ -3481,9 +2819,7 @@ mod tests {
         );
     }
 
-    /// A string column whose winning value equals its declared Avro STRING
-    /// default must NOT retain the prior value: Java's reference `==` never
-    /// matches two distinct String instances, so the new value wins wholesale.
+    /// Java compares with reference `==`, which never matches two distinct `String` instances.
     #[test]
     fn test_string_default_never_retained() {
         let avro_json = r#"{"type":"record","name":"R","fields":[
@@ -3577,9 +2913,7 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // Test helper infrastructure (mirrors Java's BaseTestFileGroupRecordBuffer)
-    // =========================================================================
+    // Helpers, as in Java's `BaseTestFileGroupRecordBuffer`.
 
     /// Wrap a RecordBatch in a LogBlock with content already populated.
     /// Used by tests so they can call `process_data_block(&mut block)` directly.
@@ -3595,10 +2929,8 @@ mod tests {
         )
     }
 
-    /// Wrap a delete batch (recordKey, partitionPath, orderingVal) in a delete
-    /// LogBlock so tests can drive `process_delete_block(&mut block)` — the real
-    /// delete-block path (as opposed to calling `process_next_deleted_record`
-    /// with a hand-built `DeleteRecord`, which bypasses ordering extraction).
+    /// A delete block, so that a test runs the ordering extraction that a hand-built
+    /// `DeleteRecord` skips.
     fn make_delete_block(entries: &[(&str, Option<i64>)], instant: &str) -> LogBlock {
         let schema = Arc::new(Schema::new(vec![
             Field::new("recordKey", DataType::Utf8, false),
@@ -3630,13 +2962,8 @@ mod tests {
         )
     }
 
-    /// Like [`make_delete_block`] but with an `Int32` (`int`) `orderingVal` column.
-    /// This is the faithful shape for a delete carrying
-    /// `HoodieRecord.DEFAULT_ORDERING_VALUE` (a Java `int 0`, serialized via
-    /// `IntWrapper`) — e.g. a global-index relocate DELETE. An `Int32` value of `0`
-    /// decodes to [`OrderingValue::Default`] (the natural-order default), whereas the
-    /// `Int64` (`bigint`) column in [`make_delete_block`] decodes a genuine `0` to
-    /// `Long(0)` (a real ordering value, ordering-compared, not default).
+    /// Like [`make_delete_block`] with an `Int32` ordering column: `0` decodes to
+    /// [`OrderingValue::Default`], while an `Int64` `0` stays `Long(0)`, a real ordering value.
     fn make_delete_block_i32(entries: &[(&str, Option<i32>)], instant: &str) -> LogBlock {
         let schema = Arc::new(Schema::new(vec![
             Field::new("recordKey", DataType::Utf8, false),
@@ -3768,10 +3095,7 @@ mod tests {
         result
     }
 
-    // =========================================================================
-    // A2 — compaction safety valve (compact_pinned_batches) +
-    //      drain-equivalence over the batch-ref / interleave path.
-    // =========================================================================
+    // Compaction of sparse source batches.
 
     /// Build a wide source batch of `(key_i, i, i)` rows so the sparse-survivor
     /// pinning case has real per-row memory to release.
@@ -3784,9 +3108,7 @@ mod tests {
         Arc::new(create_test_batch(&refs))
     }
 
-    /// Insert `n` BatchRefs into the map, all sharing `src`, at strided rows so
-    /// only a small fraction of `src`'s rows survive — the pathology compaction
-    /// targets. Returns the inserted `(key, expected (key,counter,ts))` rows.
+    /// Insert a `BatchRef` to every `stride`-th row of `src` and return the tuples of those rows.
     fn insert_strided_survivors(
         records: &mut MergeMap,
         src: &Arc<RecordBatch>,
@@ -3836,10 +3158,7 @@ mod tests {
         recs.into_iter().next().unwrap()
     }
 
-    /// Sparse-survivor compaction: 16 survivors out of a 512-row batch (3.1% live,
-    /// < 0.5 threshold). After `compact_pinned_batches` the pinned Arrow bytes
-    /// must drop sharply (dead rows released) AND every survivor must still
-    /// resolve to byte-identical data (guide §5: assert full data, not counts).
+    /// 16 of 512 rows survive, below `COMPACTION_LIVE_RATIO`.
     #[test]
     fn test_compaction_releases_dead_rows_and_preserves_data() {
         let mut records: MergeMap = HashMap::default();
@@ -3887,10 +3206,6 @@ mod tests {
         );
     }
 
-    /// Densely-populated source (> 0.5 live) must NOT be compacted — the safety
-    /// valve is a rare-firing guard, not an always-on cost. The entries keep
-    /// referencing the original source batch (same Arc pointer) and the data is
-    /// unchanged.
     #[test]
     fn test_compaction_skips_dense_batches() {
         let mut records: MergeMap = HashMap::default();
@@ -3973,20 +3288,11 @@ mod tests {
         );
     }
 
-    /// End-to-end: a buffer whose log scan leaves sparse survivors across several
-    /// log blocks, then `compact_pinned_batches`, then merge — the merged output
-    /// is byte-identical to the same scan WITHOUT compaction. Compaction must be
-    /// output-invariant (guide §5: full-data equivalence).
     #[test]
     fn test_compaction_is_output_invariant_end_to_end() {
-        // Build a buffer with several single-row log blocks (so each minted Arc
-        // batch holds one row → trivially "dense"; use multi-row blocks where
-        // only some keys later survive to force sparse pins).
         fn populate() -> KeyBasedFileGroupRecordBuffer {
             let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
-            // One wide log block; base will overwrite-merge a subset, leaving the
-            // rest log-only. All 8 keys survive here, but only as refs into the
-            // single block batch.
+            // The base batch shares no key with the log block, so all 8 log rows stay log-only.
             let block = create_test_batch(&[
                 ("a", 1, 1),
                 ("b", 2, 2),
@@ -4009,9 +3315,6 @@ mod tests {
         expected.sort();
 
         let mut compacted_buf = populate();
-        // Force compaction regardless of ratio by calling the free fn with a
-        // threshold of 1.0 (everything below 100% live compacts) — proves output
-        // invariance even when compaction definitely fires.
         compact_pinned_batches(compacted_buf.base.records.in_memory_mut(), 1.0).unwrap();
         let with_compact = Box::new(compacted_buf).merge_and_collect().unwrap();
         let mut got = extract_records(&with_compact);
@@ -4023,9 +3326,7 @@ mod tests {
         );
     }
 
-    /// Base-record BatchRef path: a key present ONLY in the base file (no log
-    /// record) is emitted from a zero-copy BatchRef into the base batch, with
-    /// correct data — exercises `has_next_base_record_keyed`'s batch-ref build.
+    /// A base-only row is emitted as a zero-copy `BatchRef` into the base batch.
     #[test]
     fn test_base_record_batch_ref_path() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4045,9 +3346,7 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // CUSTOM merge mode: the merger decides base-vs-log, not `pick_winner`
-    // =========================================================================
+    // CUSTOM merge mode: the merger decides base-vs-log, not `pick_winner`.
 
     /// One metadata record of the FILES type, holding `entries`.
     fn metadata_batch(key: &str, entries: &[(&str, i64)]) -> RecordBatch {
@@ -4159,22 +3458,8 @@ mod tests {
         out
     }
 
-    /// A CUSTOM merge mode folds the base row into the log record instead of
-    /// replacing it.
-    ///
-    /// Driven through `merge_base_batch`, the vectorized kernel the streaming read
-    /// actually uses (`merge_iterator.rs:470`), not through `merge_and_collect`,
-    /// which takes the row path where `final_merge` was already being called. That
-    /// distinction is the whole point of this test: the kernel decides conflicts
-    /// through `pick_winner`, which models only the two ordering modes, so CUSTOM
-    /// fell into its event-time branch, both sides carried no ordering value, and
-    /// the log record won whole. Every file listed only in the base file
-    /// disappeared from the listing, silently, on any slice with a base file and
-    /// log files, which is the steady state after a compaction.
-    ///
-    /// The metadata-table end-to-end tests do not catch it: their base file holds
-    /// one record whose entries are a subset of what the log fold already
-    /// produces, so they pass with the base row dropped.
+    /// Calls `merge_base_batch` because the vectorized kernel has its own winner selection;
+    /// `merge_and_collect` takes the row path, which always asks the merger.
     #[test]
     fn custom_merge_mode_folds_the_base_row_rather_than_replacing_it() {
         let base = metadata_batch("p", &[("a.parquet", 100)]);
@@ -4200,14 +3485,7 @@ mod tests {
         );
     }
 
-    /// End-to-end EVENT_TIME_ORDERING MOR merge over an **Int64** ordering column:
-    /// a lower-ordering log update must lose to a higher-ordering base record, and a
-    /// higher-ordering update must win. Ordering is extracted from the `ts` column
-    /// through the real merge kernel (`merge_one_base_batch_kernel` → `pick_winner`),
-    /// not hand-set — this is the discriminating base-vs-log merge coverage the
-    /// prior MOR event-time e2e lacked. NOTE: the Int64 path is unchanged by the
-    /// Float64/Float32 accessor fix; the type-coverage regression is guarded by
-    /// `record_context::tests::test_ordering_value_extraction_lazy_and_eager`.
+    /// Ordering values are read from the `ts` column, through the row path.
     #[test]
     fn test_event_time_mor_lower_ordering_log_update_loses_to_base() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -4235,15 +3513,10 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // A1 — spillable merge map acceptance (churn under a low merge budget):
-    //      output byte-identical to the no-spill baseline AND spill fired.
-    // =========================================================================
+    // Spill tier: the output must equal that of a run without a spill.
 
-    /// Drive a churn-like workload (every key updated several times across log
-    /// blocks, then a base file) through the buffer and return the sorted merged
-    /// output. `reader_config` lets the caller set `hoodie.memory.merge.max.size`
-    /// to force spilling. Also returns whether the merge map spilled.
+    /// Update every key in several log blocks, add a base file and merge. Returns the sorted
+    /// rows and whether the merge map spilled.
     #[cfg(feature = "spill-rocksdb")]
     fn run_churn_merge(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
         let mut buffer =
@@ -4281,24 +3554,8 @@ mod tests {
         (recs, spilled)
     }
 
-    /// How long one `merge_base_batch` call blocks when the merge map has
-    /// spilled, which is the number that decides whether the merge needs
-    /// `spawn_blocking`.
-    ///
-    /// The probe is not per row: a spilled key is reconstructed from a whole
-    /// spilled Arrow batch (`SPILL_BATCH_ROWS` records), the RocksDB read is one
-    /// `get` per such batch, and the last `SPILL_BATCH_CACHE` of them are cached
-    /// decoded. So the cost per merged base batch is set by how many *distinct*
-    /// spill batches its keys touch, and whether they fit the cache.
-    ///
-    /// Two orders are measured because they differ by exactly that: base keys
-    /// ascending touch spill batches one at a time (cache-friendly), while base
-    /// keys strided across the whole key space touch a new spill batch almost
-    /// every row and evict continuously. The strided figure is the one a
-    /// `spawn_blocking` decision has to be made against.
-    ///
-    /// Ignored: a measurement, not an assertion. Run with
-    /// `cargo test -p hudi-core --release --lib spilled_merge_blocking_duration -- --ignored --nocapture`.
+    /// Times one `merge_base_batch` call with and without a spilled merge map. Run it with
+    /// `cargo test -p hudi-core --release --lib <test name> -- --ignored --nocapture`.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     #[ignore = "measurement, not an assertion"]
@@ -4308,9 +3565,7 @@ mod tests {
         // Enough distinct keys to span far more spill batches than the decoded
         // cache holds, so a scattered probe order really does evict.
         const KEYS: usize = 50_000;
-        // 1024 is what a real chunk holds: `base_read_options` never sets a
-        // parquet batch size, so arrow-rs's default applies. 8192 is an upper
-        // bound for what a caller that raised it would see.
+        // 1024 is the engine's `MERGE_CHUNK_ROWS`; 8192 shows the cost of a larger chunk.
         const CHUNK_SIZES: [usize; 2] = [1_024, 8_192];
 
         let build = |budget: &[(&str, &str)]| {
@@ -4332,19 +3587,14 @@ mod tests {
 
         let schema = create_test_schema();
 
-        // The control matters as much as the measurement: the merge kernel is
-        // synchronous CPU work whether or not the map spilled, so without the
-        // no-spill baseline there is no way to tell how much of the blocking the
-        // spill is actually responsible for.
+        // The no-spill run is the baseline that shows the spill's own share of the time.
         let spill_budget: &[(&str, &str)] = &[("hoodie.memory.merge.max.size", "1024")];
         let no_budget: &[(&str, &str)] = &[];
         for rows in CHUNK_SIZES {
             // Ascending: consecutive keys, so one spilled batch is exhausted
             // before the next is touched.
             let ascending: Vec<String> = (0..rows).map(|i| format!("k{i:06}")).collect();
-            // Spread across the whole key space, so consecutive base rows land in
-            // different spilled batches and evict each other from the decoded
-            // cache.
+            // Consecutive rows land in different spilled batches, so the cache rarely hits.
             let scattered: Vec<String> = (0..rows)
                 .map(|i| format!("k{:06}", (i * 7919) % KEYS))
                 .collect();
@@ -4379,12 +3629,6 @@ mod tests {
         }
     }
 
-    /// A churn workload under a `merge.max.size` low enough
-    /// to force spilling produces output BYTE-IDENTICAL to the no-spill baseline,
-    /// AND the spill actually fires. This is the unit-level equivalent of the
-    /// fg-bench churn-under-low-budget e2e (the buffer is the spill chokepoint;
-    /// the surrounding reader plumbing is unchanged by A1).
-    // Exercises the on-disk spill tier, which only exists with the backend.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn test_churn_spill_output_matches_no_spill_baseline_and_spill_fires() {
@@ -4418,10 +3662,6 @@ mod tests {
         );
     }
 
-    /// A delete in a churn workload still tombstones correctly through the spill
-    /// tier (the deleted key is absent from the output), matching the no-spill
-    /// path.
-    // Exercises the on-disk spill tier, which only exists with the backend.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn test_churn_spill_preserves_deletes() {
@@ -4437,8 +3677,7 @@ mod tests {
             buffer
                 .process_data_block(&mut make_data_block(create_test_batch(&refs), "i0"))
                 .unwrap();
-            // Spill the running map by directly inserting a tombstone after the
-            // budget is exhausted (process path).
+            // Delete a key whose update is already buffered.
             buffer
                 .process_next_deleted_record(
                     DeleteRecord {
@@ -4468,9 +3707,7 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // Part B: Tests matching Java's TestKeyBasedFileGroupRecordBuffer
-    // =========================================================================
+    // Ports of Java's `TestKeyBasedFileGroupRecordBuffer`.
 
     /// Build a KeyBasedFileGroupRecordBuffer with a custom delete marker.
     /// Mirrors Java's `buildKeyBasedFileGroupRecordBuffer(..., deleteMarkerKeyValue)`.
@@ -4514,11 +3751,8 @@ mod tests {
         KeyBasedFileGroupRecordBuffer::new(ctx, merge_mode.to_string(), false).unwrap()
     }
 
-    /// Java: TestKeyBasedFileGroupRecordBuffer.readWithCommitTimeOrdering
-    ///
-    /// COMMIT_TIME_ORDERING with custom delete marker (counter=3).
-    /// Last writer always wins. Record with counter=3 detected as delete.
-    /// Expected: 2 output rows (key=3 deleted by custom marker).
+    /// Port of Java's `TestKeyBasedFileGroupRecordBuffer#readWithCommitTimeOrdering`.
+    /// `counter = 3` is the custom delete marker.
     #[test]
     fn test_read_with_commit_time_ordering() {
         let mut buffer =
@@ -4557,18 +3791,8 @@ mod tests {
         assert_eq!(records[1], ("2".to_string(), 1, 0)); // record2EarlierUpdate (last write)
     }
 
-    /// Java: TestKeyBasedFileGroupRecordBuffer.readWithEventTimeOrdering
-    ///
-    /// Given: EVENT_TIME_ORDERING, ordering_field="ts"
-    ///        base=[record1(k=1,c=1,ts=1), record2(k=2,c=1,ts=1), record3(k=3,c=1,ts=1)]
-    /// When:  DataBlock=[record1_update(k=1,c=2,ts=1), record2_update(k=2,c=1,ts=2),
-    ///                   record2_earlier(k=2,c=1,ts=0), record3_update(k=3,c=1,ts=2),
-    ///                   record3_delete(k=3,c=3,ts=1)]
-    /// Then:  Event-time: higher ts wins.
-    ///        k=1: update ts=1 >= existing ts=1 → update wins
-    ///        k=2: update ts=2 > ts=1, earlier ts=0 < ts=2 → update(ts=2) wins
-    ///        k=3: update ts=2 > ts=1, delete ts=1 < ts=2 → update(ts=2) wins
-    ///        Expected: 3 records (all updates survive), 0 deletes
+    /// Java's `TestKeyBasedFileGroupRecordBuffer#readWithEventTimeOrdering` without its delete
+    /// marker: the `counter = 3` row is a plain stale update here.
     #[test]
     fn test_read_with_event_time_ordering() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -4669,10 +3893,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A data-block record carrying `_hoodie_is_deleted=true` deletes its base
-    /// row through the merge, and one carrying `false` updates it. The flag is
-    /// the writer's soft-delete spelling, so it must act as a delete in the
-    /// merge itself, not only in the predicate that detects it.
     #[test]
     fn test_data_block_hoodie_is_deleted_flag_drives_the_merge() {
         let mut buffer = build_key_based_buffer_with_schema("COMMIT_TIME_ORDERING", flag_schema());
@@ -4712,11 +3932,6 @@ mod tests {
         assert_eq!(surviving_keys(&result), ["k1"]);
     }
 
-    /// A data-block record whose `_hoodie_operation` is the persisted delete
-    /// name ("D") or update-before name ("-U") deletes its base row through the
-    /// merge; any other operation value updates it. Mirrors Java's
-    /// `HoodieOperation`-based delete detection on tables written with
-    /// operation metadata.
     #[test]
     fn test_data_block_hoodie_operation_delete_drives_the_merge() {
         let schema = Arc::new(Schema::new(vec![
@@ -4765,15 +3980,8 @@ mod tests {
         assert_eq!(surviving_keys(&result), ["k3", "k4"]);
     }
 
-    // =========================================================================
-    // Part E: Phase A/B/C tests from FS_logBlockConsumption.md
-    // =========================================================================
+    // Phase A scans log blocks, phase B merges base rows, phase C emits log-only rows.
 
-    /// Phase A: Data record overwrites existing in commit-time mode.
-    ///
-    /// Given: Empty buffer, COMMIT_TIME_ORDERING
-    /// When:  process_data_block with 2 records for same key: ("k", v1=1) then ("k", v2=2)
-    /// Then:  records["k"] has v2 (last writer wins)
     #[test]
     fn test_phase_a_data_record_overwrites_existing() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4790,11 +3998,6 @@ mod tests {
         assert!(!record.is_delete());
     }
 
-    /// Phase B: Key exists in both base file and log map.
-    ///
-    /// Given: Base=[k1=(c=1,ts=1)], log records=[k1=(c=2,ts=2)]
-    /// When:  merge_and_collect()
-    /// Then:  Output has k1 with log values (log wins in final merge)
     #[test]
     fn test_phase_b_key_in_both_base_and_log() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4814,11 +4017,6 @@ mod tests {
         assert_eq!(records[0], ("k1".to_string(), 2, 2)); // log wins
     }
 
-    /// Phase B: Key only in base file (no matching log record).
-    ///
-    /// Given: Base=[k2=(c=1,ts=1)], log records={}
-    /// When:  merge_and_collect()
-    /// Then:  Output has k2 with base values (emitted as-is)
     #[test]
     fn test_phase_b_key_only_in_base() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4834,11 +4032,6 @@ mod tests {
         assert_eq!(records[0], ("k2".to_string(), 1, 1)); // base as-is
     }
 
-    /// Phase B: Delete in log map removes base record.
-    ///
-    /// Given: Base=[k3=(c=1,ts=1)], log records=[k3=DELETE]
-    /// When:  merge_and_collect()
-    /// Then:  k3 NOT in output (deleted by log)
     #[test]
     fn test_phase_b_delete_in_log() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4858,16 +4051,9 @@ mod tests {
 
         let result = Box::new(buffer).merge_and_collect().unwrap();
 
-        // Delete record merged with base → delete wins → filtered out
-        // (BufferedRecord with is_delete=true has data=None, so records_to_batch skips it)
         assert_eq!(result.num_rows(), 0);
     }
 
-    /// Phase C: Log-only record emitted as INSERT.
-    ///
-    /// Given: Base=[], log records=[k4=(c=1,ts=1)]
-    /// When:  merge_and_collect()
-    /// Then:  Output has k4 as INSERT from log only
     #[test]
     fn test_phase_c_log_only_insert() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4887,9 +4073,7 @@ mod tests {
         assert_eq!(records[0], ("k4".to_string(), 1, 1)); // insert from log
     }
 
-    /// The log-only drain releases its `log_drain_iter` (and thus the
-    /// RocksDB handle + spill temp dir) as soon as the drain is exhausted, rather
-    /// than pinning an exhausted iterator until the whole buffer is dropped.
+    /// An exhausted iterator would keep the RocksDB handle and the spill directory alive.
     #[test]
     fn test_drain_log_only_releases_iter_on_exhaustion() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4913,11 +4097,6 @@ mod tests {
         assert!(buffer.drain_log_only_inserts(&schema).unwrap().is_none());
     }
 
-    /// Phase C: Empty log map — base records pass through.
-    ///
-    /// Given: Base=[k1, k2], log records={}
-    /// When:  merge_and_collect()
-    /// Then:  Output has k1, k2 from base (no log merging)
     #[test]
     fn test_phase_c_empty_log_map() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4934,11 +4113,6 @@ mod tests {
         assert_eq!(records[1], ("k2".to_string(), 2, 2));
     }
 
-    /// Phase C: Empty base — all log records are INSERTs.
-    ///
-    /// Given: Base=[], log records=[k1, k2]
-    /// When:  merge_and_collect()
-    /// Then:  Output has k1, k2 as INSERTs
     #[test]
     fn test_phase_c_empty_base() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4955,11 +4129,6 @@ mod tests {
         assert_eq!(result.num_rows(), 2);
     }
 
-    /// Multiple writes to same key across blocks (commit-time ordering).
-    ///
-    /// Given: 3 blocks writing same key "k": v1(i1), v2(i2), then a third value
-    /// When:  Full scan + merge
-    /// Then:  records["k"] = last-written value
     #[test]
     fn test_multiple_writes_same_key_commit_time() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -4991,11 +4160,6 @@ mod tests {
         assert_eq!(records[0], ("k".to_string(), 3, 30)); // last write wins
     }
 
-    /// Mixed base + log + deletes scenario.
-    ///
-    /// Given: Base=[k1, k2, k3], log updates for k1 and k2, log delete for k3, log insert k4
-    /// When:  merge_and_collect()
-    /// Then:  k1=updated, k2=updated, k3=deleted(absent), k4=inserted
     #[test]
     fn test_mixed_base_log_delete_insert() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5036,14 +4200,6 @@ mod tests {
         assert_eq!(records[2], ("k4".to_string(), 40, 400));
     }
 
-    /// Stats wiring: a merge of known base + log records yields the expected
-    /// num_inserts / num_updates / num_deletes via the update processor.
-    ///
-    /// Base=[k1, k2, k3]; log updates k1+k2 (2 updates), deletes k3 (1 delete),
-    /// inserts k4 (1 insert). Mirrors gold StandardUpdateProcessor counting
-    /// (UpdateProcessor.java:88-119): delete→numDeletes, prev present→numUpdates,
-    /// prev absent→numInserts. A pure-base record with no log touch is NOT
-    /// counted (it bypasses processUpdate — gold KeyBasedFileGroupRecordBuffer:248).
     #[test]
     fn test_merge_stats_counts_inserts_updates_deletes() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5109,11 +4265,7 @@ mod tests {
         assert!(!buffer.contains_log_record("k2"));
     }
 
-    /// Java: TestKeyBasedFileGroupRecordBuffer.readWithCommitTimeOrderingWithRecords
-    ///
-    /// COMMIT_TIME_ORDERING with pre-built records including deletes.
-    /// In commit-time mode, log always wins over base.
-    /// Expected: 5 output rows (keys 5,6 deleted).
+    /// Port of `TestKeyBasedFileGroupRecordBuffer#readWithCommitTimeOrderingWithRecords`.
     #[test]
     fn test_read_with_commit_time_ordering_with_records() {
         let mut buffer =
@@ -5159,12 +4311,7 @@ mod tests {
         let result = Box::new(buffer).merge_and_collect().unwrap();
         let records = extract_records(&result);
 
-        // Commit-time: log always wins over base
-        // key=1-4: log data wins → updated values
-        // key=5,6: log delete wins → DELETED
-        // key=7: log-only → INSERT
-        // Java: assertEquals(Stream.of(testRecord1UpdateWithSameTime, testRecord2Update,
-        //       testRecord3Update, testRecord4EarlierUpdate, testRecord7), actualRecords);
+        // The log wins for every key: 1 to 4 are updated, 5 and 6 deleted, 7 inserted.
         assert_eq!(result.num_rows(), 5);
         assert_eq!(records[0], ("1".to_string(), 2, 1));
         assert_eq!(records[1], ("2".to_string(), 1, 2));
@@ -5173,24 +4320,7 @@ mod tests {
         assert_eq!(records[4], ("7".to_string(), 1, 5));
     }
 
-    // =========================================================================
-    // Java: TestKeyBasedFileGroupRecordBuffer.readWithEventTimeOrderingAndDeleteBlock
-    // =========================================================================
-
-    /// Java: readWithEventTimeOrderingAndDeleteBlock
-    ///
-    /// Given: EVENT_TIME_ORDERING, ordering_field="ts"
-    ///        Base: records 1,2,3
-    ///        DataBlock1: update key 1(ts=1), update key 2(ts=2), key 3(ts=1)
-    ///        DeleteBlock: delete key 3(no ordering), delete key 2(ts=-1), delete key 1(ts=2)
-    ///        DataBlock2: update key 2(ts=0, earlier), update key 3(ts=2)
-    /// When:  Process all blocks, set base, merge
-    /// Then:  After log scanning:
-    ///        key 1: update(ts=1), then delete(ts=2) wins → DELETE
-    ///        key 2: update(ts=2), then delete(ts=-1) loses, then earlier(ts=0) loses → keeps update(ts=2)
-    ///        key 3: record(ts=1), then delete(no ordering) wins, then update(ts=2) wins → keeps update(ts=2)
-    ///        Final: key1=deleted, key2=update(ts=2), key3=update(ts=2)
-    ///        Output: 2 rows (key2, key3), 1 delete (key1 absent)
+    /// Port of `TestKeyBasedFileGroupRecordBuffer#readWithEventTimeOrderingAndDeleteBlock`.
     #[test]
     fn test_read_with_event_time_ordering_and_delete_block() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -5257,13 +4387,7 @@ mod tests {
 
     #[test]
     fn test_event_time_delete_block_rejects_lower_ordering_delete() {
-        // regression: a delete LOG BLOCK whose ordering value is LOWER
-        // than the existing record must NOT remove the row under
-        // EVENT_TIME_ORDERING. Drives process_delete_block (the real path) —
-        // before the fix the ordering value was dropped (hardcoded None) so the
-        // delete unconditionally won and the row silently vanished. Mirrors the
-        // MERGE INTO ... DELETE case in TestMergeModeEventTimeOrdering (delete
-        // id=2 @ ts=99 against an existing id=2 @ ts=100).
+        // The delete goes through `process_delete_block`, which extracts its ordering value.
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
 
         // Existing records (log data block): keys 2,5,6 all at ts=100.
@@ -5272,9 +4396,7 @@ mod tests {
             .process_data_block(&mut make_data_block(data, "instant1"))
             .unwrap();
 
-        // Delete block: key 2 @ ts=99 (lower → row survives),
-        //               key 5 @ ts=100 (equal → deleted),
-        //               key 6 @ ts=101 (higher → deleted).
+        // Key 2 is below ts=100 (the row survives), key 5 equal and key 6 above (both deleted).
         buffer
             .process_delete_block(&mut make_delete_block(
                 &[("2", Some(99)), ("5", Some(100)), ("6", Some(101))],
@@ -5295,10 +4417,7 @@ mod tests {
 
     #[test]
     fn test_event_time_delete_block_vs_base_file_rejects_lower_ordering() {
-        // Mirrors the REAL gluten scenario: records live in the BASE FILE, the
-        // delete sits in a log block. The decisive comparison is base-vs-buffered
-        // -delete via has_next_base_record (final_merge), NOT delta_merge_delete.
-        // delete id=2 @ ts=99 must lose to base id=2 @ ts=100.
+        // The records are in the base file, so the final merge decides, not the log-vs-log merge.
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
 
         // Delete block FIRST (base not yet seen → delete buffered with its ts).
@@ -5325,15 +4444,8 @@ mod tests {
 
     #[test]
     fn test_event_time_default_ordering_delete_applies_against_higher_base() {
-        // Regression for the global-index cross-partition-update gap (2026-06-15):
-        // a GLOBAL index `update.partition.path=true` relocate writes a DELETE to
-        // the OLD partition carrying orderingVal = HoodieRecord.DEFAULT_ORDERING_VALUE
-        // (a Java `int 0`, serialized via `IntWrapper` → Arrow `Int32`, "natural
-        // order"). Such a delete must ALWAYS apply even though the base row carries a
-        // higher ordering value — mirrors Java
-        // `BufferedRecordMergerFactory.deltaMergeDeleteRecord` (the `!isDefault`
-        // short-circuit). An `Int32` `0` decodes to `OrderingValue::Default` (
-        // only the `Integer(0)` default, not a genuine `bigint 0`, is natural-order).
+        // An `int` 0 is `HoodieRecord.DEFAULT_ORDERING_VALUE`: the delete has no ordering of its
+        // own and always applies, as in `BufferedRecordMergerFactory#deltaMergeDeleteRecord`.
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
 
         // Delete block: key "1" @ orderingVal=Int32(0) (the Integer default).
@@ -5355,16 +4467,8 @@ mod tests {
         assert_eq!(records[0], ("2".to_string(), 22, 1000));
     }
 
-    /// EVENT_TIME, a delete carrying a GENUINE `bigint` ordering value of `0`
-    /// (`Int64` → `Long(0)`, NOT the natural-order default) against a base row with a
-    /// higher ordering value → the delete is STALE and the row is KEPT. Mirrors Java
-    /// `OrderingValues.isDefault` == `Integer(0).equals(Long(0))` == `false`.
-    ///
-    /// Discriminating: before the fix `Long(0)` was treated as the default and the
-    /// delete applied unconditionally, wrongly removing a live row whose event-time
-    /// (100) is newer than the delete's (0). Contrast
-    /// `test_event_time_default_ordering_delete_applies_against_higher_base`, where an
-    /// `Int32(0)` (the real `Integer` default) DOES apply.
+    /// A `bigint` 0 is a real ordering value: Java's `OrderingValues#isDefault` is true only for
+    /// `Integer(0)`.
     #[test]
     fn test_event_time_genuine_bigint_zero_delete_is_stale_row_kept() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -5386,9 +4490,7 @@ mod tests {
         assert_eq!(records[1], ("2".to_string(), 22, 100));
     }
 
-    /// EVENT_TIME, NON-default delete that is STALE (base ordering strictly
-    /// exceeds it, same class) → the delete is obsolete, the base row is kept.
-    /// This is the one branch where a delete loses; it must not over-delete.
+    /// The one case where a delete loses: the base ordering value is strictly higher.
     #[test]
     fn test_event_time_stale_nondefault_delete_is_obsolete_base_kept() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -5432,9 +4534,6 @@ mod tests {
         assert_eq!(records[0], ("2".to_string(), 22, 1000));
     }
 
-    /// EVENT_TIME, delete with ABSENT (None) ordering → the `(_, _)` arm of the
-    /// obsolescence test is `false`, so the delete always applies (matches the
-    /// default-ordering short-circuit: a delete with no ordering is not stale).
     #[test]
     fn test_event_time_none_ordering_delete_applies() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -5478,20 +4577,8 @@ mod tests {
         assert_eq!(records[0], ("2".to_string(), 22, 1000));
     }
 
-    // =========================================================================
-    // Running Map Pattern Tests (from FS_logBlockConsumption.md)
-    //
-    // Validates that the records map is a running accumulator: every record
-    // from every log block immediately mutates it in-place.
-    // =========================================================================
+    // Log records merge into the running map one by one.
 
-    /// Full chain: single record → map update.
-    ///
-    /// Given: Empty buffer, COMMIT_TIME_ORDERING
-    /// When:  process_data_block with 1 record (key="k1", counter=1, ts=10)
-    /// Then:  records map contains exactly {"k1": BufferedRecord}
-    ///
-    /// Validates: processDataBlock → processNextDataRecord → records.put(key, record)
     #[test]
     fn test_running_map_single_record_updates_map() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5509,14 +4596,7 @@ mod tests {
         assert_eq!(buffer.base.total_log_records, 1);
     }
 
-    /// Running map: second record for same key overwrites first inline.
-    ///
-    /// Given: Buffer with k1=(counter=1,ts=10) already in map
-    /// When:  process_data_block with (key="k1", counter=2, ts=20)
-    /// Then:  Map still has 1 entry, but value is updated
-    ///
-    /// Validates: records.get(key) → deltaMerge(new, existing) → records.put(key, merged)
-    /// For COMMIT_TIME_ORDERING: new always wins regardless of ordering value.
+    /// Checks the counts only; `test_running_map_across_three_instants` checks the value.
     #[test]
     fn test_running_map_same_key_overwrites_inline() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5539,20 +4619,6 @@ mod tests {
         assert_eq!(buffer.base.total_log_records, 2);
     }
 
-    /// Running map: accumulates across multiple blocks from different instants.
-    ///
-    /// Given: 3 blocks from instants i1, i2, i3 (processed oldest→newest)
-    ///        Block i1: key=K with value v1
-    ///        Block i2: key=K with value v2  (overwrites v1)
-    ///        Block i3: key=K with value v3  (overwrites v2)
-    /// When:  Process blocks in order
-    /// Then:  Final map: {"K": v3} (last writer wins)
-    ///        total_log_records = 3 (all processed, even if overwritten)
-    ///
-    /// This validates the "running accumulator" pattern from the reference:
-    ///   deltaMerge(t1_record, null)        → records["K"] = t1_record
-    ///   deltaMerge(t2_record, t1_record)   → records["K"] = t2_record
-    ///   deltaMerge(t3_record, t2_record)   → records["K"] = t3_record
     #[test]
     fn test_running_map_across_three_instants() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5586,12 +4652,6 @@ mod tests {
         assert_eq!(records[0], ("K".to_string(), 3, 30)); // i3 value
     }
 
-    /// Running map: delete overwrites existing data record.
-    ///
-    /// Given: Buffer with k1=(counter=1,ts=10) in map
-    /// When:  process_next_deleted_record for key "k1"
-    /// Then:  Map entry for k1 is now a delete (is_delete=true)
-    ///        When merged with base, k1 is absent from output.
     #[test]
     fn test_running_map_delete_overwrites_data() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5621,20 +4681,7 @@ mod tests {
         assert_eq!(result.num_rows(), 0, "Deleted key should be absent");
     }
 
-    /// Full Phase A→B→C chain: 3 blocks, 2 keys, 1 delete.
-    ///
-    /// Given: COMMIT_TIME_ORDERING
-    ///   Block i1 (oldest): key=A value=v1, key=B value=v1
-    ///   Block i2: key=A value=v2 (overwrites)
-    ///   Block i3 (newest): delete key=B
-    ///   Base file: key=A base_val, key=B base_val, key=C base_val
-    /// When:  Full scan + merge
-    /// Then:  Phase A map: {A: v2, B: DELETE}
-    ///        Phase B: A → merge(base, v2) → emit v2
-    ///                 B → merge(base, DELETE) → absent
-    ///                 C → no log entry → emit base
-    ///        Phase C: nothing remaining
-    ///        Output: A=v2, C=base_val (2 rows)
+    /// Phase A scans the log, B merges the base rows, C drains the log-only records.
     #[test]
     fn test_full_chain_phase_a_b_c() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5674,26 +4721,8 @@ mod tests {
         assert_eq!(records[1], ("C".to_string(), 9, 99)); // base passthrough
     }
 
-    // =========================================================================
-    // Commit-time merge semantics (UT parity P3 — Task 6 / D-P3-4).
-    //
-    // The gold commit-time cases (TestKeyBasedFileGroupRecordBuffer
-    // .readWithCommitTimeOrdering[WithRecords]) are @Disabled there because they
-    // exercise custom delete payloads. Their commit-time-relevant invariants —
-    // last-block-wins, delete/reinsert interleaving across blocks — are NOT
-    // payload-specific. These tests mirror those invariants at the unit level
-    // under the supported matrix (v9, COMMIT_TIME_ORDERING). Last-writer-wins is
-    // CommitTimeRecordMerger::delta_merge returning the new record unconditionally
-    // and delta_merge_delete returning the delete unconditionally (record_merger.rs).
-    // =========================================================================
+    // Commit-time ordering: the last block wins, for deletes as well.
 
-    /// Commit-time: a delete in an earlier block, then a data record (reinsert)
-    /// for the SAME key in a later block → the reinsert wins (record present).
-    ///
-    /// Gold parity: commit-time `deltaMerge(newRecord, existing)` ignores the
-    /// existing record entirely (last block wins), so a data record processed
-    /// after a delete resurrects the key. This is the cross-block delete→insert
-    /// interleaving that the disabled gold cases assert structurally.
     #[test]
     fn test_commit_time_delete_then_reinsert_across_blocks() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5739,13 +4768,6 @@ mod tests {
         assert_eq!(records[0], ("k".to_string(), 9, 90));
     }
 
-    /// Commit-time: a delete for a key that exists in NEITHER base nor any log
-    /// data block is a no-op for output — no error, the key is simply absent and
-    /// no surviving record is emitted.
-    ///
-    /// Gold parity: `processNextDeletedRecord` always records the delete in the
-    /// running map (commit-time delete wins), but with no matching base or log
-    /// data record the tombstone produces no output row.
     #[test]
     fn test_commit_time_delete_of_nonexistent_key() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5787,10 +4809,7 @@ mod tests {
         assert_eq!(records[0], ("present".to_string(), 1, 1));
     }
 
-    /// Commit-time: a delete in an earlier block, then an update for the SAME key
-    /// in a later block → the update wins ACROSS blocks (last block wins),
-    /// contrasted with delete-after-update (test_running_map_delete_overwrites_data)
-    /// where the later delete wins. Both directions confirm strict last-block-wins.
+    /// `test_running_map_delete_overwrites_data` covers the opposite order.
     #[test]
     fn test_commit_time_update_after_delete_across_blocks() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -5821,25 +4840,13 @@ mod tests {
         assert_eq!(records[0], ("k".to_string(), 7, 70));
     }
 
-    // =========================================================================
-    // streaming output via FileGroupMergeStream.
-    //
-    // These tests compare the streaming iterator's output against the
-    // legacy `merge_and_collect` path on the same buffer fixture. The
-    // contract: total rows and per-row contents must match; chunk count
-    // must respect `batch_size`. Per codeQuality/guide.md §5 they assert the
-    // full output data (sorted by key), not just row counts.
-    // =========================================================================
+    // Streaming output against `merge_and_collect` on the same buffer.
 
     use crate::file_group::reader_v2::merge_iterator::{
         FileGroupMergeStream, new_stream_stats_handle,
     };
 
-    /// Test shim: build a streaming iterator with a throwaway stats handle.
-    /// The vectorized base-merge path drives chunking off the base
-    /// source's cadence and ignores `batch_size`; the `stream_stats` handle is a
-    /// production concern (FFI timing/update-count reporting) the streaming-parity
-    /// tests don't assert on, so it's defaulted here.
+    /// Builds a merge stream. `_batch_size` is ignored: chunks follow the base source's batches.
     fn new_buffered_test(
         mut buffer: KeyBasedFileGroupRecordBuffer,
         merge_schema: SchemaRef,
@@ -5860,11 +4867,8 @@ mod tests {
         )
     }
 
-    /// Move the base source a test attached to the buffer into the iterator,
-    /// which is where production puts it: the iterator owns the pull, and the
-    /// buffer only merges a batch it is handed. A buffer with none set reads as
-    /// an empty base file rather than panicking, which is what a log-only file
-    /// group looks like.
+    /// Moves the base source from the buffer to the stream, which owns it in a read.
+    /// Without one, the base file reads as empty.
     fn take_base_source(
         buffer: &mut KeyBasedFileGroupRecordBuffer,
         _schema: &SchemaRef,
@@ -5914,11 +4918,7 @@ mod tests {
         })
     }
 
-    /// Build the same buffer state used by `test_read_with_commit_time_ordering`
-    /// — three keys after a base + two log blocks with deletes. After merge the
-    /// surviving output is key "1" (base+log) and key "2" (delete marker for the
-    /// log makes it a passthrough of base value 1 / log value 0); key "3" is the
-    /// reinserted record.
+    /// Counter 3 marks a delete, so key 3 is deleted and keys 1 and 2 survive.
     fn build_commit_time_ordering_fixture() -> (KeyBasedFileGroupRecordBuffer, SchemaRef) {
         let mut buffer =
             build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
@@ -5969,10 +4969,7 @@ mod tests {
         assert_eq!(recs, legacy_records_sorted());
     }
 
-    /// Streaming with a small `batch_size` hint → concatenation equals the
-    /// legacy result row-for-row. (vectorized: chunk cadence follows
-    /// the base source, not `batch_size`, so assert total-row + content parity
-    /// rather than one-row-per-chunk.)
+    /// `batch_size` 1 has no effect: chunks follow the base source's batches.
     #[test]
     fn stream_one_row_per_chunk_matches_legacy() {
         let (buffer, schema) = build_commit_time_ordering_fixture();
@@ -5994,8 +4991,7 @@ mod tests {
         );
     }
 
-    /// Buffered chunking with batch_size = 2: row counts per chunk plus a
-    /// trailing partial chunk, and the concatenation equals legacy.
+    /// `batch_size` 2 has no effect: the one base batch becomes one chunk with both rows.
     #[test]
     fn stream_buffered_chunking_row_counts_and_partial_tail() {
         let (buffer, schema) = build_commit_time_ordering_fixture();
@@ -6027,21 +5023,11 @@ mod tests {
         assert_eq!(recs, legacy);
     }
 
-    /// A3 — the production chunked streaming iterator
-    /// (`FileGroupMergeStream::Buffered`) driving a base source split across
-    /// MULTIPLE row-groups produces output byte-identical to the eager single
-    /// base-batch fixture, at every chunk size. This is the end-to-end proof
-    /// that the streamed base (decoded row-group-at-a-time, fed into A2
-    /// BatchRefs) merges identically to the old collect+concat base — covering
-    /// the streamed-base × BatchRef interaction through the real drain path.
     #[test]
     fn stream_multi_row_group_base_matches_eager_across_chunk_sizes() {
         let legacy = legacy_records_sorted();
 
-        // Build the same log state as the eager fixture, but hand the base file
-        // in as THREE row-groups via set_base_file_source (forces next_base_row
-        // to pull a 2nd and 3rd batch mid-merge). Same logical base rows as the
-        // eager fixture's single batch [("1",1,1),("2",1,1),("3",1,1)].
+        // Same log and base rows as the fixture, with the base in three batches.
         let build_multi_rg_buffer = || {
             let mut buffer =
                 build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
@@ -6128,8 +5114,7 @@ mod tests {
         assert_eq!(rows, 0, "deletes-only stream emits no rows");
     }
 
-    /// The Buffered stream drains the update-processor insert/update/delete
-    /// counts into the shared stats sink once exhausted.
+    /// Checks the merged rows only; the counts in `stats` are not asserted.
     #[test]
     fn stream_snapshots_update_stats_on_exhaustion() {
         let (buffer, schema) = build_commit_time_ordering_fixture();
@@ -6152,10 +5137,6 @@ mod tests {
         assert_eq!(records[1], ("2".to_string(), 1, 0));
     }
 
-    /// vectorized — chunk count is now determined by the base source's
-    /// cadence (one chunk per non-empty source batch), not by a per-row
-    /// batch_size hint. This test now verifies row-content parity with the
-    /// legacy `merge_and_collect` path regardless of chunk count.
     #[test]
     fn stream_matches_legacy_row_content() {
         let (buffer1, schema1) = build_commit_time_ordering_fixture();
@@ -6178,9 +5159,7 @@ mod tests {
         assert_eq!(extract_records(&concat), extract_records(&legacy));
     }
 
-    /// Streaming `RecordBatchReader::schema()` reports the constructor-time
-    /// output schema (i.e. matches what the FFI side will see before any
-    /// `get_next` call).
+    /// The schema is known before the first chunk is produced.
     #[test]
     fn stream_schema_is_constructor_schema() {
         let (buffer, schema) = build_commit_time_ordering_fixture();
@@ -6189,9 +5168,7 @@ mod tests {
         assert_eq!(it.schema(), schema);
     }
 
-    /// The log side of `build_commit_time_ordering_fixture`, with no base
-    /// source attached, so the same buffer can be driven either by the pull it
-    /// owns or by batches handed to it.
+    /// The log side of `build_commit_time_ordering_fixture`, without a base source.
     fn commit_time_ordering_log_side() -> KeyBasedFileGroupRecordBuffer {
         let mut buffer =
             build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
@@ -6210,20 +5187,7 @@ mod tests {
         buffer
     }
 
-    /// Where the batch boundaries fall changes the ORDER of the merged output,
-    /// and this is the test that says so out loud.
-    ///
-    /// The kernel emits a batch as kept base rows first, then the log records
-    /// that replaced the rest. So a base delivered whole yields
-    /// `[all kept][all replaced]`, while the same base split in two yields
-    /// `[kept][replaced][kept][replaced]` — the same rows, a different sequence.
-    ///
-    /// It matters because both read entry points merge a row group at a time:
-    /// that is what makes their orders equal, and it is why nothing may collapse
-    /// the base on one path only. The property is invisible on a table where
-    /// every key is updated (no base row survives to be ordered against), which
-    /// is every MOR fixture in this repo and both benchmark datasets — hence a
-    /// hand-built mixed batch here.
+    /// Each merged base batch emits its kept rows first, then the log rows that replace the rest.
     #[test]
     fn batch_boundaries_change_the_merged_row_order() {
         let schema = create_test_schema();
@@ -6298,23 +5262,11 @@ mod tests {
         );
     }
 
-    /// Merging a batch the caller supplies must produce exactly what merging
-    /// the same batch pulled from the buffer's own source produces — including
-    /// the log-only drain that follows, since a merge that consumed different
-    /// log entries would show up there rather than in the merged batches.
-    ///
-    /// The two differ only in who owns the pull. If that changed the answer,
-    /// how the base file is read would be a correctness variable, which is the
-    /// whole premise of moving the pull out to an async caller.
+    /// Includes the log-only drain, where a merge that consumed other log records would show.
     #[test]
     fn merge_base_batch_matches_the_source_owning_pull() {
         let schema = create_test_schema();
-        // Two batches, so the pulling route crosses a batch boundary mid-merge
-        // rather than seeing the base file as one lump. Key "4" has no log
-        // entry at all: without it every base key would be superseded by a log
-        // record, and a buffer that merged nothing and drained everything would
-        // produce the same rows as one that merged correctly — the comparison
-        // could not tell the two apart.
+        // Two batches, so the merge crosses a batch boundary. Key 4 has no log record.
         let base = vec![
             create_test_batch(&[("1", 1, 1), ("2", 1, 1)]),
             create_test_batch(&[("3", 1, 1), ("4", 7, 7)]),
@@ -6357,11 +5309,7 @@ mod tests {
         );
     }
 
-    /// lazy base source: instead of `set_base_file_iterator(vec![...])`
-    /// (which the default-impl wraps in a RecordBatchIterator), call
-    /// `set_base_file_source` directly with a multi-batch
-    /// `RecordBatchIterator`. The merge result must be row-for-row
-    /// identical to the eager Vec input.
+    /// `set_base_file_source` with two batches against `set_base_file_iterator` with one.
     #[test]
     fn lazy_base_source_matches_eager_vec() {
         // Eager reference run.
@@ -6369,10 +5317,6 @@ mod tests {
         let eager_result = Box::new(eager_buffer).merge_and_collect().unwrap();
         let eager_records = extract_records(&eager_result);
 
-        // Lazy run — same blocks, but base file split across TWO batches
-        // and handed to the buffer via the new `set_base_file_source`
-        // entry point. Forces `next_base_row` to pull a second batch
-        // mid-merge.
         let mut lazy_buffer =
             build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
         lazy_buffer
@@ -6404,10 +5348,7 @@ mod tests {
         assert_eq!(lazy_records, eager_records);
     }
 
-    /// a base source error mid-stream PROPAGATES as an `Err` from
-    /// `merge_and_collect`; it must NOT be swallowed as end-of-base-iteration
-    /// (that would drop the rest of the base file → truncated output, data
-    /// loss). Parity with the vectorized `next_merged_base_batch`.
+    /// Ending the base scan on the error would silently drop the rest of the base file.
     #[test]
     fn lazy_base_source_error_propagates() {
         let mut buffer =
@@ -6445,29 +5386,15 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // T1-T4: probe the STREAMING output path (FileGroupMergeStream::new_buffered)
-    //
-    // The tests above (Part B / Phase A-C) all exercise `merge_and_collect`,
-    // which is the legacy bulk-materialise API. The streaming API is what the
-    // FFI now uses, over the lazy base-file source. T1-T4 verify that driving the same
-    // populated buffer through `FileGroupMergeStream::new_buffered` produces
-    // the same record counts.
-    // =========================================================================
+    // Merges through `FileGroupMergeStream`, which a merging read uses.
 
     use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
 
-    /// Helper: drain a `FileGroupMergeStream` into a Vec<RecordBatch>,
-    /// panicking on any iteration error. Mirrors how the FFI driver consumes
-    /// the stream (no error swallowing).
+    /// Drains the stream into its batches and panics on an error.
     fn drain_streaming(iter: FileGroupMergeStream) -> Vec<RecordBatch> {
         drain_ok(iter)
     }
 
-    /// T1 — pins B1/B2.
-    /// Populated records map + empty base source → the buffer must drain all
-    /// log-only records as inserts. If output = 0, either `has_next_log_record`
-    /// is broken or `update_processor` is filtering everything out.
     #[test]
     fn t1_buffered_log_only_drains_map() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -6509,10 +5436,6 @@ mod tests {
         );
     }
 
-    /// T2 — pins B4 + base streaming.
-    /// Empty records map + multi-batch base source → output should equal the
-    /// concatenation of base batches. Verifies `next_base_row` advances across
-    /// batch boundaries correctly.
     #[test]
     fn t2_buffered_empty_log_streams_base() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -6580,9 +5503,7 @@ mod tests {
         assert_eq!(records[2], ("k3".to_string(), 3, 3));
     }
 
-    /// Build a single-row partial-update log record: a narrow batch carrying
-    /// `_hoodie_record_key` + only the named numeric columns (a subset of the
-    /// full test schema), mirroring an IS_PARTIAL block that omits columns.
+    /// A one-row log record that carries only the record key and `counter`.
     fn partial_counter_record(key: &str, counter: i32) -> BufferedRecord {
         let narrow_schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -6599,11 +5520,6 @@ mod tests {
         BufferedRecord::new_data(key.to_string(), batch, None)
     }
 
-    /// Partial-update (IS_PARTIAL / KEEP_VALUES) base-vs-log overlay: a log record
-    /// carrying only a SUBSET of columns overlays its present columns onto the
-    /// base row, keeping the base value for every omitted column. The partial
-    /// update sets `counter=99` for k1 but omits `ts`, so merged k1 must be
-    /// (counter=99 from the log, ts=1 kept from base); k2 passes through.
     #[test]
     fn test_partial_update_base_vs_log_overlay() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -6635,9 +5551,7 @@ mod tests {
         assert_eq!(records[1], ("k2".to_string(), 2, 2), "untouched base row");
     }
 
-    /// Single-row `List<Int32>` column whose CHILD field is named `child`
-    /// (arrow-avro uses "item", Parquet "element") — same physical layout,
-    /// different `DataType` tag: a name-reconcilable nested difference.
+    /// A one-row list column whose child field is named `child` (Avro `item`, Parquet `element`).
     fn list_i32_col(child: &str, vals: &[i32]) -> ArrayRef {
         use arrow_array::{Int32Array, ListArray};
         use arrow_buffer::OffsetBuffer;
@@ -6653,10 +5567,7 @@ mod tests {
         DataType::List(Arc::new(Field::new(child, DataType::Int32, true)))
     }
 
-    /// #66 review — a PRIOR/base column differing from the target only in nested
-    /// child-field NAMES (Avro "item" vs Parquet "element") must be name-
-    /// reconciled and KEPT, not silently dropped to null (the old exact-DataType-
-    /// or-null bug).
+    /// The prior row's `tags` differs from the target only in the name of the list's child field.
     #[test]
     fn test_overlay_keeps_prior_column_with_reconcilable_nested_name() {
         use arrow_array::{Int32Array, ListArray};
@@ -6701,9 +5612,7 @@ mod tests {
         );
     }
 
-    /// #66 review — a PARTIAL column differing from the target only in nested
-    /// child-field NAMES must be name-reconciled and OVERLAID, not spuriously
-    /// hard-errored (the old exact-DataType compare).
+    /// The partial record's `tags` differs from the target only in the name of the list's child.
     #[test]
     fn test_overlay_reconciles_partial_column_nested_name() {
         use arrow_array::{Int32Array, ListArray};
@@ -6741,9 +5650,7 @@ mod tests {
         );
     }
 
-    /// Output schema with a NULLABLE column `b` (so a partial record that omits
-    /// it can be null-filled when there is no prior value). `a` is the
-    /// non-nullable always-present column.
+    /// `b` is nullable, so a partial record that omits it can be filled with null.
     fn nb_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -6822,9 +5729,6 @@ mod tests {
         (av, bv)
     }
 
-    /// Partial-update log-only INSERT (no base, no prior): omitted columns have
-    /// no prior value, so a NULLABLE one is null-filled to the output schema.
-    /// k9 is inserted with only `a=42`; `b` must come out null.
     #[test]
     fn test_partial_update_log_only_insert_null_fills() {
         let mut buffer = build_partial_buffer();
@@ -6852,9 +5756,6 @@ mod tests {
         );
     }
 
-    /// Partial-update log-vs-log UNION: two partial updates to the same key with
-    /// DISJOINT columns (no base) merge into the union of their columns. update1
-    /// sets a=1 (omits b), update2 sets b=5 (omits a) → merged (a=1, b=5).
     #[test]
     fn test_partial_update_log_vs_log_union() {
         let mut buffer = build_partial_buffer();
@@ -6958,9 +5859,7 @@ mod tests {
         BufferedRecord::new_data(key.to_string(), batch, Some(OrderingValue::Long(ts)))
     }
 
-    /// A partial record carrying `_hoodie_record_key` + `ts` + `note` (omits `a`),
-    /// with ordering value = `ts`. Disjoint from `pu_event_partial`'s columns, so a
-    /// fold of the two is observable in both directions.
+    /// A partial record that carries `ts` and `note` and omits `a`, with ordering value = `ts`.
     fn pu_event_partial_note(key: &str, ts: i64, note: &str) -> BufferedRecord {
         let s = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
@@ -7059,10 +5958,7 @@ mod tests {
         );
     }
 
-    /// EVENT_TIME, log-vs-log: the HIGHER-ordering partial arrives FIRST, so the
-    /// second (stale) partial loses the ordering comparison. Java folds in both
-    /// directions, so the loser's unique column still lands: `a` from ts=9,
-    /// `note` from ts=2.
+    /// The higher ordering value arrives first; the second record loses and still fills `note`.
     #[test]
     fn test_partial_update_event_time_out_of_order_folds_loser_columns() {
         let mut buffer = build_pu_event_buffer();
@@ -7079,11 +5975,7 @@ mod tests {
         );
     }
 
-    /// Whether two log records fold does not depend on the projection. `k1`'s
-    /// later-arriving update carries `note` but not `a` and loses on ordering to
-    /// the earlier one, which carries `a` but not `note`. Against the data schema
-    /// the loser is partial and its `note` folds in, so a read projected to
-    /// `note` returns `late`, as the full read does, not the base file's `keep`.
+    /// The losing record's `note` folds in whether or not the read requests `a`.
     #[test]
     fn test_projection_does_not_change_whether_log_records_fold() {
         let note_of = |requested: Option<SchemaRef>| {
@@ -7132,10 +6024,8 @@ mod tests {
         assert_eq!(note_of(Some(projected)), "late");
     }
 
-    /// On the Avro JSON read path a full block is resolved to the required
-    /// schema, so a full record lacks the data-schema columns the read leaves
-    /// out. Judged partial against the data schema, it would take the fold and
-    /// skip the IGNORE_DEFAULTS fill, keeping the winner's null `payload`.
+    /// The records lack `region`, which the read leaves out. If that made them partial, they would
+    /// skip the IGNORE_DEFAULTS fill and keep the winner's null `payload`.
     #[test]
     fn test_json_path_full_records_under_a_projection_are_not_partial() {
         let data_json = r#"{"type":"record","name":"rec","fields":[
@@ -7216,9 +6106,7 @@ mod tests {
         assert_eq!(payloads.value(0), "full-value");
     }
 
-    /// The folded union carries the WINNER's ordering value: a later update at ts=5
-    /// must lose to a union whose winner sat at ts=9. Carrying the loser's ts=2
-    /// instead would let this update take over.
+    /// If the folded record carried the loser's ts=2, the third update would win.
     #[test]
     fn test_partial_update_event_time_fold_keeps_winner_ordering() {
         let mut buffer = build_pu_event_buffer();
@@ -7238,9 +6126,7 @@ mod tests {
         );
     }
 
-    /// EVENT_TIME, incoming wins: on a column BOTH partials carry, the winner's
-    /// value survives. The mirror of the stale-loses tests above, which use
-    /// disjoint columns and so cannot see the overlay direction at all.
+    /// Both records carry `a`; with disjoint columns the overlay direction would not show.
     #[test]
     fn test_partial_update_event_time_newer_wins_overlapping_column() {
         let mut buffer = build_pu_event_buffer();
@@ -7257,10 +6143,7 @@ mod tests {
         );
     }
 
-    /// EVENT_TIME, incoming wins: the folded union carries the WINNER's ordering
-    /// value, so a later write between the two loses. Mirrors
-    /// `test_partial_update_event_time_fold_keeps_winner_ordering`, which pins
-    /// the same property on the other arm.
+    /// `test_partial_update_event_time_fold_keeps_winner_ordering`, with the later record winning.
     #[test]
     fn test_partial_update_event_time_newer_wins_fold_keeps_winner_ordering() {
         let mut buffer = build_pu_event_buffer();
@@ -7280,10 +6163,7 @@ mod tests {
         );
     }
 
-    /// COMMIT_TIME_ORDERING is last-writer-wins, so a later partial update wins
-    /// even when its ordering value went DOWN. Without the short-circuit the
-    /// ordering comparison would hand it to the earlier record, which is
-    /// event-time behavior on a commit-time table.
+    /// Comparing the ordering values would pick the first record.
     #[test]
     fn test_partial_update_commit_time_later_write_wins_a_lower_ordering_value() {
         let mut buffer = build_pu_buffer("COMMIT_TIME_ORDERING");
@@ -7337,15 +6217,7 @@ mod tests {
         );
     }
 
-    /// An `IS_PARTIAL` log block carries Hudi meta columns
-    /// (`_hoodie_commit_time`, `_hoodie_record_key`, …) alongside the updated data
-    /// column. The projected reader (target) schema may have pruned those meta
-    /// columns, so the partial record can have AS MANY or MORE fields than the
-    /// target while still missing real data columns (here the `id` key). A
-    /// field-COUNT short-circuit misclassifies it as full, skips the overlay, and
-    /// fails in `reconcile_batch_to_schema` with "column 'id' missing" — the
-    /// `TestMergeIntoTable` "matched columns cast-ed" failure (`UPDATE SET ts`
-    /// only). `schema_is_partial` must detect it by field SET.
+    /// The meta columns give the record more fields than the target, so a count would miss this.
     #[test]
     fn test_schema_is_partial_detects_missing_field_despite_extra_meta_columns() {
         // Target (projected reader) schema: 3 data columns, key meta pruned out.
@@ -7419,11 +6291,7 @@ mod tests {
         out
     }
 
-    /// End-to-end through the buffer entry point: a partial batch fed via
-    /// `process_data_block` (not a hand-built BufferedRecord) flows through
-    /// `batch_to_buffered_records` into the merge and overlays onto the base row.
-    /// k1's `a` is updated from the narrow log block; its omitted `b` is kept from
-    /// base; k2 passes through untouched.
+    /// Goes through `process_data_block`, not a hand-built `BufferedRecord`.
     #[test]
     fn test_partial_update_end_to_end_via_process_data_block() {
         let mut buffer = build_partial_buffer();
@@ -7453,10 +6321,7 @@ mod tests {
         );
     }
 
-    /// A partial-block record and a full-block record winning rows of the same
-    /// base batch: the partial one keeps the base value of the column it omits
-    /// and the full one replaces its row. Also through the spill tier, where each
-    /// reloaded record carries a schema of its own.
+    /// Also with a spilled map, where each reloaded record carries a schema of its own.
     #[test]
     fn test_partial_and_full_records_win_rows_of_one_base_batch() {
         let mut configs: Vec<&[(&str, &str)]> = vec![&[]];
@@ -7508,9 +6373,6 @@ mod tests {
         }
     }
 
-    /// Partial-update + delete: a key with a buffered partial update that then
-    /// receives a (commit-time) delete is dropped from the output — the delete
-    /// short-circuits the overlay (deletes carry no columns to merge). k2 survives.
     #[test]
     fn test_partial_update_then_delete_drops_key() {
         let mut buffer = build_partial_buffer();
@@ -7540,9 +6402,6 @@ mod tests {
         );
     }
 
-    /// T4 — pins B5 (chunking math at the batch boundary).
-    /// Push DEFAULT_BATCH_SIZE+1 log-only records → iterator must emit exactly
-    /// two chunks: one of size DEFAULT_BATCH_SIZE, one of size 1.
     #[test]
     fn t4_buffered_chunks_at_batch_boundary() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -7577,12 +6436,7 @@ mod tests {
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, n, "no records lost in the drain phase");
 
-        // Log-only inserts drain in bounded `DEFAULT_BATCH_SIZE` chunks (/
-        // #42 review): still vectorized like (each chunk is a single
-        // `records_to_batch`, NOT the old per-row model), but capped so the drain no
-        // longer re-materializes the whole (possibly-spilled) map into one giant
-        // batch at once -- which would OOM at drain the very budget the spill
-        // enforces. n = DEFAULT_BATCH_SIZE + 1 -> two chunks: a full batch + 1 row.
+        // The drain is chunked so that a spilled map is not loaded back in one piece.
         assert_eq!(
             batches.len(),
             2,
@@ -7595,10 +6449,7 @@ mod tests {
             "no drain chunk exceeds DEFAULT_BATCH_SIZE"
         );
 
-        // Content equivalence across the chunk boundary: every input row must
-        // survive with its exact payload. A count-only check would pass a
-        // boundary defect that dropped one row while duplicating another, or
-        // corrupted a value — assert the full concatenated content instead.
+        // A row count alone would miss one row dropped and another duplicated.
         let concat = arrow::compute::concat_batches(&schema, batches.iter()).unwrap();
         let got = extract_records(&concat); // already sorted by key
         let expected: Vec<(String, i32, i64)> = (0..n)
@@ -7610,24 +6461,10 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // T5-T7: continue narrowing the q99 bug. T1-T4 ruled out the merge state
-    // machine itself. The remaining suspects are (a) the OutputConverter step
-    // production uses but my synthetic tests bypassed, (b) `records_to_batch`
-    // schema reconciliation when merge_schema disagrees with the records'
-    // actual schema, (c) EVENT_TIME_ORDERING (production's likely merge mode)
-    // through the streaming path.
-    // =========================================================================
+    // Output projection and a schema mismatch through the stream.
 
     use crate::file_group::reader_v2::output_converter::ProjectionConverter;
 
-    /// T5 — does the path through `OutputConverter::apply` lose rows?
-    ///
-    /// Production passes a `ProjectionConverter` to project the merge_schema
-    /// down to the requested columns. None of T1-T4 supplied a converter. T5
-    /// repeats T3's scenario (base + log merge) with a real converter that
-    /// drops the `ts` column, and verifies the merge rows survive the
-    /// projection step.
     #[test]
     fn t5_buffered_with_projection_output_converter() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -7643,9 +6480,7 @@ mod tests {
             arrow_array::RecordBatchIterator::new(vec![Ok(base)].into_iter(), merge_schema.clone());
         buffer.set_base_file_source(Box::new(reader));
 
-        // Project the 3-column merge schema down to 2 columns
-        // (_hoodie_record_key + counter, drop ts). Matches the shape of the
-        // ProjectionConverter production hands `new_buffered`.
+        // Drops `ts`, as a read's projection to the requested columns does.
         let target_schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("counter", DataType::Int32, false),
@@ -7678,15 +6513,7 @@ mod tests {
         }
     }
 
-    /// T6 — what happens if `merge_schema` has a column the records don't?
-    ///
-    /// `records_to_batch` (called inside the Buffered iterator each chunk)
-    /// calls `reconcile_batch_to_schema` whenever a record's batch schema
-    /// disagrees with the target. The reconcile path does
-    /// `batch.schema().index_of(target_field.name()).expect("column name must
-    /// exist in source batch")`. So a mismatch *panics*. T6 verifies whether
-    /// this is reachable from the streaming iterator (i.e. — would q99 see a
-    /// panic in production rather than 0 rows?).
+    /// The drain pads a nullable column that the records lack with null.
     #[test]
     fn t6_buffered_merge_schema_extra_column_fails_loudly() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -7697,8 +6524,7 @@ mod tests {
             .unwrap();
         assert_eq!(buffer.size(), 2);
 
-        // merge_schema has 4 columns, but the records carry only 3. Triggers
-        // the reconcile path (records' batch.schema() != merge_schema).
+        // merge_schema has 4 columns, but the records carry only 3.
         let bogus_schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("counter", DataType::Int32, false),
@@ -7719,15 +6545,11 @@ mod tests {
             DEFAULT_BATCH_SIZE,
         );
 
-        // Catch the panic from records_to_batch → reconcile_batch_to_schema.
-        // Either a panic OR an Err — but NOT a silent 0-row stream.
+        // Rows, an error or a panic are accepted; an empty stream without an error is not.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain(iter)));
 
         match result {
             Ok(chunks) => {
-                // Did not panic. Then we want to see an explicit Err in the
-                // stream, NOT a silent 0-row pass-through. If we see 0 chunks
-                // with no error — THAT is the q99 bug pattern.
                 let any_err = chunks.iter().any(|r| r.is_err());
                 let total_rows: usize = chunks
                     .iter()
@@ -7746,14 +6568,7 @@ mod tests {
         }
     }
 
-    // =========================================================================
-    // T9 — pin the q99 subset-projection bug: wider table_schema, subset
-    // requested_schema, base batches in the production parquet-sorted-projection
-    // order, log batches in the writer (= full table) schema. Verify the
-    // streaming output preserves rows AND column values match by name.
-    // Production symptom (q99 date_dim, ReadSchema=[d_date_sk,d_month_seq] vs
-    // table=34 cols): hudi-rs's stage 47 inputRows=0; Java's same plan: 73,049.
-    // =========================================================================
+    // A read of a subset of the columns: log batches still carry the full writer schema.
 
     fn build_wide_schema_buffer() -> KeyBasedFileGroupRecordBuffer {
         // Mimics a real Hudi table with hudi meta cols + 4 data cols.
@@ -7766,8 +6581,7 @@ mod tests {
             Field::new("c_label", DataType::Utf8, true),
             Field::new("d_ts", DataType::Int64, false),
         ]));
-        // The requested schema is a STRICT subset of the table, in a
-        // different order than the table layout.
+        // The requested schema is a strict subset of the table's.
         let requested_schema: Arc<Schema> = Arc::new(Schema::new(vec![
             Field::new("a_id", DataType::Int32, false),
             Field::new("b_count", DataType::Int32, false),
@@ -7833,11 +6647,7 @@ mod tests {
     }
 
     fn make_projected_base_batch(rows: &[(&str, i32, i32)]) -> RecordBatch {
-        // Mimics what the parquet reader emits in parquet-physical-index sorted
-        // order for required_schema = [a_id, b_count, _hoodie_record_key].
-        // In the table's column order, _hoodie_record_key is at index 1,
-        // a_id at index 3, b_count at index 4. Sorted: 1, 3, 4 →
-        // post-projection schema is [_hoodie_record_key, a_id, b_count].
+        // Columns in file order, as a parquet projection returns them: the record key comes first.
         let schema = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("a_id", DataType::Int32, false),
@@ -7857,13 +6667,6 @@ mod tests {
         .unwrap()
     }
 
-    /// T9 — base + log merge with subset-projection schema.
-    /// Production shape: log batches in writer (= full 7-col) schema, base
-    /// batches in parquet-sorted-projection (3-col) schema. Output goes
-    /// through OutputConverter projecting required→requested.
-    /// EXPECTED: 3 rows out, with a_id+b_count matching the LOG values
-    /// (commit-time-ordering, log wins) for overlapping keys.
-    /// If FAILS at 0 rows → reproduces the q99 production symptom.
     #[test]
     fn t9_subset_projection_log_plus_base_merge() {
         let mut buffer = build_wide_schema_buffer();
@@ -7879,18 +6682,14 @@ mod tests {
             .unwrap();
         assert_eq!(buffer.size(), 2, "two records in the buffer's map");
 
-        // Base file: 3 rows in parquet-sorted-projection (3-col) schema:
-        // [_hoodie_record_key, a_id, b_count]. k1+k2 overlap with the log
-        // (log should win), k3 is base-only.
+        // k1 and k2 overlap with the log, k3 is only in the base file.
         let base = make_projected_base_batch(&[("k1", 1, 1), ("k2", 2, 2), ("k3", 3, 3)]);
         let source_schema = base.schema();
         let reader =
             arrow_array::RecordBatchIterator::new(vec![Ok(base)].into_iter(), source_schema);
         buffer.set_base_file_source(Box::new(reader));
 
-        // Pull required_schema + the output converter that production uses.
-        // These come from the same schema_handler that the buffer was built
-        // from (cloned into reader_context).
+        // The merge schema and the output converter that a read uses.
         let required_schema = buffer
             .reader_context
             .schema_handler
@@ -7953,25 +6752,7 @@ mod tests {
         make_data_block(batch, instant)
     }
 
-    // =========================================================================
-    // T10 — pin the production q99 symptom: does Buffered iterator emit more
-    // than one chunk when the base file has > DEFAULT_BATCH_SIZE rows?
-    //
-    // Production observation (lin-diag-mor-nowarmup-q99):
-    //   date_dim base file has 73,049 rows
-    //   FG-SUMMARY shows chunks_in=1 rows_in=4096
-    //
-    // i.e. PostMergePredicateFilter saw the iterator emit EXACTLY ONE chunk
-    // of 4096 rows then stop. We need to know:
-    //   (a) does FileGroupMergeStream::Buffered correctly continue past
-    //       the first chunk when base_file_source has more rows?
-    //   (b) if YES — the production stop is downstream (Velox/FFI/Drop).
-    //   (c) if NO — the bug is here in the Buffered iterator.
-    //
-    // Strategy: empty log records map + base file source carrying
-    // DEFAULT_BATCH_SIZE * 2 + 100 = 8292 rows. Drive Buffered iterator,
-    // count chunks. Correct behavior = 3 chunks (4096 + 4096 + 100).
-    // =========================================================================
+    // A base batch larger than DEFAULT_BATCH_SIZE is not split: it becomes one chunk.
     #[test]
     fn t10_buffered_emits_multiple_chunks_when_base_exceeds_batch_size() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -8004,11 +6785,6 @@ mod tests {
             total, n,
             "all base rows must emerge (correctness — no row loss)"
         );
-        // vectorized — chunk count is dictated by the base source's
-        // own batch cadence. Test fixture provides a single 8292-row batch,
-        // so output is one chunk of 8292. (Production parquet stream emits
-        // row-group-by-row-group at ~4096 rows per group → output mirrors
-        // that natural cadence.)
         assert_eq!(
             batches.len(),
             1,
@@ -8017,16 +6793,7 @@ mod tests {
         assert_eq!(batches[0].num_rows(), n);
     }
 
-    /// T11 — companion to T10. Wraps the same Buffered iterator in a
-    /// minimal "always-false filter" — Rust analogue of
-    /// `cpp/src/lib.rs::PostMergePredicateFilter` with a 0-rows-pass filter.
-    /// Verifies the wrapper STILL emits chunks corresponding to each inner
-    /// chunk (just empty), and the inner iterator is driven to completion.
-    ///
-    /// If T11 emits exactly 3 (empty) chunks → wrapper + iterator are fine,
-    /// so production bug is in the FFI consumer (Velox `HudiSplitReader::next`
-    /// caller stopping on empty arrow batch). If T11 emits only 1 → bug
-    /// reproduces locally and is in the wrapper or iterator interaction.
+    /// A wrapper that empties every batch still gets every chunk of the stream.
     #[test]
     fn t11_wrapper_with_always_false_filter_drives_iterator_to_completion() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -8084,9 +6851,6 @@ mod tests {
             assert_eq!(b.num_rows(), 0, "filter rejected all rows in this chunk");
             emitted += 1;
         }
-        // vectorized — chunk count now mirrors the base source's
-        // cadence. Test fixture is one 8292-row source batch, so the inner
-        // iterator emits exactly one chunk, and the wrapper sees one too.
         assert_eq!(
             wrapped.chunks_in, 1,
             "inner iterator called once for the single source batch"
@@ -8094,22 +6858,8 @@ mod tests {
         assert_eq!(emitted, 1);
     }
 
-    // =========================================================================
-    // V1, V2 — vectorized merge regression tests.
-    //
-    // These pin the new `next_merged_base_batch` + `drain_log_only_inserts`
-    // path. The legacy `merge_and_collect` path (covered by Phase A/B/C +
-    // T1-T9 above) is still in place for back-compat, but the FFI streaming
-    // path now goes through the vectorized kernel.
-    // =========================================================================
+    // The vectorized base merge and the log-only drain.
 
-    /// V1 — multi-batch base source preserves rowcount AND values across
-    /// chunk boundaries on the vectorized path.
-    ///
-    /// Setup: 3 base batches, second-largest in the middle, log map carries
-    /// updates for one key in each batch + one log-only insert.
-    /// Expectation: output rowcount = (sum of base batch rows) + 1 log-only.
-    /// Per-key contents: log values win for the overlapped keys.
     #[test]
     fn v1_vectorized_multi_batch_base_with_log_overlap() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -8161,10 +6911,7 @@ mod tests {
         assert_eq!(records[6], ("z".to_string(), 999, 999)); // log-only insert
     }
 
-    /// V2 — a base batch entirely dropped by log-side deletes still
-    /// produces NO output chunk (vectorized path correctly skips empty
-    /// post-filter batches; iterator's loop falls through to the next
-    /// source batch).
+    /// The stream skips a merged batch without rows and goes on to the next base batch.
     #[test]
     fn v2_vectorized_base_batch_all_deleted_no_chunk_emitted() {
         let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
@@ -8198,9 +6945,6 @@ mod tests {
         );
         let batches = drain_streaming(iter);
 
-        // Only one non-empty chunk: batch 2 with c=base. Batch 1 was fully
-        // deleted (every base row matched a log delete) so the iterator
-        // produced no chunk for it.
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 1, "only base batch 2's row 'c' survives");
         let concat = arrow::compute::concat_batches(&schema, &batches).unwrap();
@@ -8208,11 +6952,7 @@ mod tests {
         assert_eq!(records[0], ("c".to_string(), 3, 3));
     }
 
-    /// T7 — drive the streaming path with EVENT_TIME_ORDERING (production's
-    /// likely merge mode). Mirrors the existing `test_read_with_event_time_ordering`
-    /// (which uses `merge_and_collect`) but through `new_buffered`. If the
-    /// streaming path filters records differently from the bulk path under
-    /// event-time ordering, this will surface it.
+    /// The stream counterpart of `test_read_with_event_time_ordering`.
     #[test]
     fn t7_buffered_event_time_ordering_matches_bulk() {
         let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
@@ -8253,23 +6993,7 @@ mod tests {
         assert_eq!(records[2], ("3".to_string(), 1, 2));
     }
 
-    // =========================================================================
-    // GAP repro — PostgresDebeziumAvroPayload "toasted" / unavailable-value
-    // partial update (v6 postgres-payload support).
-    //
-    // PostgresDebeziumAvroPayload decomposes into three merge rules:
-    //   1. delete:  `_change_operation_type` == "d"  (≈ custom delete marker — supported)
-    //   2. ordering: precombine by `_event_lsn` (Long, higher wins) (≈ EVENT_TIME — supported)
-    //   3. TOASTED: if an incoming STRING/BYTES column equals the sentinel
-    //      `__debezium_unavailable_value`, the merged row must KEEP the prior
-    //      (base) value for that column (Postgres TOAST / FILL_UNAVAILABLE).
-    //
-    // Rule 3 is implemented via `fill_unavailable_from_base` (gated on the
-    // `hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value` config):
-    // when a winning log column equals the sentinel, the prior base value is
-    // kept. This test asserts that Postgres semantics: without the rule the log
-    // wins wholesale and the sentinel string leaks into the output.
-    // =========================================================================
+    // Postgres tables fed by Debezium: a marker stands for a value the source did not capture.
 
     /// EVENT_TIME (LSN-ordered) buffer over a minimal Debezium-shaped table:
     /// `(_hoodie_record_key, val, _event_lsn)`, precombine = `_event_lsn`.
@@ -8284,9 +7008,7 @@ mod tests {
             HudiTableConfig::OrderingFields.as_ref().to_string(),
             "_event_lsn".to_string(),
         );
-        // PostgresDebeziumAvroPayload partial-update config (as Hudi's
-        // HoodieTableConfig auto-derives it): toasted columns carrying this
-        // sentinel keep the prior base value.
+        // A column that holds this marker keeps the prior value.
         ctx.hoodie_reader_config.insert(
             "hoodie.record.merge.property.hoodie.write.partial.update.unavailable.value"
                 .to_string(),
@@ -8339,9 +7061,7 @@ mod tests {
         const SENTINEL: &str = "__debezium_unavailable_value";
         let mut buffer = build_debezium_event_time_buffer();
 
-        // Log records carry the newer LSN (20) so they win the merge:
-        //   k1 — TOASTED update: `val` is the sentinel (only `_event_lsn` changed)
-        //   k2 — ordinary update: a real new `val`
+        // Both log records win by LSN. `val` is the marker for k1 and a real value for k2.
         let log = debezium_batch(&[("k1", SENTINEL, 20), ("k2", "updated_k2", 20)]);
         buffer
             .process_data_block(&mut make_data_block_inline(log, "i1"))
@@ -8406,9 +7126,8 @@ mod tests {
         );
     }
 
-    /// A toasted log record with no base row and no earlier log record has
-    /// nothing to fill the sentinel from, so it keeps it, as in Hudi Java. An
-    /// incremental read of only the update's commit reaches this.
+    /// Nothing to fill the marker from, so it stays, as in Java. An incremental read of only the
+    /// update's commit reaches this.
     #[test]
     fn test_toasted_log_only_insert_with_no_prior_keeps_sentinel() {
         const SENTINEL: &str = "__debezium_unavailable_value";
@@ -8449,14 +7168,6 @@ mod tests {
             .unwrap();
         assert_eq!(batches, vec![debezium_batch(&[("k_new", SENTINEL, 20)])]);
     }
-
-    // =========================================================================
-    // Composite (multi-field) ordering — MySqlDebeziumAvroPayload's
-    // `(_event_bin_file, _event_pos)`. The merge must compare the ordering
-    // lexicographically field-by-field (file first, then pos), so a record with
-    // a higher binlog file wins even if its position is lower. Exercises the
-    // `OrderingValue::Composite` path end-to-end through the vectorized merge.
-    // =========================================================================
 
     /// EVENT_TIME buffer over `(_hoodie_record_key, val, _event_bin_file, _event_pos)`
     /// with a two-field ordering — the MySql Debezium shape.
@@ -8525,9 +7236,7 @@ mod tests {
     fn composite_ordering_compares_file_then_pos() {
         let mut buffer = build_mysql_composite_buffer();
 
-        // Log records:
-        //   k1 — OLDER than base (same file, lower pos) → base must win
-        //   k2 — NEWER than base (higher file, even though lower pos) → log wins
+        // k1 is older than the base by position, k2 is newer by file despite a lower position.
         let log = mysql_batch(&[
             ("k1", "log_k1", "bin.0001", 499),
             ("k2", "log_k2", "bin.0002", 10),

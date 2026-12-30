@@ -17,23 +17,8 @@
  * under the License.
  */
 
-//! Record buffer loading: selects a buffer strategy, then populates the buffer
-//! by scanning the file slice's log files.
-//!
-//! Mirrors:
-//! - `FileGroupRecordBufferLoader` (Java interface)
-//! - `LogScanningRecordBufferLoader` (Java abstract class)
-//! - `DefaultFileGroupRecordBufferLoader` (Java impl)
-//!
-//! ## Call stack (matching Java 1:1):
-//! ```text
-//! DefaultFileGroupRecordBufferLoader.getRecordBuffer()
-//!   ├─ new KeyBasedFileGroupRecordBuffer(...)
-//!   └─ scanLogFiles(readerContext, storage, inputSplit, ..., recordBuffer)
-//!        └─ HoodieMergedLogRecordReader.newBuilder()...build()
-//!             └─ performScan()
-//!                  └─ BaseHoodieLogRecordReader.scanInternal()
-//! ```
+//! Picks the record buffer for a file slice and fills it by scanning the slice's log files.
+//! Mirrors Java's `DefaultFileGroupRecordBufferLoader` and `LogScanningRecordBufferLoader`.
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -56,21 +41,15 @@ use arrow_array::RecordBatch;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use std::sync::Arc;
 
-/// Result of loading a record buffer.
-///
-/// Mirrors Java's `Pair<HoodieFileGroupRecordBuffer<T>, List<String>>`.
+/// A filled record buffer, and the instants of the log blocks that went into it.
 pub struct RecordBufferLoadResult {
     pub record_buffer: Box<dyn HoodieFileGroupRecordBuffer>,
     pub valid_block_instants: Vec<String>,
 }
 
-/// Trait for loading file group record buffers.
-///
-/// Mirrors Java's `FileGroupRecordBufferLoader<T>` interface.
+/// Loads a record buffer. Mirrors Java's `FileGroupRecordBufferLoader`.
 pub trait FileGroupRecordBufferLoader: Send + Sync + std::fmt::Debug {
-    /// Create and populate a record buffer for the given input split.
-    ///
-    /// Mirrors Java's `getRecordBuffer(...)`.
+    /// Creates the record buffer for `input_split` and fills it from the split's log files.
     fn get_record_buffer(
         &self,
         reader_context: Arc<ReaderContext>,
@@ -81,19 +60,7 @@ pub trait FileGroupRecordBufferLoader: Send + Sync + std::fmt::Debug {
     ) -> impl std::future::Future<Output = Result<RecordBufferLoadResult>> + Send;
 }
 
-/// Default file group record buffer loader.
-///
-/// Mirrors Java's `DefaultFileGroupRecordBufferLoader<T>` (singleton).
-/// Extends `LogScanningRecordBufferLoader` (the `scan_log_files` method).
-/// Implements `FileGroupRecordBufferLoader<T>`.
-///
-/// ## Buffer strategy selection:
-/// ```text
-/// is_skip_merge?  → unmerged log stream
-/// sort_outputs?   → SortedKeyBasedFileGroupRecordBuffer (not implemented)
-/// use_record_position && base_file?  → PositionBasedFileGroupRecordBuffer ★
-/// DEFAULT         → KeyBasedFileGroupRecordBuffer ★
-/// ```
+/// The default loader. Mirrors Java's `DefaultFileGroupRecordBufferLoader`.
 #[derive(Debug)]
 pub struct DefaultFileGroupRecordBufferLoader;
 
@@ -102,9 +69,8 @@ impl DefaultFileGroupRecordBufferLoader {
         Self
     }
 
-    /// Open the skip-merge log stream. Data blocks preserve physical row
-    /// order and stored operations. Delete blocks carry only keys, so the
-    /// unmerged reader skips them. Decode one block at a time.
+    /// Streams the log rows of a skip-merge read, oldest block first, one block at a time.
+    /// Delete blocks hold no rows, so they are skipped.
     pub(crate) async fn load_unmerged_logs(
         context: &ReaderContext,
         storage: Arc<Storage>,
@@ -153,12 +119,7 @@ impl Default for DefaultFileGroupRecordBufferLoader {
 }
 
 impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
-    /// Mirrors Java's `DefaultFileGroupRecordBufferLoader.getRecordBuffer(...)`.
-    ///
-    /// Steps:
-    /// 1. Create UpdateProcessor
-    /// 2. Instantiate buffer (strategy selection — only KeyBased for now)
-    /// 3. Call `scanLogFiles()` to populate the buffer
+    /// Refuses an unsupported merge mode, picks the buffer, then scans the logs into it.
     async fn get_record_buffer(
         &self,
         reader_context: Arc<ReaderContext>,
@@ -167,28 +128,14 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
         reader_parameters: &ReaderParameters,
         read_stats: &mut HoodieReadStats,
     ) -> Result<RecordBufferLoadResult> {
-        // Use merge mode from reader context directly (mirrors Java:
-        // readerContext.getMergeMode()). Normalize to upper-case so the gate
-        // below, the record-merger factory (reached via the buffer), and the
-        // schema handler (which already compares case-insensitively) agree on
-        // one spelling — Java's `getMergeMode` is likewise case-insensitive.
+        // Upper case, so that the gate below and the merger factory see one spelling.
         let merge_mode = if reader_context.merge_mode.is_empty() {
             "COMMIT_TIME_ORDERING".to_string()
         } else {
             reader_context.merge_mode.to_uppercase()
         };
 
-        // Guard: COMMIT_TIME_ORDERING and EVENT_TIME_ORDERING are supported on the
-        // MOR scan path. This is the single chokepoint where the configured merge
-        // mode flows into record-buffer construction, so the gate lives here.
-        // EVENT_TIME_ORDERING: the KeyBasedFileGroupRecordBuffer builds
-        // the EventTimeRecordMerger via BufferedRecordMergerFactory and merges
-        // base-vs-log by ordering value (the base record carries its ordering
-        // value — see KeyBasedFileGroupRecordBuffer::has_next_base_record_at).
-        // CUSTOM is admitted only when the table's payload class names a merger
-        // this crate implements; the same resolution decides the schema handler's
-        // gate and the record-merger factory's, so all three agree or all three
-        // refuse.
+        // An unsupported mode is refused, because another merge rule would return wrong rows.
         match merge_mode.as_str() {
             "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING" => {}
             "CUSTOM" if resolve_custom_merger(&reader_context.table_config).is_some() => {}
@@ -212,7 +159,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
         );
 
         // STEP: Instantiate buffer (strategy selection)
-        // Mirrors Java's DefaultFileGroupRecordBufferLoader.getRecordBuffer() lines 67-80.
+        // Mirrors Java's DefaultFileGroupRecordBufferLoader.getRecordBuffer().
         let record_buffer: Box<dyn HoodieFileGroupRecordBuffer> = if reader_parameters.sort_output {
             return Err(crate::error::CoreError::Unsupported(
                 "SortedKeyBasedFileGroupRecordBuffer (sort_output mode) is not yet implemented"
@@ -224,23 +171,8 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
             && input_split.base_file_commit_time.is_some()
             && base_file_is_parquet(&reader_context.base_file_format)
         {
-            // Position-based merge: match base rows to log records by base-file
-            // row position (Java PositionBasedFileGroupRecordBuffer). This gate
-            // MUST match HoodieFileGroupReader::use_record_position() (which
-            // decides whether the base read attaches the row-index column):
-            // MOR-with-logs (implied here — skip-merge is handled above and this
-            // arm is only reached when there are log records to merge) + a
-            // parquet base file. A mismatch would build a position buffer for a
-            // base source that lacks the row-index column. The base file's
-            // commit time (validated present by the gate) is used to check
-            // log-block position headers. When it is absent (e.g. the FFI could
-            // not parse it from the base file name), this arm is skipped and the
-            // read falls through to key-based merge — which is always correct
-            // and needs no commit time — rather than erroring. Position merge
-            // also falls back to key-based at runtime when a block's positions
-            // are unavailable.
-            // Gated on `is_some()` above, so this never errors; kept as a
-            // non-panicking guard rather than an `expect()` (library code).
+            // Must match `HoodieFileGroupReader::use_record_position`, which attaches the
+            // row-index column that this buffer reads.
             let base_file_instant_time =
                 input_split.base_file_commit_time.clone().ok_or_else(|| {
                     crate::error::CoreError::ReadFileSliceError(
@@ -273,13 +205,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
         )
         .await?;
 
-        // STEP: compact sparsely-pinned source batches before the drain (the
-        // batch-pinning safety valve). After log scanning the merge map holds
-        // zero-copy BatchRefs that each pin their whole source batch; this
-        // releases the dead-row memory of any source batch whose survivors fell
-        // below the compaction threshold. A no-op for buffers that don't hold
-        // batch refs, and for the common case where survivors keep most batches
-        // well-populated.
+        // Releases source batches that only a few surviving records still pin.
         populated_buffer.compact_pinned_batches()?;
 
         // Populate read stats from scan stats
@@ -307,12 +233,8 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
     }
 }
 
-/// Scan log files and populate the record buffer.
-///
-/// Mirrors Java's `LogScanningRecordBufferLoader.scanLogFiles(...)`.
-///
-/// Builds a `HoodieMergedLogRecordReader` via builder, which calls
-/// `performScan()` → `scanInternal()` during construction.
+/// Scans the split's log files into `record_buffer`. Mirrors Java's
+/// `LogScanningRecordBufferLoader.scanLogFiles`.
 async fn scan_log_files(
     reader_context: Arc<ReaderContext>,
     storage: Arc<Storage>,
@@ -329,30 +251,13 @@ async fn scan_log_files(
         return Ok((record_buffer, Vec::new(), stats));
     }
 
-    // Mirrors Java:
-    // HoodieMergedLogRecordReader.newBuilder()
-    //     .withHoodieReaderContext(readerContext)
-    //     .withStorage(storage)
-    //     .withLogFiles(inputSplit.getLogFiles())
-    //     .withInstantRange(readerContext.getInstantRange())
-    //     .withRecordBuffer(recordBuffer)
-    //     .withAllowInflightInstants(readerParameters.allowInflightInstants())
-    //     .build()
-    // An empty watermark must mean "no upper bound" (read the full snapshot),
-    // NOT "every block is in the future". Gate 2 filters log blocks with a
-    // lexicographic `instant_time > latest_instant_time`; passing "" through
-    // makes that true for EVERY block, silently dropping ALL log records and
-    // returning base-file-only data with no error. Default empty to the
-    // far-future sentinel so a missing watermark reads everything (Java's
-    // behavior), matching the no-watermark default downstream.
+    // Empty means no upper bound. Passed on as is, it would make every block a future block.
     let latest_instant_time = if reader_context.latest_commit_time.is_empty() {
         crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string()
     } else {
         reader_context.latest_commit_time.clone()
     };
-    // C-INFLIGHT-DELTA: forward the Gate-3 completed/inflight inputs the FFI
-    // bridge stashed on the reader context (mirroring how instant_range rides
-    // on it). `None` for v8+/incremental/non-gated reads leaves Gate 3 a no-op.
+    // `None` leaves the completion gate off.
     let completion_gate_inputs = reader_context.completion_gate_inputs.clone();
     let reader = HoodieMergedLogRecordReader::new_builder()
         .with_reader_context(reader_context)
@@ -370,12 +275,8 @@ async fn scan_log_files(
     Ok(reader.into_parts())
 }
 
-/// Whether a base file of the given format is a parquet file. Position-based
-/// merge is only valid for parquet base files (the row-index column comes from
-/// a parquet virtual row-number column). An empty format string is treated as
-/// parquet — hudi-rs's default and only base-file format. Shared by the loader's
-/// buffer-selection gate and `HoodieFileGroupReader::use_record_position()` so
-/// the two decisions cannot diverge.
+/// Whether a base file of this format is parquet; an unset format counts as parquet.
+/// `HoodieFileGroupReader::use_record_position` shares it, so the two gates agree.
 pub(crate) fn base_file_is_parquet(base_file_format: &str) -> bool {
     base_file_format.is_empty() || base_file_format.eq_ignore_ascii_case("parquet")
 }
@@ -409,9 +310,8 @@ mod tests {
         Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap()
     }
 
-    /// The loader's error, or a panic naming the caller's expectation. The
-    /// success value holds trait objects and has no `Debug`, so it cannot go
-    /// through `expect_err`.
+    /// The loader's error, or a panic with `expected`. The success value has no `Debug`, so
+    /// `expect_err` does not work here.
     async fn load_err(ctx: ReaderContext, params: ReaderParameters, expected: &str) -> CoreError {
         let mut stats = HoodieReadStats::default();
         match DefaultFileGroupRecordBufferLoader::new()
@@ -423,10 +323,7 @@ mod tests {
         }
     }
 
-    /// A merge mode this reader cannot honor is refused by name, at the one
-    /// chokepoint where the configured mode reaches buffer construction.
-    /// Silently merging a `CUSTOM` table with the built-in merger would drop its
-    /// deletes, so the refusal is the point.
+    /// Merging a `CUSTOM` table by an ordering rule would return wrong rows.
     #[tokio::test]
     async fn test_get_record_buffer_unsupported_merge_mode_is_refused_by_name() {
         let err = load_err(
@@ -445,9 +342,7 @@ mod tests {
     /// case is not mistaken for an unsupported one.
     #[tokio::test]
     async fn test_get_record_buffer_merge_mode_is_case_insensitive() {
-        // Reaches the log scan (and fails there on a missing file) rather than
-        // being refused at the gate — which is what distinguishes "accepted" from
-        // "rejected" without needing a real log file.
+        // Failing later, on the missing log file, shows that the gate accepted the mode.
         let err = load_err(
             context_with("event_time_ordering"),
             ReaderParameters::default(),
@@ -496,10 +391,7 @@ mod tests {
         );
     }
 
-    /// The position-merge gate shares this predicate with
-    /// `HoodieFileGroupReader::use_record_position`, so the buffer choice and the
-    /// base read's row-index column cannot disagree about what a parquet base
-    /// file is. An unset format is parquet — hudi-rs's default.
+    /// `HoodieFileGroupReader::use_record_position` relies on the same predicate.
     #[test]
     fn test_base_file_is_parquet_accepts_unset_and_any_casing() {
         assert!(base_file_is_parquet(""));

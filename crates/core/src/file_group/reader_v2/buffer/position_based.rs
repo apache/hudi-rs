@@ -17,53 +17,8 @@
  * under the License.
  */
 
-//! Position-based file-group record buffer.
-//!
-//! Mirrors Java `org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer`,
-//! which `extends KeyBasedFileGroupRecordBuffer`. Instead of keying the merge
-//! map by record key, it keys it by each log record's **position in the base
-//! file** — the row index recorded in the log block's `RECORD_POSITIONS` header.
-//! Base rows are matched to log records by their physical position (read from
-//! the synthetic row-index column attached to the base read), which is cheaper
-//! than key extraction + string hashing and is the layout Spark writes when
-//! `hoodie.merge.use.record.positions` is enabled.
-//!
-//! ## Composition
-//!
-//! Java extends the key-based buffer; here we **compose** it
-//! ([`inner`](PositionBasedFileGroupRecordBuffer::inner)) and reuse its
-//! vectorized/scalar merge kernels via the [`BaseMatch`] parameter, so the merge
-//! logic (winner selection, keep-mask, reconcile, update stats, spill map) is
-//! shared rather than duplicated. Positions are encoded as decimal-string map
-//! keys in the existing `String`-keyed spillable map; the map holds a single key
-//! domain at any instant — positions before fallback, record keys after.
-//!
-//! ## Vectorized position-based merge
-//!
-//! Under commit-time or event-time ordering, with no partial-update rule and no
-//! delete marker other than `_hoodie_is_deleted`, a log record at a position
-//! either replaces the base row there whole or leaves it, and a delete either
-//! removes it or is obsolete. While that holds, log blocks are kept as they
-//! arrive instead of being turned into records one by one. When the base is
-//! read, they are folded in log order into one sorted position list: under
-//! commit-time ordering a later block wins, under event-time ordering the fold
-//! follows the event-time merger's rules on each record's ordering value. Each
-//! base batch is then merged by finding that list's positions among the batch's
-//! row positions. Under event-time ordering the base row's ordering value is
-//! read only at those matched rows and compared with the log record's. The rows
-//! the log wins are masked out and the log rows that replace them are gathered
-//! in one call. The record map is never touched. Anything outside
-//! those conditions (a partial block, a block without usable positions, a
-//! caller using the row-at-a-time path) replays the kept blocks into the map
-//! and continues the ordinary way.
-//!
-//! ## Fallback to key-based
-//!
-//! When a log block has no valid positions (missing / mismatched base-file
-//! instant, or an empty bitmap), the buffer permanently switches to key-based
-//! merge for the rest of the scan: it re-keys every already-buffered record from
-//! its position to its record key and delegates subsequent processing to the
-//! key-based super methods. This mirrors Java `fallbackToKeyBasedBuffer`.
+//! Record buffer that matches base rows to log records by row position in the base file.
+//! Mirrors Java's `PositionBasedFileGroupRecordBuffer`, wrapping the key-based buffer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,33 +48,25 @@ use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::update_processor::UpdateStats;
 use crate::util::arrow::nested_column;
 
-/// A merge buffer that matches base rows to log records by base-file row
-/// position. See the module docs. Wraps a [`KeyBasedFileGroupRecordBuffer`] and
-/// falls back to it when positions are unavailable.
+/// Merges by base-file row position through a wrapped [`KeyBasedFileGroupRecordBuffer`], and
+/// falls back to merging by record key when a block's positions cannot be used.
 #[derive(Debug)]
 pub struct PositionBasedFileGroupRecordBuffer {
-    /// The key-based buffer whose merge kernels/state this reuses. After a
-    /// fallback its records map holds record-key entries (position entries
-    /// otherwise).
+    /// Holds the record map and the merge kernels. The map is keyed by position until a
+    /// fallback, and by record key after it.
     inner: KeyBasedFileGroupRecordBuffer,
-    /// Commit/instant time of the base file being merged. Positions in a log
-    /// block are only usable when the block's
-    /// `BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS` header equals this.
+    /// Commit time of the base file. A block's positions hold only when its
+    /// `BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS` header equals it.
     base_file_instant_time: String,
-    /// Whether to still merge by position. Set true at construction; flipped
-    /// false permanently on the first fallback (mirrors Java
-    /// `readerContext.setShouldMergeUseRecordPosition(false)`).
+    /// Whether the merge is still by position. The first fallback clears it for good.
     should_use_position: bool,
-    /// Set during fallback when a position-only delete (a delete record without
-    /// a usable record key) could not be re-keyed and must keep being matched by
-    /// position. Effectively unreachable in hudi-rs (delete blocks always carry
-    /// record keys), but tracked for parity with Java's hybrid strategy.
+    /// Java's strategy for deletes that have a position but no record key. Nothing sets it.
     needs_hybrid_strategy: bool,
-    /// Position-only deletes retained across a fallback (see
-    /// [`needs_hybrid_strategy`](Self::needs_hybrid_strategy)).
+    /// The deletes of [`needs_hybrid_strategy`](Self::needs_hybrid_strategy), by position.
+    /// Always empty.
     hybrid_deletes: HashMap<u64, BufferedRecord>,
-    /// The vectorized merge's state while it applies (see the module docs);
-    /// `None` once the buffer merges through the record map.
+    /// The vectorized merge's state while it applies; `None` once the buffer
+    /// merges through the record map.
     vectorized: Option<VectorizedPositionMerge>,
 }
 
@@ -128,19 +75,16 @@ pub struct PositionBasedFileGroupRecordBuffer {
 struct VectorizedPositionMerge {
     blocks: Vec<PositionMergeBlock>,
     index: Option<PositionMergeIndex>,
-    /// Bytes kept so far: the log batches, [`POSITION_MERGE_ENTRY_BYTES`] for
-    /// each of their records, and the ordering values the position list copies
-    /// out of them (see [`owned_ordering_bytes`]).
+    /// Bytes kept: the log batches, [`POSITION_MERGE_ENTRY_BYTES`] per record, the copied
+    /// ordering values and, once the index is built, the reconciled copies.
     bytes: usize,
-    /// The merge map's in-memory budget, or its hard cap when that is lower.
-    /// The kept blocks can't spill, so past this they are handed to the record
-    /// map, which spills or fails as it does for any other merge.
+    /// The merge map's memory budget, or its hard cap when that is lower. Kept blocks cannot
+    /// spill, so past it they go to the record map.
     budget: u64,
 }
 
-/// Bytes [`reconcile_batch_to_schema`] copies out of `batch`: each column whose
-/// type differs from `target`'s, at the target type's width when it has one,
-/// and a number written out as text at an offset and up to 40 characters.
+/// Estimated bytes that [`reconcile_batch_to_schema`] copies: the columns of `batch` whose
+/// type differs from `target`'s. A number written as text takes up to 40 characters.
 fn reconcile_copy_bytes(batch: &RecordBatch, target: &arrow_schema::Schema) -> usize {
     let schema = batch.schema();
     target
@@ -164,16 +108,13 @@ fn reconcile_copy_bytes(batch: &RecordBatch, target: &arrow_schema::Schema) -> u
         .sum()
 }
 
-/// Bytes charged for each kept log record on top of its batch: its position,
-/// and its share of the position list at the list's largest, while it is being
-/// built.
+/// Bytes charged for each kept log record on top of its batch: its position, and twice its
+/// entry in the position list, for the time in which the list is built.
 const POSITION_MERGE_ENTRY_BYTES: usize = std::mem::size_of::<u64>()
     + 2 * std::mem::size_of::<(u64, (PositionMergeSlot, Option<OrderingValue>))>();
 
-/// Heap bytes the position list takes for the event-time ordering values of a
-/// kept block's records, on top of [`POSITION_MERGE_ENTRY_BYTES`]. A string
-/// ordering value is copied out of its batch and a composite one owns its
-/// elements, so the batch bytes do not cover either.
+/// Heap bytes of the event-time ordering values that the position list copies out of a
+/// block: string values, and the elements of composite ones.
 fn owned_ordering_bytes(block: &PositionMergeBlock, ordering_fields: &[String]) -> usize {
     let composite = if ordering_fields.len() > 1 {
         ordering_fields.len() * std::mem::size_of::<OrderingValue>()
@@ -206,9 +147,7 @@ fn owned_ordering_bytes(block: &PositionMergeBlock, ordering_fields: &[String]) 
     }
 }
 
-/// The bytes of the string values in a column, including those nested in the
-/// structs, unions and lists a delete block's ordering column is made of; 0
-/// for a column without strings.
+/// Bytes of the string values in a column, nested ones included; 0 without strings.
 fn string_value_bytes(column: &dyn Array) -> usize {
     match column.data_type() {
         DataType::Utf8 => {
@@ -278,10 +217,8 @@ struct PositionMergeIndex {
 }
 
 impl PositionBasedFileGroupRecordBuffer {
-    /// Construct a position-based buffer. `base_file_instant_time` is the commit
-    /// time of the base file in this file slice (Java passes
-    /// `baseFile.getCommitTime()`), used to validate that a block's positions
-    /// were computed against this base file.
+    /// Creates the buffer. `base_file_instant_time` is the commit time of the slice's base file,
+    /// which a block has to name for its positions to be used.
     pub fn new(
         reader_context: Arc<ReaderContext>,
         merge_mode: String,
@@ -317,9 +254,7 @@ impl PositionBasedFileGroupRecordBuffer {
         })
     }
 
-    /// The map key for a base-file position: its decimal string. Positions and
-    /// record keys never share the map at the same time (positions before
-    /// fallback, record keys after), so the string domains do not collide.
+    /// The map key of a position: its decimal string.
     fn position_key(position: u64) -> String {
         position.to_string()
     }
@@ -332,10 +267,8 @@ impl PositionBasedFileGroupRecordBuffer {
         }
     }
 
-    /// [`Self::note_position`] for a map key handed in from outside the
-    /// block loops. While the buffer merges by position every key is a
-    /// decimal position. A key that does not parse can't be skipped safely,
-    /// so the filter is dropped and every base row is looked up.
+    /// [`Self::note_position`] for a key from outside the block loops. A key that is not a
+    /// position drops the filter, so that every base row is looked up.
     fn note_position_key(&mut self, key: &str) {
         if !self.should_use_position {
             return;
@@ -351,21 +284,13 @@ impl PositionBasedFileGroupRecordBuffer {
         let mut pos_idx = 0usize;
         for batch in batches {
             let batch = Arc::new(batch);
-            // `record_context` and `base.delete_context` are disjoint fields of
-            // `inner`, so these two immutable borrows coexist; the owned
-            // `records` Vec ends both borrows before the `&mut` calls below.
+            // The owned `records` end both borrows of `inner` before the `&mut` calls below.
             let records = self
                 .inner
                 .record_context
                 .batch_to_buffered_records(&batch, self.inner.base.delete_context.as_ref())?;
-            // Index-zip: `positions[pos_idx]` is the base-file position of the
-            // `pos_idx`-th record in file order. `decode_record_positions`
-            // returns the Roaring64 bitmap ascending, so this pairing is only
-            // correct because the Hudi writer emits records within a block in
-            // ascending base-position order, the same invariant Java's
-            // `PositionBasedFileGroupRecordBuffer` relies on with
-            // `recordPositions.get(recordIndex++)`. The caller checked that the
-            // counts agree.
+            // Positions are ascending, and writers sort a block's records by position, so the n-th
+            // position belongs to the n-th record.
             for (_record_key, record) in records {
                 let position = positions[pos_idx];
                 pos_idx += 1;
@@ -393,9 +318,7 @@ impl PositionBasedFileGroupRecordBuffer {
             for (record_key, ordering_value) in delete_entries {
                 let position = positions[pos_idx];
                 pos_idx += 1;
-                // Java sets the record key on the delete so a later fallback
-                // can re-key it; `DeleteRecord` carries it, and
-                // `process_next_deleted_record` keys the map by position.
+                // Keyed by position; the delete keeps its record key for a later fallback.
                 let delete_record = DeleteRecord {
                     record_key,
                     ordering_value,
@@ -408,9 +331,8 @@ impl PositionBasedFileGroupRecordBuffer {
         Ok(())
     }
 
-    /// Keep a block for the vectorized merge, or buffer it in the record map when
-    /// the vectorized merge no longer applies. Past the merge map's budget or
-    /// hard cap the kept blocks move to the record map, which enforces both.
+    /// Keeps a block for the vectorized merge while that applies and fits the budget, and
+    /// otherwise buffers it in the record map.
     fn keep_or_ingest(&mut self, block: PositionMergeBlock, bytes: usize) -> Result<()> {
         let ordering_bytes = if self.vectorized.is_some()
             && self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING"
@@ -441,11 +363,8 @@ impl PositionBasedFileGroupRecordBuffer {
         }
     }
 
-    /// Leave the vectorized merge: buffer the kept blocks in the record map, in the
-    /// order they arrived, and merge through it from here on. Only valid while
-    /// the blocks are still kept: once they are folded into the position list
-    /// (the first base batch, or the drain, folds them), there are no blocks
-    /// left to replay and leaving is an error.
+    /// Leaves the vectorized merge by replaying the kept blocks into the record map, in arrival
+    /// order. An error once the position list is built, because the blocks are gone by then.
     fn leave_position_merge(&mut self) -> Result<()> {
         let Some(vectorized) = self.vectorized.take() else {
             return Ok(());
@@ -469,10 +388,8 @@ impl PositionBasedFileGroupRecordBuffer {
         Ok(())
     }
 
-    /// Fold the kept blocks into the sorted position list, the first time the
-    /// base is merged. Returns `false`, after leaving the vectorized merge, when a
-    /// data block can't take the vectorized merge: one that lacks a column of the
-    /// merge schema is partial in all but name.
+    /// Folds the kept blocks into the position list, once. Returns `false`, after leaving the
+    /// vectorized merge, when a block lacks a merge column or the copies exceed the budget.
     fn build_position_merge_index(&mut self, target_schema: &SchemaRef) -> Result<bool> {
         let Some(vectorized) = self.vectorized.as_ref() else {
             return Ok(false);
@@ -715,9 +632,8 @@ impl PositionBasedFileGroupRecordBuffer {
             })
     }
 
-    /// The updates whose base row the base read never produced, once the base
-    /// is exhausted, at most [`DEFAULT_BATCH_SIZE`] rows per call. The record
-    /// map emits such records as log-only inserts in chunks of the same size.
+    /// Returns the next chunk, at most [`DEFAULT_BATCH_SIZE`] rows, of the updates that matched
+    /// no base row.
     fn drain_position_merge(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
         if self.vectorized.as_ref().is_some_and(|d| d.index.is_none()) {
             self.build_position_merge_index(target_schema)?;
@@ -764,12 +680,8 @@ impl PositionBasedFileGroupRecordBuffer {
         self.vectorized.as_ref().map_or(0, |v| v.bytes as u64)
     }
 
-    /// Extract the block's record positions, validating the base-file instant.
-    ///
-    /// Mirrors Java `extractRecordPositions`: returns `Ok(None)` (→ fallback)
-    /// when the block's `BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS` header is
-    /// missing / empty / different from this file group's base file instant, or
-    /// when the `RECORD_POSITIONS` bitmap is missing / empty.
+    /// Returns the block's record positions, or `None` when they cannot be used with this base
+    /// file. Mirrors Java's `extractRecordPositions`.
     fn extract_positions(&self, block: &LogBlock) -> Result<Option<Vec<u64>>> {
         match block.base_file_instant_time_of_positions() {
             Some(t) if !t.is_empty() && t == self.base_file_instant_time => {}
@@ -784,14 +696,6 @@ impl PositionBasedFileGroupRecordBuffer {
         }
         match block.record_positions_header() {
             Some(encoded) if !encoded.is_empty() => {
-                // Writer-side invariant: `decode_record_positions` yields the
-                // Roaring64 bitmap's positions in ASCENDING order, and the
-                // caller zips them index-by-index with the block's records in
-                // file order. This matches Java's
-                // `PositionBasedFileGroupRecordBuffer`
-                // (`recordPositions.get(recordIndex++)`) and is only correct
-                // because the Hudi writer emits records within a block in
-                // ascending base-position order.
                 let positions = decode_record_positions(encoded)?;
                 if positions.is_empty() {
                     Ok(None)
@@ -803,9 +707,8 @@ impl PositionBasedFileGroupRecordBuffer {
         }
     }
 
-    /// Permanently switch to key-based merge, re-keying every already-buffered
-    /// record from its position to its record key. Mirrors Java
-    /// `fallbackToKeyBasedBuffer`.
+    /// Switches to merging by record key for good, and re-keys the buffered records.
+    /// Mirrors Java's `fallbackToKeyBasedBuffer`.
     fn fallback_to_key_based(&mut self) -> Result<()> {
         if !self.should_use_position {
             return Ok(());
@@ -813,23 +716,8 @@ impl PositionBasedFileGroupRecordBuffer {
         self.should_use_position = false;
         self.inner.position_filter = None;
 
-        // Rebuild the (possibly-spilled) position-keyed map as a record-key-keyed
-        // map. `drain_iter` yields values; the position keys are dropped.
-        //
-        // A DATA record's `record_key` field is NOT trustworthy here: the spill
-        // tier reconstructs a drained data record's `record_key` from its MAP
-        // key (see `RocksDbDiskMap::record_from_entry`), which in this buffer is
-        // the POSITION string, not the record key. So for data records the true
-        // key is re-extracted from the payload row itself. A DELETE tombstone
-        // has no payload to re-extract from, but its `record_key` IS
-        // trustworthy: hudi-rs delete blocks always carry record keys,
-        // `process_next_deleted_record` preserves them in the in-memory tier,
-        // and the spill tier persists a delete's real key
-        // (`DiskLoc::Delete { record_key }`) and restores it on drain. A delete
-        // that still lacks a record key cannot be re-keyed — Java keeps it
-        // position-keyed under the hybrid strategy, but that requires the
-        // position, which `drain_iter` does not surface — so fail loudly rather
-        // than silently drop a delete (which would resurrect a deleted row).
+        // After a spill a data record's `record_key` is the position string, so its key is read
+        // from the row. A delete has no row, but the spill tier keeps its real key.
         let fresh = SpillableRecordMap::with_config(SpillConfig::from_config(
             &self.inner.reader_context.hoodie_reader_config,
         )?);
@@ -852,9 +740,7 @@ impl PositionBasedFileGroupRecordBuffer {
                         .to_string(),
                 ));
             }
-            // A non-delete record with no payload and an empty key is a
-            // malformed record; drop it (it cannot be addressed by any base
-            // row) — matches Java, which only special-cases the delete branch.
+            // Nothing else gets here: a record without a row is a delete.
         }
         log::debug!(
             "[PositionBasedBuffer] fell back to key-based merge; re-keyed {} record(s)",
@@ -863,17 +749,8 @@ impl PositionBasedFileGroupRecordBuffer {
         Ok(())
     }
 
-    /// Re-insert a record under its record key during a fallback, refusing to
-    /// drop one on the floor.
-    ///
-    /// Two position-keyed entries can only carry the same record key when the
-    /// base file holds that key at more than one position. A plain insert then
-    /// overwrites, and since the map's iteration order decides which one survives,
-    /// a committed update disappears from the read — nondeterministically, and
-    /// with no error. Java's `fallbackToKeyBasedBuffer` overwrites here; refusing
-    /// is a deliberate difference, because the operator can act on an error
-    /// (compact the file group, or turn position merge off) and cannot act on rows
-    /// that are quietly missing.
+    /// Inserts a record under its record key during a fallback. A key that is already present
+    /// is an error, because overwriting it would drop a committed update.
     fn reinsert_rekeyed(&mut self, key: String, record: BufferedRecord) -> Result<()> {
         if self.inner.base.records.contains_key(&key)? {
             return Err(CoreError::ReadFileSliceError(format!(
@@ -896,9 +773,8 @@ impl PositionBasedFileGroupRecordBuffer {
         }
     }
 
-    /// Scalar base-scan step (drives `has_next`/`next` and the hybrid path).
-    /// Mirrors Java `PositionBasedFileGroupRecordBuffer.hasNextBaseRecord` +
-    /// `doHasNextFallbackBaseRecord`.
+    /// One row-at-a-time step over the base rows, then over the log-only records. Mirrors Java's
+    /// `hasNextBaseRecord` and `doHasNextFallbackBaseRecord`.
     fn do_has_next_position(&mut self) -> Result<bool> {
         let base_match = self.base_match();
         while let Some((base_batch, row_idx)) = self.inner.base.next_base_row()? {
@@ -916,10 +792,8 @@ impl PositionBasedFileGroupRecordBuffer {
         self.inner.base.has_next_log_record()
     }
 
-    /// Hybrid strategy (post-fallback): if this base row's position matches a
-    /// retained position-only delete, the newest version of the row is a delete
-    /// — drop the row and also remove any key-based entry for it. Returns whether
-    /// the row was deleted. Mirrors Java `doHasNextFallbackBaseRecord`.
+    /// Whether a retained position-only delete removes this base row, along with its key-based
+    /// entry. Mirrors Java's `doHasNextFallbackBaseRecord`.
     fn apply_hybrid_delete(
         &mut self,
         base_batch: &Arc<RecordBatch>,
@@ -935,10 +809,7 @@ impl PositionBasedFileGroupRecordBuffer {
         Ok(false)
     }
 
-    /// Vectorized base-batch assembly for the rare hybrid-strategy case (base
-    /// rows only; log-only inserts are drained separately). Kept scalar because
-    /// the hybrid per-row delete check does not vectorize cleanly, and this path
-    /// is effectively unreachable in hudi-rs.
+    /// Merges base rows one at a time under the hybrid strategy, up to one output batch.
     fn next_hybrid_base_batch(&mut self, target_schema: &SchemaRef) -> Result<Option<RecordBatch>> {
         let mut records: Vec<BufferedRecord> = Vec::new();
         while records.len() < DEFAULT_BATCH_SIZE {
@@ -968,12 +839,8 @@ impl PositionBasedFileGroupRecordBuffer {
     }
 }
 
-/// Whether the vectorized merge can apply to this buffer at all: commit-time or
-/// event-time ordering (a log record wins or loses whole, decided from ordering
-/// values alone), no partial-update rule, deletes marked only by delete blocks
-/// or `_hoodie_is_deleted`, and no emitted deletes. Every other merge mode,
-/// including a custom merger or payload that needs the full rows, merges row by
-/// row through the record map.
+/// Whether every log record applies whole or not at all, decided without the full rows.
+/// Any other merge goes through the record map.
 fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: bool) -> bool {
     let delete_markers_ok =
         inner.base.delete_context.as_ref().is_none_or(|ctx| {
@@ -988,22 +855,16 @@ fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: 
         && delete_markers_ok
 }
 
-/// The kind of log block a record came from. The record map folds a data
-/// block's records, including rows whose `_hoodie_is_deleted` is true, through
-/// `delta_merge`, and a delete block's records through `delta_merge_delete`, so
-/// the fold has to know which one it is replaying.
+/// The kind of log block a record came from. Under event-time ordering the two kinds fold by
+/// different rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogSource {
     DataBlock,
     DeleteBlock,
 }
 
-/// Fold one log record into the position list. Under commit-time ordering a
-/// later record replaces an earlier one at the same position. Under event-time
-/// ordering the fold mirrors `EventTimeRecordMerger`: a record from a data
-/// block (a deleted row included) replaces the earlier entry when
-/// `should_keep_newer_record` would keep it, and a record from a delete block
-/// replaces it unless `delta_merge_delete` would keep the earlier entry.
+/// Folds one log record into the position list. Under event-time ordering it has to decide
+/// as `EventTimeRecordMerger` does.
 fn fold_slot(
     slots: &mut HashMap<u64, (PositionMergeSlot, Option<OrderingValue>)>,
     position: u64,
@@ -1037,9 +898,7 @@ fn newer_log_wins(
     let old_is_commit_time_delete =
         matches!(old_slot, PositionMergeSlot::Delete) && is_default_ordering(old_ordering);
     match source {
-        // `delta_merge_delete`: an earlier commit-time-ordering delete stays; the
-        // earlier record survives only when the delete has a non-default ordering
-        // value of the same class that it strictly exceeds.
+        // The rule of `EventTimeRecordMerger::delta_merge_delete`.
         LogSource::DeleteBlock => {
             if old_is_commit_time_delete {
                 return false;
@@ -1048,9 +907,7 @@ fn newer_log_wins(
                 || !matches!((new_ordering, old_ordering),
                     (Some(d), Some(o)) if d.is_same_class(o) && o > d)
         }
-        // `should_keep_newer_record`: a commit-time-ordering delete on either side
-        // keeps the newer record; otherwise the newer wins on `>=` or a
-        // cross-class pair.
+        // The rule of `should_keep_newer_record`.
         LogSource::DataBlock => {
             let new_is_commit_time_delete =
                 matches!(new_slot, PositionMergeSlot::Delete) && is_default_ordering(new_ordering);
@@ -1065,11 +922,8 @@ fn newer_log_wins(
     }
 }
 
-/// Whether the folded log record at a position beats the base row there under
-/// event-time ordering. Mirrors `pick_winner`: a data record wins on `>=`, a
-/// cross-class pair or a missing ordering value; a delete applies unless it has
-/// a non-default ordering value of the base's class that the base strictly
-/// exceeds.
+/// Whether the folded log record beats its base row under event-time ordering. Has to agree
+/// with `pick_winner`.
 fn log_beats_base(
     slot: PositionMergeSlot,
     log_ordering: &Option<OrderingValue>,
@@ -1092,9 +946,8 @@ fn is_default_ordering(ordering: &Option<OrderingValue>) -> bool {
 
 /// Gather rows `(batch, row)` of `data` into one batch, in that order.
 fn gather(data: &[RecordBatch], picks: &[(usize, usize)]) -> Result<RecordBatch> {
-    // Arrow visits every input batch for every output column. When picks can
-    // touch at most half the batches, remap them to only the sources they use.
-    // Keep the direct path for small or dense gathers to avoid remapping costs.
+    // Arrow visits every input batch per output column, so a sparse gather passes only the
+    // batches it uses.
     let compact_picks;
     let (refs, picks) = if data.len() >= 8 && !picks.is_empty() && picks.len() <= data.len() / 2 {
         let mut refs = Vec::with_capacity(picks.len());
@@ -1229,11 +1082,8 @@ impl HoodieFileGroupRecordBuffer for PositionBasedFileGroupRecordBuffer {
         self.inner.process_next_deleted_record(delete_record, key)
     }
 
-    /// Whether a log record with `record_key` is buffered. The map is
-    /// position-keyed while `should_use_position`, so scan values by their
-    /// record key (mirrors Java's overridden `containsLogRecord`). Only the
-    /// in-memory tier is scanned; a spilled position entry is not visible here
-    /// (a limitation shared with the key-based `get_log_records`).
+    /// Whether the record map holds `record_key`. Before the fallback this sees only data records
+    /// in memory, and nothing while the vectorized merge keeps the blocks.
     #[cfg(test)]
     fn contains_log_record(&self, record_key: &str) -> bool {
         if self.vectorized.is_some() {
@@ -1364,14 +1214,8 @@ impl HoodieFileGroupRecordBuffer for PositionBasedFileGroupRecordBuffer {
             .pull_and_merge_next_base_batch(target_schema, base_match)
     }
 
-    /// Merge one caller-supplied base batch. See
-    /// [`HoodieFileGroupRecordBuffer::merge_base_batch`].
-    ///
-    /// The hybrid strategy is refused rather than quietly merged the ordinary
-    /// way. It resolves position-only deletes row by row against a source this
-    /// method does not have, so answering without it would drop deletes and
-    /// return rows that should not exist. Nothing sets `needs_hybrid_strategy`
-    /// today; this is here so switching it on fails loudly instead.
+    /// See [`HoodieFileGroupRecordBuffer::merge_base_batch`]. The hybrid strategy is refused,
+    /// because its deletes are resolved only by the row-at-a-time merge.
     fn merge_base_batch(
         &mut self,
         base: &RecordBatch,
@@ -1392,9 +1236,8 @@ impl HoodieFileGroupRecordBuffer for PositionBasedFileGroupRecordBuffer {
             .merge_one_base_batch_kernel(base, target_schema, base_match)
     }
 
-    /// The vectorized merge matches base rows by position alone, so it needs no
-    /// record key from the base file. A key field that is also an ordering
-    /// field is still needed: event-time ordering compares the base row's value.
+    /// Names the record key fields, which the vectorized merge does not read. A key field that
+    /// is also an ordering field is still needed.
     fn base_columns_unneeded(&mut self, merge_schema: &SchemaRef) -> Result<Vec<String>> {
         if self.should_use_position && self.build_position_merge_index(merge_schema)? {
             let ordering = &self.inner.record_context.ordering_field_names;
@@ -1494,17 +1337,12 @@ mod tests {
         Arc::new(Schema::new(fields))
     }
 
-    /// A base batch of `(key, counter, ts)` rows at physical positions
-    /// `0..rows.len()` — the row-index column mirrors what the parquet virtual
-    /// RowNumber column would produce for a full, unfiltered base read.
+    /// A base batch of `(key, counter, ts)` rows at positions `0..rows.len()`.
     fn base_batch(rows: &[(&str, i32, i64)]) -> RecordBatch {
         base_batch_at(rows, 0)
     }
 
-    /// Like [`base_batch`], but the row-index column starts at
-    /// `start_position` — models one batch (row group) of a larger base file,
-    /// where positions are absolute offsets within the whole file, not
-    /// per-batch offsets.
+    /// Like [`base_batch`], but its positions start at `start_position`, as in a later row group.
     fn base_batch_at(rows: &[(&str, i32, i64)], start_position: u64) -> RecordBatch {
         let keys: Vec<&str> = rows.iter().map(|(k, _, _)| *k).collect();
         let counters: Vec<i32> = rows.iter().map(|(_, c, _)| *c).collect();
@@ -1660,9 +1498,7 @@ mod tests {
         build_buffer_with_reader_config(&[])
     }
 
-    /// Build a buffer with extra `hoodie_reader_config` entries (e.g.
-    /// `hoodie.memory.merge.max.size` to force the merge map to spill), same
-    /// pattern as key_based's `build_key_based_buffer_with_reader_config`.
+    /// Build a buffer with extra `hoodie_reader_config` entries.
     fn build_buffer_with_reader_config(
         reader_config: &[(&str, &str)],
     ) -> PositionBasedFileGroupRecordBuffer {
@@ -1974,9 +1810,7 @@ mod tests {
         );
     }
 
-    /// Drive the vectorized streaming path (`next_merged_base_batch` +
-    /// `drain_log_only_inserts`) that production uses, not just the scalar
-    /// `merge_and_collect`.
+    /// Drives `next_merged_base_batch` and `drain_log_only_inserts`, not the row-at-a-time path.
     #[test]
     fn vectorized_path_updates_and_inserts_by_position() {
         let mut buffer = build_buffer();
@@ -2016,10 +1850,7 @@ mod tests {
         RecordKey,
     }
 
-    /// Update and delete blocks across two commits, merged over a base of two
-    /// batches. The vectorized merge must return what both record-map merges do:
-    /// a later block wins at a position, a delete removes the row, and a base
-    /// batch no block touches comes back whole.
+    /// All three merges agree on updates and deletes from two commits over three base batches.
     #[test]
     fn vectorized_merge_matches_position_and_key_merges() {
         fn run(way: MergeWay) -> Vec<(String, i32, i64)> {
@@ -2094,9 +1925,8 @@ mod tests {
         assert!(!vectorized.iter().any(|(k, _, _)| k == "k2" || k == "k5"));
     }
 
-    /// The three merges also agree under event-time ordering on a string, a double
-    /// and a two-field ordering: an older log record loses to the base row, a tie
-    /// goes to the log, and a later but lower-ordered log record loses the fold.
+    /// A string, a double and a two-field ordering: an older log record loses to the base row, a
+    /// tie goes to the log, and a later log record with a lower ordering loses the fold.
     #[test]
     fn vectorized_merge_event_time_matches_other_merges_for_non_integer_orderings() {
         use arrow_array::{ArrayRef, Float64Array};
@@ -2195,10 +2025,8 @@ mod tests {
                     buffer.vectorized = None;
                     buffer.fallback_to_key_based().unwrap();
                 }
-                // Base rows all rank 5. Commit 1: k1 older, k2 tied, k3 and k7
-                // newer, and an update past the base (k40). Commit 2: k7 again
-                // but older than commit 1's, k12 older than its base row, k15
-                // newer.
+                // Base rows all rank 5: k1 and k12 are older, k2 ties, k3, k7 and k15 are newer.
+                // Commit 2's k7 is older than commit 1's, and k40 is past the base.
                 let mut update1 = block_of(
                     &[
                         ("k1", 100, 3),
@@ -2277,11 +2105,7 @@ mod tests {
         }
     }
 
-    /// Under event-time ordering the vectorized merge returns what the position map
-    /// and the key merge return: base rows that outrank the log stay, ties go to
-    /// the log, a later but lower-ordered log record loses the fold, and a delete
-    /// with a lower non-default ordering value is obsolete while a default one
-    /// always applies.
+    /// All three merges agree under event-time ordering; the asserts below name each case.
     #[test]
     fn vectorized_merge_event_time_matches_position_and_key_merges() {
         fn run(way: MergeWay) -> Vec<(String, i32, i64)> {
@@ -2292,9 +2116,8 @@ mod tests {
                 buffer.vectorized = None;
                 buffer.fallback_to_key_based().unwrap();
             }
-            // Base rows all carry ts 5.
-            // Commit 1: k1 older (3), k2 tied (5), k3 and k7 newer (9), and an
-            // update past the base (k40).
+            // Base rows all have ts 5. Commit 1: k1 is older, k2 ties, k3 and k7 are newer,
+            // and k40 is past the base.
             let mut update1 = data_block_with_positions_at_instant(
                 &[
                     ("k1", 100, 3),
@@ -2467,9 +2290,7 @@ mod tests {
         reads
     }
 
-    /// Each case where the vectorized merge does not apply falls back on its own,
-    /// returns what the key merge returns, and reads the record key from the
-    /// base file again. The vectorized case, for contrast, does without it.
+    /// Each case returns the key merge's rows, and only the vectorized merge skips the key.
     #[test]
     fn vectorized_merge_falls_back_where_it_does_not_apply() {
         let expected: Vec<(String, i32, i64)> = (0..10)
@@ -2605,8 +2426,7 @@ mod tests {
         assert!(buffer.drain_log_only_inserts(&target).unwrap().is_none());
     }
 
-    /// A block that would outgrow the merge map's budget hands the kept blocks
-    /// to the map.
+    /// A block over the merge map's budget hands the kept blocks to the map.
     // Exercises the on-disk spill tier, which only exists with the backend.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
@@ -2624,9 +2444,8 @@ mod tests {
     /// `(key, counter, ts)` rows in key order.
     type Rows = Vec<(String, i32, i64)>;
 
-    /// Merge one base batch of `k0..k3` over the blocks `ingest` hands the
-    /// buffer, `way`, and return the rows with whether the kept blocks were
-    /// still held when the base was merged.
+    /// Merges base rows `k0..k3` with the blocks from `ingest`, `way`, and returns the rows and
+    /// whether the blocks were still kept when the base was merged.
     fn merge_four_rows(
         reader_config: &[(&str, &str)],
         way: MergeWay,
@@ -2656,10 +2475,8 @@ mod tests {
         Ok((extract(&merged), kept))
     }
 
-    /// A log block over the hard cap is not kept for the vectorized merge: it
-    /// goes to the record map, which spills it, or fails the read when the
-    /// build has nothing to spill to. Either way the read ends as the merge by
-    /// record key ends.
+    /// Over the hard cap the read ends as the merge by record key ends: it spills, or fails when
+    /// the build has no spill tier.
     #[test]
     fn vectorized_merge_honors_the_hard_cap() {
         let capped = [(CONFIG_MAX_PEAK_MEMORY, "64")];
@@ -2691,10 +2508,8 @@ mod tests {
         }
     }
 
-    /// The kept bytes count a log batch as written, but the position list holds
-    /// its copy reconciled to the merge schema. A promotion (a `ts` written as
-    /// int and read as long) makes that copy larger, and a block whose copy
-    /// takes the kept bytes past the hard cap goes to the record map.
+    /// Promoting `ts` from int to long makes the reconciled copy larger than the batch as written,
+    /// and the copy counts against the cap.
     #[test]
     fn vectorized_merge_counts_the_reconciled_copy_against_the_hard_cap() {
         let rows = 4096usize;
@@ -2801,10 +2616,7 @@ mod tests {
         assert!(rows.contains(&("k1".to_string(), 100, 9)));
     }
 
-    /// Under event-time ordering the position list holds its own copy of a
-    /// string ordering value, so a block whose batch fits the hard cap but whose
-    /// batch and ordering copy do not goes to the record map, and the kept bytes
-    /// count the copy.
+    /// The position list copies string ordering values, so the copy counts against the cap.
     #[test]
     fn vectorized_merge_charges_string_ordering_values() {
         let long_key = "k".repeat(1 << 20);
@@ -2914,10 +2726,8 @@ mod tests {
         assert_eq!(string_value_bytes(longs.as_ref()), 0);
     }
 
-    /// A log block written with a `_hoodie_is_deleted` field the reader schema
-    /// does not have. The record map does not read the field as a delete marker
-    /// then, so the vectorized merge must not either: all three merges keep the
-    /// row as an update.
+    /// The record map ignores a delete field that the reader schema lacks, so the vectorized
+    /// merge has to keep the row as an update too.
     #[test]
     fn vectorized_merge_ignores_a_delete_field_the_reader_schema_lacks() {
         let run = |way: MergeWay| {
@@ -2960,9 +2770,7 @@ mod tests {
         );
     }
 
-    /// Two data blocks from consecutive commits both target the SAME base
-    /// position; under COMMIT_TIME_ORDERING the later block's value must win
-    /// for the base row at that position.
+    /// Commit-time ordering: the later block wins, although its `ts` is lower.
     #[test]
     fn test_position_duplicate_across_blocks_later_wins() {
         let mut buffer = build_buffer();
@@ -3000,10 +2808,7 @@ mod tests {
         assert_eq!(stats.num_updates, 1, "one base row updated exactly once");
     }
 
-    /// A log record whose position is >= the base row count never matches a
-    /// base row: it must drain as a log-only insert with its exact payload,
-    /// and every base row must pass through unaffected. Drives the vectorized
-    /// streaming path so base rows and inserts are asserted separately.
+    /// Drives the batch path, so that base rows and log-only inserts are checked separately.
     #[test]
     fn test_position_out_of_range_drains_as_log_only_insert() {
         let mut buffer = build_buffer();
@@ -3044,12 +2849,7 @@ mod tests {
         );
     }
 
-    /// Base handed over as MULTIPLE batches through the streaming source
-    /// (`set_base_file_source` with a `RecordBatchIterator`), like a
-    /// multi-row-group parquet read. Log positions are absolute within the
-    /// base FILE, so updates targeting rows in the 2nd/3rd batch must land on
-    /// the correct global rows — this pins the global-offset bookkeeping (the
-    /// row-index column carries absolute positions, not per-batch ones).
+    /// Positions are absolute in the base file, so updates have to land in later batches too.
     #[test]
     fn test_position_merge_across_multi_row_group_base() {
         let mut buffer = build_buffer();
@@ -3088,19 +2888,15 @@ mod tests {
         assert_eq!(stats.num_deletes, 1);
     }
 
-    /// The key-based fallback must re-key EVERY buffered entry — including ones
-    /// that spilled to the on-disk tier under a tiny merge budget. The merged
-    /// output must be identical to the same scenario without spill.
+    /// Records that are on disk at the time of the fallback have to be re-keyed too.
     // Exercises the on-disk spill tier, which only exists with the backend.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn test_position_fallback_with_spilled_map_rekeys_all() {
         const N: usize = 200;
 
-        /// Run the scenario: one big position-keyed block (spills under a tiny
-        /// budget), then a block whose base-instant header mismatches →
-        /// fallback re-keys everything; merge against a base holding stale
-        /// values for every key. Returns (sorted output, spill fired).
+        /// Returns the sorted output, and whether the position-keyed block spilled before the
+        /// second block forced the fallback.
         fn run(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
             let mut buffer = build_buffer_with_reader_config(reader_config);
             // Block 1 (valid positions 0..N): every key updated to (1000+i, 1).
@@ -3119,9 +2915,7 @@ mod tests {
             buffer.process_data_block(&mut block1).unwrap();
             let spilled = buffer.inner.base.records.spill_fired();
 
-            // Block 2: positions computed against a DIFFERENT base file →
-            // fallback re-keys all N buffered entries (spilled ones included),
-            // then processes this block key-based.
+            // Positions of another base file force the fallback.
             let mut block2 = data_block_with_positions_at_instant(
                 &[("k0005", 9999, 2), ("zznew", 7, 2)],
                 &[5, 200],
@@ -3172,28 +2966,12 @@ mod tests {
         );
     }
 
-    /// Regression test: a position-keyed DELETE tombstone
-    /// that spills to the RocksDB tier must still suppress its target row after
-    /// key-based fallback. A delete's disk entry stores no payload, so if
-    /// `spillable_map::record_from_entry` reconstructed `record_key` from the
-    /// MAP key — which in this buffer is the POSITION string (e.g. "3"), not the
-    /// record key ("k00003") — `fallback_to_key_based` would re-insert the
-    /// tombstone under "3"; it would never match its target base row, and the
-    /// deleted row would silently reappear. Guarded by persisting the true
-    /// `record_key` in the delete's spill entry (`DiskLoc::Delete { record_key }`)
-    /// and returning it from `record_from_entry`. This asserts the deleted row
-    /// stays deleted in BOTH the spill and no-spill runs (Java parity); the
-    /// no-spill control also guards against a change that would mask the
-    /// spill-specific path.
+    /// A tombstone re-keyed by its position string would miss its row, which would come back.
     // Exercises the on-disk spill tier, which only exists with the backend.
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn test_spilled_position_delete_survives_fallback_repro() {
-        /// Run the scenario: a position-keyed delete for base position 3
-        /// (record key "k00003" — key ≠ its position string "3"), then a data
-        /// block whose base-instant header mismatches → fallback re-keys the
-        /// buffered tombstone; merge against a base containing the deleted key.
-        /// Returns (sorted output, spill fired).
+        /// Returns the sorted output, and whether the delete spilled before the fallback.
         fn run(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
             let mut buffer = build_buffer_with_reader_config(reader_config);
             // Delete the row at base position 3 (record key "k00003").
@@ -3201,9 +2979,7 @@ mod tests {
             buffer.process_delete_block(&mut delete).unwrap();
             let spilled = buffer.inner.base.records.spill_fired();
 
-            // A later block whose positions were computed against a DIFFERENT
-            // base file → fallback_to_key_based re-keys the tombstone, then
-            // this block is processed key-based (updates "k00001").
+            // Positions of another base file force the fallback.
             let mut block = data_block_with_positions_at_instant(
                 &[("k00001", 99, 5)],
                 &[1],
@@ -3232,10 +3008,7 @@ mod tests {
             ("k00002".into(), 30, 3),
         ];
 
-        // Control: default (1 GiB) budget → the tombstone stays in the
-        // in-memory tier, whose entries keep their true record_key; the
-        // fallback re-keys it correctly and the delete lands. This must pass —
-        // it proves the bug is spill-specific.
+        // Control: the default budget keeps the tombstone in memory, with its record key.
         let (control, control_spilled) = run(&[]);
         assert!(!control_spilled, "control (default budget) must not spill");
         assert_eq!(
@@ -3243,12 +3016,7 @@ mod tests {
             "no-spill control: the position-keyed delete must suppress \"k00003\" after fallback"
         );
 
-        // Spill-engaged: a 1-byte budget leaves a zero in-memory allowance, so
-        // even the lone tombstone spills to the RocksDB tier before the
-        // fallback. The smallest possible budget is used deliberately: what
-        // this test needs is that the entry lands on the disk tier, and a
-        // larger "plausible" budget could keep it in memory since the RocksDB
-        // reserve is charged only once the disk tier opens.
+        // One byte leaves no in-memory allowance, so even a single tombstone goes to disk.
         let (spilled_out, did_spill) = run(&[("hoodie.memory.merge.max.size", "1")]);
         assert!(
             did_spill,
@@ -3263,13 +3031,8 @@ mod tests {
         );
     }
 
-    /// A delete block carrying more records than positions is refused.
-    ///
-    /// The block's records and its position bitmap are zipped index by index —
-    /// correct only because Hudi's writer emits both in ascending order. If the
-    /// two ever disagree in length, every pairing after the shortfall is a guess
-    /// about which base row a delete applies to, so it stops rather than
-    /// deleting an arbitrary row.
+    /// Records and positions are paired by index, so with unequal counts a delete could hit the
+    /// wrong row.
     #[test]
     fn test_delete_block_with_more_records_than_positions_is_refused() {
         let mut buffer = build_buffer();
@@ -3299,9 +3062,7 @@ mod tests {
         );
     }
 
-    /// An empty position bitmap is not a position-merged block, so the buffer
-    /// falls back to key-based rather than treating "no positions" as "no rows
-    /// to match" — which would silently drop the block's deletes.
+    /// Reading "no positions" as "no rows to match" would drop the block's deletes.
     #[test]
     fn test_empty_position_bitmap_falls_back_to_key_based() {
         let mut buffer = build_buffer();
@@ -3323,23 +3084,8 @@ mod tests {
         );
     }
 
-    /// Regression test: a fallback that would collapse two positions of the same
-    /// record key must refuse, not silently drop one of the updates.
-    ///
-    /// With `dup` at base positions 1 and 2 and a log block updating both by
-    /// position, the position merge lands both. A later block whose positions
-    /// were computed against a different base file forces a fallback; re-keying
-    /// then maps both entries onto "dup", and a plain insert would keep whichever
-    /// the map happened to yield last:
-    ///
-    /// ```text
-    /// position merge:      [a=10/1, dup=100/7, dup=200/8]
-    /// after the fallback:  [a=11/9, dup=100/7, dup=30/3]   <- (200,8) gone
-    /// ```
-    ///
-    /// (30,3) is the untouched base row, so a committed update would simply
-    /// vanish — and which of the two vanished would depend on `HashMap`
-    /// iteration order.
+    /// Re-keying puts both positions of `dup` under one key, and overwriting would lose one of
+    /// the committed updates.
     #[test]
     fn test_fallback_refuses_to_collapse_duplicate_keys() {
         let base = &[("a", 10, 1), ("dup", 20, 2), ("dup", 30, 3)];
@@ -3425,9 +3171,8 @@ mod tests {
         );
     }
 
-    /// Merge cases over a table with a nullable ordering field and the
-    /// `_hoodie_is_deleted` marker, run through the vectorized merge, the
-    /// position map and the key merge.
+    /// Cases with a nullable ordering field and the `_hoodie_is_deleted` marker, merged in all
+    /// three ways.
     mod wide {
         use super::*;
         use arrow_array::{ArrayRef, BooleanArray};
@@ -3642,19 +3387,14 @@ mod tests {
             (rows, (0..n as i64).map(Some).collect())
         }
 
-        /// A row marked deleted in a data block folds as a data record, not a
-        /// delete-block record. After a delete block with no ordering value (a
-        /// commit-time delete), a later deleted row with a lower ordering than
-        /// the base still loses to the base row, as in the key merge.
+        /// A row marked deleted in a data block folds as a data record, not as a delete-block one.
         #[test]
         fn event_time_deleted_rows_in_data_blocks_fold_like_the_key_merge() {
             let schema = wide_schema(DataType::Int64);
             let base = vec![base_rows(8, Some(10))];
             let blocks = vec![
-                // k3: commit-time delete, then a deleted row older than the base.
-                // k4: commit-time delete, then a deleted row newer than the base.
-                // k5: a deleted row with no ordering value (a commit-time delete).
-                // k6: an update, then an older deleted row.
+                // k3, k4: a commit-time delete, then a deleted row, older and newer than the base.
+                // k5: a deleted row with no ordering value. k6: an update, then an older delete.
                 Block::Delete(vec!["k3", "k4"], vec![None, None], vec![3, 4]),
                 Block::Data(
                     vec![
@@ -3727,9 +3467,7 @@ mod tests {
             }
         }
 
-        /// Base batches whose positions are not ascending are matched row by
-        /// row and merge as the key merge does, and a row whose position is null
-        /// is never matched by position.
+        /// Unordered positions are matched row by row, and a null position is never matched.
         #[test]
         fn non_ascending_and_null_base_positions() {
             let schema = wide_schema(DataType::Int64);
@@ -3779,8 +3517,7 @@ mod tests {
             );
         }
 
-        /// A read whose kept blocks outgrow the budget and then meets a block
-        /// without positions ends on the key merge with the key merge's rows.
+        /// A budget handoff followed by a fallback ends with the key merge's rows.
         // Exercises the on-disk spill tier, which only exists with the backend.
         #[cfg(feature = "spill-rocksdb")]
         #[test]

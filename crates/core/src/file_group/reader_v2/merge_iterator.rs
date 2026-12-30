@@ -17,33 +17,8 @@
  * under the License.
  */
 
-//! Streaming output for the file-group reader.
-//!
-//! The Java reader's `getClosableIterator()` returns a lazy iterator that emits
-//! merged rows in chunks. [`FileGroupMergeStream`] does the same thing
-//! asynchronously: one merged chunk per `next_chunk`, so a consumer can free
-//! each chunk before the next is built instead of holding the whole merged
-//! result resident.
-//!
-//! Demand-driven, so the memory it adds over the merge map is one chunk. The
-//! only await is the base-file pull; the merge kernel, the drain and the output
-//! projection are synchronous work over data already in memory.
-//!
-//! ## Two source modes
-//!
-//! - [`MergeSource::Eager`] — the no-merge path (CoW, or a file group with no
-//!   log files): no log scan ran and no buffer was built, so each base batch
-//!   passes through the [`OutputConverter`] as its own chunk.
-//! - [`MergeSource::Buffered`] — the MOR merge path: pull a base batch, merge it
-//!   against the log map, emit the result; once the base is exhausted, drain the
-//!   log-only inserts. One chunk per non-empty base batch, plus the drain.
-//!
-//! ## Schema lifecycle
-//!
-//! Every emitted chunk carries the **post-projection** schema: the
-//! [`OutputConverter`]'s `target_schema()` when one is configured, otherwise the
-//! merge schema (the base file's schema, or `required_schema` when set). It is
-//! settled when the stream is built, before any chunk is produced.
+//! Streaming output for the file-group reader: one merged chunk per `next_chunk`, so the memory
+//! it adds over the merge map is one chunk.
 
 use crate::Result;
 use crate::error::CoreError;
@@ -57,54 +32,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// A base file delivered one batch at a time.
-///
-/// The base file is the only part of a merge that has to be read rather than
-/// computed, so it is the only part that is a stream.
 pub type BaseBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
-/// Chunk size (rows) the log-only drain emits.
-///
-/// Matches Velox's typical operator batch size, and Spark Hudi's
-/// `hoodie.parquet.batchsize.default`. The merged base chunks are not sized by
-/// this: the base read requests them at the reader's own batch size
-/// (`MERGE_CHUNK_ROWS` in the engine), and one source batch becomes one chunk.
+/// Most rows the log-only drain emits per chunk. Merged base chunks follow the base batches.
 pub const DEFAULT_BATCH_SIZE: usize = 4096;
 
-/// Stage stats the streaming iterator accumulates as it emits chunks.
-///
-/// The iterator owns the buffer once the stream is built, so it accumulates
-/// these per chunk through a shared [`StreamStatsHandle`]. The
-/// reader drains them into its [`HoodieReadStats`] once the stream is
-/// exhausted — see `HoodieFileGroupReader::drain_stream_stats`.
-///
-/// [`HoodieFileGroupReader::read`]: crate::file_group::reader_v2::HoodieFileGroupReader::read
-/// [`HoodieReadStats`]: crate::file_group::reader_v2::read_stats::HoodieReadStats
+/// Stats a stream accumulates as it runs. `HoodieFileGroupReader::read` copies them at the end.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StreamReadStats {
-    /// Cumulative wall us spent driving `buffer.has_next/next` (the base+log
-    /// merge) across all chunks. Zero for the Eager (no-merge) source.
+    /// Wall microseconds spent merging base batches and draining the log map. Zero for `Eager`.
     pub final_merge_us: u64,
-    /// Cumulative wall us spent turning merged records into the output batch:
-    /// `records_to_batch` + the per-chunk `OutputConverter` projection.
+    /// Wall microseconds spent in the [`OutputConverter`].
     pub output_build_us: u64,
-    /// Peak number of entries the merge map held during the log scan. Recorded
-    /// off the buffer by `HoodieFileGroupReader::init_record_iterators` before
-    /// the stream is returned (it is finalized at scan time, not during output
-    /// streaming).
+    /// Peak entries in the merge map, recorded once the logs are scanned, before any chunk.
     pub merge_map_peak_entries: u64,
-    /// Insert / update / delete counts the update processor accumulated while
-    /// the iterator drove the merge. Snapshotted off the buffer when the
-    /// stream is exhausted (Buffered source only).
+    /// Counts from the buffer's update processor, copied when a `Buffered` stream is exhausted.
     pub num_inserts: u64,
     pub num_updates: u64,
     pub num_deletes: u64,
 }
 
-/// Shared handle to the [`StreamReadStats`] sink.
-///
-/// `Arc<Mutex<…>>` (not `Rc<RefCell<…>>`) because the FFI path boxes the
-/// iterator into an `FFI_ArrowArrayStream`, which requires `Send`. The lock is
-/// taken once per emitted chunk — negligible against the per-chunk merge work.
+/// Shared handle to the [`StreamReadStats`] sink. `Send`, as the boxed stream must be.
 pub type StreamStatsHandle = Arc<Mutex<StreamReadStats>>;
 
 /// Create a fresh, zeroed [`StreamStatsHandle`].
@@ -112,72 +60,43 @@ pub fn new_stream_stats_handle() -> StreamStatsHandle {
     Arc::new(Mutex::new(StreamReadStats::default()))
 }
 
-/// Source of merged records for [`FileGroupMergeStream`].
-///
-/// Variants reflect the two read shapes the FG reader supports:
-/// no-merge (CoW or empty FG) vs full MOR merge.
+/// Where the chunks come from: base batches as they are, or merged with the log records.
 enum MergeSource {
     /// No-merge path: the base file's batches, forwarded as they arrive. One
     /// source batch becomes one emitted chunk.
     Eager { source: BaseBatchStream },
 
-    /// MOR merge path. Drives the buffer's vectorized
-    /// `merge_base_batch` + `drain_log_only_inserts` methods:
-    /// one emitted chunk per non-empty base source batch, then the log-only
-    /// inserts (keys never matched by any base row) in
-    /// [`DEFAULT_BATCH_SIZE`]-row chunks until the drain reports exhaustion.
-    ///
-    /// Chunk size follows the base source's own batches, so there is no
-    /// batch-size knob on this path.
+    /// MOR merge: one chunk per base batch that keeps any row, then the log-only inserts in
+    /// chunks of at most [`DEFAULT_BATCH_SIZE`] rows.
     Buffered {
         buffer: Box<dyn HoodieFileGroupRecordBuffer>,
-        /// The base file, pulled one batch at a time. Owned here rather than by
-        /// the buffer: the buffer's job is to merge a batch, and only whoever
-        /// holds the source can say when the base is exhausted. `None` once it
-        /// is, or when the file group has no base file.
+        /// `None` once the base is exhausted. A log-only file group has an empty stream.
         base_source: Option<BaseBatchStream>,
-        /// Schema the merged chunks conform to (used as `target_schema`
-        /// when reconciling base batches with nested-type child field
-        /// name drift, and as the schema for `records_to_batch` when the
-        /// final drain emits log-only inserts).
+        /// Schema of the merged chunks before the output projection.
         merge_schema: SchemaRef,
-        /// Two-state machine: BaseScanning → DrainingLogInserts. The terminal
-        /// state is the stream's own sticky `done` flag, set on exhaustion or
-        /// error.
+        /// `BaseScanning`, then `DrainingLogInserts`. The stream's `done` flag is the end state.
         state: BufferedState,
     },
 }
 
-/// State for `MergeSource::Buffered::next()`.
+/// Phase of a `MergeSource::Buffered` merge.
 enum BufferedState {
     /// Pulling base batches from the source and merging against the log map.
     BaseScanning,
-    /// Base source exhausted; drain log-only inserts. Each call to the
-    /// buffer's `drain_log_only_inserts` yields one bounded chunk, and the
-    /// stream stays in this state until the drain returns `Ok(None)` —
-    /// collapsing it to a single call would silently drop every insert past
-    /// the first chunk.
+    /// Base exhausted. Each drain call yields one bounded chunk, so the state holds until the
+    /// drain returns `Ok(None)`: stopping sooner would drop the remaining inserts.
     DrainingLogInserts,
 }
 
-/// Streaming output for the file-group reader.
-///
-/// Driven a chunk at a time with [`Self::next_chunk`], or turned into a
-/// `Stream` with [`Self::into_stream`] for a caller that wants to compose it.
+/// Merged output of one file group, driven by [`Self::next_chunk`] or [`Self::into_stream`].
 pub struct FileGroupMergeStream {
     source: MergeSource,
-    /// The schema every emitted chunk carries: the optional
-    /// [`OutputConverter`]'s `target_schema`, or the merge schema when there is
-    /// no converter.
+    /// Schema of every emitted chunk: the converter's target schema, else the merge schema.
     output_schema: SchemaRef,
     output_converter: Option<Box<dyn OutputConverter>>,
-    /// Sticky termination — once any `next()` errors or `Eager.cursor`
-    /// runs off the end, subsequent calls return `None`.
+    /// Set on exhaustion or error. Every later `next_chunk` returns `None`.
     done: bool,
-    /// Shared stage-stats sink. The iterator accumulates
-    /// final_merge_us + output_build_us per chunk here, and on exhaustion
-    /// snapshots the buffer's update-processor counts (Buffered source). The
-    /// owning reader drains it into `HoodieReadStats` after `read()`.
+    /// Filled per chunk and at exhaustion, for the owning reader to copy out.
     stream_stats: StreamStatsHandle,
 }
 
@@ -206,13 +125,8 @@ impl std::fmt::Debug for FileGroupMergeStream {
 }
 
 impl FileGroupMergeStream {
-    /// Build a merge that forwards the base file unchanged (CoW / empty path).
-    /// One source batch becomes one emitted chunk, after the optional
-    /// `OutputConverter`.
-    ///
-    /// `output_schema` is the schema that will appear on every emitted
-    /// `RecordBatch` — must equal the converter's `target_schema` when one
-    /// is supplied, or the source's schema otherwise.
+    /// Forward the base batches unmerged. `output_schema` must be the converter's `target_schema`,
+    /// or the schema of the source when there is no converter.
     pub fn new_eager(
         source: BaseBatchStream,
         output_schema: SchemaRef,
@@ -228,10 +142,7 @@ impl FileGroupMergeStream {
         }
     }
 
-    /// Convenience wrapper that wraps a `Vec<RecordBatch>` in a
-    /// `RecordBatchIterator` and calls [`Self::new_eager`]. Mainly for
-    /// tests + the back-compat path.
-    /// Used by the test harness to build an iterator over a fixed record set.
+    /// [`Self::new_eager`] over a fixed set of batches.
     #[cfg(test)]
     pub fn new_eager_from_vec(
         batches: Vec<RecordBatch>,
@@ -247,11 +158,8 @@ impl FileGroupMergeStream {
         )
     }
 
-    /// Build an iterator that drives MOR merge from a populated buffer.
-    ///
-    /// `merge_schema` is the schema [`records_to_batch`] uses while
-    /// concatenating BufferedRecords for a chunk (pre-projection).
-    /// `output_schema` is the post-projection schema every chunk carries.
+    /// Merge a base stream with a buffer that holds the scanned logs. `merge_schema` applies
+    /// before the output projection, `output_schema` after it.
     pub fn new_buffered(
         buffer: Box<dyn HoodieFileGroupRecordBuffer>,
         base_source: BaseBatchStream,
@@ -283,9 +191,7 @@ impl FileGroupMergeStream {
         }
     }
 
-    /// Snapshot the buffer's update-processor insert/update/delete counts into
-    /// the shared stats sink. Called once, when the stream is exhausted. No-op
-    /// for the Eager source (no merge, no update processor).
+    /// Copy the update processor's counts into the stats sink. No-op for `Eager`.
     fn snapshot_update_stats(&self) {
         if let MergeSource::Buffered { buffer, .. } = &self.source {
             let counts = buffer.update_stats_snapshot();
@@ -297,10 +203,7 @@ impl FileGroupMergeStream {
         }
     }
 
-    /// Convenience for callers that want "one batch" behaviour
-    /// (drives the iterator to completion and concatenates).
-    ///
-    /// Backs `HoodieFileGroupReader::read()`'s single-batch return type.
+    /// Drive the merge to completion and concatenate its chunks into one batch.
     pub async fn collect_into_one_batch(mut self) -> Result<RecordBatch> {
         let output_schema = self.output_schema.clone();
         let mut chunks: Vec<RecordBatch> = Vec::new();
@@ -330,62 +233,26 @@ impl FileGroupMergeStream {
 }
 
 impl FileGroupMergeStream {
-    /// The schema every emitted chunk carries, settled before any chunk is
-    /// produced. No production caller needs it — a consumer of the boxed stream
-    /// gets the schema from the table — but it is the invariant the projection
-    /// tests pin, so it is stated here rather than reached for through the
-    /// private field.
+    /// The schema every emitted chunk carries, settled before the first chunk.
     #[cfg(test)]
     pub fn schema(&self) -> SchemaRef {
         self.output_schema.clone()
     }
 
-    /// Produce the next merged chunk, or `None` once the merge is complete.
-    ///
-    /// The only await is the base-file pull. Everything else — the merge kernel,
-    /// the drain, the output projection — is synchronous work on data already in
-    /// memory, so nothing here holds a lock or a borrow across the await beyond
-    /// the source itself.
-    ///
-    /// That synchronous work is deliberately *not* moved to a blocking pool,
-    /// which is the question a reader of this arrives with. It was measured
-    /// rather than assumed: merging one chunk takes 0.4-1.1 ms, and 5.7-6.1 ms
-    /// once the merge map has spilled, so the spill is a ~6x amplifier on work
-    /// that is already synchronous and of the same kind. Handing each chunk to
-    /// `spawn_blocking` would reintroduce the sync/async crossing this type
-    /// exists to remove, and cost a task hop per chunk, to shave a
-    /// single-digit-millisecond poll — which is what a scan or join operator
-    /// costs anyway. What keeps that true is the chunk bound, not this comment:
-    /// see `MERGE_CHUNK_ROWS`, since the cost is linear in a chunk's rows.
-    ///
-    /// The one thing the measurement does not cover: it reads a spill file that
-    /// was just written, so the page cache is warm and the disk component is
-    /// understated. A cold spill file would be slower, though still bounded by
-    /// the same chunk size.
-    ///
-    /// Sticky: after an error, or after the merge completes, every later call
-    /// returns `None`.
+    /// The next merged chunk, or `None` after the merge completes or fails. The merge runs on the
+    /// polling task, so the rows in a base batch bound how long one poll takes.
     pub async fn next_chunk(&mut self) -> Option<Result<RecordBatch>> {
         if self.done {
             return None;
         }
 
-        // Step 1: produce the next pre-projection chunk from the source, with
-        // its merge + build timing. Done inside the `&mut self.source` borrow,
-        // which must end before we touch `&self`-borrowing helpers
-        // (`finish_chunk`, `record_chunk_timing`, `snapshot_update_stats`).
-        // Returns:
-        //   Ok(Some((batch, merge_us, records_build_us))) — emit this chunk
-        //   Ok(None)                                       — stream exhausted
-        //   Err((e, merge_us, build_us))                   — terminal error
+        // Step 1: produce the next chunk and its timings. The `&mut self.source` borrow must end
+        // before the `&self` helpers of step 2 run.
         type Chunk = (RecordBatch, u64, u64);
         let produced: std::result::Result<Option<Chunk>, (CoreError, u64, u64)> =
             match &mut self.source {
                 MergeSource::Eager { source } => {
-                    // One source batch = one emitted chunk. The no-merge path
-                    // (CoW, or a file group with no log files) never
-                    // materialises the whole base file; it pulls one row group
-                    // at a time.
+                    // One base batch becomes one chunk, so the base file is never held whole.
                     match source.next().await {
                         None => Ok(None),
                         // Eager has no merge work; build timing is the converter only.
@@ -400,27 +267,15 @@ impl FileGroupMergeStream {
                     merge_schema,
                     state,
                 } => {
-                    // Vectorized merge path: pull the next base batch and merge
-                    // it, or drain log-only inserts, then hand the result to the
-                    // shared timing / projection / exhaustion tail below
-                    // (Step 2). Loop to skip base batches fully eliminated by
-                    // log deletes.
-                    //
-                    // Only the merge itself is timed. Timing the whole loop
-                    // would fold the base file's read latency into
-                    // `final_merge_us`, which is meant to measure merging.
+                    // Time only the merge: timing the loop would count base read latency too.
                     let mut merge_us = 0u64;
                     let mut chunk_err: Option<CoreError> = None;
                     let mut out_batch: Option<RecordBatch> = None;
                     loop {
                         match state {
                             BufferedState::BaseScanning => {
-                                // Pull first, merge second. Only the source knows
-                                // when the base is exhausted, so that is the only
-                                // thing that moves the state machine on to the
-                                // drain — a merge that yields no rows just means
-                                // this batch contributed none, and must not be
-                                // read as the end of the base file.
+                                // Only the source ends the scan: a merge that yields no rows
+                                // says nothing about the base batches after it.
                                 let pulled = match base_source.as_mut() {
                                     None => None,
                                     Some(source) => match source.next().await {
@@ -440,10 +295,8 @@ impl FileGroupMergeStream {
                                     }
                                     Some(Ok(b)) => b,
                                     Some(Err(e)) => {
-                                        // Drop the source: a failed read must not
-                                        // be resumed as if it had merely ended,
-                                        // which would truncate the output
-                                        // silently.
+                                        // Surface a failed read: taken as the end of the base,
+                                        // it would truncate the output silently.
                                         *base_source = None;
                                         log::error!("[FileGroupMergeStream] base file source: {e}");
                                         chunk_err = Some(CoreError::ReadFileSliceError(format!(
@@ -477,8 +330,7 @@ impl FileGroupMergeStream {
                                 }
                             }
                             BufferedState::DrainingLogInserts => {
-                                // drain_log_only_inserts is idempotent: it returns the
-                                // remaining log-only inserts once, then Ok(None).
+                                // One bounded chunk per call; `Ok(None)` means the drain is done.
                                 let drain_start = Instant::now();
                                 let drained = buffer.drain_log_only_inserts(merge_schema);
                                 merge_us = merge_us
@@ -516,7 +368,7 @@ impl FileGroupMergeStream {
         // exhaustion via `&self` helpers.
         match produced {
             Ok(Some((batch, merge_us, records_build_us))) => {
-                // output_build_us part 2: the per-chunk OutputConverter.
+                // `output_build_us` covers the output converter.
                 let convert_start = Instant::now();
                 let out = self.finish_chunk(batch);
                 let build_us = records_build_us + convert_start.elapsed().as_micros() as u64;
@@ -541,11 +393,7 @@ impl FileGroupMergeStream {
         }
     }
 
-    /// Drive this merge as a `Stream`, for a caller that wants to compose it.
-    ///
-    /// Chunk-at-a-time and demand-driven: nothing is merged until the consumer
-    /// asks, so the extra memory over the merge map itself is one chunk.
-    /// Fused: a poll after the end returns `None` again.
+    /// Drive this merge as a fused `Stream`. Nothing is merged until the consumer asks.
     pub fn into_stream(self) -> BoxStream<'static, Result<RecordBatch>> {
         futures::stream::unfold(self, |mut merge| async move {
             merge.next_chunk().await.map(|item| (item, merge))
@@ -574,12 +422,7 @@ mod tests {
         ]))
     }
 
-    /// A single-row `(key, v)` `BufferedRecord` whose payload is a zero-copy
-    /// `BatchRef` into a shared source batch — exactly how
-    /// `KeyBasedFileGroupRecordBuffer` stores records
-    /// (`process_next_data_record` keeps the `BatchRef`, no IPC serialization).
-    /// Exercising the in-memory representation here guards the streaming
-    /// iterator's drain against the real payload shape.
+    /// A one-row `(key, v)` record held as a `BatchRef`, as the key-based buffer stores it.
     fn batch_ref_record(schema: &SchemaRef, key: &str, v: i32) -> BufferedRecord {
         let b = std::sync::Arc::new(batch(schema.clone(), &[key], &[v]));
         let r = BufferedRecord::new_batch_ref(key.to_string(), b, 0, None);
@@ -595,11 +438,7 @@ mod tests {
         BufferedRecord::new_delete(key.to_string(), None)
     }
 
-    /// Minimal `HoodieFileGroupRecordBuffer` that replays a fixed queue of
-    /// already-merged `BufferedRecord`s, mirroring what a real buffer hands the
-    /// streaming iterator post-merge. Only the methods the iterator actually
-    /// calls (`has_next` / `next` / `size` / `update_stats_snapshot`) carry
-    /// behaviour; the rest are unreachable in this test path.
+    /// Replays fixed records in `drain_log_only_inserts` and passes base batches through unmerged.
     #[derive(Debug)]
     struct MockBuffer {
         queue: VecDeque<BufferedRecord>,
@@ -812,11 +651,7 @@ mod tests {
             .collect()
     }
 
-    /// The trait's default stat accessors are the contract a buffer that does
-    /// not instrument itself falls back to. `MockBuffer` is exactly such a
-    /// buffer, and the loader calls every one of these when it copies scan stats
-    /// into `HoodieReadStats`. Both production buffers override them, so this is
-    /// the only place the defaults run at all.
+    /// `MockBuffer` keeps the trait's defaults, which both production buffers override.
     #[test]
     fn test_record_buffer_default_stat_accessors_report_nothing() {
         let buffer = MockBuffer::boxed(Vec::new(), UpdateStats::default());
@@ -884,7 +719,7 @@ mod tests {
 
     // ---- Buffered (MOR merge) variant: chunking + full-data equivalence ----
 
-    /// Build N binary-payload records `(k0,0)..(k{N-1},N-1)` for chunking tests.
+    /// Build N `BatchRef` records `(k0,0)..(k{N-1},N-1)` for chunking tests.
     fn batch_ref_seq(schema: &SchemaRef, n: usize) -> Vec<BufferedRecord> {
         (0..n)
             .map(|i| batch_ref_record(schema, &format!("k{i:04}"), i as i32))
@@ -895,9 +730,7 @@ mod tests {
         (0..n).map(|i| (format!("k{i:04}"), i as i32)).collect()
     }
 
-    /// 10 records → all rows preserved in order. (vectorized: chunk
-    /// cadence follows the base source's batches, not `batch_size`, so we
-    /// assert total-row + ordered-content parity rather than a per-chunk shape.)
+    /// `batch_size` does not shape the chunks, so this checks the rows and their order.
     #[test]
     fn stream_buffered_chunking_row_counts_and_partial_tail() {
         let schema = small_schema();
@@ -962,9 +795,6 @@ mod tests {
         assert_eq!((s.num_inserts, s.num_updates, s.num_deletes), (0, 0, 0));
     }
 
-    /// Deletes-only buffer → every record is skipped, no output rows, no chunks.
-    /// Mirrors the Java reader and the legacy `merge_and_collect` path (deletes
-    /// contribute no output row).
     #[test]
     fn stream_buffered_deletes_only_yields_no_rows() {
         let schema = small_schema();
@@ -1011,10 +841,7 @@ mod tests {
         );
     }
 
-    /// On exhaustion the iterator snapshots the buffer's update-processor
-    /// insert/update/delete counts into the shared stats sink (the streaming
-    /// path never calls `merge_and_collect_with_stats`, so this snapshot is
-    /// the only stats hand-off).
+    /// The stream never calls `merge_and_collect_with_stats`, so this copy is the only hand-off.
     #[test]
     fn stream_buffered_snapshots_update_stats_on_exhaustion() {
         let schema = small_schema();
@@ -1030,10 +857,6 @@ mod tests {
         assert_eq!(s.num_deletes, 2);
     }
 
-    /// Full-data equivalence across chunk sizes: the iterator-collected output
-    /// is identical (ordered, row-for-row) regardless of `batch_size`, matching
-    /// the single-batch semantics. This is the streaming-vs-collect
-    /// equivalence guarantee, asserted over the full dataset.
     #[test]
     fn stream_buffered_full_data_equivalent_across_chunk_sizes() {
         let schema = small_schema();
@@ -1053,10 +876,7 @@ mod tests {
         }
     }
 
-    /// A merge that yields no batch means *this* batch contributed no rows, not
-    /// that the base file has ended. Only the source says that. Reading the two
-    /// as the same thing would stop the scan at the first fully-deleted batch
-    /// and silently drop every base row after it.
+    /// Taking an empty merge for the end of the base would drop every base row after it.
     #[test]
     fn buffered_merge_yielding_nothing_is_not_the_end_of_the_base() {
         let schema = small_schema();
@@ -1081,10 +901,7 @@ mod tests {
         );
     }
 
-    /// A base source that fails mid-read surfaces the failure. The rows already
-    /// emitted make a truncated read look like a short but successful one, so
-    /// swallowing the error here would report partial data as complete - the
-    /// one failure this path must never produce.
+    /// Swallowing the error would report a truncated read as a complete one.
     #[test]
     fn buffered_base_source_error_surfaces_rather_than_truncating() {
         let schema = small_schema();
@@ -1119,21 +936,8 @@ mod tests {
         assert_eq!(chunks.len(), 2, "the merge stops after the error");
     }
 
-    /// The two properties that make this a stream rather than a differently-
-    /// shaped batch read, neither of which any output-level assertion can see.
-    ///
-    /// **Lazy.** Asking for one chunk must pull one base batch, not the whole
-    /// base file. A merge that collected the base up front would return exactly
-    /// the same rows in exactly the same order, so row and order assertions
-    /// cannot distinguish it - only counting the pulls can.
-    ///
-    /// **No thread hand-off.** The merge must run on the task that polls it. The
-    /// shape this replaced moved the whole merge loop onto a blocking-pool
-    /// thread and fed batches back through a channel, which also produced the
-    /// right rows; the observable difference is which thread the base pull
-    /// happens on. Asserted on a `current_thread` runtime, where the polling
-    /// task and the test share one thread, so a hand-off shows up as a different
-    /// thread id.
+    /// Rows alone cannot show laziness or a thread hand-off, so this counts the base pulls and
+    /// records their thread. On `current_thread`, a hand-off shows up as another thread id.
     #[tokio::test]
     async fn merge_stream_is_lazy_and_polls_on_the_callers_thread() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1194,29 +998,8 @@ mod tests {
         );
     }
 
-    /// A concurrent task makes progress *while* the merge runs, chunk by chunk.
-    ///
-    /// This is the non-blocking property, and it is separate from laziness: a
-    /// merge could pull one batch at a time and still hold its executor thread
-    /// for the whole read, which on a single-worker runtime starves everything
-    /// else on it. The base stream here awaits before yielding each batch, which
-    /// is what a ranged read looks like to the runtime; the assertion is that
-    /// the merge propagates that await rather than blocking through it.
-    ///
-    /// `current_thread` on purpose - one worker, so the ticker can only advance
-    /// if the merge actually gives the thread up. On a multi-threaded runtime
-    /// the ticker would run on another worker and prove nothing.
-    ///
-    /// The interleaving is checked per chunk rather than once at the end, and
-    /// that is what makes it discriminating: a merge that awaited the whole base
-    /// up front and then served chunks without awaiting again passes a single
-    /// end-of-read check and fails this one at chunk 2 (`4 -> 4`).
-    ///
-    /// The severe violation - blocking the thread *through* the base await -
-    /// shows up as a deadlock rather than a failed assertion, since on one
-    /// worker the pending read can never be rescheduled. Verified by mutation:
-    /// the test hangs instead of failing. Detected either way, but a hang is a
-    /// worse signal, so the per-chunk check above is what carries this test.
+    /// One worker, so the ticker advances only if the merge yields at the base await. Checked per
+    /// chunk, since a merge that read the whole base first would pass one check at the end.
     #[tokio::test]
     async fn merge_stream_lets_other_tasks_run_between_chunks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1270,8 +1053,7 @@ mod tests {
 
     // ---- Error/termination spine ----
 
-    /// A buffer whose `has_next` always errors — pins the iterator's
-    /// error/termination behavior (surface once, then fuse).
+    /// A buffer whose merge always errors.
     #[derive(Debug)]
     struct ErrOnHasNext {
         empty_map: MergeMap,
@@ -1331,9 +1113,6 @@ mod tests {
             &mut self,
             _target_schema: &SchemaRef,
         ) -> Result<Option<RecordBatch>> {
-            // The state-machine iterator drives the buffer via this
-            // method first (BaseScanning); error here to exercise the
-            // surface-once-then-fuse contract.
             Err(crate::error::CoreError::ReadFileSliceError("boom".into()))
         }
         fn merge_base_batch(
@@ -1341,8 +1120,7 @@ mod tests {
             _base: &RecordBatch,
             _target_schema: &SchemaRef,
         ) -> Result<Option<RecordBatch>> {
-            // Same failure through the batch-at-a-time entry point, so the
-            // fuse contract is exercised whichever way the base is supplied.
+            // The stream merges through this method, so this is the failure the test sees.
             Err(crate::error::CoreError::ReadFileSliceError("boom".into()))
         }
         fn drain_log_only_inserts(
@@ -1356,17 +1134,14 @@ mod tests {
         }
     }
 
-    /// A `has_next` error surfaces exactly once as `Some(Err(_))`, then the
-    /// iterator fuses (sticky `done`) — the contract every consumer leans on.
+    /// A merge error surfaces once as `Some(Err(_))`, then the stream ends (sticky `done`).
     #[test]
     fn buffered_surfaces_error_then_fuses() {
         let schema = small_schema();
         let buffer = Box::new(ErrOnHasNext {
             empty_map: HashMap::default(),
         });
-        // One base batch, so the buffer is actually asked to merge something:
-        // with an empty base the merge would go straight to the drain and the
-        // failure under test would never be reached.
+        // One base batch, so the buffer is asked to merge: an empty base goes to the drain.
         let base = base_of(vec![Ok(batch(schema.clone(), &["a"], &[1]))]);
         let it = FileGroupMergeStream::new_buffered(
             buffer,
@@ -1392,11 +1167,7 @@ mod tests {
 
     // ---- OutputConverter (projection) path ----
 
-    /// The `OutputConverter` path: `schema()` reports the converter's target
-    /// schema BEFORE any chunk is produced (Velox calls `get_schema` before the
-    /// first `get_next`), and the projection is applied per chunk across >1
-    /// chunk — the project-per-chunk contract that replaced the old
-    /// project-once-over-the-whole-batch path.
+    /// `schema()` is the converter's target before the first chunk, and each chunk is projected.
     #[test]
     fn buffered_output_converter_projects_per_chunk() {
         let merge_schema = small_schema(); // (key: Utf8, v: Int32)
@@ -1423,9 +1194,7 @@ mod tests {
         );
 
         let chunks: Vec<RecordBatch> = drain_ok(it);
-        // The MockBuffer drains its log-only inserts in one batch, so
-        // the projection may land in a single chunk here; assert projection is
-        // applied (schema + values below) rather than a specific chunk count.
+        // The mock drains in one batch, so check the projection and not the chunk count.
         assert!(!chunks.is_empty(), "projection yields at least one chunk");
         for c in &chunks {
             assert_eq!(
@@ -1446,10 +1215,7 @@ mod tests {
         assert_eq!(got, want, "per-chunk projection preserves values in order");
     }
 
-    /// The Eager (no-merge) source works with an arbitrary
-    /// base stream, not just a Vec. Models the real no-merge path, where the
-    /// reader hands `new_eager` the parquet stream directly and one row group
-    /// becomes one chunk.
+    /// The no-merge read hands `new_eager` the base file's stream, not a fixed set of batches.
     #[test]
     fn eager_accepts_an_arbitrary_base_stream() {
         let schema = small_schema();

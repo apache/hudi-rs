@@ -17,13 +17,7 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.UpdateProcessor`.
-//!
-//! Strategy interface for processing record updates during the
-//! base-file-vs-log merge phase. The default implementation passes through the
-//! merged record and increments the read-stats counters (inserts / updates /
-//! deletes), mirroring Java's `StandardUpdateProcessor`.
-//!
+//! Counts each merged record and decides what is emitted for it.
 use super::buffered_record::BufferedRecord;
 use crate::Result;
 use crate::metadata::meta_field::{MetaField, Operation};
@@ -31,10 +25,7 @@ use arrow_array::{Array, RecordBatch, StringArray, new_null_array};
 use arrow_schema::SchemaRef;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Per-merge counts of insert / update / delete operations.
-///
-/// Mirrors the `numInserts` / `numUpdates` / `numDeletes` that Java's
-/// `StandardUpdateProcessor` increments on `HoodieReadStats`.
+/// Counts of inserted, updated and deleted records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UpdateStats {
     pub num_inserts: u64,
@@ -42,21 +33,10 @@ pub struct UpdateStats {
     pub num_deletes: u64,
 }
 
-/// Strategy for processing record updates during merge iteration.
-///
-/// Mirrors Java's `UpdateProcessor<T>` interface.
-///
-/// Created by factory method based on merge mode and configuration.
-/// Wrapped optionally in a `CallbackProcessor` for update callbacks.
+/// Decides what is emitted for each key that the logs hold. Mirrors Java's `UpdateProcessor`.
 pub trait UpdateProcessor: Send + Sync + std::fmt::Debug {
-    /// Process an update (base record merged with log record).
-    ///
-    /// `previous_record` is the pre-merge base record when this record came
-    /// from a base+log merge (the update path), and `None` when it came from a
-    /// log-only record (the insert path) — matching Java's
-    /// `processUpdate(recordKey, previousRecord, mergedRecord, isDelete)`.
-    ///
-    /// Returns the record to emit, or `None` to skip.
+    /// `previous_record` is `Some` when the base file holds the key too, and `None` otherwise.
+    /// Returns the record to emit, or `None` to skip it.
     fn process_update(
         &self,
         record_key: &str,
@@ -65,25 +45,14 @@ pub trait UpdateProcessor: Send + Sync + std::fmt::Debug {
         is_delete: bool,
     ) -> Result<Option<BufferedRecord>>;
 
-    /// Snapshot the accumulated insert / update / delete counts.
-    ///
-    /// Mirrors the counters Java's `StandardUpdateProcessor` writes onto
-    /// `HoodieReadStats` (`incrementNumInserts/Updates/Deletes`). The reader
-    /// drains these into its `HoodieReadStats` after the merge completes.
+    /// The counts so far, which the reader copies into its `HoodieReadStats` after the merge.
     fn read_stats_counts(&self) -> UpdateStats {
         UpdateStats::default()
     }
 }
 
-/// Default update processor: passes through the merged record and counts
-/// inserts / updates / deletes.
-///
-/// Corresponds to Java's `StandardUpdateProcessor<T>`
-/// (`UpdateProcessor.java:75-120`). Counting uses interior mutability
-/// (`AtomicU64`) because the processor is shared behind a `&self` trait
-/// method, matching the way the buffer iterator calls `processUpdate` while
-/// holding the processor by reference.
-///
+/// Emits the merged record and drops a delete, unless the read is a changelog read.
+/// The counters are atomic because `process_update` takes `&self`.
 #[derive(Debug, Default)]
 pub struct StandardUpdateProcessor {
     num_inserts: AtomicU64,
@@ -102,7 +71,7 @@ impl UpdateProcessor for StandardUpdateProcessor {
         merged_record: &BufferedRecord,
         is_delete: bool,
     ) -> Result<Option<BufferedRecord>> {
-        // Mirrors gold StandardUpdateProcessor.processUpdate (UpdateProcessor.java:88-119).
+        // Mirrors Java's `StandardUpdateProcessor#processUpdate`.
         if is_delete {
             self.num_deletes.fetch_add(1, Ordering::Relaxed);
             let Some(schema) = &self.changelog_schema else {

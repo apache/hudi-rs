@@ -17,27 +17,10 @@
  * under the License.
  */
 
-//! The merge-on-read file group reader engine, mirroring Java's
+//! File group reader version 2, which merges log records over the base file. Mirrors Java's
 //! `org.apache.hudi.common.table.read` package.
-//!
-//! `engine` orchestrates a read: the `resolver` derives the reader context
-//! from a table's configs, the log scanner and record buffer merge log records
-//! over the base file, and `merge_iterator` streams the merged output.
-//! `file_group::reader::FileGroupReader` reaches all of this through
-//! `adapter` (see its `read_via_v2` / `stream_via_v2`).
-//!
-//! Some surface exists only for Java parity or is reached only by the `harness`
-//! test module. Each such item carries its own `#[expect(dead_code, reason = ..)]`
-//! (or is `#[cfg(test)]` when only tests use it) rather than a module-wide
-//! allow, so an item that is mistakenly dead still warns, and one that gains a
-//! caller fails the build until the claim is removed.
 
-/// Far-future instant standing in for "no upper bound on the timeline": every
-/// real instant sorts before it, so a read watermarked here sees the whole
-/// snapshot and no log block counts as a future block.
-///
-/// Comparison is lexicographic on purpose — instant times are zero-padded
-/// fixed-width strings.
+/// Stands in for "no upper bound". Instants compare as text, and every real one sorts before it.
 pub(crate) const MAX_INSTANT_TIME: &str = "99991231235959999";
 
 pub(crate) mod adapter;
@@ -60,21 +43,7 @@ mod memory_limit_tests;
 mod merge_cpu_bench;
 pub(crate) mod merge_iterator;
 pub(crate) mod merged_log_record_reader;
-// The one module here that names something outside this reader: it holds Hudi's
-// metadata payload merge, so `filesystemMetadata` and the payload's class name appear
-// below a reader that otherwise knows nothing about the metadata table.
-//
-// Deliberate, and narrower than it looks. What it implements is the generic
-// `BufferedRecordMerger`, so the interface a second custom payload would need already
-// exists and the merge itself is not special-cased anywhere else. What keeps the module
-// here rather than above the reader is that `resolver` and `schema_handler` consult the
-// merger while resolving the merge mode and the schema, before any record is read, so
-// moving it means giving the reader a merger at construction and threading it through
-// setup. That is worth doing when a second custom payload exists to justify the
-// injection; with one, it buys a file move and a new parameter.
-//
-// The cost of leaving it: a second payload cannot be added without editing this
-// directory.
+// The one module here that names something outside the reader: the metadata table's payload.
 pub(crate) mod metadata_merger;
 pub(crate) mod output_converter;
 pub(crate) mod profiling;
@@ -84,10 +53,7 @@ pub(crate) mod reader_parameters;
 pub(crate) mod record_context;
 pub(crate) mod record_merger;
 pub(crate) mod resolver;
-/// Arrow IPC serialization for the spill tier.
-///
-/// Only the RocksDB-backed merge map serializes anything, so without
-/// `spill-rocksdb` there is no caller and the module is not built.
+/// Arrow IPC serialization for the spill tier, its only user.
 #[cfg(feature = "spill-rocksdb")]
 pub(crate) mod row_serde;
 pub(crate) mod schema_handler;

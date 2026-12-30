@@ -17,32 +17,7 @@
  * under the License.
  */
 
-//! Spill-budget config propagation and the peak-memory cap.
-//!
-//! `SpillConfig::from_config` derives the in-memory spill threshold from the
-//! reader config map only (`reader_context.hoodie_reader_config`, read at
-//! `crates/core/src/file_group/reader/buffer/key_based.rs`). The gluten adapter
-//! forwards `hoodie.memory.merge.max.size` (the computed `maxMemoryPerCompaction`)
-//! into that map, so the operator/computed budget reaches spill sizing.
-//!
-//! Regression guard: gluten previously put the budget only in the props
-//! map, which hudi-rs never sees, so `SpillConfig` fell back to the 1 GiB default
-//! on every read (in-memory threshold pinned at ~779 MiB regardless of the
-//! operator's setting -> OOM risk). This asserts `from_config` honors the budget
-//! when it is present (as gluten now forwards it) and only defaults when it is
-//! genuinely absent.
-//!
-//! ## Peak-memory hard cap (/ 44437)
-//!
-//! The second group of tests here covers the hudi-rs-side foundation for the
-//! velox memory-reservation work: a queryable current-footprint getter
-//! ([`SpillableRecordMap::current_in_memory_bytes`]) and a configurable HARD
-//! peak cap ([`CONFIG_MAX_PEAK_MEMORY`]) that fails loudly with
-//! [`CoreError::MemoryLimitExceeded`] instead of letting the executor OOM. These
-//! are cargo-only (no gluten/velox bundle); the FFI + velox reservation wiring
-//! is a later increment.
-//!
-//! Run: `cargo test -p hudi-core --test nonfunctional_gaps_repro -- --nocapture`
+//! Spill budget and hard peak cap of `SpillableRecordMap`, set through the reader config.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,9 +46,8 @@ fn threshold_bytes(config: &HashMap<String, String>) -> u64 {
         .max_in_memory_size
 }
 
-/// With the gluten fix, `hoodie.memory.merge.max.size` is forwarded
-/// in `hoodie_reader_config`, so `SpillConfig` honors the operator/computed budget
-/// instead of collapsing to the 1 GiB default.
+/// The budget in the reader config sets the spill threshold, and only an absent key falls back
+/// to the default.
 #[test]
 fn test_i33_merge_budget_honored_when_forwarded() {
     // The gluten-realistic reader config POST-FIX: MERGE_TYPE plus the forwarded
@@ -106,10 +80,7 @@ fn test_i33_merge_budget_honored_when_forwarded() {
         DEFAULT_MERGE_MAX_SIZE_BYTES / MIB
     );
 
-    // The forwarded 64 MiB budget is honored: 0.8 x 64 MiB. RocksDB's reserve is
-    // charged at run time, and only once the disk tier exists, so it is not
-    // deducted here — deducting it up front made every budget at or below 50 MiB
-    // resolve to zero.
+    // The RocksDB reserve is charged only once the disk tier exists, so it is not deducted here.
     assert_eq!(
         honored,
         (64 * MIB) * 8 / 10,
@@ -144,10 +115,8 @@ fn owned_schema() -> Arc<Schema> {
     ]))
 }
 
-/// A single-row OWNED record and the array bytes its payload contributes.
-/// Owned (not `BatchRef`) so the map has no shared source batch to evict — the
-/// footprint can only be reduced by spilling the entry itself, exercising the
-/// "cannot be reduced by spilling" hard-cap branch.
+/// A single-row owned record and its array bytes. It has no source batch, so eviction cannot
+/// reduce its footprint.
 fn owned_record(key: &str, v: i32) -> (BufferedRecord, u64) {
     let batch = RecordBatch::try_new(
         owned_schema(),
@@ -181,9 +150,7 @@ fn spill_config(max_in_memory_size: u64, max_peak: Option<u64>) -> SpillConfig {
     }
 }
 
-/// the current-footprint getter reflects the map's live in-memory
-/// bytes. With a budget that keeps everything resident, the getter must equal
-/// the summed per-entry footprint (key + overhead + owned array bytes) exactly.
+/// With everything in memory, the footprint is the exact sum over the entries.
 #[test]
 fn test_oom_current_footprint_getter_reflects_in_memory_bytes() {
     let mut map = SpillableRecordMap::with_config(spill_config(u64::MAX, None));
@@ -208,10 +175,7 @@ fn test_oom_current_footprint_getter_reflects_in_memory_bytes() {
     );
 }
 
-/// with the hard peak cap set below a single entry's footprint, an
-/// over-cap OWNED insertion (which spilling cannot relieve) fails loudly with
-/// the specific `CoreError::MemoryLimitExceeded`, naming the cap and its config
-/// key — instead of silently growing toward an executor OOM.
+/// An owned record above the cap cannot be evicted, so the insert fails and names the config key.
 #[test]
 fn test_oom_peak_cap_rejects_oversized_insertion_loudly() {
     // Probe one entry's footprint, then set the cap one byte below it so even a
@@ -242,9 +206,7 @@ fn test_oom_peak_cap_rejects_oversized_insertion_loudly() {
     );
 }
 
-/// with NO cap set (the default), inserts that would blow past any
-/// cap-test threshold still succeed: behavior is unchanged and no error is ever
-/// raised on memory growth.
+/// Without a cap, memory growth never fails an insert.
 #[test]
 fn test_oom_no_cap_preserves_unchanged_behavior() {
     let mut map = SpillableRecordMap::with_config(spill_config(u64::MAX, None));
@@ -263,9 +225,7 @@ fn test_oom_no_cap_preserves_unchanged_behavior() {
     );
 }
 
-/// `SpillConfig::from_config` parses the hard-cap key: absent →
-/// `None` (unchanged behavior), present → the parsed byte count, invalid → a
-/// typed `CoreError::InvalidValue`.
+/// Absent means no cap, and an invalid value is an `InvalidValue` error.
 #[test]
 fn test_oom_peak_cap_config_parses_and_defaults_to_none() {
     let unset = SpillConfig::from_config(&HashMap::new()).unwrap();

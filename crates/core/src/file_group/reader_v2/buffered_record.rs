@@ -17,28 +17,8 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.BufferedRecord` and
-//! `org.apache.hudi.common.model.DeleteRecord`.
-//!
-//! In Java Hudi, `BufferedRecord<T>` wraps a single engine-native record
-//! with its key, ordering value, and operation type. In hudi-rs, the
-//! "engine record" is an Arrow `RecordBatch`.
-//!
-//! During log scanning, records are accumulated into the record buffer.
-//! At read time, base file records are merged with log records to produce
-//! the final output.
-//!
-//! ## In-memory representation
-//!
-//! The in-memory payload is a
-//! zero-copy [`RecordPayload::BatchRef`] into the shared source batch that the
-//! row was decoded from — NOT a per-row Arrow IPC blob. Measured on the port's
-//! own benchmark, the per-row blob cost ~27x the build memory and ~12x the build
-//! CPU of the batch-ref representation. Serialization is a spill-only concern
-//! and happens a whole batch at a time in
-//! [`spillable_map`](super::buffer::spillable_map), through
-//! the `row_serde` module, which is built only with the `spill-rocksdb`
-//! feature.
+//! The record that the merge map holds: its key, payload and ordering value.
+//! Mirrors `org.apache.hudi.common.table.read.BufferedRecord`.
 
 use std::sync::Arc;
 
@@ -46,37 +26,17 @@ use crate::metadata::meta_field::Operation;
 use arrow_array::RecordBatch;
 use arrow_buffer::i256;
 
-/// In-memory payload of a buffered record.
-///
-/// The default representation is a zero-copy reference into a shared source
-/// batch ([`BatchRef`](RecordPayload::BatchRef)). Serialization (Arrow IPC)
-/// happens only on spill, never on the in-memory hot path — so this enum
-/// deliberately carries no binary variant.
-///
-/// ## Pinning caveat
-///
-/// A [`BatchRef`](RecordPayload::BatchRef) keeps its WHOLE source
-/// `Arc<RecordBatch>` alive (a 1-row [`RecordBatch::slice`] still references the
-/// parent's full buffers). When survivors are sparse across many source batches,
-/// the merge map can pin far more Arrow memory than the live rows occupy. The
-/// `compact_pinned_batches` safety valve (see `key_based.rs`) re-batches the
-/// survivors of sparsely-populated source batches and repoints their entries to
-/// release the dead-row memory.
+/// In-memory payload of a record. It has no binary form, since only the spill map serializes.
 #[derive(Debug, Clone)]
 pub enum RecordPayload {
-    /// Zero-copy reference into a shared source batch (the A2 default). `row_idx`
-    /// addresses a single row within `batch`. Reading the payload slices that row
-    /// out via [`RecordBatch::slice`] (cheap, shares buffers).
+    /// One row of a shared source batch, without a copy. It keeps that whole batch in memory.
     BatchRef {
-        /// The shared source batch this row was decoded from. Interned once per
-        /// decoded block batch (one `Arc` per batch) so that `Arc::as_ptr`
-        /// identity is a valid grouping key for compaction.
+        /// Every decoded batch has exactly one `Arc`: compaction groups records by `Arc::as_ptr`.
         batch: Arc<RecordBatch>,
         /// Row index of this record within `batch`.
         row_idx: usize,
     },
-    /// Owned single-row batch. Produced by `compact_pinned_batches` (a freshly
-    /// re-batched survivor set) or for records that have no shared source batch.
+    /// A one-row batch of its own, for a record without a shared source batch.
     Owned(RecordBatch),
     /// Tombstone — the record represents a deletion and carries no payload.
     Delete,
@@ -85,11 +45,7 @@ pub enum RecordPayload {
 }
 
 impl RecordPayload {
-    /// Returns the payload as a single-row `RecordBatch`, or `None` for a delete.
-    ///
-    /// `BatchRef` slices the addressed row out of its source batch (zero-copy
-    /// buffer slice); `Owned` clones the held batch. Mirrors the read side of
-    /// Java's `BufferedRecord.getRecord()`.
+    /// The payload as a one-row batch, or `None` for a delete.
     pub fn get_record(&self) -> Option<RecordBatch> {
         match self {
             RecordPayload::BatchRef { batch, row_idx } => Some(batch.slice(*row_idx, 1)),
@@ -107,14 +63,7 @@ impl RecordPayload {
     }
 }
 
-/// The universal record envelope flowing through the merge pipeline.
-///
-/// Mirrors Java's `BufferedRecord<T>`. In Rust/Arrow, a single "record" is a
-/// single-row view ([`RecordPayload::BatchRef`]) into a shared decoded batch;
-/// the merge map stores one of these per live key.
-///
-/// During the log scanning phase, `BufferedRecord`s are stored in the record
-/// buffer's map keyed by record key.
+/// A record in the merge pipeline. The merge map holds one per live key.
 #[derive(Debug, Clone)]
 pub struct BufferedRecord {
     /// The record key extracted from the record.
@@ -132,11 +81,8 @@ pub struct BufferedRecord {
 }
 
 impl BufferedRecord {
-    /// Create a new data record from a zero-copy reference into a shared source
-    /// batch (the A2 hot-path constructor).
-    ///
-    /// `batch` must be the interned `Arc` for the decoded block batch (one `Arc`
-    /// per batch) so that `Arc::as_ptr` grouping during compaction is valid.
+    /// A data record that points into a shared batch. `batch` must be the one `Arc` made for the
+    /// decoded batch.
     pub fn new_batch_ref(
         record_key: String,
         batch: Arc<RecordBatch>,
@@ -151,11 +97,7 @@ impl BufferedRecord {
         }
     }
 
-    /// Create a new data record from an owned single-row batch.
-    ///
-    /// Used by tests and by call sites that hold a single-row batch with no
-    /// shared source (e.g. base-record construction in tests). The hot path
-    /// uses [`new_batch_ref`](Self::new_batch_ref) instead.
+    /// A data record that owns its one-row batch, such as a merged row.
     pub fn new_data(
         record_key: String,
         data: RecordBatch,
@@ -196,11 +138,7 @@ impl BufferedRecord {
         self.payload.is_delete()
     }
 
-    /// Return the record data as a single-row `RecordBatch`.
-    ///
-    /// Mirrors Java's `BufferedRecord.getRecord()`. Delegates to
-    /// [`RecordPayload::get_record`]: `BatchRef` slices the row out (zero-copy),
-    /// `Owned` clones, `Delete` returns `None`.
+    /// The record as a one-row batch, or `None` for a delete. See [`RecordPayload::get_record`].
     pub fn get_record(&self) -> Option<RecordBatch> {
         self.payload.get_record()
     }
@@ -216,61 +154,27 @@ impl BufferedRecord {
     }
 }
 
-/// Comparable ordering value for merge conflict resolution.
-///
-/// In Java Hudi, this is `Comparable<?>`. In Rust, we support
-/// the common types used as precombine fields.
+/// The value that decides which record wins. Java uses a `Comparable<?>`.
 #[derive(Debug, Clone)]
 pub enum OrderingValue {
     Long(i64),
-    /// A delete between two ticks of a second or millisecond ordering column.
-    /// A whole tick is still a `Long`. The remainder must break ties before
-    /// the next field of a composite ordering key is consulted.
+    /// A delete between two ticks of a second or millisecond column. A whole tick is a `Long`.
     FractionalTimestamp {
         ticks: i64,
         extra_micros: u32,
     },
-    /// Floating-point ordering value (e.g. a `double`/`float` precombine field
-    /// such as `weight`). Compared via `f64::total_cmp` for a total order
-    /// (`Float32` is widened to `f64` on extraction). Mirrors Java Hudi, where a
-    /// `Comparable` Double/Float precombine field is a valid EVENT_TIME ordering
-    /// key.
+    /// A `double`, or a `float` widened to one. Compared with `f64::total_cmp`.
     Double(f64),
-    /// Fixed-point decimal ordering value (e.g. a `decimal(p,s)` precombine field),
-    /// stored as the `i128` unscaled value plus its `scale` — mirroring Arrow
-    /// `Decimal128` and Java Hudi's `BigDecimal`/`DecimalWrapper` ordering key.
-    /// Compared **value-based / scale-independently** (see [`cmp_decimal`]), so
-    /// `1.0` (scale 1) and `1.00` (scale 2) compare equal, matching
-    /// `BigDecimal.compareTo`. Scale is assumed non-negative and `<= 38` (the
-    /// Arrow `Decimal128` / Avro decimal-logical range); larger scales are not
-    /// produced by any Hudi ordering path.
+    /// A decimal, compared by value, so that `1.0` equals `1.00`.
     Decimal {
         unscaled: i128,
         scale: i8,
     },
     String(String),
-    /// The null-coerced DEFAULT ordering value, mirroring Java
-    /// `OrderingValues.getDefault()` == `HoodieRecord.DEFAULT_ORDERING_VALUE` ==
-    /// `Integer(0)`. Produced when an ordering field is null/absent for a record
-    /// (see [`RecordContext::get_ordering_values`](crate::file_group::reader_v2::record_context::RecordContext)),
-    /// so a null-ordering record does NOT auto-win a merge — it compares as `0`
-    /// against a same-domain (integer) ordering value (Java coerces null → `Integer(0)`
-    /// then compares `newer >= older`).
-    ///
-    /// Distinct from `Long(0)`: a GENUINE field value of `0` is `Long(0)`, which is
-    /// NOT the default (mirrors Java `OrderingValues.isDefault` == `Integer(0).equals(x)`,
-    /// which is `false` for a `Long(0)`). Only this `Default` sentinel and an absent
-    /// (`None`) ordering count as the natural-order/commit-time default — see
-    /// [`Self::is_default`]. hudi-rs collapses Int/Long/Date/Timestamp/Boolean → `Long`,
-    /// so this variant is what preserves the "was-null vs genuine 0" distinction.
+    /// Java's default ordering value `Integer(0)`, for a null field or an `int` zero. It compares
+    /// equal to `Long(0)`, a real zero: only [`Self::is_default`] tells the two apart.
     Default,
-    /// Multi-field (composite) ordering — a tuple of per-field ordering values
-    /// compared lexicographically (field 1, then field 2, …), each element by
-    /// its own type. Mirrors Java's `OrderingValues` for a multi-field
-    /// `hoodie.table.ordering.fields` (e.g. MySql Debezium's
-    /// `(_event_bin_file, _event_pos)`). Built only when every field is present
-    /// for the row; a null in any field yields no ordering value (see
-    /// `RecordContext::get_ordering_values`).
+    /// One value per ordering field, compared field by field.
     Composite(Vec<OrderingValue>),
 }
 
@@ -321,12 +225,7 @@ impl PartialOrd for OrderingValue {
     }
 }
 
-/// Value-based equality that agrees with [`Ord`] (`a == b` ⇔ `a.cmp(b)` is
-/// `Equal`), upholding the stdlib `Ord`/`Eq`/`PartialEq` consistency contract —
-/// a *derived* field-wise `PartialEq` would disagree with [`cmp`](Ord::cmp) for
-/// `Decimal` (compared scale-independently, so `1.0` equals `1.00`) and `Double`
-/// (compared via `total_cmp`), a latent footgun for any equality- or
-/// ordered-collection-based use.
+/// Equality has to agree with [`Ord`]. A derived one would not, for `Decimal` and `Double`.
 impl PartialEq for OrderingValue {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
@@ -343,9 +242,7 @@ impl Ord for OrderingValue {
             // so two `Double`s always compare consistently with the manual `Eq`.
             (OrderingValue::Double(a), OrderingValue::Double(b)) => a.total_cmp(b),
             (OrderingValue::String(a), OrderingValue::String(b)) => a.cmp(b),
-            // Value-based, scale-independent decimal compare (mirrors Java
-            // BigDecimal.compareTo): `1.0` == `1.00`. A base column and a delete
-            // wrapper often carry different scales for the same field.
+            // A base column and a delete wrapper often have different scales for the same field.
             (
                 OrderingValue::Decimal {
                     unscaled: a,
@@ -366,19 +263,8 @@ impl Ord for OrderingValue {
     }
 }
 
-/// Compare two fixed-point decimals **by value, independent of scale** — the
-/// semantics of Java `BigDecimal.compareTo` (so `1.0` == `1.00`). Each decimal is
-/// `unscaled * 10^-scale`; to compare, the operand with the smaller scale is
-/// rescaled up to the larger scale, then the unscaled integers are compared.
-///
-/// The rescale multiply is done in `i256` because an Arrow `Decimal128` unscaled
-/// value (up to 38 digits) times `10^(scale_diff)` can exceed `i128`. Both scales
-/// are validated to the `Decimal128` domain (`0..=38`) at the decode boundary
-/// (see `RecordContext::{from_column, scalar_ordering_value}`), so `scale_diff <=
-/// 38` and the widened product is exact in `i256`. The scale difference is
-/// nonetheless computed in `i32` (not `i8`) so a directly-constructed
-/// out-of-contract value can never overflow the subtraction, and `pow10_i256`
-/// uses `wrapping_mul` — the function is total (never panics) for any input.
+/// Compares two decimals by value, as Java's `BigDecimal.compareTo` does. The arithmetic is in
+/// `i256`, because a rescaled 38-digit value overflows `i128`.
 fn cmp_decimal(a_unscaled: i128, a_scale: i8, b_unscaled: i128, b_scale: i8) -> std::cmp::Ordering {
     if a_scale == b_scale {
         // Same scale (the common case, incl. every base-vs-log read-path compare):
@@ -403,9 +289,7 @@ fn cmp_decimal(a_unscaled: i128, a_scale: i8, b_unscaled: i128, b_scale: i8) -> 
     a256.cmp(&b256)
 }
 
-/// `10^exp` as an `i256`, built by repeated multiplication (no `i128::pow`
-/// overflow panic). For the supported decimal range `exp <= 38`, the result is
-/// exact in `i256`.
+/// `10^exp`, exact for the supported `exp <= 38`. A larger `exp` wraps and does not panic.
 fn pow10_i256(exp: u32) -> i256 {
     let ten = i256::from_i128(10);
     let mut acc = i256::ONE;
@@ -415,10 +299,7 @@ fn pow10_i256(exp: u32) -> i256 {
     acc
 }
 
-/// Immutable value object representing a record to be deleted.
-///
-/// Mirrors Java's `org.apache.hudi.common.model.DeleteRecord`.
-/// Created from `HoodieDeleteBlock` during log scanning.
+/// A record of a delete block. Mirrors `org.apache.hudi.common.model.DeleteRecord`.
 #[derive(Debug, Clone)]
 pub struct DeleteRecord {
     /// The record key to delete.
@@ -428,15 +309,11 @@ pub struct DeleteRecord {
     pub ordering_value: Option<OrderingValue>,
 }
 
-/// Factory methods for creating `BufferedRecord` instances.
-///
-/// Mirrors Java's `org.apache.hudi.common.table.read.BufferedRecords` (static factory).
+/// Mirrors `org.apache.hudi.common.table.read.BufferedRecords`.
 pub struct BufferedRecords;
 
 impl BufferedRecords {
-    /// Create a `BufferedRecord` from a `DeleteRecord`.
-    ///
-    /// Produces a `BufferedRecord` with a `Delete` payload.
+    /// The delete tombstone of a [`DeleteRecord`].
     pub fn from_delete_record(delete_record: &DeleteRecord) -> BufferedRecord {
         BufferedRecord::new_delete(
             delete_record.record_key.clone(),
@@ -475,9 +352,7 @@ mod tests {
         (keys.value(row).to_string(), vs.value(row))
     }
 
-    /// `OrderingValue::Double` (a floating-point precombine field such as
-    /// `weight`) compares by IEEE-754 total order, and is NOT the natural-order
-    /// default — only the `Default` sentinel is.
+    /// A `Double` compares only with a `Double`, and its zero is not the default.
     #[test]
     fn double_ordering_compares_by_total_order_and_is_never_default() {
         // Total order via total_cmp: higher weight is greater (drives the
@@ -489,16 +364,11 @@ mod tests {
         assert!(!OrderingValue::Double(0.0).is_default());
     }
 
-    /// `OrderingValue::Decimal` (a `decimal(p,s)` precombine / Java `DecimalWrapper`
-    /// ordering key) compares VALUE-BASED, independent of scale — the semantics of Java
-    /// `BigDecimal.compareTo`. The cross-scale case is the real one: a base column
-    /// and a delete wrapper routinely carry the same value at different scales.
+    /// A base column and a delete wrapper carry the same value at different scales.
     #[test]
     fn decimal_ordering_compares_value_based_across_scales() {
         use std::cmp::Ordering;
-        // Value-based, scale-independent compare (the `harness_delete_ord_decimal`
-        // fixture: base DECIMAL(20,4) `4.0000` vs delete DecimalWrapper(scale 15)
-        // `4.000000000000000` must be EQUAL, not ordered by raw unscaled ints).
+        // A `DECIMAL(20,4)` column against a `DecimalWrapper`, whose scale is 15.
         let base_4 = OrderingValue::Decimal {
             unscaled: 40_000,
             scale: 4,
@@ -512,10 +382,7 @@ mod tests {
             Ordering::Equal,
             "4.0000 == 4.000000000000000 (value-based)"
         );
-        // Ord/Eq consistency: the manual `PartialEq` agrees with `cmp`
-        // (`a == b` ⇔ `a.cmp(b) == Equal`), so value-equal decimals at different
-        // scales are `==` even though their fields differ. A derived field-wise
-        // `PartialEq` would report them unequal, violating the stdlib contract.
+        // `==` has to agree with `cmp`, which a derived `PartialEq` would not do here.
         assert_eq!(base_4, del_4, "value-equal decimals must be == (Ord⇔Eq)");
         // Ordering across scales: 4.0000 < 5.0 < ... — a raw-unscaled compare would
         // be WRONG (40000 > 50), so this is discriminating for the scale-aware path.
@@ -540,10 +407,7 @@ mod tests {
         assert!(base_4.is_same_class(&del_4));
         assert!(!base_4.is_same_class(&OrderingValue::Long(4)));
         assert!(!base_4.is_default());
-        // `cmp_decimal` is TOTAL: even out-of-contract scales far enough apart to
-        // overflow an i8 subtraction (the decode boundary guards these out of
-        // production) must not panic — the scale diff is computed in i32. With the
-        // old `(b_scale - a_scale) as u32` on i8, `120 - (-120) = 240` overflowed.
+        // The difference of these scales overflows an `i8`, and the comparison must not panic.
         let wide_lo = OrderingValue::Decimal {
             unscaled: 7,
             scale: -120,
@@ -555,12 +419,7 @@ mod tests {
         let _ = wide_lo.cmp(&wide_hi); // must not panic
     }
 
-    /// `is_default` recognizes ONLY the null-coerced `Default` sentinel — a
-    /// GENUINE `Long(0)` is NOT the default (mirrors Java
-    /// `OrderingValues.isDefault` == `Integer(0).equals(x)`, `false` for `Long(0)`).
-    /// `is_same_class` is true when the variants match, PLUS the `Default`↔`Long`
-    /// (integer-domain) pairing, and it drives the cross-class rejection the delete
-    /// tie-break relies on.
+    /// `Default` is the only default value. It shares a class with the integer values.
     #[test]
     fn ordering_value_default_and_same_class_predicates() {
         use OrderingValue::*;
@@ -613,9 +472,7 @@ mod tests {
         );
     }
 
-    /// `BatchRef::get_record` slices the addressed row — full data must match the
-    /// source row exactly (not just the row count), and it must NOT return the
-    /// wrong row.
+    /// The slice is the addressed row, and taking it does not consume the payload.
     #[test]
     fn batch_ref_get_record_slices_correct_row() {
         let src = Arc::new(batch(&["a", "b", "c"], &[10, 20, 30]));
@@ -669,6 +526,4 @@ mod tests {
         assert!(del.is_delete());
         assert!(del.get_record().is_none());
     }
-
-    // ── Spill round-trip ─────────────────────────────────────────────
 }

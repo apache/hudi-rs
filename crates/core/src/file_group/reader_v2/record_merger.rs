@@ -17,28 +17,14 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.BufferedRecordMerger` and
+//! Which record wins, for log against log and for base against log. Mirrors
 //! `org.apache.hudi.common.table.read.BufferedRecordMergerFactory`.
-//!
-//! The `BufferedRecordMerger` trait defines how records are merged during
-//! log scanning (delta merge: log-vs-log) and at read time (final merge:
-//! base-vs-log).
 
 use super::buffered_record::{BufferedRecord, DeleteRecord, OrderingValue};
 use crate::Result;
 
-/// Mirrors Java `OrderingValues.isCommitTimeOrderingValue` (`orderingValue == null
-/// || OrderingValues.isDefault(orderingValue)`, where `isDefault` ==
-/// `Integer(0).equals(orderingValue)`). A DELETE carrying the default ordering
-/// value is a "commit-time ordering delete" and wins unconditionally, regardless
-/// of the existing record's ordering value (mirrors
-/// `BufferedRecord.isCommitTimeOrderingDelete`).
-///
-/// The default is ONLY the null-coerced [`OrderingValue::Default`] sentinel (Java
-/// `Integer(0)`) or an absent (`None`) ordering. A GENUINE `Long(0)` field value
-/// is NOT default: `Integer(0).equals(Long(0))` is `false` in Java, so a
-/// delete carrying a real ordering value of `0` is ordering-compared, not treated
-/// as natural-order.
+/// Whether an ordering value is absent or the `Default` sentinel, which stands for Java's
+/// `Integer(0)`. A `Long(0)` is a real value, not the default.
 fn is_default_ordering(ordering_value: Option<&OrderingValue>) -> bool {
     ordering_value.is_none_or(OrderingValue::is_default)
 }
@@ -49,50 +35,30 @@ fn is_commit_time_ordering_delete(record: &BufferedRecord) -> bool {
     record.is_delete() && is_default_ordering(record.ordering_value.as_ref())
 }
 
-/// Mirrors Java `OrderingValues.isSameClass`: ordering values are only compared
-/// when they are the same concrete type. Java throws on a cross-type
-/// `compareTo`; we instead skip the comparison (caller lets the newer/delete
-/// record win), avoiding the arbitrary cross-variant `Ord` on [`OrderingValue`].
-///
-/// Thin free-function wrapper over [`OrderingValue::is_same_class`] so the four
-/// buffer-side call sites below read as `is_same_class(a, b)`; the single source
-/// of truth is the method.
+/// Whether two ordering values are comparable. When they are not, callers keep the newer record,
+/// since `OrderingValue`'s `Ord` across types is arbitrary.
 fn is_same_class(a: &OrderingValue, b: &OrderingValue) -> bool {
     a.is_same_class(b)
 }
 
-/// Trait for merging buffered records during the file group read pipeline.
-///
-/// Mirrors Java's `BufferedRecordMerger<T>` interface.
-///
-/// Consumed by `KeyBasedFileGroupRecordBuffer`:
-/// - `delta_merge` in `process_next_data_record` (log-vs-log within buffer)
-/// - `delta_merge_delete` in `process_next_deleted_record` (delete-vs-existing)
-/// - `final_merge` in `has_next_base_record` (base-vs-log at read time)
+/// How two versions of a record merge: log against log in the scan, base against log at read.
+/// Mirrors Java's `BufferedRecordMerger`.
 pub trait BufferedRecordMerger: Send + Sync + std::fmt::Debug {
-    /// Merge a new log record with an existing buffered record.
-    ///
-    /// Returns `Some(merged)` if the record should be kept, `None` if dropped.
-    ///
-    /// Called during log scanning when a new record for the same key arrives.
+    /// Merge a new log record with the one buffered for its key. `None` keeps the buffer as is.
     fn delta_merge(
         &self,
         new_record: &BufferedRecord,
         existing_record: Option<&BufferedRecord>,
     ) -> Result<Option<BufferedRecord>>;
 
-    /// Merge a delete record with an existing buffered record.
-    ///
-    /// Returns `Some(delete)` if the delete wins, `None` if the existing record survives.
+    /// Merge a delete with the buffered record. `None` means the buffered record survives.
     fn delta_merge_delete(
         &self,
         delete_record: &DeleteRecord,
         existing_record: Option<&BufferedRecord>,
     ) -> Result<Option<DeleteRecord>>;
 
-    /// Merge a base file record with a log record (final merge at read time).
-    ///
-    /// The `older_record` is from the base file, `newer_record` is from the log buffer.
+    /// Merge a base file record (`older_record`) with the buffered log record (`newer_record`).
     fn final_merge(
         &self,
         older_record: &BufferedRecord,
@@ -100,17 +66,7 @@ pub trait BufferedRecordMerger: Send + Sync + std::fmt::Debug {
     ) -> Result<BufferedRecord>;
 }
 
-/// Event-time based record merger.
-///
-/// Resolves conflicts by comparing ordering values: the record with the
-/// higher ordering value wins. This is the merge strategy for the
-/// `EVENT_TIME_ORDERING` mode only; `COMMIT_TIME_ORDERING` uses
-/// [`CommitTimeRecordMerger`] (last writer wins, no ordering comparison).
-///
-/// Created by `BufferedRecordMergerFactory` based on the merge mode. The read
-/// path now accepts `EVENT_TIME_ORDERING` (`buffer/loader.rs::get_record_buffer`),
-/// so this merger is live in production — it drives the scalar base-vs-log
-/// `final_merge`, and the vectorized `pick_winner` kernel mirrors its semantics.
+/// Merger for `EVENT_TIME_ORDERING`: the higher ordering value wins, ties go to the newer record.
 #[derive(Debug)]
 pub struct EventTimeRecordMerger;
 
@@ -130,13 +86,8 @@ impl BufferedRecordMerger for EventTimeRecordMerger {
         }
     }
 
-    /// Mirrors Java `BufferedRecordMergerFactory.deltaMergeDeleteRecord`.
-    ///
-    /// The DELETE is obsolete (existing survives) ONLY when the existing record
-    /// has a strictly greater ordering value of the SAME type AND the delete
-    /// carries a non-default ordering value (`0` == natural order = always
-    /// delete). A default-ordering delete, or one against an existing record
-    /// that is itself a commit-time-ordering delete, follows Java's branches.
+    /// Mirrors Java `BufferedRecordMergerFactory.deltaMergeDeleteRecord`: a default-ordering
+    /// delete always applies, any other loses to a strictly higher value of the same type.
     fn delta_merge_delete(
         &self,
         delete_record: &DeleteRecord,
@@ -162,10 +113,7 @@ impl BufferedRecordMerger for EventTimeRecordMerger {
         }
     }
 
-    /// Mirrors Java `EventTimeRecordMerger.finalMerge`, which delegates straight
-    /// to `shouldKeepNewerRecord` — so this does too, rather than restating the
-    /// rule. The two spellings agreed, but one rule in two places is one that can
-    /// stop agreeing.
+    /// Mirrors Java `EventTimeRecordMerger.finalMerge`.
     fn final_merge(
         &self,
         older_record: &BufferedRecord,
@@ -179,13 +127,8 @@ impl BufferedRecordMerger for EventTimeRecordMerger {
     }
 }
 
-/// Mirrors Java `BufferedRecordMergerFactory.shouldKeepNewerRecord`.
-///
-/// If either record is a commit-time-ordering delete the newer record is kept
-/// (delete statements use a constant `0` ordering value not guaranteed to match
-/// the other record's type). Otherwise the newer record wins on `>=` (ties go to
-/// the newer record); a cross-type comparison keeps the newer record rather than
-/// relying on the arbitrary cross-variant `Ord`.
+/// Mirrors Java `BufferedRecordMergerFactory.shouldKeepNewerRecord`: the newer record wins on
+/// `>=`, across types, and when either side is a default-ordering delete.
 pub(crate) fn should_keep_newer_record(
     old_record: &BufferedRecord,
     new_record: &BufferedRecord,
@@ -212,15 +155,8 @@ pub(crate) fn should_keep_newer_ordering(
     }
 }
 
-/// Commit-time based record merger.
-///
-/// Mirrors Java's `CommitTimeRecordMerger`. In this mode, the most recently
-/// written record always wins — no ordering value comparison is performed.
-///
-/// Semantics:
-/// - `delta_merge`: new record always wins (unconditional overwrite)
-/// - `delta_merge_delete`: delete always wins (unconditional)
-/// - `final_merge`: log record always wins over base record
+/// Merger for `COMMIT_TIME_ORDERING`: the newer record or delete always wins.
+/// Mirrors Java's `CommitTimeRecordMerger`.
 #[derive(Debug)]
 pub struct CommitTimeRecordMerger;
 
@@ -257,22 +193,12 @@ use crate::file_group::reader_v2::metadata_merger::{
     CustomMerger, MetadataPayloadMerger, resolve_custom_merger,
 };
 
-/// Factory for creating `BufferedRecordMerger` instances.
-///
-/// Mirrors Java's `BufferedRecordMergerFactory`.
+/// Creates the merger for a table's merge mode. Mirrors Java's `BufferedRecordMergerFactory`.
 pub struct BufferedRecordMergerFactory;
 
 impl BufferedRecordMergerFactory {
-    /// Create a merger for the table's merge mode.
-    ///
-    /// - `"COMMIT_TIME_ORDERING"` → `CommitTimeRecordMerger` (last writer wins)
-    /// - `"EVENT_TIME_ORDERING"` → `EventTimeRecordMerger` (ordering value comparison)
-    /// - `"CUSTOM"` → the merger its payload class names, if this crate has one
-    /// - Others → Error
-    ///
-    /// A CUSTOM table whose payload has no merger here keeps erroring rather than
-    /// being merged by an ordering rule it did not ask for, which is why the table
-    /// config is a parameter: the merge mode alone cannot decide it.
+    /// The table config names the payload class of a `CUSTOM` table. A payload with no merger here
+    /// is an error: an ordering rule the table did not ask for would give wrong rows.
     pub fn create_with(
         merge_mode: &str,
         table_config: &std::collections::HashMap<String, String>,
@@ -303,9 +229,7 @@ mod tests {
     use crate::file_group::reader_v2::buffered_record::OrderingValue;
 
     fn make_data_record(key: &str, ordering: Option<i64>) -> BufferedRecord {
-        // A real single-row data record. These merger tests exercise only
-        // ordering-value comparison and key/identity preservation (the payload is
-        // never read), but using an Owned payload keeps `is_delete()` correct.
+        // These tests never read the payload; an owned batch keeps `is_delete()` false.
         use arrow_array::{Int64Array, StringArray};
         use arrow_schema::{DataType, Field, Schema};
         let schema = std::sync::Arc::new(Schema::new(vec![
@@ -334,9 +258,7 @@ mod tests {
         OrderingValue::Composite(parts.iter().copied().map(OrderingValue::Long).collect())
     }
 
-    /// Regression test: a composite (multi-field) delete ordering value follows the
-    /// scalar rule: a stale delete loses to a record whose composite ordering
-    /// is higher, and a newer one wins.
+    /// A composite delete ordering value follows the same rule as a scalar one.
     #[test]
     fn test_event_time_delta_merge_delete_composite_ordering() {
         let merger = EventTimeRecordMerger;
@@ -369,13 +291,8 @@ mod tests {
         );
     }
 
-    // =========================================================================
     // CommitTimeRecordMerger tests
-    // =========================================================================
 
-    /// Given: CommitTimeRecordMerger, new_record with lower ordering value than existing
-    /// When:  delta_merge(new_record, Some(existing_record))
-    /// Then:  new_record is returned (ordering value is irrelevant in commit-time mode)
     #[test]
     fn test_commit_time_delta_merge_new_always_wins() {
         let merger = CommitTimeRecordMerger;
@@ -387,9 +304,6 @@ mod tests {
         assert_eq!(result.unwrap().record_key, "k1");
     }
 
-    /// Given: CommitTimeRecordMerger, no existing record
-    /// When:  delta_merge(new_record, None)
-    /// Then:  new_record is returned
     #[test]
     fn test_commit_time_delta_merge_no_existing() {
         let merger = CommitTimeRecordMerger;
@@ -400,9 +314,6 @@ mod tests {
         assert_eq!(result.unwrap().record_key, "k1");
     }
 
-    /// Given: CommitTimeRecordMerger, delete with lower ordering than existing data
-    /// When:  delta_merge_delete(delete, Some(existing))
-    /// Then:  delete is returned (always wins in commit-time mode)
     #[test]
     fn test_commit_time_delta_merge_delete_always_wins() {
         let merger = CommitTimeRecordMerger;
@@ -414,9 +325,6 @@ mod tests {
         assert_eq!(result.unwrap().record_key, "k1");
     }
 
-    /// Given: CommitTimeRecordMerger
-    /// When:  final_merge(base_record, log_record)
-    /// Then:  log_record is returned (log always wins over base)
     #[test]
     fn test_commit_time_final_merge_log_wins() {
         let merger = CommitTimeRecordMerger;
@@ -429,13 +337,8 @@ mod tests {
         assert_eq!(result.ordering_value, Some(OrderingValue::Long(1)));
     }
 
-    // =========================================================================
     // EventTimeRecordMerger tests
-    // =========================================================================
 
-    /// Given: EventTimeRecordMerger, new record has higher ordering (ts=2) than existing (ts=1)
-    /// When:  delta_merge(new, Some(existing))
-    /// Then:  new_record wins (higher ordering value)
     #[test]
     fn test_event_time_delta_merge_higher_ordering_wins() {
         let merger = EventTimeRecordMerger;
@@ -447,9 +350,7 @@ mod tests {
         assert_eq!(result.unwrap().ordering_value, Some(OrderingValue::Long(2)));
     }
 
-    /// EVENT_TIME ordering must compare String ordering values (e.g. ISO date
-    /// precombine fields), not just integers: a lexicographically greater string
-    /// wins, a lower one loses.
+    /// String ordering values, such as ISO dates, compare lexicographically.
     #[test]
     fn test_event_time_delta_merge_string_ordering() {
         let merger = EventTimeRecordMerger;
@@ -479,9 +380,7 @@ mod tests {
             Some(OrderingValue::String("2026-01".to_string())),
             "lexicographically lower string ordering loses; existing survives"
         );
-        // Equal string ordering: the new record wins via the `>=` tie-break,
-        // closing the eq/lt/gt matrix for String updates (matches the Long path,
-        // test_event_time_delta_merge_equal_ordering_new_wins).
+        // Equal string ordering: the new record wins via the `>=` tie-break.
         let mut equal = make_data_record("equal", Some(0));
         equal.ordering_value = Some(OrderingValue::String("2026-01".to_string()));
         let tie = merger
@@ -494,9 +393,6 @@ mod tests {
         );
     }
 
-    /// Given: EventTimeRecordMerger, new record has lower ordering (ts=0) than existing (ts=1)
-    /// When:  delta_merge(new, Some(existing))
-    /// Then:  existing_record survives (higher ordering value)
     #[test]
     fn test_event_time_delta_merge_lower_ordering_loses() {
         let merger = EventTimeRecordMerger;
@@ -508,9 +404,6 @@ mod tests {
         assert_eq!(result.unwrap().ordering_value, Some(OrderingValue::Long(1)));
     }
 
-    /// Given: EventTimeRecordMerger, equal ordering values
-    /// When:  delta_merge(new(ts=1), Some(existing(ts=1)))
-    /// Then:  new_record wins (>= comparison)
     #[test]
     fn test_event_time_delta_merge_equal_ordering_new_wins() {
         let merger = EventTimeRecordMerger;
@@ -522,11 +415,6 @@ mod tests {
         assert_eq!(result.unwrap().record_key, "new");
     }
 
-    /// Given: EventTimeRecordMerger
-    /// When:  delta_merge_delete(delete(ts=2), Some(existing(ts=1)))
-    /// Then:  delete wins (higher ordering)
-    /// When:  delta_merge_delete(delete(ts=0), Some(existing(ts=1)))
-    /// Then:  existing survives (None returned, lower ordering delete loses)
     #[test]
     fn test_event_time_delta_merge_delete_ordering_check() {
         let merger = EventTimeRecordMerger;
@@ -547,11 +435,7 @@ mod tests {
             .unwrap();
         assert!(result.is_none(), "delete(ts=1) should lose to data(ts=2)");
 
-        // Delete with the DEFAULT ordering value (the null-coerced `Default`
-        // sentinel) is a commit-time-ordering delete and wins unconditionally,
-        // even against a higher existing ts (mirrors Java
-        // BufferedRecord.isCommitTimeOrderingDelete / OrderingValues.isDefault).
-        // ordering value.
+        // A default-ordering delete always wins, here over a higher existing value.
         let delete_default = DeleteRecord {
             record_key: "k1".to_string(),
             ordering_value: Some(OrderingValue::Default),
@@ -564,10 +448,7 @@ mod tests {
             "delete(ordering=Default) wins unconditionally over data(ts=2)"
         );
 
-        // A delete with a GENUINE ordering value of 0 (a real bigint field
-        // value, `Long(0)`) is NOT the default — it is ordering-compared, and so
-        // LOSES to a higher existing ts (row kept). Java: `Integer(0).equals(Long(0))`
-        // is `false`, so `OrderingValues.isDefault(Long(0))` is `false`.
+        // A `Long(0)` is a real ordering value, so it is compared and loses.
         let delete_genuine_zero = make_delete_record("k1", Some(0));
         let result = merger
             .delta_merge_delete(&delete_genuine_zero, Some(&existing_2))
@@ -583,9 +464,7 @@ mod tests {
         let merger = EventTimeRecordMerger;
         let base = make_data_record("k1", Some(102)); // older / base-file record
 
-        // A no-ts `delete from` (the null-coerced `Default` ordering) wins over a
-        // higher-ts base (mirrors Java EventTimeRecordMerger.finalMerge +
-        // isCommitTimeOrderingDelete).
+        // A `delete from` with no ordering value (`Default`) wins over a higher base.
         let default_delete =
             BufferedRecord::new_delete("k1".to_string(), Some(OrderingValue::Default));
         let merged = merger.final_merge(&base, &default_delete).unwrap();
@@ -594,9 +473,7 @@ mod tests {
             "default-ordering delete wins over higher-ts base"
         );
 
-        // A delete carrying a GENUINE ordering value of 0 (`Long(0)`) is
-        // NOT the default — it is ordering-compared and LOSES to the higher-ts
-        // base, so the base survives (row kept).
+        // A `Long(0)` is a real ordering value: it is compared, and the base survives.
         let genuine_zero_delete =
             BufferedRecord::new_delete("k1".to_string(), Some(OrderingValue::Long(0)));
         let merged = merger.final_merge(&base, &genuine_zero_delete).unwrap();
@@ -615,12 +492,7 @@ mod tests {
         );
     }
 
-    /// EVENT_TIME `final_merge` for a base-file record updated by a log DATA
-    /// record (the common compaction/read-merge path) — distinct from
-    /// `delta_merge` (log-vs-log). Mirrors Java `EventTimeRecordMerger.finalMerge`
-    /// / `shouldKeepNewerRecord`: for non-delete records the newer (log) wins iff
-    /// `log.ordering >= base.ordering`. Covers the three orderings (log ts `>` /
-    /// `<` / `=` base ts); the winner is identified by its record key.
+    /// A base record against a log data record. The record key names the winner.
     #[test]
     fn test_event_time_final_merge_data_update() {
         let merger = EventTimeRecordMerger;
@@ -654,7 +526,7 @@ mod tests {
 
     #[test]
     fn test_is_same_class_guard_and_cross_type_delete() {
-        // is_same_class is true only for matching OrderingValue variants.
+        // Two longs or two strings are comparable, a long and a string are not.
         assert!(is_same_class(
             &OrderingValue::Long(1),
             &OrderingValue::Long(2)
@@ -668,9 +540,7 @@ mod tests {
             &OrderingValue::String("x".to_string())
         ));
 
-        // Cross-type delete vs existing: the decision must NOT rely on the
-        // arbitrary cross-variant Ord (Long<String). With the isSameClass guard a
-        // cross-type comparison can't "choose existing", so the delete wins.
+        // Across types the delete wins: `OrderingValue`'s `Ord` across variants must not decide.
         let merger = EventTimeRecordMerger;
         let existing = make_data_record("k1", Some(100)); // Long(100)
         let delete_str = DeleteRecord {
@@ -686,15 +556,7 @@ mod tests {
         );
     }
 
-    /// A null ordering value coerces to `OrderingValue::Default` (Java
-    /// `OrderingValues.getDefault()` == `Integer(0)`) and is COMPARED, not
-    /// auto-winning. Mirrors Java `BufferedRecordMergerFactory.shouldKeepNewerRecord`
-    /// (`newer.compareTo(older) >= 0`) with the null field coerced to the default.
-    ///
-    /// Discriminating: before the fix a null ordering surfaced as `None` and the
-    /// `_ => true` arm made the newer/log record win unconditionally — so
-    /// `newer=null vs older=100` wrongly kept the (null) newer record. With the
-    /// coercion, `Default` compares as `0`, so the positive-ordering record wins.
+    /// A null ordering value is `Default`: it is compared as zero and does not win by itself.
     #[test]
     fn test_event_time_null_ordering_coerced_to_default() {
         let merger = EventTimeRecordMerger;
@@ -752,9 +614,6 @@ mod tests {
         );
     }
 
-    /// Given: EventTimeRecordMerger, no existing record
-    /// When:  delta_merge(new, None)
-    /// Then:  new_record is returned
     #[test]
     fn test_event_time_delta_merge_no_existing() {
         let merger = EventTimeRecordMerger;
@@ -764,11 +623,7 @@ mod tests {
         assert!(result.is_some());
     }
 
-    /// EVENT_TIME ordering by a `double` field (e.g. `weight`).
-    /// The higher-weight record must win base-vs-log and log-vs-log; equal weights
-    /// go to the newer record (`>=`), matching Java `EventTimeRecordMerger`. Before
-    /// the fix, a `Float64` ordering column resolved to `None`, so every log record
-    /// won unconditionally (EVENT_TIME silently degraded to commit-time).
+    /// A `double` ordering field decides by value.
     #[test]
     fn test_event_time_merge_double_ordering_weight() {
         use arrow_array::{Float64Array, StringArray};
@@ -826,9 +681,7 @@ mod tests {
         );
     }
 
-    // =========================================================================
     // Factory tests
-    // =========================================================================
 
     #[test]
     fn test_factory_commit_time_ordering() {

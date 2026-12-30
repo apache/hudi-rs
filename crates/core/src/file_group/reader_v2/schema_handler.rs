@@ -17,11 +17,8 @@
  * under the License.
  */
 
+//! The schemas of a file group read: table, requested, required and update schema.
 //! Mirrors `org.apache.hudi.common.table.read.FileGroupReaderSchemaHandler`.
-//!
-//! Manages the various schemas involved in reading a file group:
-//! table schema, requested schema, required schema, and the schema
-//! used for updates (log file merging).
 
 use crate::Result;
 use crate::error::CoreError;
@@ -38,19 +35,8 @@ use std::sync::Arc;
 /// Mirrors Java's `HoodieRecord.COMMIT_TIME_METADATA_FIELD`.
 const COMMIT_TIME_FIELD: &str = "_hoodie_commit_time";
 
-/// Schema handler for file group reading.
-///
-/// Manages the different schema views needed during the read pipeline:
-/// - **table_schema**: The full schema of the Hudi table.
-/// - **requested_schema**: The schema requested by the query (column projection).
-/// - **required_schema**: The minimum schema required for reading (includes
-///   merge keys and ordering fields even if not in requested_schema).
-/// - **data_schema**: The schema used for reading base files.
-/// - **schema_for_updates**: Schema for incoming log records (initially == required_schema).
-/// - **delete_context**: Canonical delete detection context (single source of truth).
-///
-/// In Java Hudi, this class also handles internal schema evolution.
-/// That is not yet implemented in hudi-rs.
+/// The schemas of one file group read, and the delete context and custom merger that go with them.
+/// Java's `InternalSchema` evolution is not yet implemented.
 #[derive(Debug, Clone, Default)]
 pub struct FileGroupReaderSchemaHandler {
     /// Extract this scalar from base and log batches before they enter the merger.
@@ -68,25 +54,14 @@ pub struct FileGroupReaderSchemaHandler {
     /// Includes record key and ordering fields even if not requested.
     pub required_schema: Option<SchemaRef>,
 
-    /// Schema for incoming update records (log file merging).
-    /// Initially equals `required_schema`. May be set to a different schema
-    /// by `StreamingFileGroupRecordBufferLoader` for incoming records
-    /// without metadata fields.
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.schemaForUpdates`.
+    /// Schema of the update records from the log files. Equal to `required_schema`.
     schema_for_updates: Option<SchemaRef>,
 
-    /// Which custom merger the table's payload class selects, resolved during
-    /// `prepare_required_schema()`. `None` means CUSTOM stays refused, which is
-    /// also what a handler built by hand gets, so a test that never calls
-    /// `prepare_required_schema` sees the old refusal unchanged.
+    /// The merger that the table's payload class selects. `None` refuses a `CUSTOM` merge.
     pub(crate) custom_merger: Option<CustomMerger>,
 
-    /// Canonical delete context, created during `prepare_required_schema()`.
-    /// Single source of truth — downstream consumers (record buffer, etc.)
-    /// should use this instead of creating their own.
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.deleteContext`.
+    /// The delete context that `prepare_required_schema()` creates. Consumers read this one and do
+    /// not build their own.
     delete_context: Option<DeleteContext>,
 
     /// Avro JSON of the data/table schema (from FFI). Enables Avro-land
@@ -94,14 +69,8 @@ pub struct FileGroupReaderSchemaHandler {
     pub data_schema_json: Option<String>,
     /// Avro JSON of the requested schema (from FFI).
     pub requested_schema_json: Option<String>,
-    /// Avro JSON of the required schema — computed by `prepare_required_schema`
-    /// when the JSONs above are present. Used as the Avro reader schema for
-    /// log-block decode (Java: GenericDatumReader's readerSchema). Named for
-    /// Avro's own term, matching `Decoder`/`LogFileReader::with_reader_schema`.
-    /// CONTRACT: consumers (log-block decode) MUST treat `None` as the
-    /// no-evolution decode path — `None` is normal for non-FFI callers
-    /// and for any failure in the avro-land computation (which falls back to
-    /// the arrow-land required schema with a warning).
+    /// Avro JSON of the required schema, used as the reader schema of log blocks. `None` means
+    /// that a block is decoded at its writer schema.
     pub reader_schema_json: Option<String>,
 }
 
@@ -146,29 +115,18 @@ impl FileGroupReaderSchemaHandler {
         self
     }
 
-    /// Get the canonical delete context.
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.getDeleteContext()`.
-    /// Returns `None` only if `prepare_required_schema()` has not been called.
+    /// The delete context, or `None` before `prepare_required_schema()` has run.
     pub fn delete_context(&self) -> Option<&DeleteContext> {
         self.delete_context.as_ref()
     }
 
-    /// Get the schema for updates (log record merging).
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.getSchemaForUpdates()`.
-    /// Partial-update surface for the FFI path; the merge resolves the update schema
-    /// per block instead.
+    /// The schema for updates. The merge does not read it: it works out the schema per log block.
     #[cfg(test)]
     pub fn schema_for_updates(&self) -> Option<&SchemaRef> {
         self.schema_for_updates.as_ref()
     }
 
-    /// Set the schema for updates.
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.setSchemaForUpdates(Schema)`.
-    /// Used by streaming buffer loaders for incoming records without metadata.
-    /// See `schema_for_updates`.
+    /// Mirrors Java's `FileGroupReaderSchemaHandler.setSchemaForUpdates`.
     #[expect(
         dead_code,
         reason = "Java's `setSchemaForUpdates`; the merge resolves the update schema per log block, so nothing sets it"
@@ -177,27 +135,8 @@ impl FileGroupReaderSchemaHandler {
         self.schema_for_updates = Some(schema);
     }
 
-    /// Generate the required schema for reading files.
-    ///
-    /// Mirrors Java's `FileGroupReaderSchemaHandler.generateRequiredSchema()`
-    /// (lines 187-229).
-    ///
-    /// For COW (no log files): returns `requested_schema` as-is, unless
-    /// `has_instant_range` is true — then adds `_hoodie_commit_time` for
-    /// base file filtering.
-    ///
-    /// For MOR (with log files): adds mandatory fields needed for merging
-    /// (record key, ordering fields, delete markers, commit time) to
-    /// `requested_schema`.
-    ///
-    /// # Arguments
-    /// * `has_log_files` — Whether the file group has log files (MOR gate).
-    /// * `record_key_fields` — All record key field names (single for meta-field
-    ///   tables, potentially multiple for virtual-key composite keys).
-    /// * `ordering_field_names` — Precombine/ordering field names.
-    /// * `delete_context` — Delete detection context.
-    /// * `has_instant_range` — Whether an instant range filter is active.
-    /// * `merge_mode` — The merge mode string (e.g. "COMMIT_TIME_ORDERING").
+    /// The requested schema plus the columns that the read itself needs.
+    /// Mirrors Java's `FileGroupReaderSchemaHandler.generateRequiredSchema`.
     pub fn generate_required_schema(
         &self,
         has_log_files: bool,
@@ -217,15 +156,7 @@ impl FileGroupReaderSchemaHandler {
             return Ok(None);
         };
 
-        // COW path: no log files.
-        // Mirrors Java lines 190-197:
-        //   if (!readerContext.getHasLogFiles()) {
-        //     if (hasInstantRange && !findNestedField(requestedSchema, COMMIT_TIME_METADATA_FIELD)) {
-        //       addedFields.add(getField(tableSchema, COMMIT_TIME_METADATA_FIELD));
-        //       return appendFields(requestedSchema, addedFields);
-        //     }
-        //     return requestedSchema;
-        //   }
+        // Without log files, only an instant range needs a column that was not requested.
         if !has_log_files {
             if has_instant_range
                 && base_schema.column_with_name(COMMIT_TIME_FIELD).is_none()
@@ -238,13 +169,8 @@ impl FileGroupReaderSchemaHandler {
             return Ok(Some(base_schema.clone()));
         }
 
-        // CUSTOM merge mode is served only when the table's payload class names a
-        // merger this crate implements, which `prepare_required_schema` resolved
-        // into `custom_merger`. Any other CUSTOM table is refused loudly rather
-        // than merged by an ordering rule it did not ask for. Reachable via table
-        // config (the merge-mode string flows in from the reader context at
-        // construction time, before the loader's merge-mode gate). Mirrors Java
-        // lines 209-213, which delegate the same decision to the record merger.
+        // A `CUSTOM` table without a merger here is refused, because any other merge rule would
+        // return wrong rows.
         if merge_mode.eq_ignore_ascii_case("CUSTOM") && self.custom_merger.is_none() {
             return Err(CoreError::Unsupported(
                 "CUSTOM merge mode is supported only for a payload class this crate \
@@ -254,56 +180,47 @@ impl FileGroupReaderSchemaHandler {
         }
 
         // MOR path: collect mandatory fields for merging.
-        // Mirrors Java's getMandatoryFieldsForMerging() (lines 231-278).
+        // Mirrors Java's `FileGroupReaderSchemaHandler#getMandatoryFieldsForMerging`.
         let mut mandatory_field_names: Vec<&str> = Vec::new();
 
-        // Add _hoodie_commit_time if instant range is active (Java lines 246-248).
+        // Add _hoodie_commit_time if instant range is active.
         if has_instant_range {
             mandatory_field_names.push(COMMIT_TIME_FIELD);
         }
 
-        // Add record key fields (Java lines 251-258).
-        // Java checks populateMetaFields to decide between _hoodie_record_key
-        // and the configured record key fields. The caller already resolves
-        // this and passes the correct fields.
+        // The caller has already chosen between `_hoodie_record_key` and the configured fields.
         for key_field in record_key_fields {
             mandatory_field_names.push(key_field.as_str());
         }
 
-        // Add ordering/precombine fields only for EVENT_TIME_ORDERING
-        // (Java lines 260-263).
+        // Add ordering/precombine fields only for EVENT_TIME_ORDERING.
         if merge_mode.eq_ignore_ascii_case("EVENT_TIME_ORDERING") {
             for ordering_field in ordering_field_names {
                 mandatory_field_names.push(ordering_field.as_str());
             }
         }
 
-        // Add _hoodie_is_deleted if it exists in table schema (Java lines 265-267).
+        // Add _hoodie_is_deleted if it exists in table schema.
         if delete_context.has_built_in_delete_field {
             mandatory_field_names.push("_hoodie_is_deleted");
         }
 
-        // Add custom delete marker field if configured (Java lines 269-271).
+        // Add custom delete marker field if configured.
         if let Some((key_field, _)) = &delete_context.custom_delete_marker {
             mandatory_field_names.push(key_field.as_str());
         }
 
-        // Add _hoodie_operation if it exists in table schema (Java lines 273-274).
+        // Add _hoodie_operation if it exists in table schema.
         if field_source.column_with_name("_hoodie_operation").is_some() {
             mandatory_field_names.push("_hoodie_operation");
         }
 
-        // Add whatever the table's custom merger reads. Java delegates the merge
-        // to the payload class and never projects its inputs away; here the
-        // merger names them, so a projection cannot strip a column the merge
-        // dispatches on.
+        // The custom merger names the columns it reads, so that a projection cannot drop them.
         if let Some(custom_merger) = &self.custom_merger {
             mandatory_field_names.extend_from_slice(custom_merger.required_field_names());
         }
 
-        // Append only fields not already in the base schema (Java line 219). A
-        // nested field such as an ordering field `meta.ts` is read through its
-        // top-level struct, as Java's `appendFieldsToSchemaDedupNested` does.
+        // A nested field such as `meta.ts` is read through its top-level struct.
         let mut extra_fields: Vec<Arc<Field>> = Vec::new();
         for &field_name in &mandatory_field_names {
             let Some(field) = top_level_field(field_source, field_name) else {
@@ -325,22 +242,8 @@ impl FileGroupReaderSchemaHandler {
         }
     }
 
-    /// Prepare the required schema: generate it and store it.
-    ///
-    /// Mirrors Java's `prepareRequiredSchema()` (lines 280-288) and the
-    /// constructor body (lines 104-106) which creates `DeleteContext`,
-    /// computes `requiredSchema`, and sets `schemaForUpdates`.
-    ///
-    /// Creates a `DeleteContext` (stored as canonical source of truth),
-    /// calls `generate_required_schema()`, and sets `schema_for_updates`.
-    ///
-    /// # Arguments
-    /// * `has_log_files` — Whether the file group has log files.
-    /// * `record_key_fields` — All record key field names.
-    /// * `ordering_field_names` — Precombine/ordering field names.
-    /// * `props` — Table config properties.
-    /// * `has_instant_range` — Whether an instant range filter is active.
-    /// * `merge_mode` — The merge mode string.
+    /// Sets the delete context, the custom merger and the required schema for a read.
+    /// Mirrors Java's `FileGroupReaderSchemaHandler.prepareRequiredSchema`.
     pub fn prepare_required_schema(
         &mut self,
         has_log_files: bool,
@@ -350,7 +253,7 @@ impl FileGroupReaderSchemaHandler {
         has_instant_range: bool,
         merge_mode: &str,
     ) -> Result<()> {
-        // Create and store the canonical DeleteContext (Java line 104).
+        // Create and store the canonical DeleteContext.
         let delete_context = if let Some(table_schema) = &self.table_schema {
             DeleteContext::new(props, table_schema)?
         } else {
@@ -362,7 +265,7 @@ impl FileGroupReaderSchemaHandler {
         // in `generate_required_schema` reads this.
         self.custom_merger = resolve_custom_merger(props);
 
-        // Compute required schema (Java line 105).
+        // Compute required schema.
         self.required_schema = self.generate_required_schema(
             has_log_files,
             record_key_fields,
@@ -372,13 +275,11 @@ impl FileGroupReaderSchemaHandler {
             merge_mode,
         )?;
 
-        // Initialize schema_for_updates = required_schema (Java line 106).
+        // Initialize schema_for_updates = required_schema.
         self.schema_for_updates = self.required_schema.clone();
 
-        // Avro-land mirror (gold computes required schema in Avro). When the
-        // Avro JSONs are available (FFI path), compute reader_schema_json by
-        // appending the SAME mandatory fields, and derive the Arrow required
-        // schema FROM it so decode output and pivot schema agree by construction.
+        // With Avro JSON, the Arrow schema is derived from the Avro one, so that the decoded log
+        // blocks and the merge use the same schema.
         self.reader_schema_json = None;
         if let (Some(data_json), Some(requested_json), Some(required_arrow)) = (
             self.data_schema_json.clone(),
@@ -397,16 +298,8 @@ impl FileGroupReaderSchemaHandler {
                 .map(|f| f.name().as_str())
                 .filter(|n| !requested_names.contains(n))
                 .collect();
-            // On the FFI path both JSONs were already parsed (cpp converted them
-            // to the Arrow schemas above) and the same append+convert ran once at
-            // the boundary, so a failure here is an internal inconsistency — NOT a
-            // recoverable condition. Falling back would leave reader_schema_json
-            // = None, which is the documented "non-FFI caller" sentinel
-            // (see content.rs decode_avro_record_content): the log-block decoder
-            // would then silently switch from required-schema resolution to
-            // writer-only decode, producing wrong data on an evolved table. Fail
-            // loudly instead. (Non-FFI/test callers never enter this block — the
-            // Some/Some/Some guard requires the JSONs.)
+            // A failure is an error, not a fallback: without `reader_schema_json` the log blocks
+            // would silently decode at their writer schema.
             let required_json =
                 crate::schema::avro_schema_utils::append_mandatory_fields_avro_json(
                     &requested_json,
@@ -433,12 +326,8 @@ impl FileGroupReaderSchemaHandler {
         Ok(())
     }
 
-    /// Get the output converter for projecting from required_schema to requested_schema.
-    ///
-    /// Mirrors Java's `getOutputConverter()` (lines 143-148):
-    /// Returns `Some(ProjectionConverter)` when required_schema has more fields
-    /// than requested_schema; `None` when they are equivalent or when schemas
-    /// are not set.
+    /// The projection back to the requested schema, or `None` when the two schemas are equivalent.
+    /// Mirrors Java's `FileGroupReaderSchemaHandler.getOutputConverter`.
     pub fn get_output_converter(&self) -> Option<Box<dyn OutputConverter>> {
         let required = self.required_schema.as_ref()?;
         let requested = self.requested_schema.as_ref()?;
@@ -498,10 +387,6 @@ mod tests {
         Arc::new(Schema::new(fields))
     }
 
-    // =========================================================================
-    // COW tests
-    // =========================================================================
-
     /// COW (no log files) → required_schema == requested_schema.
     #[test]
     fn test_cow_required_schema_equals_requested() {
@@ -530,7 +415,6 @@ mod tests {
     }
 
     /// COW with instant range → adds _hoodie_commit_time if not in requested schema.
-    /// Mirrors Java lines 191-194.
     #[test]
     fn test_cow_with_instant_range_adds_commit_time() {
         let table_schema = make_table_schema();
@@ -595,10 +479,6 @@ mod tests {
         assert_eq!(required, requested_schema);
     }
 
-    // =========================================================================
-    // MOR tests
-    // =========================================================================
-
     /// MOR with subset projection → record key field appended.
     #[test]
     fn test_mor_adds_record_key_field() {
@@ -647,7 +527,6 @@ mod tests {
     }
 
     /// MOR with instant range → adds _hoodie_commit_time to mandatory fields.
-    /// Mirrors Java lines 246-248.
     #[test]
     fn test_mor_with_instant_range_adds_commit_time() {
         let table_schema = make_table_schema();
@@ -867,10 +746,7 @@ mod tests {
         assert_eq!(required, requested_schema);
     }
 
-    /// A CUSTOM table whose payload class this crate has no merger for must
-    /// return a loud `Err` (not panic), and must not be quietly remapped onto an
-    /// ordering mode. The merge-mode string flows in at reader construction
-    /// before the loader's merge-mode gate, so this is the API boundary.
+    /// The merge mode gets here before the loader checks it, so this has to be an error too.
     #[test]
     fn test_custom_merge_mode_with_unknown_payload_returns_err() {
         let table_schema = make_table_schema();
@@ -948,10 +824,6 @@ mod tests {
         assert!(handler.required_schema.is_some());
     }
 
-    // =========================================================================
-    // Composite record key tests
-    // =========================================================================
-
     /// MOR with composite record keys → all key fields added.
     #[test]
     fn test_mor_composite_record_keys() {
@@ -995,10 +867,6 @@ mod tests {
         );
     }
 
-    // =========================================================================
-    // Output converter tests
-    // =========================================================================
-
     #[test]
     fn test_get_output_converter_none_when_equal() {
         let schema = make_schema(&["col_a", "col_b"]);
@@ -1020,10 +888,6 @@ mod tests {
 
         assert!(handler.get_output_converter().is_some());
     }
-
-    // =========================================================================
-    // prepare_required_schema end-to-end tests
-    // =========================================================================
 
     #[test]
     fn test_prepare_required_schema_event_time() {
@@ -1190,9 +1054,7 @@ mod tests {
         assert_eq!(names, vec!["price", "_hoodie_record_key"]);
     }
 
-    /// The avro-derived required schema must match the arrow-land computation
-    /// (names/order/types) for a non-trivial nested schema — locks the
-    /// "agreement by construction" invariant Task 5's log decode relies on.
+    /// The merge relies on the Avro-derived schema matching the Arrow-derived one.
     #[test]
     fn test_prepare_required_schema_avro_json_matches_arrow_land_for_nested_schema() {
         let data_json = r#"{"type":"record","name":"rec","fields":[
@@ -1271,23 +1133,7 @@ mod tests {
         }
     }
 
-    // =========================================================================
-    // Required-schema edge cases (UT parity P3 — Task 6 / D-P3-4).
-    //
-    // Gold TestFileGroupReaderSchemaHandler covers required-schema derivation
-    // (testCow/testMor/testSchemaForMandatoryFields). These add the edges the
-    // gold matrix exercises only implicitly: requested column absent from the
-    // table/field source, mandatory-field dedup against already-projected
-    // columns, and nested-struct projection retention.
-    // =========================================================================
-
-    /// A requested column that does NOT exist in the table/field source is
-    /// passed through unchanged (no error, no drop). For COW the required schema
-    /// equals the requested schema verbatim; the schema handler does not validate
-    /// requested columns against the table schema (that resolution belongs to the
-    /// query planner upstream). This documents the fallback behavior so a future
-    /// "error on unknown requested column" change is a deliberate, test-visible
-    /// decision rather than a silent regression.
+    /// The handler does not check requested columns: that belongs to the query planner.
     #[test]
     fn test_requested_column_missing_from_table_schema_passes_through() {
         let table_schema = make_table_schema();
@@ -1345,11 +1191,7 @@ mod tests {
         );
     }
 
-    /// Mandatory fields already present in the requested schema must NOT be
-    /// duplicated. Here the record-key field is also a requested column and the
-    /// custom-delete-marker key is requested as well; the required schema must
-    /// contain each name exactly once. Mirrors Java's appendFields semantics
-    /// (append only fields not already in the base schema).
+    /// Mandatory columns that are already requested are not added a second time.
     #[test]
     fn test_mandatory_field_dedup_when_already_requested() {
         let table_schema = make_schema(&["_hoodie_record_key", "col_a", "marker"]);
@@ -1407,10 +1249,7 @@ mod tests {
         );
     }
 
-    /// A nested struct in the requested projection must be retained intact in the
-    /// required schema (type and child fields preserved), while mandatory flat
-    /// fields are appended alongside it. Locks projection retention for nested
-    /// columns on the MOR mandatory-field append path.
+    /// A requested struct keeps its type when mandatory columns are appended.
     #[test]
     fn test_nested_struct_projection_retained() {
         let nested = DataType::Struct(
@@ -1464,22 +1303,8 @@ mod tests {
         );
     }
 
-    /// A projection must not remove the columns the metadata merger reads.
-    ///
-    /// Both `key` and `type` are structural for every metadata partition: the
-    /// first identifies the record, the second selects the rule `record_type`
-    /// dispatches on. Without them the merge fails on a perfectly valid metadata
-    /// table -- and that failure is a correct guard, so what must not happen is
-    /// projecting the columns away.
-    ///
-    /// No record key fields are passed, deliberately. `key` is the metadata
-    /// table's configured record key in practice, so passing it would let the
-    /// record-key path keep the column and hide whether the merger's own
-    /// declaration does the work.
-    ///
-    /// `filesystemMetadata` is in the table and named by neither the request nor
-    /// the merger, so it must stay projected away. Without that check the test
-    /// would pass if nothing were projected at all.
+    /// No record key field is passed, so only the merger's own declaration can keep `key`. The
+    /// `filesystemMetadata` column proves that the read still projects.
     #[test]
     fn the_required_schema_keeps_the_custom_merger_s_own_columns() {
         let table_schema =
