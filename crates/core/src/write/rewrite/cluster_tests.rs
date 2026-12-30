@@ -626,7 +626,7 @@ async fn test_run_clustering_runs_a_plan_spark_scheduled() {
             .join("../test/data/clustering_plan")
             .join(format!("{name}.zip"));
         let root = hudi_test::extract_test_table_fresh(&zip);
-        let path = root.join(name);
+        let path = root.as_path().join(name);
         let instant = timeline_names(&path)
             .into_iter()
             .filter_map(|f| f.strip_suffix(".clustering.requested").map(str::to_string))
