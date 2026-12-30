@@ -831,6 +831,21 @@ async fn test_run_clustering_failing_to_remove_a_stray_log_removes_what_it_wrote
 /// every log the completed delta commit names.
 #[tokio::test]
 async fn test_run_clustering_refused_at_completion_after_a_takeover_removes_its_uncommitted_log() {
+    ends_after_a_takeover_at_its_column_stats_log(false).await;
+}
+
+/// The same runner, failing to store the index definitions before it takes the
+/// completion lock.
+#[tokio::test]
+async fn test_run_clustering_failing_at_its_index_definitions_after_a_takeover_removes_its_log() {
+    ends_after_a_takeover_at_its_column_stats_log(true).await;
+}
+
+/// See the two tests above; the index definitions put fails when
+/// `definitions_fail`.
+async fn ends_after_a_takeover_at_its_column_stats_log(definitions_fail: bool) {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    use crate::write::metadata::DEFAULT_INDEX_DEFINITION_PATH;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let (table, instant) = scheduled_clustering(dir.path()).await;
@@ -839,8 +854,17 @@ async fn test_run_clustering_refused_at_completion_after_a_takeover_removes_its_
     let suffix = format!("_{instant}.log.1_0-0-0");
     let held = Arc::new(std::sync::Mutex::new(None::<String>));
     let heartbeats = Arc::new(std::sync::Mutex::new(None));
-    let store = crate::storage::fault::BeforeRequestStore::before_put(
+    let definitions = FaultyPutStore::new_for_any_put(
         Arc::new(object_store::local::LocalFileSystem::new()),
+        PutFault::NotLanded,
+        |location| location.as_ref().ends_with(DEFAULT_INDEX_DEFINITION_PATH),
+    );
+    if definitions_fail {
+        // Gone, so the run stores it again.
+        std::fs::remove_file(dir.path().join(DEFAULT_INDEX_DEFINITION_PATH)).unwrap();
+    }
+    let store = crate::storage::fault::BeforeRequestStore::before_put(
+        definitions.clone(),
         {
             let (held, suffix) = (held.clone(), suffix.clone());
             move |location| {
@@ -945,8 +969,10 @@ async fn test_run_clustering_refused_at_completion_after_a_takeover_removes_its_
     *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
     let error = stalled.run_clustering(&instant).await.unwrap_err();
     assert!(!store.is_armed());
-    assert!(
+    assert_eq!(definitions.is_armed(), !definitions_fail);
+    assert_eq!(
         error.to_string().contains("completed it already"),
+        !definitions_fail,
         "{error}"
     );
     let held_name = held.lock().unwrap().clone().unwrap();

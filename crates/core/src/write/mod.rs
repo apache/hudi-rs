@@ -1365,18 +1365,7 @@ pub(crate) async fn complete_write_checked(
             let created_logs = created_logs
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let storage = table.file_system_view.storage.clone();
-            for path in written_paths {
-                let _ = storage.delete_file(path).await;
-            }
-            if let Err(cleanup) =
-                table_service::remove_refused_metadata_logs(table, instant, &created_logs).await
-            {
-                log::warn!(
-                    "the metadata table logs {instant} stored before it was refused were not \
-                     removed: {cleanup}"
-                );
-            }
+            discard_uncommitted(table, instant, written_paths, &created_logs).await;
             return Err(error);
         }
     };
@@ -1390,6 +1379,30 @@ pub(crate) async fn complete_write_checked(
         check,
     )
     .await
+}
+
+/// Remove what a write that failed before its completion lock stored: its data
+/// files, and the metadata table logs a table service runner created, unless
+/// another runner may hold them
+/// ([`table_service::remove_refused_metadata_logs`]).
+async fn discard_uncommitted(
+    table: &crate::table::Table,
+    instant: &str,
+    written_paths: &[String],
+    created_logs: &[metadata::CreatedLog],
+) {
+    let storage = table.file_system_view.storage.clone();
+    for path in written_paths {
+        let _ = storage.delete_file(path).await;
+    }
+    if let Err(cleanup) =
+        table_service::remove_refused_metadata_logs(table, instant, created_logs).await
+    {
+        log::warn!(
+            "the metadata table logs {instant} stored before it was refused were not \
+             removed: {cleanup}"
+        );
+    }
 }
 
 /// The metadata table partitions a write has updated, for its delta commit.
@@ -1567,9 +1580,7 @@ pub(crate) async fn complete_updated_write(
     if let Some(index_definitions) = index_definitions
         && let Err(error) = index_definitions.put(storage.as_ref()).await
     {
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
+        discard_uncommitted(table, instant, written_paths, &created_logs).await;
         return Err(error);
     }
     // A write whose heartbeat expired may be rolled back by another writer
@@ -1579,7 +1590,15 @@ pub(crate) async fn complete_updated_write(
         table.heartbeats.ensure_not_expired(instant)?;
     }
     let lock = lock::lock_provider_for(table);
-    let critical_section = lock.lock().await?;
+    let critical_section = match lock.lock().await {
+        Ok(lease) => lease,
+        Err(error) => {
+            if table_service_action.is_some() {
+                discard_uncommitted(table, instant, written_paths, &created_logs).await;
+            }
+            return Err(error);
+        }
+    };
     let is_staged = staged.is_some();
     let is_table_service = table_service_action.is_some();
     let is_clustering = table_service_action == Some(Action::Clustering);

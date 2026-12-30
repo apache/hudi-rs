@@ -209,8 +209,9 @@ pub(crate) async fn complete(
 /// The check [`complete`] runs before it writes to the metadata table and
 /// again under the lock before the metadata delta commit: `instant` is still an
 /// inflight `pending_action` instant, no pending rollback targets it, and its
-/// heartbeat has not expired. On a refusal, `written_paths` are removed, since
-/// each attempt names its own files.
+/// heartbeat has not expired. On any failure, one to read what it checks
+/// included, `written_paths` are removed: each attempt names its own files,
+/// and this one, which has not committed, can no longer.
 ///
 /// The metadata table logs under `instant` are removed, with the heartbeat,
 /// only when `wrote_metadata` and no other runner holds the instant: they are
@@ -225,14 +226,27 @@ pub(crate) async fn ensure_still_inflight(
     written_paths: &[String],
     wrote_metadata: bool,
 ) -> Result<()> {
+    let checked = check_still_inflight(table, instant, pending_action, wrote_metadata).await;
+    if checked.is_err() {
+        let storage = table.file_system_view.storage.clone();
+        for path in written_paths {
+            let _ = storage.delete_file(path).await;
+        }
+    }
+    checked
+}
+
+async fn check_still_inflight(
+    table: &Table,
+    instant: &str,
+    pending_action: &Action,
+    wrote_metadata: bool,
+) -> Result<()> {
     let storage = table.file_system_view.storage.clone();
     let listing =
         crate::write::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     if let Some((_, action)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
         table.heartbeats.stop_if_unexpired(instant).await;
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
         return Err(CoreError::instant_lost(format!(
             "{} {instant} was not completed because {action} {instant} completed it already",
             pending_action.as_ref()
@@ -266,9 +280,6 @@ pub(crate) async fn ensure_still_inflight(
         // Without the lock another runner can claim between the read above
         // and this stop, which then must not delete its file.
         table.heartbeats.stop_if_unexpired(instant).await;
-    }
-    for path in written_paths {
-        let _ = storage.delete_file(path).await;
     }
     if wrote_metadata && !held_elsewhere && table.is_metadata_table_enabled() {
         crate::write::rollback::rollback_orphan_mdt_writes(storage.as_ref(), instant).await?;
@@ -861,5 +872,39 @@ mod tests {
         assert!(is_instant_lost(&error), "{error}");
         assert!(!dir.path().join(written).exists());
         assert!(log.exists());
+    }
+
+    /// A check that cannot read what it checks, here the plan of a pending
+    /// rollback, does not tell whose the instant is; the attempt's own files go.
+    #[tokio::test]
+    async fn test_ensure_still_inflight_failing_to_check_removes_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = mor_table(dir.path()).await;
+        let (instant, written) = started(&mut table, dir.path()).await;
+        let rollback = crate::write::append::generate_instant_time("local").await;
+        std::fs::write(
+            timeline(dir.path()).join(format!("{rollback}.rollback.requested")),
+            b"plan",
+        )
+        .unwrap();
+        let inner = table.file_system_view.storage.object_store.clone();
+        set_store(
+            &mut table,
+            std::sync::Arc::new(crate::storage::fault::GetFails(inner, |path| {
+                path.ends_with(".rollback.requested")
+            })),
+        );
+
+        let error = ensure_still_inflight(
+            &table,
+            &instant,
+            &Action::Compaction,
+            std::slice::from_ref(&written),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(!is_instant_lost(&error), "{error}");
+        assert!(!dir.path().join(written).exists());
     }
 }

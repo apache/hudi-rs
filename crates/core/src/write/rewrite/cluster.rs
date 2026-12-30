@@ -672,11 +672,7 @@ async fn execute_clustering(
             Err(error) => {
                 // A runner that overtook this one rolls back its files, so a
                 // file gone here may be that rather than a failed read.
-                let error = failed_run(table, instant, &planned_paths, error).await;
-                for path in &written_paths {
-                    let _ = storage.delete_file(path).await;
-                }
-                return Err(error);
+                return Err(failed_run(table, instant, &planned_paths, error).await);
             }
         };
     let commit_bytes = match crate::write::commit_metadata_bytes(
@@ -724,8 +720,9 @@ async fn execute_clustering(
 /// runner's, whose markers the next run rolls its files back from.
 ///
 /// A runner that overtook this one has rolled back from those markers and
-/// deleted them, so nothing else would remove a file stored since: those of
-/// `planned_paths` are removed here, and the refusal is returned.
+/// deleted them, so nothing else would remove a file stored since. Unless the
+/// instant is known to be this runner's, `planned_paths` are removed here, and
+/// a refusal is returned.
 async fn failed_run(
     table: &Table,
     instant: &str,
