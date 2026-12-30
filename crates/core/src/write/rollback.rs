@@ -951,14 +951,14 @@ async fn rollback_instant(
     // Java order: inflight first, then requested, before the rollback
     // completes (`finishRollback`). A failure leaves the rollback pending, so
     // the next write resumes it instead of planning a second one. A
-    // clustering keeps both until the rollback completes, and then only its
-    // plan (`rollbackInflightInstant` then
-    // `revertInstantFromInflightToRequested`).
+    // clustering whose plan is there keeps both until the rollback completes,
+    // and then only its plan (`rollbackInflightInstant` then
+    // `revertInstantFromInflightToRequested`); left inflight with neither its
+    // plan nor a pending rollback, nothing would clear it.
     let fencing_files = pending
         .map(|p| p.fencing_files.as_slice())
         .unwrap_or_default();
-    let reverts_to_requested = reverts_to_requested(&target.action);
-    if !reverts_to_requested {
+    if !has_runner {
         for fencing in fencing_files
             .iter()
             .filter(|n| n.ends_with(".inflight"))
@@ -993,7 +993,7 @@ async fn rollback_instant(
         )
         .await?;
 
-    if reverts_to_requested {
+    if has_runner {
         for fencing in fencing_files.iter().filter(|n| n.ends_with(".inflight")) {
             storage
                 .delete_file(&format!("{timeline_dir}/{fencing}"))
@@ -1142,6 +1142,7 @@ pub(crate) async fn remove_unnamed_base_files(
     partitions: &[String],
 ) -> Result<()> {
     let suffix = &format!("_{instant}.parquet");
+    let named = &named.iter().collect::<HashSet<_>>();
     bounded_in_order(partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let subdir = (!partition.is_empty()).then_some(partition.as_str());
         for file in storage.list_files(subdir).await? {

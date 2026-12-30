@@ -1226,12 +1226,31 @@ async fn leave_pending_rollback(path: &Path, crashed: &str, files: &[String]) ->
 /// nothing runs that clustering again to resume it otherwise.
 #[tokio::test]
 async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone() {
-    finishes_the_rollback_without_a_plan(&["inflight", "requested"]).await;
+    finishes_the_rollback_without_a_plan(&["inflight", "requested"], None).await;
     // A clustering left inflight without its plan cannot run again either.
-    finishes_the_rollback_without_a_plan(&["requested"]).await;
+    finishes_the_rollback_without_a_plan(&["requested"], None).await;
 }
 
-async fn finishes_the_rollback_without_a_plan(deleted: &[&str]) {
+/// The same, once the run finishing the rollback failed to delete the inflight
+/// file, or deleted it and failed to store the completed rollback.
+#[tokio::test]
+async fn test_cluster_finishes_the_rollback_of_a_planless_clustering_interrupted_again() {
+    use crate::storage::fault::{DeleteFails, FaultyPutStore, PutFault};
+    let local = || Arc::new(object_store::local::LocalFileSystem::new());
+    let delete_fails = Arc::new(DeleteFails(local(), |path| {
+        path.ends_with(".clustering.inflight")
+    }));
+    finishes_the_rollback_without_a_plan(&["requested"], Some(delete_fails)).await;
+    let put_fails = FaultyPutStore::new(local(), PutFault::NotLanded, |location| {
+        location.as_ref().ends_with(".rollback")
+    });
+    finishes_the_rollback_without_a_plan(&["requested"], Some(put_fails)).await;
+}
+
+async fn finishes_the_rollback_without_a_plan(
+    deleted: &[&str],
+    interrupting: Option<Arc<dyn object_store::ObjectStore>>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (before, crashed) = crashed_clustering(dir.path(), CrashPoint::DataFile, &[]).await;
     let crashed_files = data_files_of(dir.path(), &crashed);
@@ -1241,7 +1260,11 @@ async fn finishes_the_rollback_without_a_plan(deleted: &[&str]) {
         std::fs::remove_file(timeline.join(format!("{crashed}.clustering.{state}"))).unwrap();
     }
 
-    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let uri = dir.path().to_str().unwrap();
+    if let Some(store) = interrupting {
+        open_over(uri, store).await.cluster().await.unwrap_err();
+    }
+    let mut table = Table::new(uri).await.unwrap();
     let result = table.cluster().await.unwrap();
     let rollbacks = completed_rollbacks_of(dir.path(), &crashed);
     assert_eq!(rollbacks, 1);
@@ -1256,6 +1279,13 @@ async fn finishes_the_rollback_without_a_plan(deleted: &[&str]) {
     assert_ne!(clustering, crashed);
     assert_eq!(result.num_new_file_groups, 2);
     assert_eq!(without_files(&snapshot(&table).await), before);
+    table.upsert([batch(&[("a", "sf", 9)])]).await.unwrap();
+    let rows = |rows: Vec<(String, String, i64, String)>| -> Vec<_> {
+        rows.into_iter().map(|row| (row.0, row.2)).collect()
+    };
+    let mut expected = rows(before);
+    expected.iter_mut().find(|row| row.0 == "a").unwrap().1 = 9;
+    assert_eq!(rows(without_files(&snapshot(&table).await)), expected);
     assert!(pending_timestamps(&timeline).is_empty());
 }
 
@@ -1620,10 +1650,16 @@ async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes(
 #[tokio::test]
 async fn test_run_clustering_finishing_a_rollback_of_a_requested_one_keeps_its_heartbeat() {
     use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
-    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+    for (table_type, metadata) in [
+        (TableTypeValue::CopyOnWrite, "true"),
+        (TableTypeValue::CopyOnWrite, "false"),
+        (TableTypeValue::MergeOnRead, "true"),
+        (TableTypeValue::MergeOnRead, "false"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        let mut table = clusterable(dir.path(), table_type.clone(), &[]).await;
+        let options = [("hoodie.metadata.enable", metadata)];
+        let mut table = clusterable(dir.path(), table_type.clone(), &options).await;
         let before = without_files(&snapshot(&table).await);
         let instant = table.schedule_clustering().await.unwrap().unwrap();
         leave_pending_rollback(dir.path(), &instant, &[]).await;
@@ -1664,7 +1700,25 @@ async fn test_run_clustering_finishing_a_rollback_of_a_requested_one_keeps_its_h
         let claimed = claimed.lock().unwrap().take().unwrap();
         assert!(
             matches!(claimed, Err(CoreError::WriteConflict { .. })),
-            "{table_type:?}: {claimed:?}"
+            "{table_type:?} {metadata}: {claimed:?}"
         );
     }
+}
+
+/// A stray file in a planned partition whose rows are all deleted, so the
+/// clustering writes none there, is removed like any other.
+#[tokio::test]
+async fn test_run_clustering_removes_a_stray_file_where_it_writes_no_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = clusterable(dir.path(), TableTypeValue::MergeOnRead, &[]).await;
+    table.delete("city = 'ny'").await.unwrap();
+    let before = without_files(&snapshot(&table).await);
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let stray = dir.path().join(format!("city=ny/stray_{instant}.parquet"));
+    std::fs::write(&stray, b"stale runner's").unwrap();
+    let result = table.run_clustering(&instant).await.unwrap();
+    assert_eq!(result.num_replaced_file_groups, 4);
+    assert_eq!(result.num_new_file_groups, 1);
+    assert!(!stray.exists());
+    assert_eq!(without_files(&snapshot(&table).await), before);
 }
