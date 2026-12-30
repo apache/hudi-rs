@@ -297,21 +297,31 @@ pub(super) fn max_parquet_file_size(configs: &HudiConfigs) -> i64 {
 pub(crate) const DEFAULT_RECORD_SIZE_ESTIMATE: i64 = 1024;
 
 /// The parquet codec `hoodie.parquet.compression.codec` names, zstd when it
-/// is unset or unrecognized.
+/// is unset. An unrecognized supplied name warns and falls back to zstd.
 ///
 /// The default is zstd rather than Java's gzip, at level 1: a rewrite encodes
 /// every row of the file groups it touches, and level 1 compresses nearly as
 /// tightly as level 3 for much less CPU.
 fn parquet_compression(codec: Option<&str>) -> parquet::basic::Compression {
     use parquet::basic::{Compression, GzipLevel, ZstdLevel};
-    match codec.unwrap_or("zstd").to_ascii_lowercase().as_str() {
+    let zstd = Compression::ZSTD(ZstdLevel::try_new(1).unwrap_or_default());
+    let Some(codec) = codec else {
+        return zstd;
+    };
+    match codec.to_ascii_lowercase().as_str() {
+        "zstd" => zstd,
         "uncompressed" | "none" => Compression::UNCOMPRESSED,
         "snappy" => Compression::SNAPPY,
         "gzip" | "gz" => Compression::GZIP(GzipLevel::try_new(6).unwrap_or_default()),
         "lz4" => Compression::LZ4,
         "lz4_raw" => Compression::LZ4_RAW,
         "brotli" => Compression::BROTLI(Default::default()),
-        _ => Compression::ZSTD(ZstdLevel::try_new(1).unwrap_or_default()),
+        _ => {
+            log::warn!(
+                "hoodie.parquet.compression.codec={codec} is not a known Parquet compression codec; using zstd. Supported values are zstd, snappy, gzip (gz), lz4, lz4_raw, brotli, and uncompressed (none)"
+            );
+            zstd
+        }
     }
 }
 
@@ -1176,15 +1186,31 @@ mod tests {
         assert_eq!(parquet_compression(Some("zstd")), zstd1);
         assert_eq!(parquet_compression(Some("ZSTD")), zstd1);
         assert_eq!(parquet_compression(Some("snapy")), zstd1);
+        assert_eq!(parquet_compression(Some("zstd:3")), zstd1);
+        assert_eq!(parquet_compression(Some("")), zstd1);
+        assert_eq!(parquet_compression(Some(" snappy")), zstd1);
+        assert_eq!(parquet_compression(Some("lzo")), zstd1);
         // A named codec wins over the default.
         assert_eq!(parquet_compression(Some("snappy")), Compression::SNAPPY);
         assert_eq!(parquet_compression(Some("SNAPPY")), Compression::SNAPPY);
+        assert_eq!(
+            parquet_compression(Some("uncompressed")),
+            Compression::UNCOMPRESSED
+        );
         assert_eq!(parquet_compression(Some("none")), Compression::UNCOMPRESSED);
         assert_eq!(
             parquet_compression(Some("gzip")),
             Compression::GZIP(GzipLevel::try_new(6).unwrap())
         );
+        assert_eq!(
+            parquet_compression(Some("gz")),
+            Compression::GZIP(GzipLevel::try_new(6).unwrap())
+        );
         assert_eq!(parquet_compression(Some("lz4")), Compression::LZ4);
+        assert_eq!(
+            parquet_compression(Some("brotli")),
+            Compression::BROTLI(Default::default())
+        );
     }
 
     #[test]
