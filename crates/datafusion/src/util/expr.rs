@@ -102,10 +102,11 @@ fn expr_to_filters(expr: &Expr) -> Vec<HudiFilter> {
 
 /// Converts a binary expression [`Expr::BinaryExpr`] into a [`HudiFilter`].
 fn binary_expr_to_filter(binary_expr: &BinaryExpr) -> Option<HudiFilter> {
-    // extract the column and literal from the binary expression
-    let (column, literal) = match (&*binary_expr.left, &*binary_expr.right) {
-        (Expr::Column(col), Expr::Literal(lit, _)) => (col, lit),
-        (Expr::Literal(lit, _), Expr::Column(col)) => (col, lit),
+    // extract the column and literal from the binary expression, with the
+    // operator as it reads when the column is on the left
+    let (column, operator, literal) = match (&*binary_expr.left, &*binary_expr.right) {
+        (Expr::Column(col), Expr::Literal(lit, _)) => (col, binary_expr.op, lit),
+        (Expr::Literal(lit, _), Expr::Column(col)) => (col, binary_expr.op.swap()?, lit),
         _ => return None,
     };
 
@@ -116,7 +117,7 @@ fn binary_expr_to_filter(binary_expr: &BinaryExpr) -> Option<HudiFilter> {
     let field = col(column.name());
     let lit_str = scalar_to_filter_value(literal);
 
-    let filter = match binary_expr.op {
+    let filter = match operator {
         Operator::Eq => field.eq(lit_str),
         Operator::NotEq => field.ne(lit_str),
         Operator::Lt => field.lt(lit_str),
@@ -481,6 +482,30 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn test_convert_literal_on_the_left_swaps_operator() {
+        let exprs = [
+            lit(1i32).lt(col("c")),
+            lit(1i32).lt_eq(col("c")),
+            lit(1i32).gt(col("c")),
+            lit(1i32).gt_eq(col("c")),
+            Expr::Not(Box::new(lit(1i32).lt(col("c")))),
+        ];
+        let operators = exprs_to_filters(&exprs)
+            .into_iter()
+            .map(|(_, operator, _)| operator)
+            .collect::<Vec<_>>();
+        let expected = [
+            ExprOperator::Gt,
+            ExprOperator::Gte,
+            ExprOperator::Lt,
+            ExprOperator::Lte,
+            ExprOperator::Lte,
+        ]
+        .map(|operator| operator.to_string());
+        assert_eq!(operators, expected);
     }
 
     // Tests conversion with different operators (e.g., <, <=, >, >=)
