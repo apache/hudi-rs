@@ -206,9 +206,15 @@ rolls back no failed write: it passes over pending writes whose heartbeats it
 found missing or expired, and the other open instants of its own `Table`
 handle, and counts a completed write only at its own instant time
 (`writer-spec.md`, Commit).
-It does not cover table services: a compaction of the table, or of its
-metadata table, keeps no heartbeat and makes no post-fence check, so one run
-by another process can still race a write. A writer killed without cleanup
+Table services make no post-fence check, so one run by another process can
+still race a write, and a compaction of the metadata table keeps no heartbeat.
+A compaction or clustering of the table keeps one, and is refused at completion
+once it expired. A clustering keeps its plan, so another runner can take an
+expired one over at the same instant. Claims, reverts and completions run
+under the table lock and read the heartbeat there, a revert again right before
+it deletes files. The lock spans one process: a runner that stalls past its
+expiry between that read and what follows can still delete, or complete over,
+what a runner in another process stored. A writer killed without cleanup
 leaves a heartbeat that blocks other writers until it expires. Writers that
 keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
 by, and still roll back, the writers that do.

@@ -1242,3 +1242,134 @@ async fn test_pending_clusterings_leaves_the_abandoned_record() {
     assert_eq!(pending, vec![(instant.clone(), false)]);
     assert!(table.heartbeats.take_abandoned(&instant));
 }
+
+/// A table at `uri` over `store` whose clusterings rewrite one group at a time.
+async fn open_over(uri: &str, store: Arc<dyn object_store::ObjectStore>) -> Table {
+    crate::table::builder::TableBuilder::from_base_uri(uri)
+        .with_option("hoodie.clustering.max.parallelism", "1")
+        .with_object_store(store)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// A runner stalls past its heartbeat's expiry between its claim and its
+/// revert, while another claims the clustering, writes it and is about to store
+/// its replacecommit: the stalled runner is refused and deletes nothing of the
+/// other's.
+#[tokio::test]
+async fn test_run_clustering_expired_before_its_revert_keeps_the_winners_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let before = without_files(&snapshot(&table).await);
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let heartbeats = Arc::new(std::sync::Mutex::new(None));
+    let winner = Arc::new(std::sync::Mutex::new(None));
+    let (committing_tx, committing_rx) = tokio::sync::oneshot::channel::<()>();
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<()>();
+    let store = crate::storage::fault::BeforeRequestStore::before_get(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        {
+            let plan = format!("{instant}.clustering.requested");
+            move |location| location.as_ref().ends_with(&plan)
+        },
+        Box::pin({
+            let (instant, heartbeats, uri, winner) = (
+                instant.clone(),
+                heartbeats.clone(),
+                uri.clone(),
+                winner.clone(),
+            );
+            async move {
+                let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                    heartbeats.lock().unwrap().clone().unwrap();
+                stalled.expire_for_test(&instant);
+                std::fs::remove_file(
+                    Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant)),
+                )
+                .unwrap();
+                let committing = crate::storage::fault::BeforeRequestStore::before_put(
+                    Arc::new(object_store::local::LocalFileSystem::new()),
+                    |location| location.as_ref().ends_with(".replacecommit"),
+                    Box::pin(async move {
+                        committing_tx.send(()).unwrap();
+                        commit_rx.await.unwrap();
+                    }),
+                );
+                *winner.lock().unwrap() = Some(tokio::spawn(async move {
+                    let mut other = open_over(&uri, committing).await;
+                    other.run_clustering(&instant).await
+                }));
+                committing_rx.await.unwrap();
+            }
+        }),
+    );
+    let mut stalled = open_over(&uri, store.clone()).await;
+    *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+    let mut run = tokio::spawn({
+        let instant = instant.clone();
+        async move { stalled.run_clustering(&instant).await }
+    });
+    // The winner commits under the table lock, so the stalled runner either
+    // waits for it or, taking no lock, ends first.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(1), &mut run).await;
+    commit_tx.send(()).unwrap();
+    let winner = winner.lock().unwrap().take().unwrap();
+    winner.await.unwrap().unwrap();
+    let error = match ended {
+        Ok(run) => run,
+        Err(_) => run.await,
+    }
+    .unwrap()
+    .unwrap_err();
+    assert!(!store.is_armed());
+    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+    assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+    let table = Table::new(&uri).await.unwrap();
+    assert_eq!(without_files(&snapshot(&table).await), before);
+}
+
+/// A runner whose heartbeat expires while it reverts a crashed clustering,
+/// after it planned the rollback, deletes nothing; the next run finishes that
+/// rollback and runs the clustering.
+#[tokio::test]
+async fn test_run_clustering_expired_during_its_revert_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let (before, crashed) = crashed_clustering(dir.path(), CrashPoint::DataFile, &[]).await;
+    let crashed_files = data_files_of(dir.path(), &crashed);
+    assert!(!crashed_files.is_empty());
+    let heartbeats = Arc::new(std::sync::Mutex::new(None));
+    let store = crate::storage::fault::BeforeRequestStore::before_put(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        |location| location.as_ref().ends_with(".rollback.inflight"),
+        Box::pin({
+            let (crashed, heartbeats) = (crashed.clone(), heartbeats.clone());
+            let lock = crate::write::lock::lock_provider_for(&Table::new(&uri).await.unwrap());
+            async move {
+                let taken =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), lock.lock()).await;
+                assert!(taken.is_err(), "the revert holds the table lock");
+                let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                    heartbeats.lock().unwrap().clone().unwrap();
+                stalled.expire_for_test(&crashed);
+            }
+        }),
+    );
+    let mut stalled = open_over(&uri, store.clone()).await;
+    *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+    let error = stalled.run_clustering(&crashed).await.unwrap_err();
+    assert!(!store.is_armed());
+    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+    assert_eq!(data_files_of(dir.path(), &crashed), crashed_files);
+
+    std::fs::remove_file(
+        dir.path()
+            .join(crate::write::heartbeat::heartbeat_path(&crashed)),
+    )
+    .unwrap();
+    let mut table = Table::new(&uri).await.unwrap();
+    table.run_clustering(&crashed).await.unwrap();
+    assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
+}

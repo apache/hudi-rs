@@ -344,7 +344,17 @@ pub(crate) async fn claim_pending_table_service(
 /// crash left inflight is rolled back from its markers by a rollback instant
 /// and reverted to requested, keeping the plan; a rollback a crash left
 /// pending on it is resumed. A requested one is left as is.
+///
+/// It runs under the table lock, where claims and completions run, and only
+/// while this handle's heartbeat of `instant` has not expired: another runner
+/// may have claimed the instant since, and the markers and the inflight file
+/// are then that runner's. The heartbeat is read again right before the
+/// deletes. The lock spans one process, so a runner that stalls past its
+/// expiry between that read and the deletes can still delete the files of a
+/// runner in another process.
 pub(crate) async fn revert_clustering_to_requested(table: &Table, instant: &str) -> Result<()> {
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
+    table.heartbeats.ensure_not_expired(instant)?;
     let storage = table.file_system_view.storage.clone();
     let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
     rollback_pending_instants(table, PendingKind::Clustering, listing, Some(instant)).await?;
@@ -949,6 +959,11 @@ async fn rollback_instant(
             total_deleted += 1;
             meta.success_delete_files.push(file);
         }
+    }
+    // The runner that claimed the clustering reverts it, so it must hold it
+    // still: see `revert_clustering_to_requested`.
+    if reverts_to_requested(&target.action) {
+        table.heartbeats.ensure_not_expired(failed_ts)?;
     }
     // A surviving file must fail the rollback before the instant is unfenced.
     // Otherwise it can appear committed once archival passes the instant.
