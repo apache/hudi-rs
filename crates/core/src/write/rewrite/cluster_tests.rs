@@ -968,12 +968,12 @@ async fn test_run_clustering_overtaken_at_its_record_index_log_keeps_the_winners
 }
 
 /// A runner overtaken as it stores its first group's file, whose next group
-/// then fails, removes the file: it landed after the other runner rolled back
+/// is then refused, removes the file: it landed after the other runner rolled back
 /// from the markers, so no later rollback finds it. The other runner has
 /// completed the clustering, or holds it to run it again; its files or its
 /// heartbeat stay.
 #[tokio::test]
-async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrote() {
+async fn test_run_clustering_overtaken_between_groups_removes_what_it_wrote() {
     use crate::storage::fault::BeforeRequestStore;
     use crate::write::heartbeat::{HeartbeatClient, heartbeat_path};
     use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
