@@ -320,8 +320,8 @@ async fn fence_commit(
 enum CommitState {
     /// Inflight, with its action and the name of its inflight file.
     Inflight(Action, String),
-    /// Completed, with its completion time on timeline layout 2.
-    Completed(Option<String>),
+    /// Completed, with its completed instant.
+    Completed(Instant),
     Other,
 }
 
@@ -357,7 +357,7 @@ fn commit_state(table: &Table, files: &[FileMetadata], instant: &str) -> CommitS
             && is_staged_action(table, parsed.action.as_ref())
             && parsed.state == State::Completed
         {
-            return CommitState::Completed(parsed.completion_time);
+            return CommitState::Completed(parsed);
         }
     }
     timeline_listing(files)
@@ -386,6 +386,29 @@ async fn ensure_open<'a>(
         table.heartbeats.stop(instant).await;
     }
     checked
+}
+
+/// Refuse to recommit the completed instant `completed` when its commit does
+/// not hold every file of `paths`: the rows of a file it lacks were never
+/// committed, so the caller has to write them again.
+async fn ensure_commit_holds(table: &Table, completed: &Instant, paths: &[&str]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let metadata = table.timeline.get_instant_metadata(completed).await?;
+    let metadata = HoodieCommitMetadata::from_json_map(&metadata)?;
+    let held: HashSet<&str> = metadata
+        .iter_write_stats()
+        .filter_map(|(_, stat)| stat.path.as_deref())
+        .collect();
+    match paths.iter().find(|path| !held.contains(*path)) {
+        Some(path) => Err(CoreError::instant_lost(format!(
+            "cannot recommit {}: it is already completed, and its commit does not hold {path}; \
+             write the rows of that file again under a new instant",
+            completed.requested_time
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Refuse to commit `instant` when a pending rollback targets it: a rollback
@@ -729,15 +752,23 @@ pub(crate) async fn commit(
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
         let state = commit_state(table, &files, instant);
-        if let CommitState::Completed(completion) = &state
+        if let CommitState::Completed(completed) = &state
             && recommit
         {
             drop(locked);
+            if let Err(error) = ensure_commit_holds(table, completed, &paths).await {
+                table.heartbeats.stop(instant).await;
+                return Err(error);
+            }
             futures::join!(
                 markers::delete_marker_dir(storage.as_ref(), instant),
                 table.heartbeats.stop(instant)
             );
-            return Ok(write_result(instant, completion.clone(), &stats));
+            return Ok(write_result(
+                instant,
+                completed.completion_time.clone(),
+                &stats,
+            ));
         }
         let (started_action, inflight) = ensure_open(table, &state, instant).await?;
         action = started_action.clone();

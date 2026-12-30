@@ -3630,7 +3630,10 @@ impl Table {
     /// [`Self::commit`] after a restart, from the statuses the caller
     /// checkpointed for `instant`. An instant that already completed keeps
     /// its commit and has its markers deleted. Fails if a status's file does
-    /// not exist.
+    /// not exist, and with
+    /// [`InstantLost`](crate::error::WriteConflictReason::InstantLost) if the
+    /// instant completed with a commit that does not hold it: that file's rows
+    /// were not committed, so write them again under a new instant.
     ///
     /// The instant's heartbeat is restarted on this handle before the
     /// timeline is read, as Flink's coordinator restarts it on recommit, so

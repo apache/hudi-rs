@@ -1751,6 +1751,101 @@ async fn test_recommit_completed_instant_only_clears_markers() {
     assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]));
 }
 
+/// A completed instant whose commit lacks a file of the statuses refuses the
+/// recommit, on both table types and with the metadata table off and on: the
+/// commit deleted that file, so its rows are not in the table. The statuses
+/// the instant was committed with still recommit.
+#[tokio::test]
+async fn test_recommit_completed_instant_without_a_file_fails() {
+    for (table_type, metadata) in [
+        (TableTypeValue::CopyOnWrite, false),
+        (TableTypeValue::CopyOnWrite, true),
+        (TableTypeValue::MergeOnRead, false),
+        (TableTypeValue::MergeOnRead, true),
+    ] {
+        let ctx = format!("{table_type:?}, metadata table enabled: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = create_table_with(dir.path(), metadata, true, table_type).await;
+        let instant = table
+            .start_commit(WriteOperationType::Upsert)
+            .await
+            .unwrap();
+        let first = stage(&table, &instant, "sf", "group-0", &[("a", 1)]).await;
+        let second = stage(&table, &instant, "nyc", "group-1", &[("b", 2)]).await;
+        table
+            .commit(
+                &instant,
+                vec![first.clone()],
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!dir.path().join(path(&second)).exists(), "{ctx}");
+
+        let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+        let error = table
+            .recommit(
+                &instant,
+                vec![first.clone(), second.clone()],
+                &schema(),
+                &CommitOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            is_conflict(
+                &error,
+                WriteConflictReason::InstantLost,
+                &["does not hold", &path(&second)]
+            ),
+            "{ctx}: {error}"
+        );
+        assert_eq!(heartbeat_files(dir.path()), Vec::<String>::new(), "{ctx}");
+
+        let result = table
+            .recommit(&instant, vec![first], &schema(), &CommitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.num_writes, 1, "{ctx}");
+        assert_eq!(rows(dir.path()).await, expected(&[("a", 1)]), "{ctx}");
+    }
+}
+
+/// A completed instant whose statuses flushed one file group twice recommits
+/// from all of them: its commit names only the group's last file, which holds
+/// the rows of both flushes.
+#[tokio::test]
+async fn test_recommit_completed_instant_with_merged_flushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = create_table(dir.path(), false).await;
+    let base = commit_base(&mut table).await;
+    let instant = table
+        .start_commit(WriteOperationType::Upsert)
+        .await
+        .unwrap();
+    let first = merge(&table, &instant, "sf", &base, &[("a", 10)]).await;
+    let second = merge(&table, &instant, "sf", &path(&first), &[("b", 20)]).await;
+    let statuses = vec![first, second];
+    table
+        .commit(
+            &instant,
+            statuses.clone(),
+            &schema(),
+            &CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+    let result = table
+        .recommit(&instant, statuses, &schema(), &CommitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(result.num_updates, 2);
+    assert_eq!(rows(dir.path()).await, expected(&[("a", 10), ("b", 20)]));
+}
+
 /// A commit that failed once its metadata table deltacommit was fenced and
 /// its `files` log written completes on recommit, or is abandoned, with one
 /// completed metadata table deltacommit and a readable table.

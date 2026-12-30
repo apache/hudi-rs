@@ -1347,7 +1347,8 @@ class HudiTable:
             HudiWriteResult: The completed commit and its counts.
 
         Raises:
-            HudiCoreError: If a status's file does not exist, or as :meth:`commit`.
+            HudiCoreError: If a status's file does not exist, if ``instant`` already
+                completed without it, or as :meth:`commit`.
         """
         ...
     def rollback(self, instant: str) -> bool:
