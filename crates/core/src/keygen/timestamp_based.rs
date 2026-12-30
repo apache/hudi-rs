@@ -759,6 +759,11 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![]);
                 }
+                if self.input_formats.as_ref().is_some_and(|f| f.len() > 1) {
+                    // Rows compare as text, and text in different formats does not sort by
+                    // date: `2024-01-20` is less than `20240116`.
+                    return Ok(vec![]);
+                }
                 let path = path_for(filter.single_value()?)?;
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
@@ -883,6 +888,31 @@ mod tests {
 
         let err = keygen.transform_filter(&filter("01/03/2024")).unwrap_err();
         assert!(err.to_string().contains("'01/03/2024'"), "{err}");
+
+        let filters = keygen
+            .transform_filter(&Filter {
+                field: "ts_str".to_string(),
+                operator: ExprOperator::In,
+                values: vec!["20240301".to_string(), "20240302".to_string()],
+            })
+            .unwrap();
+        assert_eq!(filters[0].values, vec!["2024/03/01", "2024/03/02"]);
+
+        // `2024-01-20T00:00:00Z` is less than `20240116` as text, but its partition is later
+        for operator in [
+            ExprOperator::Lt,
+            ExprOperator::Lte,
+            ExprOperator::Gt,
+            ExprOperator::Gte,
+        ] {
+            let filters = keygen
+                .transform_filter(&Filter {
+                    operator,
+                    ..filter("20240116")
+                })
+                .unwrap();
+            assert!(filters.is_empty(), "{operator:?}");
+        }
     }
 
     #[test]
