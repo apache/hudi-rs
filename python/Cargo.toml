@@ -41,6 +41,7 @@ arrow = { workspace = true, features = ["pyarrow"] }
 
 datafusion = { workspace = true, optional = true}
 datafusion-ffi = { workspace = true, optional = true}
+async-trait = { workspace = true, optional = true }
 
 # "stdlib"
 serde_json = { workspace = true }
@@ -56,7 +57,7 @@ features = ["extension-module", "abi3", "abi3-py310"]
 
 [features]
 default = []
-datafusion = ["dep:datafusion","dep:datafusion-ffi","hudi/datafusion"]
+datafusion = ["dep:async-trait","dep:datafusion","dep:datafusion-ffi","hudi/datafusion"]
 testing = ["dep:hudi-test", "hudi-test/datafusion"]
 
 [lints.rust]

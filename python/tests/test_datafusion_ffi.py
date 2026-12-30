@@ -23,6 +23,12 @@ up, and it shows up as an ABI mismatch rather than a compile error, so nothing
 else in the suite would catch it.
 """
 
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 datafusion = pytest.importorskip("datafusion")
@@ -150,3 +156,66 @@ def test_datafusion_ffi_insert_writes_every_source_partition(tmp_path, select):
         row["id"] for batch in HudiTable(base_uri).read() for row in batch.to_pylist()
     )
     assert ids == [f"k{i:02}" for i in [0, *range(10, 50)]]
+
+
+def test_datafusion_ffi_reports_scan_statistics():
+    # The optimizer picks join sides and broadcasts from the row count.
+    table = get_test_table_path("v9_txns_simple_meta", "cow")
+    rows = sum(batch.num_rows for batch in HudiTable(table).read())
+    config = datafusion.SessionConfig().set(
+        "datafusion.explain.show_statistics", "true"
+    )
+    ctx = datafusion.SessionContext(config)
+    ctx.register_table("t", HudiDataFusionDataSource(table))
+
+    plan = ctx.sql("EXPLAIN SELECT txn_id FROM t").to_pydict()["plan"][-1]
+
+    assert "DataSourceExec" in plan
+    assert f"Rows=Inexact({rows})" in plan
+
+
+@pytest.fixture
+def s3_options(tmp_path, monkeypatch):
+    """Options to read the directories under `tmp_path` as S3 buckets.
+
+    The server is its own process: creating a data source holds the GIL.
+    """
+    for name in list(os.environ):
+        if name.upper().startswith("AWS_") or name.upper().endswith("_PROXY"):
+            monkeypatch.delenv(name)
+    script = Path(__file__).parent / "s3_server.py"
+    command = [sys.executable, str(script), str(tmp_path)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
+        port = server.stdout.readline().strip()
+        assert port, "the S3 server should print its port"
+        yield [
+            ("aws_endpoint", f"http://127.0.0.1:{port}"),
+            ("aws_allow_http", "true"),
+            ("aws_region", "us-east-1"),
+            ("aws_access_key_id", "test"),
+            ("aws_secret_access_key", "test"),
+        ]
+        server.terminate()
+
+
+@pytest.mark.parametrize(
+    ("table", "table_type"),
+    [("v9_txns_simple_nometa", "cow"), ("v9_txns_simple_meta", "mor_avro")],
+)
+def test_datafusion_ffi_reads_from_an_object_store(
+    tmp_path, s3_options, table, table_type
+):
+    # Planning finds the files, by listing or from the metadata table, and an object
+    # store client needs a tokio runtime for that. A local table never asks for one.
+    local = get_test_table_path(table, table_type)
+    shutil.copytree(local, tmp_path / "bucket" / "t")
+    expected = sorted(
+        row["txn_id"] for batch in HudiTable(local).read() for row in batch.to_pylist()
+    )
+    assert expected, "fixture should hold rows"
+
+    ctx = datafusion.SessionContext()
+    ctx.register_table("t", HudiDataFusionDataSource("s3://bucket/t", s3_options))
+
+    batches = ctx.sql("SELECT txn_id FROM t").collect()
+    assert sorted(i for b in batches for i in b.to_pydict()["txn_id"]) == expected
