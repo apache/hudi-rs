@@ -908,9 +908,7 @@ impl Table {
     /// - A replacecommit that is itself such an instant, since it swaps file
     ///   groups at its own instant.
     /// - Such an instant archived off the metadata timeline, which leaves its
-    ///   changes in a base file and nothing here to bound them by. An active
-    ///   partition build hides this one, which
-    ///   [`Self::partition_compacted_past_snapshot`] looks for.
+    ///   changes in a base file and nothing here to bound them by.
     ///
     /// A clean removes only file slices older than the latest, and a rollback
     /// only log blocks, so neither changes a base file a read takes.
@@ -936,7 +934,7 @@ impl Table {
             )));
         }
 
-        let Some(earliest) = timeline.earliest_active_instant.as_deref() else {
+        let Some(earliest) = timeline.earliest_active_non_build.as_deref() else {
             return Ok(None);
         };
         self.archived_past_snapshot(earliest).await
@@ -945,10 +943,11 @@ impl Table {
     /// Why an index partition of `mdt` that was compacted after this handle's
     /// snapshot cannot be read as of it, or `None` when it can.
     ///
-    /// Adds to [`Self::metadata_table_past_snapshot`] the instants that the
-    /// snapshot cannot see and that may have been archived, which it misses while
-    /// a partition build is active. An index without a key it held at the snapshot
-    /// loses the row, while not using the index only makes the read slower.
+    /// Adds to [`Self::metadata_table_past_snapshot`] a compaction that was
+    /// archived since the partition was listed, when only partition builds are
+    /// active. An index without a key it held at
+    /// the snapshot loses the row, while not using the index only makes the read
+    /// slower.
     pub(crate) async fn partition_compacted_past_snapshot(
         &self,
         mdt: &Table,
@@ -956,13 +955,11 @@ impl Table {
         if let Some(reason) = self.metadata_table_past_snapshot(mdt).await? {
             return Ok(Some(reason));
         }
-        match mdt.timeline.earliest_active_non_build.as_deref() {
-            // The compaction itself was archived since the partition was listed.
-            None => Ok(Some(
-                "The metadata table archived the compaction of this partition".to_string(),
-            )),
-            Some(earliest) => self.archived_past_snapshot(earliest).await,
-        }
+        Ok(mdt
+            .timeline
+            .earliest_active_non_build
+            .is_none()
+            .then(|| "The metadata table archived the compaction of this partition".to_string()))
     }
 
     /// Why instants that this handle's snapshot cannot see may have been archived
@@ -988,8 +985,9 @@ impl Table {
                 .iter()
                 .any(|pending| !pending_now.contains(*pending));
         }
-        Ok(archived
-            .then(|| "The metadata table archived instants past this table's snapshot".to_string()))
+        Ok(archived.then(|| {
+            "The metadata table may have archived instants past this table's snapshot".to_string()
+        }))
     }
 
     /// Source 2 — completed metadata delta commits with no *pending* data
@@ -2865,36 +2863,55 @@ mod tests {
 
         /// A metadata table whose earliest active instant is past the snapshot
         /// has archived instants the snapshot cannot see, whose changes its
-        /// base files hold.
+        /// base files hold. The instant of a partition build, which sorts below
+        /// every commit, can still be active then.
         #[tokio::test]
         async fn a_stale_handle_lists_storage_when_the_metadata_table_archived_past_its_snapshot() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().to_str().unwrap();
-            table_at_c5(dir.path()).await;
-            let handle = Table::new(path).await.unwrap();
-            let at_c5 = planned(&Table::new(path).await.unwrap()).await;
-            let (partition, c5_base) = at_c5[0].clone();
+            for active_build in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().to_str().unwrap();
+                table_at_c5(dir.path()).await;
+                let handle = Table::new(path).await.unwrap();
+                let at_c5 = planned(&Table::new(path).await.unwrap()).await;
+                let (partition, c5_base) = at_c5[0].clone();
 
-            let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
-                .await
-                .unwrap();
-            writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
-            clean(&writer, &partition, &c5_base).await;
-            // Compacts the metadata table, folding the clean in.
-            writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
-            // A delta commit with no compaction after it, and everything before
-            // it archived.
-            let mut writer = Table::new(path).await.unwrap();
-            writer.append([rows("la", &[("d", 4)])]).await.unwrap();
-            let latest = writer.timeline.get_latest_commit_time().unwrap();
-            archive_metadata_instants_before(dir.path(), &latest);
+                let mut writer = Table::new_with_options(path, [(MAX_DELTA_COMMITS, "1")])
+                    .await
+                    .unwrap();
+                writer.upsert([rows("sf", &[("a", 2)])]).await.unwrap();
+                clean(&writer, &partition, &c5_base).await;
+                // Compacts the metadata table, folding the clean in.
+                writer.append([rows("ny", &[("c", 3)])]).await.unwrap();
+                // A delta commit with no compaction after it, and everything before
+                // it archived.
+                let mut writer = Table::new(path).await.unwrap();
+                writer.append([rows("la", &[("d", 4)])]).await.unwrap();
+                let latest = writer.timeline.get_latest_commit_time().unwrap();
+                archive_metadata_instants_before(dir.path(), &latest);
+                if active_build {
+                    let build = "00000000000000000";
+                    assert!(Table::is_partition_build_instant(build));
+                    let completion = &handle.timeline.completed_commits[0].requested_time;
+                    let timeline = dir.path().join(".hoodie/metadata/.hoodie/timeline");
+                    std::fs::write(
+                        timeline.join(format!("{build}_{completion}.deltacommit")),
+                        "",
+                    )
+                    .unwrap();
+                }
 
-            assert_eq!(planned(&handle).await, at_c5);
-            let err = metadata_files_partition_error(&handle).await;
-            assert!(
-                matches!(err, CoreError::MetadataTable(_)) && err.to_string().contains("archived"),
-                "got {err}"
-            );
+                assert_eq!(
+                    planned(&handle).await,
+                    at_c5,
+                    "active build: {active_build}"
+                );
+                let err = metadata_files_partition_error(&handle).await;
+                assert!(
+                    matches!(err, CoreError::MetadataTable(_))
+                        && err.to_string().contains("archived"),
+                    "active build: {active_build}, got {err}"
+                );
+            }
         }
 
         /// A replacecommit on the metadata table swaps file groups at its own
