@@ -1820,6 +1820,48 @@ class HudiTimeline:
         """
         ...
 
+READABLE_TABLE_VERSIONS: Tuple[int, ...]
+"""
+The table versions (``hoodie.table.version``) hudi-rs reads: 6 (written by Hudi 0.14 and 0.15),
+8 (Hudi 1.0) and 9 (Hudi 1.1). Opening a table of any other version raises
+:class:`HudiCoreError`, unless config validation is skipped with
+``hoodie.internal.skip.config.validation``. Writes other than appends need table version
+8 or 9.
+"""
+
+def read_table_version(base_uri: str, options: Optional[Dict[str, str]] = None) -> int:
+    """
+    Reads ``hoodie.table.version`` from the table's ``.hoodie/hoodie.properties`` without
+    opening the table, so it works on a table whose version hudi-rs cannot open.
+
+    Parameters:
+        base_uri (str): location of a hudi table.
+        options (Optional[Dict[str, str]]): storage options, as :class:`HudiTable` takes them.
+            A ``hoodie.table.version`` among them is ignored.
+
+    Returns:
+        int: The table version.
+
+    Raises:
+        HudiTableNotFoundError: If no table exists at ``base_uri``.
+        HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
+    """
+    ...
+
+def is_table_version_readable(version: int) -> bool:
+    """
+    Whether hudi-rs reads tables of the given version; see :data:`READABLE_TABLE_VERSIONS`.
+    A readable table is not necessarily writable: writes other than appends need table
+    version 8 or 9.
+
+    Parameters:
+        version (int): a ``hoodie.table.version``, as :func:`read_table_version` returns it.
+
+    Returns:
+        bool: ``True`` for a version in :data:`READABLE_TABLE_VERSIONS`.
+    """
+    ...
+
 def build_hudi_table(
     base_uri: str,
     hudi_options: Optional[Dict[str, str]] = None,
