@@ -1073,10 +1073,11 @@ mod tests {
 
     #[test]
     fn test_project_float_to_double_is_value_exact() {
-        // Matches Java: 0.1f must become 0.1 (string-mediated), NOT 0.10000000149011612.
+        // Widen through Java's decimal text. The smallest positive f32 prints as
+        // 1.4E-45 in Java, while Rust's shortest representation is 1e-45.
         let b = batch(
             vec![Field::new("v", DataType::Float32, true)],
-            vec![Arc::new(Float32Array::from(vec![0.1f32]))],
+            vec![Arc::new(Float32Array::from(vec![0.1, f32::from_bits(1)]))],
         );
         let target: SchemaRef =
             Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, true)]));
@@ -1086,7 +1087,7 @@ mod tests {
             .as_any()
             .downcast_ref::<arrow_array::Float64Array>()
             .unwrap();
-        assert_eq!(v.value(0), 0.1f64);
+        assert_eq!(v.values(), &[0.1, 1.4e-45]);
     }
 
     #[test]
