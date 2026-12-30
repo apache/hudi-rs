@@ -577,6 +577,12 @@ const KNOWN: &[Known] = &[
         reason: "version 1 concatenates a partial-update block onto a wider base batch",
     },
     Known {
+        fixture: "table_partial_update_older_full_row",
+        scope: CaseScope::Any,
+        reader_version: "1",
+        reason: "version 1 concatenates a partial-update block onto a wider base batch",
+    },
+    Known {
         fixture: "table_all_data_types",
         scope: CaseScope::Any,
         reader_version: "1",
