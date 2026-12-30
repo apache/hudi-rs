@@ -747,7 +747,9 @@ impl SchemableFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{
+        Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -1011,6 +1013,21 @@ mod tests {
         let result = SchemableFilter::cast_value(&["not_a_number"], &DataType::Int64);
         assert!(result.is_err());
 
+        Ok(())
+    }
+
+    /// Timestamp columns are in "UTC", a named zone that arrow only parses with
+    /// its `chrono-tz` feature.
+    #[test]
+    fn test_filter_on_utc_timestamp_column() -> Result<()> {
+        let column = TimestampMicrosecondArray::from(vec![0, 1_500_000]).with_timezone("UTC");
+        let schema = Schema::new(vec![Field::new("ts", column.data_type().clone(), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(column)]).unwrap();
+        for value in ["1970-01-01T00:00:01Z", "1970-01-01T02:00:01+02:00"] {
+            let filter = Filter::try_from(("ts", ">", value))?;
+            let mask = filters_to_row_mask(&[filter], &batch)?;
+            assert_eq!(mask, BooleanArray::from(vec![false, true]), "{value}");
+        }
         Ok(())
     }
 
