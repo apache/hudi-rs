@@ -426,6 +426,7 @@ mod tests {
     use crate::file_group::log_file::log_block::BlockType;
     use crate::file_group::reader_v2::MAX_INSTANT_TIME;
     use crate::file_group::reader_v2::buffer::key_based::KeyBasedFileGroupRecordBuffer;
+    use crate::file_group::reader_v2::reader_context::MergeMode;
     use crate::storage::util::parse_uri;
 
     fn make_test_reader_context() -> Arc<ReaderContext> {
@@ -448,7 +449,7 @@ mod tests {
                 &[],
                 &ctx.table_config,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
@@ -458,8 +459,7 @@ mod tests {
     fn make_test_buffer() -> Box<dyn HoodieFileGroupRecordBuffer> {
         let ctx = make_test_reader_context();
         Box::new(
-            KeyBasedFileGroupRecordBuffer::new(ctx, "COMMIT_TIME_ORDERING".to_string(), false)
-                .unwrap(),
+            KeyBasedFileGroupRecordBuffer::new(ctx, MergeMode::CommitTimeOrdering, false).unwrap(),
         )
     }
 

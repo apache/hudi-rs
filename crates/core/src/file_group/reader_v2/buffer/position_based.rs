@@ -89,7 +89,7 @@ use crate::file_group::reader_v2::buffer::{BufferType, HoodieFileGroupRecordBuff
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, OrderingValue};
 use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::update_processor::UpdateStats;
 use crate::util::arrow::nested_column;
 
@@ -284,7 +284,7 @@ impl PositionBasedFileGroupRecordBuffer {
     /// were computed against this base file.
     pub fn new(
         reader_context: Arc<ReaderContext>,
-        merge_mode: String,
+        merge_mode: MergeMode,
         emit_delete: bool,
         base_file_instant_time: String,
     ) -> Result<Self> {
@@ -413,7 +413,7 @@ impl PositionBasedFileGroupRecordBuffer {
     /// hard cap the kept blocks move to the record map, which enforces both.
     fn keep_or_ingest(&mut self, block: PositionMergeBlock, bytes: usize) -> Result<()> {
         let ordering_bytes = if self.vectorized.is_some()
-            && self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING"
+            && self.inner.base.record_merge_mode == MergeMode::EventTimeOrdering
         {
             owned_ordering_bytes(&block, &self.inner.record_context.ordering_field_names)
         } else {
@@ -517,7 +517,7 @@ impl PositionBasedFileGroupRecordBuffer {
                 | PositionMergeBlock::Delete { positions, .. } => positions.len(),
             })
             .sum();
-        let event_time = self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING";
+        let event_time = self.inner.base.record_merge_mode == MergeMode::EventTimeOrdering;
         let record_context = &self.inner.record_context;
         let delete_context = self.inner.base.delete_context.as_ref();
         let mut slots: HashMap<u64, (PositionMergeSlot, Option<OrderingValue>)> =
@@ -625,7 +625,7 @@ impl PositionBasedFileGroupRecordBuffer {
             return Ok(None);
         }
         let positions = base_row_position_array(base)?;
-        let event_time = self.inner.base.record_merge_mode == "EVENT_TIME_ORDERING";
+        let event_time = self.inner.base.record_merge_mode == MergeMode::EventTimeOrdering;
         let mut base_orderings = None;
         let index = self
             .vectorized
@@ -980,10 +980,7 @@ fn vectorized_merge_applies(inner: &KeyBasedFileGroupRecordBuffer, emit_delete: 
             ctx.custom_delete_marker.is_none() && ctx.hoodie_operation_pos.is_none()
         });
     !emit_delete
-        && matches!(
-            inner.base.record_merge_mode.as_str(),
-            "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING"
-        )
+        && inner.base.record_merge_mode.uses_builtin_ordering()
         && !inner.has_partial_update_rules()
         && delete_markers_ok
 }
@@ -1666,13 +1663,13 @@ mod tests {
     fn build_buffer_with_reader_config(
         reader_config: &[(&str, &str)],
     ) -> PositionBasedFileGroupRecordBuffer {
-        build_buffer_with("COMMIT_TIME_ORDERING", &[], reader_config)
+        build_buffer_with(MergeMode::CommitTimeOrdering, &[], reader_config)
     }
 
     /// Build a buffer under `merge_mode`, with extra table-config and reader-config
     /// entries.
     fn build_buffer_with(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         table_config: &[(&str, &str)],
         reader_config: &[(&str, &str)],
     ) -> PositionBasedFileGroupRecordBuffer {
@@ -1682,7 +1679,7 @@ mod tests {
     /// [`build_buffer_with`] over another table schema.
     fn build_buffer_for(
         table_schema: SchemaRef,
-        merge_mode: &str,
+        merge_mode: MergeMode,
         table_config: &[(&str, &str)],
         reader_config: &[(&str, &str)],
     ) -> PositionBasedFileGroupRecordBuffer {
@@ -1713,7 +1710,7 @@ mod tests {
         ctx.schema_handler = handler;
         PositionBasedFileGroupRecordBuffer::new(
             Arc::new(ctx),
-            merge_mode.to_string(),
+            merge_mode,
             false,
             BASE_INSTANT.to_string(),
         )
@@ -1762,7 +1759,7 @@ mod tests {
                 )])),
             ]
         };
-        let merge_mode = "EVENT_TIME_ORDERING";
+        let merge_mode = MergeMode::EventTimeOrdering;
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             crate::config::table::HudiTableConfig::OrderingFields
@@ -1787,7 +1784,7 @@ mod tests {
         ctx.schema_handler = handler;
         let mut buffer = PositionBasedFileGroupRecordBuffer::new(
             Arc::new(ctx),
-            merge_mode.to_string(),
+            merge_mode,
             false,
             BASE_INSTANT.to_string(),
         )
@@ -2187,7 +2184,7 @@ mod tests {
             let run = |way: MergeWay| -> Vec<(String, i32)> {
                 let mut buffer = build_buffer_for(
                     table.clone(),
-                    "EVENT_TIME_ORDERING",
+                    MergeMode::EventTimeOrdering,
                     &[("hoodie.table.ordering.fields", ordering_fields)],
                     &[],
                 );
@@ -2285,7 +2282,7 @@ mod tests {
     #[test]
     fn vectorized_merge_event_time_matches_position_and_key_merges() {
         fn run(way: MergeWay) -> Vec<(String, i32, i64)> {
-            let event = "EVENT_TIME_ORDERING";
+            let event = MergeMode::EventTimeOrdering;
             let ordering = [("hoodie.table.ordering.fields", "ts")];
             let mut buffer = build_buffer_with(event, &ordering, &[]);
             if matches!(way, MergeWay::RecordKey) {
@@ -2448,7 +2445,7 @@ mod tests {
     /// The same blocks merged by record key, the reference every fallback must
     /// match.
     fn key_merged(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         table_config: &[(&str, &str)],
         blocks: (LogBlock, LogBlock),
     ) -> Vec<(String, i32, i64)> {
@@ -2482,7 +2479,7 @@ mod tests {
                 }
             })
             .collect();
-        let commit = "COMMIT_TIME_ORDERING";
+        let commit = MergeMode::CommitTimeOrdering;
 
         // Vectorized: positions match the base instant.
         let vectorized = build_buffer();
@@ -2525,7 +2522,7 @@ mod tests {
 
         // Event-time ordering takes the vectorized merge too, and matches the key
         // merge without reading the record key.
-        let event = "EVENT_TIME_ORDERING";
+        let event = MergeMode::EventTimeOrdering;
         let ordering = [("hoodie.table.ordering.fields", "ts")];
         let event_buffer = build_buffer_with(event, &ordering, &[]);
         assert!(event_buffer.vectorized.is_some());
@@ -2546,7 +2543,7 @@ mod tests {
 
         // A custom merger decides from whole rows, so it stays on the row path.
         let custom = build_buffer_with(
-            "CUSTOM",
+            MergeMode::Custom,
             &[
                 (
                     "hoodie.compaction.payload.class",
@@ -2572,7 +2569,7 @@ mod tests {
     #[test]
     fn a_key_field_used_for_ordering_is_never_skipped() {
         let ordering = [("hoodie.table.ordering.fields", "_hoodie_record_key")];
-        let mut buffer = build_buffer_with("EVENT_TIME_ORDERING", &ordering, &[]);
+        let mut buffer = build_buffer_with(MergeMode::EventTimeOrdering, &ordering, &[]);
         assert!(buffer.vectorized.is_some());
         let mut update = data_block_with_positions(&[("k2", 200, 9)], &[2], BASE_INSTANT);
         buffer.process_data_block(&mut update).unwrap();
@@ -2809,7 +2806,7 @@ mod tests {
     fn vectorized_merge_charges_string_ordering_values() {
         let long_key = "k".repeat(1 << 20);
         let ordering = [("hoodie.table.ordering.fields", "_hoodie_record_key")];
-        let process = |merge_mode: &str, cap: &str| {
+        let process = |merge_mode: MergeMode, cap: &str| {
             let mut buffer =
                 build_buffer_with(merge_mode, &ordering, &[(CONFIG_MAX_PEAK_MEMORY, cap)]);
             assert!(buffer.vectorized.is_some());
@@ -2820,7 +2817,7 @@ mod tests {
         };
 
         // Under a 4 MiB cap the block is kept, and its bytes include the copy.
-        let (kept, outcome) = process("EVENT_TIME_ORDERING", "4194304");
+        let (kept, outcome) = process(MergeMode::EventTimeOrdering, "4194304");
         outcome.unwrap();
         assert!(kept.vectorized.is_some());
         assert!(
@@ -2830,7 +2827,7 @@ mod tests {
         );
 
         // Under a 1.5 MiB cap the batch fits but the batch and the copy do not.
-        let (handed_off, outcome) = process("EVENT_TIME_ORDERING", "1572864");
+        let (handed_off, outcome) = process(MergeMode::EventTimeOrdering, "1572864");
         outcome.unwrap();
         assert!(
             handed_off.vectorized.is_none(),
@@ -2839,13 +2836,13 @@ mod tests {
         assert_eq!(handed_off.size(), 1);
 
         // Commit-time ordering copies no ordering value, so the block is kept.
-        let (commit_time, outcome) = process("COMMIT_TIME_ORDERING", "1572864");
+        let (commit_time, outcome) = process(MergeMode::CommitTimeOrdering, "1572864");
         outcome.unwrap();
         assert!(commit_time.vectorized.is_some());
 
         // A delete block with a numeric ordering value is charged as before.
         let mut buffer = build_buffer_with(
-            "EVENT_TIME_ORDERING",
+            MergeMode::EventTimeOrdering,
             &[("hoodie.table.ordering.fields", "ts")],
             &[],
         );
@@ -3557,7 +3554,7 @@ mod tests {
         fn run(
             way: MergeWay,
             schema: &SchemaRef,
-            merge_mode: &str,
+            merge_mode: MergeMode,
             reader_config: &[(&str, &str)],
             blocks: &[Block],
             base: &[(Vec<Row>, Vec<Option<i64>>)],
@@ -3566,7 +3563,7 @@ mod tests {
             PositionBasedFileGroupRecordBuffer,
         ) {
             let ordering = [("hoodie.table.ordering.fields", "ts")];
-            let table_config: &[(&str, &str)] = if merge_mode == "EVENT_TIME_ORDERING" {
+            let table_config: &[(&str, &str)] = if merge_mode == MergeMode::EventTimeOrdering {
                 &ordering
             } else {
                 &[]
@@ -3616,7 +3613,7 @@ mod tests {
         /// vectorized way kept its index, and returns the rows.
         fn agree(
             schema: &SchemaRef,
-            merge_mode: &str,
+            merge_mode: MergeMode,
             blocks: &[Block],
             base: &[(Vec<Row>, Vec<Option<i64>>)],
         ) -> Vec<(String, i32, Option<i64>)> {
@@ -3679,7 +3676,7 @@ mod tests {
                 ),
                 Block::Delete(vec!["k7"], vec![Some(35)], vec![7]),
             ];
-            let rows = agree(&schema, "EVENT_TIME_ORDERING", &blocks, &base);
+            let rows = agree(&schema, MergeMode::EventTimeOrdering, &blocks, &base);
             let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
             assert!(
                 keys.contains(&"k3"),
@@ -3723,7 +3720,7 @@ mod tests {
                     Block::Delete(vec!["k4", "k5"], vec![Some(0), Some(0)], vec![4, 5]),
                     Block::Data(vec![("k6", 0, Some(0), true)], vec![6], "20240101000002000"),
                 ];
-                agree(&schema, "EVENT_TIME_ORDERING", &blocks, &base);
+                agree(&schema, MergeMode::EventTimeOrdering, &blocks, &base);
             }
         }
 
@@ -3748,7 +3745,7 @@ mod tests {
                 ),
                 Block::Delete(vec!["k2"], vec![None], vec![2]),
             ];
-            for mode in ["COMMIT_TIME_ORDERING", "EVENT_TIME_ORDERING"] {
+            for mode in [MergeMode::CommitTimeOrdering, MergeMode::EventTimeOrdering] {
                 let out = agree(&schema, mode, &blocks, &base);
                 assert_eq!(
                     out,
@@ -3764,7 +3761,7 @@ mod tests {
             let (out, _) = run(
                 MergeWay::Vectorized,
                 &schema,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
                 &[],
                 &blocks,
                 &null_base,
@@ -3800,7 +3797,7 @@ mod tests {
                     "20240101000002000",
                 ),
             ];
-            for mode in ["COMMIT_TIME_ORDERING", "EVENT_TIME_ORDERING"] {
+            for mode in [MergeMode::CommitTimeOrdering, MergeMode::EventTimeOrdering] {
                 let tiny = [(CONFIG_MERGE_MAX_SIZE, "1")];
                 let (out, buffer) = run(MergeWay::Vectorized, &schema, mode, &tiny, &blocks, &base);
                 assert!(buffer.vectorized.is_none());
@@ -3826,9 +3823,10 @@ mod tests {
             let positions: Vec<u64> = (0..n as u64).map(|i| 100 + i).collect();
             let blocks = vec![Block::Data(rows, positions, "20240101000001000")];
             let base = vec![base_rows(3, Some(1))];
-            let out = agree(&schema, "COMMIT_TIME_ORDERING", &blocks, &base);
+            let out = agree(&schema, MergeMode::CommitTimeOrdering, &blocks, &base);
             assert_eq!(out.len(), n + 3);
-            let mut buffer = build_buffer_for(schema.clone(), "COMMIT_TIME_ORDERING", &[], &[]);
+            let mut buffer =
+                build_buffer_for(schema.clone(), MergeMode::CommitTimeOrdering, &[], &[]);
             let Block::Data(rows, positions, instant) = &blocks[0] else {
                 unreachable!()
             };

@@ -204,7 +204,7 @@ impl FileGroupReader {
             .unwrap_or_default();
         context.rebuild_record_context(partition);
         let merger =
-            BufferedRecordMergerFactory::create_with(&context.merge_mode, &context.table_config)?;
+            BufferedRecordMergerFactory::create_with(context.merge_mode, &context.table_config)?;
         let mut record_context = context.record_context;
         let spill = SpillConfig::from_config(&context.hoodie_reader_config)?;
         let mut images = SpillableRecordMap::with_config(spill.clone());

@@ -1197,6 +1197,7 @@ mod tests {
     use crate::file_group::log_file::log_block::{CommandBlock, LogBlockContent};
     use crate::file_group::log_file::log_format::LogFormatVersion;
     use crate::file_group::reader_v2::MAX_INSTANT_TIME;
+    use crate::file_group::reader_v2::reader_context::MergeMode;
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -2300,14 +2301,13 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = std::sync::Arc::new(ctx);
         Box::new(
-            KeyBasedFileGroupRecordBuffer::new(ctx, "COMMIT_TIME_ORDERING".to_string(), false)
-                .unwrap(),
+            KeyBasedFileGroupRecordBuffer::new(ctx, MergeMode::CommitTimeOrdering, false).unwrap(),
         )
     }
 
@@ -2774,7 +2774,7 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;

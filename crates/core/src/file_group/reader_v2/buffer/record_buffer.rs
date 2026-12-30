@@ -30,6 +30,7 @@ use crate::Result;
 use crate::file_group::reader_v2::buffer::spillable_map::{SpillDrainIter, SpillableRecordMap};
 use crate::file_group::reader_v2::buffered_record::BufferedRecord;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
+use crate::file_group::reader_v2::reader_context::MergeMode;
 use crate::file_group::reader_v2::record_merger::BufferedRecordMerger;
 use crate::file_group::reader_v2::update_processor::UpdateProcessor;
 use arrow_array::{RecordBatch, RecordBatchReader};
@@ -61,8 +62,8 @@ pub struct FileGroupRecordBuffer {
     /// The reader schema.
     pub reader_schema: Option<SchemaRef>,
 
-    /// The merge mode string (e.g. "COMMIT_TIME_ORDERING").
-    pub record_merge_mode: String,
+    /// How versions of a record merge.
+    pub record_merge_mode: MergeMode,
 
     /// The record merger for resolving conflicts.
     pub buffered_record_merger: Box<dyn BufferedRecordMerger>,
@@ -143,7 +144,7 @@ impl std::fmt::Debug for FileGroupRecordBuffer {
 
 impl FileGroupRecordBuffer {
     pub fn new(
-        record_merge_mode: String,
+        record_merge_mode: MergeMode,
         buffered_record_merger: Box<dyn BufferedRecordMerger>,
         update_processor: Box<dyn UpdateProcessor>,
         reader_schema: Option<SchemaRef>,
@@ -316,9 +317,9 @@ impl FileGroupRecordBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CoreError;
     use crate::file_group::reader_v2::record_merger::BufferedRecordMergerFactory;
     use crate::file_group::reader_v2::update_processor::UpdateStats;
+    use crate::{error::CoreError, file_group::reader_v2::reader_context::MergeMode};
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -355,12 +356,12 @@ mod tests {
 
     fn buffer_with_erroring_processor() -> FileGroupRecordBuffer {
         let merger = BufferedRecordMergerFactory::create_with(
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
             &std::collections::HashMap::new(),
         )
         .unwrap();
         FileGroupRecordBuffer::new(
-            "COMMIT_TIME_ORDERING".to_string(),
+            MergeMode::CommitTimeOrdering,
             merger,
             Box::new(ErroringUpdateProcessor),
             None,
@@ -390,12 +391,12 @@ mod tests {
     #[test]
     fn test_has_next_log_record_empty_map_is_ok_false() {
         let merger = BufferedRecordMergerFactory::create_with(
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
             &std::collections::HashMap::new(),
         )
         .unwrap();
         let mut buffer = FileGroupRecordBuffer::new(
-            "COMMIT_TIME_ORDERING".to_string(),
+            MergeMode::CommitTimeOrdering,
             merger,
             crate::file_group::reader_v2::update_processor::create_update_processor(
                 None,
@@ -417,12 +418,12 @@ mod tests {
 
     fn buffer_with_source(source: Box<dyn RecordBatchReader + Send>) -> FileGroupRecordBuffer {
         let merger = BufferedRecordMergerFactory::create_with(
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
             &std::collections::HashMap::new(),
         )
         .unwrap();
         let mut buffer = FileGroupRecordBuffer::new(
-            "COMMIT_TIME_ORDERING".to_string(),
+            MergeMode::CommitTimeOrdering,
             merger,
             crate::file_group::reader_v2::update_processor::create_update_processor(
                 None,

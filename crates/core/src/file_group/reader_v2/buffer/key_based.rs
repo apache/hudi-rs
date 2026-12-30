@@ -58,7 +58,7 @@ use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
 use crate::error::CoreError;
 #[cfg(test)]
 use crate::file_group::reader_v2::buffered_record::RecordPayload;
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::file_group::reader_v2::record_merger::{
     BufferedRecordMergerFactory, should_keep_newer_record,
@@ -291,7 +291,7 @@ impl KeyBasedFileGroupRecordBuffer {
 
     pub fn new(
         reader_context: Arc<ReaderContext>,
-        merge_mode: String,
+        merge_mode: MergeMode,
         emit_delete: bool,
     ) -> crate::Result<Self> {
         Self::new_for_read(reader_context, merge_mode, emit_delete, None)
@@ -299,12 +299,12 @@ impl KeyBasedFileGroupRecordBuffer {
 
     pub(super) fn new_for_read(
         reader_context: Arc<ReaderContext>,
-        merge_mode: String,
+        merge_mode: MergeMode,
         emit_delete: bool,
         changelog_projection: Option<&[String]>,
     ) -> Result<Self> {
         let merger =
-            BufferedRecordMergerFactory::create_with(&merge_mode, &reader_context.table_config)?;
+            BufferedRecordMergerFactory::create_with(merge_mode, &reader_context.table_config)?;
         // Get the shared RecordContext from ReaderContext (mirrors Java's
         // readerContext.getRecordContext() returning the same instance).
         let record_context = reader_context.get_record_context().clone();
@@ -661,7 +661,7 @@ impl KeyBasedFileGroupRecordBuffer {
         // Tracks whether any base row is actually dropped; drives the all-keep
         // short-circuit below.
         let mut any_dropped = false;
-        let merge_mode = self.base.record_merge_mode.as_str();
+        let merge_mode = self.base.record_merge_mode;
         // Partial-update sentinel (cloned once per batch; `None` on the common
         // path so the hot loop skips the toasted-value blend entirely).
         let unavailable_value = self.unavailable_value.clone();
@@ -1021,7 +1021,7 @@ impl KeyBasedFileGroupRecordBuffer {
             // preserved: the merged payload is stored in-memory (IPC serialization
             // deferred to spill only).
             let merger = &self.base.buffered_record_merger;
-            let commit_time_ordering = self.base.record_merge_mode == "COMMIT_TIME_ORDERING";
+            let commit_time_ordering = self.base.record_merge_mode.is_commit_time_ordering();
             let sentinel = self.unavailable_value.as_deref();
             let key_field_names = &self.record_context.record_key_fields;
             self.base.records.merge_in_place_owned(key, |existing| {
@@ -1075,7 +1075,7 @@ impl KeyBasedFileGroupRecordBuffer {
             let stored = match self.base.records.get(&key)? {
                 None => record, // no prior: nothing to fill from; store as-is.
                 Some(prior) => {
-                    let new_wins = self.base.record_merge_mode == "COMMIT_TIME_ORDERING"
+                    let new_wins = self.base.record_merge_mode.is_commit_time_ordering()
                         || should_keep_newer_record(&prior, &record);
                     if new_wins {
                         match prior.get_record() {
@@ -1156,12 +1156,12 @@ enum Winner {
 /// decision depends on the records' contents and can be a fold rather than a
 /// choice between them. Kept beside `pick_winner` so a mode added to one is
 /// visibly missing from the other.
-fn pick_winner_decides(merge_mode: &str) -> bool {
-    matches!(merge_mode, "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING")
+fn pick_winner_decides(merge_mode: MergeMode) -> bool {
+    merge_mode.uses_builtin_ordering()
 }
 
 fn pick_winner(
-    merge_mode: &str,
+    merge_mode: MergeMode,
     log: &BufferedRecord,
     base_ordering: &Option<OrderingValue>,
 ) -> Winner {
@@ -1177,7 +1177,7 @@ fn pick_winner(
     // relocate/CDC delete legitimately carries ordering 0, which would otherwise
     // lose to any positive base ordering and silently retain a deleted row.
     if log.is_delete() {
-        let delete_obsolete = merge_mode != "COMMIT_TIME_ORDERING"
+        let delete_obsolete = !merge_mode.is_commit_time_ordering()
             && match (&log.ordering_value, base_ordering) {
                 (Some(d), Some(b)) => !d.is_default() && d.is_same_class(b) && b > d,
                 _ => false,
@@ -1189,7 +1189,7 @@ fn pick_winner(
         };
     }
 
-    let log_wins = if merge_mode == "COMMIT_TIME_ORDERING" {
+    let log_wins = if merge_mode.is_commit_time_ordering() {
         true
     } else {
         match (&log.ordering_value, base_ordering) {
@@ -2344,7 +2344,7 @@ mod tests {
     /// Build an EVENT_TIME buffer over [`toasted_schema`] with the Debezium
     /// FILL_UNAVAILABLE sentinel configured.
     fn build_toasted_buffer() -> KeyBasedFileGroupRecordBuffer {
-        let merge_mode = "EVENT_TIME_ORDERING";
+        let merge_mode = MergeMode::EventTimeOrdering;
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
@@ -2371,7 +2371,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// Two log updates to the same key, NO base file: the second update toasts
@@ -2457,7 +2457,7 @@ mod tests {
     /// `partial.update.mode = IGNORE_DEFAULTS` configured (the PartialUpdateAvroPayload
     /// path). Mirrors [`build_toasted_buffer`] but selects the default-value blend.
     fn build_ignore_defaults_buffer() -> KeyBasedFileGroupRecordBuffer {
-        let merge_mode = "EVENT_TIME_ORDERING";
+        let merge_mode = MergeMode::EventTimeOrdering;
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
@@ -2484,7 +2484,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// Buffer over `(_hoodie_record_key, val, _event_lsn)` with
@@ -2492,7 +2492,9 @@ mod tests {
     /// shape — under the given `merge_mode`. Mirrors
     /// [`build_debezium_event_time_buffer`] but selects the default-value blend
     /// instead of the toasted-sentinel blend.
-    fn build_ignore_defaults_buffer_with_mode(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
+    fn build_ignore_defaults_buffer_with_mode(
+        merge_mode: MergeMode,
+    ) -> KeyBasedFileGroupRecordBuffer {
         let schema: Arc<Schema> = Arc::new(Schema::new(vec![
             Field::new("_hoodie_record_key", DataType::Utf8, false),
             Field::new("val", DataType::Utf8, true),
@@ -2525,7 +2527,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// A Debezium-shaped batch whose `val` may be null (the IGNORE_DEFAULTS trigger).
@@ -2557,7 +2559,7 @@ mod tests {
     /// `PartialUpdateHandler.reconcileDefaultValues`.
     #[test]
     fn ignore_defaults_null_keeps_prior_base_value_event_time() {
-        assert_ignore_defaults_null_keeps_prior("EVENT_TIME_ORDERING");
+        assert_ignore_defaults_null_keeps_prior(MergeMode::EventTimeOrdering);
     }
 
     /// COMMIT_TIME_ORDERING counterpart — the blend runs in the LogData-winner
@@ -2565,10 +2567,10 @@ mod tests {
     /// pin it here too. The base file predates the log, so the log always wins.
     #[test]
     fn ignore_defaults_null_keeps_prior_base_value_commit_time() {
-        assert_ignore_defaults_null_keeps_prior("COMMIT_TIME_ORDERING");
+        assert_ignore_defaults_null_keeps_prior(MergeMode::CommitTimeOrdering);
     }
 
-    fn assert_ignore_defaults_null_keeps_prior(merge_mode: &str) {
+    fn assert_ignore_defaults_null_keeps_prior(merge_mode: MergeMode) {
         let mut buffer = build_ignore_defaults_buffer_with_mode(merge_mode);
         // Log records carry the newer LSN (20) so they win:
         //   k1 — default update: `val` is NULL (only `_event_lsn` changed)
@@ -2663,7 +2665,7 @@ mod tests {
     /// control key whose winning base value is non-null is emitted untouched.
     #[test]
     fn ignore_defaults_base_wins_backfills_default_from_losing_log() {
-        let mut buffer = build_ignore_defaults_buffer_with_mode("EVENT_TIME_ORDERING");
+        let mut buffer = build_ignore_defaults_buffer_with_mode(MergeMode::EventTimeOrdering);
         // Log records carry the LOWER lsn (10) so the base (lsn 20) WINS:
         //   k1 — base `val` is NULL (default); losing log carries the real value.
         //   k2 — base `val` is real; losing log value must be ignored (base kept).
@@ -2782,16 +2784,13 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
-        let mut buffer = KeyBasedFileGroupRecordBuffer::new(
-            Arc::new(ctx),
-            "EVENT_TIME_ORDERING".to_string(),
-            false,
-        )
-        .unwrap();
+        let mut buffer =
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), MergeMode::EventTimeOrdering, false)
+                .unwrap();
 
         let int_row = |key: &str, age: Option<i32>, lsn: i64| {
             RecordBatch::try_new(
@@ -3046,7 +3045,7 @@ mod tests {
     /// bulk-insert silent-wrong symptom).
     #[test]
     fn test_virtual_key_int_base_only_merge_returns_rows() {
-        let merge_mode = "COMMIT_TIME_ORDERING";
+        let merge_mode = MergeMode::CommitTimeOrdering;
         let base_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
@@ -3087,8 +3086,7 @@ mod tests {
         ctx.schema_handler = handler;
 
         let mut buffer =
-            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false)
-                .unwrap();
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap();
         let base = RecordBatch::try_new(
             base_schema.clone(),
             vec![
@@ -3125,7 +3123,7 @@ mod tests {
         avro_json: Option<&str>,
         table_config: &[(&str, &str)],
     ) -> KeyBasedFileGroupRecordBuffer {
-        let merge_mode = "EVENT_TIME_ORDERING";
+        let merge_mode = MergeMode::EventTimeOrdering;
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             "hoodie.populate.meta.fields".to_string(),
@@ -3163,7 +3161,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// Drive a populated-buffer base-vs-log merge through the production
@@ -3526,16 +3524,13 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
-        let buffer = KeyBasedFileGroupRecordBuffer::new(
-            Arc::new(ctx),
-            "EVENT_TIME_ORDERING".to_string(),
-            false,
-        )
-        .unwrap();
+        let buffer =
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), MergeMode::EventTimeOrdering, false)
+                .unwrap();
 
         let row = |key: &str, val: &str, lsn: i64| {
             RecordBatch::try_new(
@@ -3696,14 +3691,14 @@ mod tests {
     }
 
     /// Build a KeyBasedFileGroupRecordBuffer with the given merge mode.
-    fn build_key_based_buffer(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
+    fn build_key_based_buffer(merge_mode: MergeMode) -> KeyBasedFileGroupRecordBuffer {
         build_key_based_buffer_with_reader_config(merge_mode, &[])
     }
 
     /// Build a buffer with the given merge mode and extra `hoodie_reader_config`
     /// entries (e.g. `hoodie.memory.merge.max.size` to force spilling).
     fn build_key_based_buffer_with_reader_config(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         reader_config: &[(&str, &str)],
     ) -> KeyBasedFileGroupRecordBuffer {
         let mut ctx = ReaderContext::empty();
@@ -3735,7 +3730,7 @@ mod tests {
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = Arc::new(ctx);
-        KeyBasedFileGroupRecordBuffer::new(ctx, merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(ctx, merge_mode, false).unwrap()
     }
 
     /// Extract (key, counter, ts) tuples from a RecordBatch, sorted by key.
@@ -3983,7 +3978,7 @@ mod tests {
         // batch holds one row → trivially "dense"; use multi-row blocks where
         // only some keys later survive to force sparse pins).
         fn populate() -> KeyBasedFileGroupRecordBuffer {
-            let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+            let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
             // One wide log block; base will overwrite-merge a subset, leaving the
             // rest log-only. All 8 keys survive here, but only as refs into the
             // single block batch.
@@ -4028,7 +4023,7 @@ mod tests {
     /// correct data — exercises `has_next_base_record_keyed`'s batch-ref build.
     #[test]
     fn test_base_record_batch_ref_path() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         // Multi-row base, no log records → every output row is a base BatchRef.
         let base = create_test_batch(&[("b0", 10, 100), ("b1", 11, 101), ("b2", 12, 102)]);
         buffer.set_base_file_iterator(vec![base]);
@@ -4129,10 +4124,17 @@ mod tests {
             .with_data_schema(schema);
         let key_field = ctx.record_key_field().to_string();
         handler
-            .prepare_required_schema(true, &[key_field], &[], &ctx.table_config, false, "CUSTOM")
+            .prepare_required_schema(
+                true,
+                &[key_field],
+                &[],
+                &ctx.table_config,
+                false,
+                MergeMode::Custom,
+            )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), "CUSTOM".to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), MergeMode::Custom, false).unwrap()
     }
 
     /// The `filesystemMetadata` entries of the merged output, sorted.
@@ -4210,7 +4212,7 @@ mod tests {
     /// `record_context::tests::test_ordering_value_extraction_lazy_and_eager`.
     #[test]
     fn test_event_time_mor_lower_ordering_log_update_loses_to_base() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
         // Log update for k1 with LOWER ts (50) than the base (100), plus k3 with a
         // HIGHER ts (200) as a sanity that a genuinely-newer update DOES win.
         let mut lower = make_data_block(create_test_batch(&[("k1", 2, 50)]), "002");
@@ -4247,7 +4249,7 @@ mod tests {
     #[cfg(feature = "spill-rocksdb")]
     fn run_churn_merge(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
         let mut buffer =
-            build_key_based_buffer_with_reader_config("COMMIT_TIME_ORDERING", reader_config);
+            build_key_based_buffer_with_reader_config(MergeMode::CommitTimeOrdering, reader_config);
         const N: usize = 200;
         const ROUNDS: i32 = 4;
         // Several update rounds: every key rewritten each round (commit-time:
@@ -4315,7 +4317,7 @@ mod tests {
 
         let build = |budget: &[(&str, &str)]| {
             let mut buffer =
-                build_key_based_buffer_with_reader_config("COMMIT_TIME_ORDERING", budget);
+                build_key_based_buffer_with_reader_config(MergeMode::CommitTimeOrdering, budget);
             let rows: Vec<(String, i32, i64)> = (0..KEYS)
                 .map(|i| (format!("k{i:06}"), i as i32, 1))
                 .collect();
@@ -4427,8 +4429,10 @@ mod tests {
     fn test_churn_spill_preserves_deletes() {
         // Build two buffers (spill + no-spill) with one log delete among updates.
         fn run(reader_config: &[(&str, &str)]) -> (Vec<(String, i32, i64)>, bool) {
-            let mut buffer =
-                build_key_based_buffer_with_reader_config("COMMIT_TIME_ORDERING", reader_config);
+            let mut buffer = build_key_based_buffer_with_reader_config(
+                MergeMode::CommitTimeOrdering,
+                reader_config,
+            );
             // 10 keys updated, then key "k0005" deleted via a tombstone.
             let rows: Vec<(String, i32, i64)> =
                 (0..10i32).map(|i| (format!("k{i:04}"), i, 1)).collect();
@@ -4475,7 +4479,7 @@ mod tests {
     /// Build a KeyBasedFileGroupRecordBuffer with a custom delete marker.
     /// Mirrors Java's `buildKeyBasedFileGroupRecordBuffer(..., deleteMarkerKeyValue)`.
     fn build_key_based_buffer_with_delete_marker(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         delete_key: &str,
         delete_marker_value: &str,
     ) -> KeyBasedFileGroupRecordBuffer {
@@ -4511,7 +4515,7 @@ mod tests {
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = Arc::new(ctx);
-        KeyBasedFileGroupRecordBuffer::new(ctx, merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(ctx, merge_mode, false).unwrap()
     }
 
     /// Java: TestKeyBasedFileGroupRecordBuffer.readWithCommitTimeOrdering
@@ -4521,8 +4525,11 @@ mod tests {
     /// Expected: 2 output rows (key=3 deleted by custom marker).
     #[test]
     fn test_read_with_commit_time_ordering() {
-        let mut buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
 
         // DataBlock1: testRecord1UpdateWithSameTime, testRecord2Update, testRecord2EarlierUpdate
         let block1 = create_test_batch(&[
@@ -4571,7 +4578,7 @@ mod tests {
     ///        Expected: 3 records (all updates survive), 0 deletes
     #[test]
     fn test_read_with_event_time_ordering() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         let block = create_test_batch(&[
             ("1", 2, 1), // record1 update (same time → new wins)
@@ -4599,7 +4606,7 @@ mod tests {
     /// Buffer whose table and data schema are the given schema, for delete-flag
     /// scenarios that need columns beyond the default test schema.
     fn build_key_based_buffer_with_schema(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         schema: Arc<Schema>,
     ) -> KeyBasedFileGroupRecordBuffer {
         let mut ctx = ReaderContext::empty();
@@ -4624,7 +4631,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// Keys surviving a merge, for the delete-flag scenarios below.
@@ -4675,7 +4682,8 @@ mod tests {
     /// merge itself, not only in the predicate that detects it.
     #[test]
     fn test_data_block_hoodie_is_deleted_flag_drives_the_merge() {
-        let mut buffer = build_key_based_buffer_with_schema("COMMIT_TIME_ORDERING", flag_schema());
+        let mut buffer =
+            build_key_based_buffer_with_schema(MergeMode::CommitTimeOrdering, flag_schema());
         let log = flag_batch(&[
             ("k1", 5, Some(true)),  // flag delete of a base row
             ("k2", 5, Some(false)), // ordinary update
@@ -4698,7 +4706,8 @@ mod tests {
     /// ordering comparison like any other delete: the base row survives.
     #[test]
     fn test_data_block_hoodie_is_deleted_stale_flag_loses_under_event_time() {
-        let mut buffer = build_key_based_buffer_with_schema("EVENT_TIME_ORDERING", flag_schema());
+        let mut buffer =
+            build_key_based_buffer_with_schema(MergeMode::EventTimeOrdering, flag_schema());
         let log = flag_batch(&[
             ("k1", 1, Some(true)),  // stale flag delete: base ts=10 wins
             ("k2", 20, Some(true)), // newer flag delete: applies
@@ -4742,7 +4751,8 @@ mod tests {
             .unwrap()
         };
 
-        let mut buffer = build_key_based_buffer_with_schema("COMMIT_TIME_ORDERING", schema.clone());
+        let mut buffer =
+            build_key_based_buffer_with_schema(MergeMode::CommitTimeOrdering, schema.clone());
         // Phase 2 of DeleteContext needs the reader schema to locate
         // `_hoodie_operation`, as the loader provides in production.
         buffer.set_reader_schema(schema.clone());
@@ -4776,7 +4786,7 @@ mod tests {
     /// Then:  records["k"] has v2 (last writer wins)
     #[test]
     fn test_phase_a_data_record_overwrites_existing() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Two records for same key in one block
         let block = create_test_batch(&[("k", 1, 10), ("k", 2, 20)]);
@@ -4797,7 +4807,7 @@ mod tests {
     /// Then:  Output has k1 with log values (log wins in final merge)
     #[test]
     fn test_phase_b_key_in_both_base_and_log() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k1", 2, 2)]);
         buffer
@@ -4821,7 +4831,7 @@ mod tests {
     /// Then:  Output has k2 with base values (emitted as-is)
     #[test]
     fn test_phase_b_key_only_in_base() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         // No log records
 
         let base = create_test_batch(&[("k2", 1, 1)]);
@@ -4841,7 +4851,7 @@ mod tests {
     /// Then:  k3 NOT in output (deleted by log)
     #[test]
     fn test_phase_b_delete_in_log() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Insert a delete record directly into the map
         buffer
@@ -4870,7 +4880,7 @@ mod tests {
     /// Then:  Output has k4 as INSERT from log only
     #[test]
     fn test_phase_c_log_only_insert() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k4", 1, 1)]);
         buffer
@@ -4892,7 +4902,7 @@ mod tests {
     /// than pinning an exhausted iterator until the whole buffer is dropped.
     #[test]
     fn test_drain_log_only_releases_iter_on_exhaustion() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         buffer
             .process_data_block(&mut make_data_block(
                 create_test_batch(&[("k1", 1, 1), ("k2", 2, 2)]),
@@ -4920,7 +4930,7 @@ mod tests {
     /// Then:  Output has k1, k2 from base (no log merging)
     #[test]
     fn test_phase_c_empty_log_map() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         // No log records
 
         let base = create_test_batch(&[("k1", 1, 1), ("k2", 2, 2)]);
@@ -4941,7 +4951,7 @@ mod tests {
     /// Then:  Output has k1, k2 as INSERTs
     #[test]
     fn test_phase_c_empty_base() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k1", 1, 1), ("k2", 2, 2)]);
         buffer
@@ -4962,7 +4972,7 @@ mod tests {
     /// Then:  records["k"] = last-written value
     #[test]
     fn test_multiple_writes_same_key_commit_time() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Block 1: key "k" with counter=1
         let block1 = create_test_batch(&[("k", 1, 10)]);
@@ -4998,7 +5008,7 @@ mod tests {
     /// Then:  k1=updated, k2=updated, k3=deleted(absent), k4=inserted
     #[test]
     fn test_mixed_base_log_delete_insert() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Log: update k1, update k2
         let log_block = create_test_batch(&[("k1", 10, 100), ("k2", 20, 200)]);
@@ -5046,7 +5056,7 @@ mod tests {
     /// counted (it bypasses processUpdate — gold KeyBasedFileGroupRecordBuffer:248).
     #[test]
     fn test_merge_stats_counts_inserts_updates_deletes() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Log: update k1, update k2.
         let log_block = create_test_batch(&[("k1", 10, 100), ("k2", 20, 200)]);
@@ -5085,7 +5095,7 @@ mod tests {
     /// Process next data record increments total_log_records.
     #[test]
     fn test_process_next_data_record_increments_counter() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let block = create_test_batch(&[("k1", 1, 1), ("k2", 2, 2)]);
         buffer
@@ -5098,7 +5108,7 @@ mod tests {
     /// contains_log_record checks key existence.
     #[test]
     fn test_contains_log_record() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let block = create_test_batch(&[("k1", 1, 1)]);
         buffer
@@ -5116,8 +5126,11 @@ mod tests {
     /// Expected: 5 output rows (keys 5,6 deleted).
     #[test]
     fn test_read_with_commit_time_ordering_with_records() {
-        let mut buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
 
         // Data records (log updates)
         let updates = create_test_batch(&[
@@ -5193,7 +5206,7 @@ mod tests {
     ///        Output: 2 rows (key2, key3), 1 delete (key1 absent)
     #[test]
     fn test_read_with_event_time_ordering_and_delete_block() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         // DataBlock1
         let block1 = create_test_batch(&[
@@ -5264,7 +5277,7 @@ mod tests {
         // delete unconditionally won and the row silently vanished. Mirrors the
         // MERGE INTO ... DELETE case in TestMergeModeEventTimeOrdering (delete
         // id=2 @ ts=99 against an existing id=2 @ ts=100).
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         // Existing records (log data block): keys 2,5,6 all at ts=100.
         let data = create_test_batch(&[("2", 20, 100), ("5", 50, 100), ("6", 60, 100)]);
@@ -5299,7 +5312,7 @@ mod tests {
         // delete sits in a log block. The decisive comparison is base-vs-buffered
         // -delete via has_next_base_record (final_merge), NOT delta_merge_delete.
         // delete id=2 @ ts=99 must lose to base id=2 @ ts=100.
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         // Delete block FIRST (base not yet seen → delete buffered with its ts).
         buffer
@@ -5334,7 +5347,7 @@ mod tests {
         // `BufferedRecordMergerFactory.deltaMergeDeleteRecord` (the `!isDefault`
         // short-circuit). An `Int32` `0` decodes to `OrderingValue::Default` (
         // only the `Integer(0)` default, not a genuine `bigint 0`, is natural-order).
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         // Delete block: key "1" @ orderingVal=Int32(0) (the Integer default).
         buffer
@@ -5367,7 +5380,7 @@ mod tests {
     /// `Int32(0)` (the real `Integer` default) DOES apply.
     #[test]
     fn test_event_time_genuine_bigint_zero_delete_is_stale_row_kept() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
         // Delete key "1" @ genuine bigint orderingVal=0 (Int64 → Long(0)).
         buffer
             .process_delete_block(&mut make_delete_block(&[("1", Some(0))], "instant2"))
@@ -5391,7 +5404,7 @@ mod tests {
     /// This is the one branch where a delete loses; it must not over-delete.
     #[test]
     fn test_event_time_stale_nondefault_delete_is_obsolete_base_kept() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
         // Delete key "1" @ orderingVal=5 (non-default but stale vs base ts=1000).
         buffer
             .process_delete_block(&mut make_delete_block(&[("1", Some(5))], "instant2"))
@@ -5414,7 +5427,7 @@ mod tests {
     /// ordering strictly exceeds base) → the delete applies.
     #[test]
     fn test_event_time_newer_nondefault_delete_applies() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
         // Delete key "1" @ orderingVal=2000 (newer than base ts=1000).
         buffer
             .process_delete_block(&mut make_delete_block(&[("1", Some(2000))], "instant2"))
@@ -5437,7 +5450,7 @@ mod tests {
     /// default-ordering short-circuit: a delete with no ordering is not stale).
     #[test]
     fn test_event_time_none_ordering_delete_applies() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
         // Delete key "1" with no orderingVal (None).
         buffer
             .process_delete_block(&mut make_delete_block(&[("1", None)], "instant2"))
@@ -5459,7 +5472,7 @@ mod tests {
     /// even a stale non-default one that would be obsolete under EVENT_TIME.
     #[test]
     fn test_commit_time_delete_always_applies_regardless_of_ordering() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         // orderingVal=5 would be "stale" vs base 1000 under EVENT_TIME, but
         // COMMIT_TIME ignores ordering entirely for deletes.
         buffer
@@ -5494,7 +5507,7 @@ mod tests {
     /// Validates: processDataBlock → processNextDataRecord → records.put(key, record)
     #[test]
     fn test_running_map_single_record_updates_map() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         assert!(buffer.base.records.is_empty(), "Map should start empty");
 
@@ -5519,7 +5532,7 @@ mod tests {
     /// For COMMIT_TIME_ORDERING: new always wins regardless of ordering value.
     #[test]
     fn test_running_map_same_key_overwrites_inline() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // First record
         let block1 = create_test_batch(&[("k1", 1, 10)]);
@@ -5555,7 +5568,7 @@ mod tests {
     ///   deltaMerge(t3_record, t2_record)   → records["K"] = t3_record
     #[test]
     fn test_running_map_across_three_instants() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Simulate oldest→newest processing order (as pollLast produces)
         let block_i1 = create_test_batch(&[("K", 1, 10)]); // oldest
@@ -5594,7 +5607,7 @@ mod tests {
     ///        When merged with base, k1 is absent from output.
     #[test]
     fn test_running_map_delete_overwrites_data() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Data record first
         let block = create_test_batch(&[("k1", 1, 10)]);
@@ -5637,7 +5650,7 @@ mod tests {
     ///        Output: A=v2, C=base_val (2 rows)
     #[test]
     fn test_full_chain_phase_a_b_c() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Phase A: process log blocks oldest→newest
         let block_i1 = create_test_batch(&[("A", 1, 10), ("B", 1, 10)]);
@@ -5696,7 +5709,7 @@ mod tests {
     /// interleaving that the disabled gold cases assert structurally.
     #[test]
     fn test_commit_time_delete_then_reinsert_across_blocks() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Block i1: insert key "k".
         let block1 = create_test_batch(&[("k", 1, 10)]);
@@ -5748,7 +5761,7 @@ mod tests {
     /// data record the tombstone produces no output row.
     #[test]
     fn test_commit_time_delete_of_nonexistent_key() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // One real key in a data block.
         let block = create_test_batch(&[("present", 1, 1)]);
@@ -5793,7 +5806,7 @@ mod tests {
     /// where the later delete wins. Both directions confirm strict last-block-wins.
     #[test]
     fn test_commit_time_update_after_delete_across_blocks() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Earlier block: delete "k".
         let delete = DeleteRecord {
@@ -5920,8 +5933,11 @@ mod tests {
     /// log makes it a passthrough of base value 1 / log value 0); key "3" is the
     /// reinserted record.
     fn build_commit_time_ordering_fixture() -> (KeyBasedFileGroupRecordBuffer, SchemaRef) {
-        let mut buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
         let block1 = create_test_batch(&[("1", 2, 1), ("2", 1, 2), ("2", 1, 0)]);
         buffer
             .process_data_block(&mut make_data_block(block1, "instant1"))
@@ -6043,8 +6059,11 @@ mod tests {
         // to pull a 2nd and 3rd batch mid-merge). Same logical base rows as the
         // eager fixture's single batch [("1",1,1),("2",1,1),("3",1,1)].
         let build_multi_rg_buffer = || {
-            let mut buffer =
-                build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+            let mut buffer = build_key_based_buffer_with_delete_marker(
+                MergeMode::CommitTimeOrdering,
+                "counter",
+                "3",
+            );
             buffer
                 .process_data_block(&mut make_data_block(
                     create_test_batch(&[("1", 2, 1), ("2", 1, 2), ("2", 1, 0)]),
@@ -6090,7 +6109,7 @@ mod tests {
     /// Empty file group (no base, no log records) → the stream yields no chunks.
     #[test]
     fn stream_empty_file_group_yields_no_chunks() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         buffer.set_base_file_iterator(vec![]);
         let schema = create_test_schema();
         let chunks = collect_stream(buffer, schema, 4096);
@@ -6101,7 +6120,7 @@ mod tests {
     /// → no output rows, matching `merge_and_collect`.
     #[test]
     fn stream_deletes_only_yields_no_rows() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         let delete = DeleteRecord {
             record_key: "gone".to_string(),
             ordering_value: None,
@@ -6111,7 +6130,7 @@ mod tests {
         let schema = create_test_schema();
 
         // Legacy reference.
-        let mut legacy_buf = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut legacy_buf = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         let del2 = DeleteRecord {
             record_key: "gone".to_string(),
             ordering_value: None,
@@ -6193,8 +6212,11 @@ mod tests {
     /// source attached, so the same buffer can be driven either by the pull it
     /// owns or by batches handed to it.
     fn commit_time_ordering_log_side() -> KeyBasedFileGroupRecordBuffer {
-        let mut buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
         buffer
             .process_data_block(&mut make_data_block(
                 create_test_batch(&[("1", 2, 1), ("2", 1, 2), ("2", 1, 0)]),
@@ -6229,10 +6251,16 @@ mod tests {
         let schema = create_test_schema();
         // Log replaces "b" and "d" only; "a", "c", "e" survive from the base.
         // Counters avoid 3, which this fixture treats as a delete marker.
-        let mut whole =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
-        let mut split =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut whole = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
+        let mut split = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
         for buffer in [&mut whole, &mut split] {
             buffer
                 .process_data_block(&mut make_data_block(
@@ -6373,8 +6401,11 @@ mod tests {
         // and handed to the buffer via the new `set_base_file_source`
         // entry point. Forces `next_base_row` to pull a second batch
         // mid-merge.
-        let mut lazy_buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut lazy_buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
         lazy_buffer
             .process_data_block(&mut make_data_block(
                 create_test_batch(&[("1", 2, 1), ("2", 1, 2), ("2", 1, 0)]),
@@ -6410,8 +6441,11 @@ mod tests {
     /// loss). Parity with the vectorized `next_merged_base_batch`.
     #[test]
     fn lazy_base_source_error_propagates() {
-        let mut buffer =
-            build_key_based_buffer_with_delete_marker("COMMIT_TIME_ORDERING", "counter", "3");
+        let mut buffer = build_key_based_buffer_with_delete_marker(
+            MergeMode::CommitTimeOrdering,
+            "counter",
+            "3",
+        );
         // One log block introducing key "A" and key "Z".
         buffer
             .process_data_block(&mut make_data_block(
@@ -6470,7 +6504,7 @@ mod tests {
     /// is broken or `update_processor` is filtering everything out.
     #[test]
     fn t1_buffered_log_only_drains_map() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Push 5 records via the real process_data_block path so they carry
         // the same metadata/ordering values production records would.
@@ -6515,7 +6549,7 @@ mod tests {
     /// batch boundaries correctly.
     #[test]
     fn t2_buffered_empty_log_streams_base() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         assert_eq!(buffer.size(), 0);
 
         let schema = create_test_schema();
@@ -6544,7 +6578,7 @@ mod tests {
     /// k1 in both base AND log map → log values must win; k2, k3 base-only.
     #[test]
     fn t3_buffered_base_with_log_overlap() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k1", 99, 100)]);
         buffer
@@ -6606,7 +6640,7 @@ mod tests {
     /// (counter=99 from the log, ts=1 kept from base); k2 passes through.
     #[test]
     fn test_partial_update_base_vs_log_overlay() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
         buffer
             .process_next_data_record(partial_counter_record("k1", 99), "k1")
             .unwrap();
@@ -6759,7 +6793,7 @@ mod tests {
 
     /// [`build_partial_buffer`] with extra reader config entries.
     fn build_partial_buffer_with(reader_config: &[(&str, &str)]) -> KeyBasedFileGroupRecordBuffer {
-        let merge_mode = "COMMIT_TIME_ORDERING";
+        let merge_mode = MergeMode::CommitTimeOrdering;
         let mut ctx = ReaderContext::empty();
         for (k, v) in reader_config {
             ctx.hoodie_reader_config
@@ -6786,7 +6820,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// A partial record carrying `_hoodie_record_key` + exactly one of `a`/`b`.
@@ -6898,16 +6932,16 @@ mod tests {
     }
 
     fn build_pu_event_buffer() -> KeyBasedFileGroupRecordBuffer {
-        build_pu_buffer("EVENT_TIME_ORDERING")
+        build_pu_buffer(MergeMode::EventTimeOrdering)
     }
 
-    fn build_pu_buffer(merge_mode: &str) -> KeyBasedFileGroupRecordBuffer {
+    fn build_pu_buffer(merge_mode: MergeMode) -> KeyBasedFileGroupRecordBuffer {
         build_pu_buffer_requesting(merge_mode, None)
     }
 
     /// [`build_pu_buffer`] for a read that requests `requested` columns.
     fn build_pu_buffer_requesting(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         requested: Option<SchemaRef>,
     ) -> KeyBasedFileGroupRecordBuffer {
         let mut ctx = ReaderContext::empty();
@@ -6935,7 +6969,7 @@ mod tests {
             )
             .unwrap();
         ctx.schema_handler = handler;
-        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap()
     }
 
     /// A partial record carrying `_hoodie_record_key` + `ts` + `a` (omits `note`),
@@ -7087,7 +7121,7 @@ mod tests {
     #[test]
     fn test_projection_does_not_change_whether_log_records_fold() {
         let note_of = |requested: Option<SchemaRef>| {
-            let mut buffer = build_pu_buffer_requesting("EVENT_TIME_ORDERING", requested);
+            let mut buffer = build_pu_buffer_requesting(MergeMode::EventTimeOrdering, requested);
             buffer
                 .process_next_data_record(pu_event_partial("k1", 9, 99), "k1")
                 .unwrap();
@@ -7150,7 +7184,7 @@ mod tests {
         let to_arrow = |json: &str| {
             Arc::new(crate::schema::resolver::avro_json_to_arrow_schema(json).unwrap())
         };
-        let merge_mode = "EVENT_TIME_ORDERING";
+        let merge_mode = MergeMode::EventTimeOrdering;
         let mut ctx = ReaderContext::empty();
         ctx.table_config.insert(
             HudiTableConfig::OrderingFields.as_ref().to_string(),
@@ -7182,8 +7216,7 @@ mod tests {
         assert!(handler.reader_schema_json.is_some());
         ctx.schema_handler = handler;
         let mut buffer =
-            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode.to_string(), false)
-                .unwrap();
+            KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), merge_mode, false).unwrap();
         let schema = buffer.base.reader_schema.clone().unwrap();
         let row = |payload: Option<&str>, ts: i64| {
             let columns = schema
@@ -7286,7 +7319,7 @@ mod tests {
     /// event-time behavior on a commit-time table.
     #[test]
     fn test_partial_update_commit_time_later_write_wins_a_lower_ordering_value() {
-        let mut buffer = build_pu_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_pu_buffer(MergeMode::CommitTimeOrdering);
         buffer
             .process_next_data_record(pu_event_partial("k1", 9, 99), "k1")
             .unwrap();
@@ -7545,7 +7578,7 @@ mod tests {
     /// two chunks: one of size DEFAULT_BATCH_SIZE, one of size 1.
     #[test]
     fn t4_buffered_chunks_at_batch_boundary() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let n = DEFAULT_BATCH_SIZE + 1;
         let owned_keys: Vec<String> = (0..n).map(|i| format!("k{i:05}")).collect();
@@ -7630,7 +7663,7 @@ mod tests {
     /// projection step.
     #[test]
     fn t5_buffered_with_projection_output_converter() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k1", 99, 100)]);
         buffer
@@ -7689,7 +7722,7 @@ mod tests {
     /// panic in production rather than 0 rows?).
     #[test]
     fn t6_buffered_merge_schema_extra_column_fails_loudly() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let log_block = create_test_batch(&[("k1", 1, 1), ("k2", 2, 2)]);
         buffer
@@ -7791,12 +7824,12 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = Arc::new(ctx);
-        KeyBasedFileGroupRecordBuffer::new(ctx, "COMMIT_TIME_ORDERING".to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(ctx, MergeMode::CommitTimeOrdering, false).unwrap()
     }
 
     fn make_wide_log_batch(rows: &[(&str, i32, i32, &str, i64)]) -> RecordBatch {
@@ -7974,7 +8007,7 @@ mod tests {
     // =========================================================================
     #[test]
     fn t10_buffered_emits_multiple_chunks_when_base_exceeds_batch_size() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let n = DEFAULT_BATCH_SIZE * 2 + 100;
         let owned_keys: Vec<String> = (0..n).map(|i| format!("k{i:05}")).collect();
@@ -8029,7 +8062,7 @@ mod tests {
     /// reproduces locally and is in the wrapper or iterator interaction.
     #[test]
     fn t11_wrapper_with_always_false_filter_drives_iterator_to_completion() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         let n = DEFAULT_BATCH_SIZE * 2 + 100;
         let owned_keys: Vec<String> = (0..n).map(|i| format!("k{i:05}")).collect();
@@ -8112,7 +8145,7 @@ mod tests {
     /// Per-key contents: log values win for the overlapped keys.
     #[test]
     fn v1_vectorized_multi_batch_base_with_log_overlap() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Log map: overlap with key in each base batch + one log-only insert.
         let log_block = create_test_batch(&[
@@ -8167,7 +8200,7 @@ mod tests {
     /// source batch).
     #[test]
     fn v2_vectorized_base_batch_all_deleted_no_chunk_emitted() {
-        let mut buffer = build_key_based_buffer("COMMIT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::CommitTimeOrdering);
 
         // Put one delete in the log map for every key in base batch 1.
         for k in &["a", "b"] {
@@ -8215,7 +8248,7 @@ mod tests {
     /// event-time ordering, this will surface it.
     #[test]
     fn t7_buffered_event_time_ordering_matches_bulk() {
-        let mut buffer = build_key_based_buffer("EVENT_TIME_ORDERING");
+        let mut buffer = build_key_based_buffer(MergeMode::EventTimeOrdering);
 
         // Same block as test_read_with_event_time_ordering.
         let block = create_test_batch(&[
@@ -8306,12 +8339,12 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = Arc::new(ctx);
-        KeyBasedFileGroupRecordBuffer::new(ctx, "EVENT_TIME_ORDERING".to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(ctx, MergeMode::EventTimeOrdering, false).unwrap()
     }
 
     fn debezium_batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
@@ -8486,12 +8519,12 @@ mod tests {
                 &ordering,
                 &ctx.table_config,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
         ctx.schema_handler = handler;
         let ctx = Arc::new(ctx);
-        KeyBasedFileGroupRecordBuffer::new(ctx, "EVENT_TIME_ORDERING".to_string(), false).unwrap()
+        KeyBasedFileGroupRecordBuffer::new(ctx, MergeMode::EventTimeOrdering, false).unwrap()
     }
 
     fn mysql_batch(rows: &[(&str, &str, &str, i64)]) -> RecordBatch {
