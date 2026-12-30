@@ -234,8 +234,12 @@ pub(crate) const PAYLOAD_CLASS_KEYS: [&str; 3] = [
 ];
 
 /// The strategy ids Hudi assigns to its built-in mergers.
-const EVENT_TIME_STRATEGY_ID: &str = "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5";
-const COMMIT_TIME_STRATEGY_ID: &str = "ce9acb64-bde0-424c-9b91-f6ebba25356d";
+pub(crate) const EVENT_TIME_STRATEGY_ID: &str = "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5";
+pub(crate) const COMMIT_TIME_STRATEGY_ID: &str = "ce9acb64-bde0-424c-9b91-f6ebba25356d";
+
+/// Java's `HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID`: the strategy id
+/// that defers the merge to the payload class rather than naming a merger.
+pub(crate) const PAYLOAD_BASED_STRATEGY_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Payload classes that imply one of the built-in orderings.
 const EVENT_TIME_PAYLOADS: [&str; 2] = [

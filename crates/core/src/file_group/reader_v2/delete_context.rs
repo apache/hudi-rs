@@ -29,6 +29,7 @@ use arrow_schema::SchemaRef;
 use std::collections::HashMap;
 
 use crate::config::error::{ConfigError, Result as ConfigResult};
+use crate::file_group::reader_v2::resolver::PAYLOAD_CLASS_KEYS;
 
 /// Context for detecting delete records in the merge pipeline.
 ///
@@ -82,14 +83,6 @@ const TABLE_VERSION_KEY: &str = "hoodie.table.version";
 /// First table version (Java `HoodieTableVersion.NINE`) that persists legacy-payload
 /// merge properties directly, so no payload-class synthesis is needed at or above it.
 const MERGE_PROPS_SYNTHESIS_MAX_TABLE_VERSION: i32 = 9;
-
-/// Payload-class config keys, checked in Java `HoodieRecordPayload.getPayloadClassName`
-/// order (write class, then persisted table-config classes).
-const PAYLOAD_CLASS_KEYS: [&str; 3] = [
-    "hoodie.compaction.payload.class",
-    "hoodie.datasource.write.payload.class",
-    "hoodie.table.legacy.payload.class",
-];
 
 impl DeleteContext {
     /// Phase 1: Create a `DeleteContext` from table properties and table schema.

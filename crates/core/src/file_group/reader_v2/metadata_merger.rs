@@ -45,14 +45,12 @@ use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, DeleteRecord, RecordPayload};
 use crate::file_group::reader_v2::record_merger::BufferedRecordMerger;
-use crate::file_group::reader_v2::resolver::{PAYLOAD_CLASS_KEYS, RECORD_MERGE_STRATEGY_ID_KEYS};
+use crate::file_group::reader_v2::resolver::{
+    PAYLOAD_BASED_STRATEGY_ID, PAYLOAD_CLASS_KEYS, RECORD_MERGE_STRATEGY_ID_KEYS,
+};
 
 /// The payload class the metadata table names.
 const METADATA_PAYLOAD_CLASS: &str = "org.apache.hudi.metadata.HoodieMetadataPayload";
-
-/// Java's `HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID`: the strategy id
-/// that defers the merge to the payload class rather than naming a merger.
-const PAYLOAD_BASED_STRATEGY_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The record's partition type, from the `type` column. Codes are Java's
 /// `MetadataPartitionType.getRecordType()`.

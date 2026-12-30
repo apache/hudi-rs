@@ -28,6 +28,7 @@ use crate::config::table::{
     HudiTableConfig, TableTypeValue, TimelineTimezoneValue, WRITABLE_TABLE_VERSIONS,
 };
 use crate::error::CoreError;
+use crate::file_group::reader_v2::resolver::{COMMIT_TIME_STRATEGY_ID, EVENT_TIME_STRATEGY_ID};
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::storage::Storage;
 use crate::storage::util::absolute_base_uri;
@@ -569,7 +570,7 @@ impl TableCreateBuilder {
                 );
                 props.insert(
                     "hoodie.record.merge.strategy.id".to_string(),
-                    "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5".to_string(),
+                    EVENT_TIME_STRATEGY_ID.to_string(),
                 );
             } else {
                 props.insert(
@@ -578,7 +579,7 @@ impl TableCreateBuilder {
                 );
                 props.insert(
                     "hoodie.record.merge.strategy.id".to_string(),
-                    "ce9acb64-bde0-424c-9b91-f6ebba25356d".to_string(),
+                    COMMIT_TIME_STRATEGY_ID.to_string(),
                 );
             }
             // Payload classes are deprecated in favor of merge mode / strategy; do not persist them.
