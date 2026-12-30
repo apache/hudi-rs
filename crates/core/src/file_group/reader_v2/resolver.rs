@@ -26,7 +26,9 @@ use crate::config::read::HudiReadConfig;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig};
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffer::spillable_map;
-use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
+use crate::file_group::reader_v2::metadata_merger::{
+    PAYLOAD_BASED_STRATEGY_ID, resolve_custom_merger,
+};
 use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, MergeMode, ReaderContext};
 use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
@@ -244,6 +246,81 @@ const EVENT_TIME_PAYLOADS: [&str; 2] = [
 ];
 const COMMIT_TIME_PAYLOAD: &str = "org.apache.hudi.common.model.OverwriteWithLatestAvroPayload";
 
+/// The table version from which Hudi states the merge mode of these payloads
+/// outright, instead of leaving it to the payload class.
+const FIRST_VERSION_WITHOUT_LEGACY_PAYLOADS: isize = 9;
+
+/// A payload class of a table before version 9 whose merge Hudi expresses with a
+/// standard merge mode and table properties. Java applies the same mapping when
+/// it creates a version 9 table with one of these payloads
+/// (`HoodieTableConfig.inferMergingConfigsForV9TableCreation`) and when it
+/// upgrades a table from version 8 (`EightToNineUpgradeHandler`), so reading an
+/// older table under it gives the rows the upgraded table gives.
+///
+/// Some payloads Java maps are not served here yet. `PartialUpdateAvroPayload`
+/// maps to event time, but before version 9 it applies a delete in the order
+/// the records were written, whatever its ordering value, which event time
+/// ordering does not. `OverwriteNonDefaultsWithLatestAvroPayload` maps to commit
+/// time with partial update mode `IGNORE_DEFAULTS`, which does not yet hold for
+/// log records with fewer columns than the table (#1577). The Debezium payloads
+/// too: MySQL's needs two ordering fields, and Postgres's unavailable-value
+/// placeholder behaves differently before version 9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyPayload {
+    /// `AWSDmsAvroPayload`: commit time, and a row with `Op = D` is a delete
+    /// (`DeleteContext` supplies that marker for these tables).
+    AwsDms,
+}
+
+impl LegacyPayload {
+    const CLASSES: [(&'static str, Self); 1] = [(
+        "org.apache.hudi.common.model.AWSDmsAvroPayload",
+        Self::AwsDms,
+    )];
+
+    /// The merge mode Java maps the payload to.
+    pub(crate) fn merge_mode(self) -> MergeMode {
+        match self {
+            Self::AwsDms => MergeMode::CommitTimeOrdering,
+        }
+    }
+
+    /// The payload of a table before version 9 whose merge is one of these, from
+    /// its raw config. `None` for a version 9 table (it states the mode and the
+    /// properties itself), a table that names no version, a payload not listed
+    /// here, or a version 8 table whose merge strategy names a merger of its
+    /// own rather than deferring to the payload.
+    pub(crate) fn of_table(config: &HashMap<String, String>) -> Option<Self> {
+        let version = config
+            .get(HudiTableConfig::TableVersion.as_ref())?
+            .trim()
+            .parse::<isize>()
+            .ok()?;
+        if version >= FIRST_VERSION_WITHOUT_LEGACY_PAYLOADS {
+            return None;
+        }
+        let strategy_id = RECORD_MERGE_STRATEGY_ID_KEYS
+            .iter()
+            .find_map(|key| config.get(*key))
+            .map(|id| id.trim())
+            .unwrap_or_default();
+        let defers_to_payload = version < 8
+            || strategy_id.is_empty()
+            || strategy_id.eq_ignore_ascii_case(PAYLOAD_BASED_STRATEGY_ID);
+        if !defers_to_payload {
+            return None;
+        }
+        let payload_class = PAYLOAD_CLASS_KEYS
+            .iter()
+            .find_map(|key| config.get(*key))?
+            .trim();
+        Self::CLASSES
+            .iter()
+            .find(|(class, _)| *class == payload_class)
+            .map(|(_, payload)| *payload)
+    }
+}
+
 /// What a merge mode can be inferred to, including the case this reader cannot
 /// serve.
 #[derive(Debug, PartialEq, Eq)]
@@ -391,6 +468,15 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
             "CUSTOM" if resolve_custom_merger(&hudi_configs.as_options()).is_some() => {
                 Ok(MergeMode::Custom)
             }
+            // A version 8 table states CUSTOM for every payload class it does not
+            // build in. These payloads have a standard mode Java maps them to.
+            "CUSTOM" if let Some(payload) = LegacyPayload::of_table(&hudi_configs.as_options()) => {
+                log::debug!(
+                    "merge mode {}: CUSTOM stated with {payload:?}, which Hudi maps to it",
+                    payload.merge_mode().as_ref()
+                );
+                Ok(payload.merge_mode())
+            }
             other => Err(CoreError::Unsupported(format!(
                 "Record merge mode '{other}' is not supported. Set \
                  hoodie.read.file.group.reader.version=1 to read with the \
@@ -412,6 +498,17 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
         // served rather than refused. Anything else keeps the refusal.
         InferredMode::Custom if resolve_custom_merger(&hudi_configs.as_options()).is_some() => {
             Ok(MergeMode::Custom)
+        }
+        // Not a merger of the table's own after all: Hudi maps these payloads to
+        // a standard mode (see [`LegacyPayload`]).
+        InferredMode::Custom
+            if let Some(payload) = LegacyPayload::of_table(&hudi_configs.as_options()) =>
+        {
+            log::debug!(
+                "merge mode {}: {payload:?}, which Hudi maps to it",
+                payload.merge_mode().as_ref()
+            );
+            Ok(payload.merge_mode())
         }
         InferredMode::Custom => Err(CoreError::Unsupported(
             "This table merges with a merger of its own, which the merge-on-read \
@@ -1053,5 +1150,125 @@ mod tests {
             err.to_string().contains("merger of its own"),
             "error should say why, got: {err}"
         );
+    }
+
+    const PARTIAL_UPDATE_PAYLOAD: &str = "org.apache.hudi.common.model.PartialUpdateAvroPayload";
+    const OVERWRITE_NON_DEFAULTS_PAYLOAD: &str =
+        "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload";
+    const AWS_DMS_PAYLOAD: &str = "org.apache.hudi.common.model.AWSDmsAvroPayload";
+
+    /// `minimal_configs` plus a table version, a payload class and any extra
+    /// pairs, the way a Spark writer of that version records them.
+    fn legacy_configs(version: &str, payload: &str, extra: &[(&str, &str)]) -> HudiConfigs {
+        let mut options = minimal_configs();
+        options.push((
+            HudiTableConfig::TableVersion.as_ref().to_string(),
+            version.to_string(),
+        ));
+        options.push((
+            "hoodie.compaction.payload.class".to_string(),
+            payload.to_string(),
+        ));
+        options.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        HudiConfigs::new(options)
+    }
+
+    /// The version 8 spelling of a table whose payload class decides the merge:
+    /// CUSTOM stated, and the strategy id that defers to the payload.
+    const V8_PAYLOAD_MERGE: [(&str, &str); 2] = [
+        ("hoodie.record.merge.mode", "CUSTOM"),
+        ("hoodie.record.merge.strategy.id", PAYLOAD_BASED_STRATEGY_ID),
+    ];
+
+    /// Issue #1461: a merging slice of a version 6 or 8 table with one of these
+    /// payloads resolves to the merge mode Hudi maps the payload to on version 9,
+    /// instead of being refused as a custom merger.
+    #[test]
+    fn resolves_legacy_payloads_to_the_mode_hudi_maps_them_to() {
+        for (version, extra) in [("6", &[][..]), ("8", &V8_PAYLOAD_MERGE[..])] {
+            let configs = legacy_configs(version, AWS_DMS_PAYLOAD, extra);
+            let ctx = resolve_reader_context(&configs, true, /* base */ None)
+                .unwrap_or_else(|e| panic!("version {version}: {e}"));
+            assert_eq!(ctx.merge_mode, "COMMIT_TIME_ORDERING", "version {version}");
+            assert_eq!(
+                ctx.partial_update_rules(),
+                (None, false),
+                "version {version}"
+            );
+        }
+    }
+
+    /// A version 8 table that leaves the strategy id out still defers to its
+    /// payload class, as Java reads it.
+    #[test]
+    fn resolves_a_version_8_legacy_payload_without_a_strategy_id() {
+        let configs = legacy_configs(
+            "8",
+            AWS_DMS_PAYLOAD,
+            &[("hoodie.record.merge.mode", "CUSTOM")],
+        );
+        let ctx = resolve_reader_context(&configs, true, /* base */ None).unwrap();
+        assert_eq!(ctx.merge_mode, "COMMIT_TIME_ORDERING");
+    }
+
+    /// The mapping is for these payloads on tables before version 9 only. Each
+    /// of these is still a merger of the table's own and keeps the clear error:
+    /// a version 9 table that states CUSTOM, `PartialUpdateAvroPayload`,
+    /// `OverwriteNonDefaultsWithLatestAvroPayload` and the Debezium payloads (not
+    /// served yet), any other payload class, a version 8 table whose strategy id
+    /// names a merger rather than deferring to the payload, and a table that
+    /// records no version, so the mapping cannot know it applies.
+    #[test]
+    fn keeps_refusing_payloads_outside_the_mapping() {
+        let mysql = "org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload";
+        let postgres = "org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload";
+        let own_merger = [
+            ("hoodie.record.merge.mode", "CUSTOM"),
+            (
+                "hoodie.record.merge.strategy.id",
+                "1f1b0a9c-0d5c-4a4b-9a0f-0123456789ab",
+            ),
+        ];
+        let refused = [
+            legacy_configs("9", AWS_DMS_PAYLOAD, &V8_PAYLOAD_MERGE),
+            legacy_configs("6", PARTIAL_UPDATE_PAYLOAD, &[]),
+            legacy_configs("8", PARTIAL_UPDATE_PAYLOAD, &V8_PAYLOAD_MERGE),
+            legacy_configs("6", OVERWRITE_NON_DEFAULTS_PAYLOAD, &[]),
+            legacy_configs("8", OVERWRITE_NON_DEFAULTS_PAYLOAD, &V8_PAYLOAD_MERGE),
+            legacy_configs("6", mysql, &[]),
+            legacy_configs("8", postgres, &V8_PAYLOAD_MERGE),
+            legacy_configs("8", "com.example.MyPayload", &V8_PAYLOAD_MERGE),
+            legacy_configs("8", AWS_DMS_PAYLOAD, &own_merger),
+            {
+                let mut options = minimal_configs();
+                options.push((
+                    "hoodie.compaction.payload.class".to_string(),
+                    AWS_DMS_PAYLOAD.to_string(),
+                ));
+                HudiConfigs::new(options)
+            },
+        ];
+        for configs in refused {
+            let options = configs.as_options();
+            assert_eq!(LegacyPayload::of_table(&options), None, "{options:?}");
+            let err = resolve_reader_context(&configs, true, /* base */ None).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("hoodie.read.file.group.reader.version=1"),
+                "the error must name the way back for {options:?}, got: {err}"
+            );
+        }
+    }
+
+    /// The payload class is matched whole, not by its last segment, so a class
+    /// of another package that happens to share the name is not taken for it.
+    #[test]
+    fn matches_the_payload_class_by_its_full_name() {
+        let configs = legacy_configs("6", "com.example.AWSDmsAvroPayload", &[]);
+        assert_eq!(LegacyPayload::of_table(&configs.as_options()), None);
     }
 }

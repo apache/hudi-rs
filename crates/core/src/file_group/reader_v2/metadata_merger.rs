@@ -52,7 +52,7 @@ const METADATA_PAYLOAD_CLASS: &str = "org.apache.hudi.metadata.HoodieMetadataPay
 
 /// Java's `HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID`: the strategy id
 /// that defers the merge to the payload class rather than naming a merger.
-const PAYLOAD_BASED_STRATEGY_ID: &str = "00000000-0000-0000-0000-000000000000";
+pub(crate) const PAYLOAD_BASED_STRATEGY_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// The record's partition type, from the `type` column. Codes are Java's
 /// `MetadataPartitionType.getRecordType()`.

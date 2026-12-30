@@ -44,6 +44,7 @@ use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::reader_context::{
     CONFIG_MERGE_TYPE, CompletionGateInputs, skips_merge,
 };
+use crate::file_group::reader_v2::resolver::LegacyPayload;
 use crate::file_group::record_batches::RecordBatches;
 use crate::merge::record_merger::RecordMerger;
 use crate::metadata::meta_field::MetaField;
@@ -1079,6 +1080,9 @@ impl FileGroupReader {
             // implements. The same resolution decides this gate and the four
             // inside the reader, so they admit or refuse together.
             && resolve_custom_merger(&self.hudi_configs.as_options()).is_none()
+            // Or a payload Hudi maps to a standard merge mode, which the reader
+            // resolves the same way (see `LegacyPayload`).
+            && LegacyPayload::of_table(&self.hudi_configs.as_options()).is_none()
         {
             return Err(CoreError::Unsupported(
                 "A table with a CUSTOM record merge mode needs its own merger, \
@@ -4869,6 +4873,66 @@ mod file_group_reader_version_tests {
             err.to_string().contains("CUSTOM"),
             "the error must name why"
         );
+        Ok(())
+    }
+
+    /// Issue #1461: the CUSTOM gate admits a version 6 or 8 table whose payload
+    /// Hudi maps to a standard merge mode, and the reader behind it resolves
+    /// that mode, so the two still admit or refuse together. A payload outside
+    /// the mapping on the same table, such as `PartialUpdateAvroPayload` or
+    /// `OverwriteNonDefaultsWithLatestAvroPayload`, is still refused.
+    ///
+    /// The fixture's own properties are kept and only the payload is swapped,
+    /// the way a table written with that payload records it; going through the
+    /// user options instead would be refused as conflicting with the persisted
+    /// payload before the gate is reached.
+    #[tokio::test]
+    async fn test_version_two_unsupported_reason_custom_merge_mode_with_a_mapped_payload()
+    -> Result<()> {
+        let fixture = reader_with([("hoodie.record.merge.mode", "CUSTOM".to_string())]).await?;
+        assert_eq!(
+            fixture.hudi_configs.get_raw("hoodie.table.version"),
+            Some("6"),
+            "the fixture must be a version 6 table, or this test is vacuous"
+        );
+        let with_payload = |payload: &str| {
+            FileGroupReader::new_with_overrides(
+                None,
+                fixture.hudi_configs.clone(),
+                HashMap::from([(
+                    "hoodie.compaction.payload.class".to_string(),
+                    payload.to_string(),
+                )]),
+                HashMap::new(),
+            )
+        };
+
+        let reader = with_payload("org.apache.hudi.common.model.AWSDmsAvroPayload")?;
+        assert_eq!(
+            reader.version_two_unsupported_reason(false)?,
+            None,
+            "AWSDmsAvroPayload must be served by version 2"
+        );
+        assert!(
+            crate::file_group::reader_v2::resolver::resolve_merge_mode(&reader.hudi_configs)
+                .is_ok(),
+            "the reader must resolve the mode the gate admits"
+        );
+
+        for payload in [
+            "org.apache.hudi.common.model.PartialUpdateAvroPayload",
+            "org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload",
+            "org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload",
+        ] {
+            let reader = with_payload(payload)?;
+            assert!(
+                matches!(
+                    reader.version_two_unsupported_reason(false),
+                    Err(CoreError::Unsupported(_))
+                ),
+                "{payload} is outside the mapping and keeps the refusal"
+            );
+        }
         Ok(())
     }
 
