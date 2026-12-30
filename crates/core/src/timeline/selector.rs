@@ -595,7 +595,7 @@ mod tests {
     use crate::storage::Storage;
     use crate::timeline::Timeline;
     use crate::timeline::builder::TimelineBuilder;
-    use crate::timeline::instant::{Action, Instant, State};
+    use crate::timeline::instant::{Action, INSTANT_TIME_FORMAT, Instant, State};
     use chrono::{DateTime, Utc};
     use std::collections::HashMap;
     use std::str::FromStr;
@@ -756,8 +756,8 @@ mod tests {
     ) -> TimelineSelector {
         TimelineSelector {
             timezone: "UTC".to_string(),
-            start_timestamp: start_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
-            end_timestamp: end_datetime.map(|dt| dt.format("%Y%m%d%H%M%S%3f").to_string()),
+            start_timestamp: start_datetime.map(|dt| dt.format(INSTANT_TIME_FORMAT).to_string()),
+            end_timestamp: end_datetime.map(|dt| dt.format(INSTANT_TIME_FORMAT).to_string()),
             start_datetime,
             end_datetime,
             range_on_completion_time: false,
