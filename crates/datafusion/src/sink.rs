@@ -44,6 +44,7 @@ use datafusion_expr::dml::InsertOp;
 use futures::{TryStreamExt, future};
 use hudi_core::metadata::meta_field::MetaField;
 use hudi_core::table::Table as HudiTable;
+use hudi_core::write::lock::table_lock_key;
 use log::warn;
 use url::Url;
 
@@ -377,13 +378,15 @@ impl Drop for StaleOnDrop<'_> {
 /// still running in this process. Core's in-process table lock cannot serve: the
 /// write takes it itself, for shorter sections inside the verb. Writers in
 /// other processes are not yet coordinated. A local table is keyed by its
-/// canonical path, so every alias of its directory shares one lock.
+/// canonical path, so every alias of its directory shares one lock; any other
+/// by core's lock key, so `s3://` and `s3a://` spellings of one table do too.
 fn table_write_lock(base_url: &Url) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let remote_key = || table_lock_key(base_url.as_str());
     let key = match base_url.to_file_path() {
         Ok(path) => std::fs::canonicalize(path)
-            .map_or_else(|_| base_url.to_string(), |path| path.display().to_string()),
-        Err(()) => base_url.to_string(),
+            .map_or_else(|_| remote_key(), |path| path.display().to_string()),
+        Err(()) => remote_key(),
     };
     let mut locks = LOCKS
         .get_or_init(Mutex::default)
@@ -407,6 +410,28 @@ mod tests {
         assert!(!Arc::ptr_eq(
             &first,
             &table_write_lock(&url("file:///tmp/lock_registry_b/"))
+        ));
+    }
+
+    /// Spellings that open one remote table, registered as two tables in one
+    /// process, must not write it at once.
+    #[test]
+    fn table_write_lock_is_shared_by_spellings_of_a_remote_table() {
+        let url = |path: &str| Url::parse(path).unwrap();
+        let lock = table_write_lock(&url("s3://lock-registry/t"));
+        for spelling in [
+            "s3a://lock-registry/t",
+            "s3://lock-registry/t/",
+            "s3://lock-registry/t?x=1",
+        ] {
+            assert!(
+                Arc::ptr_eq(&lock, &table_write_lock(&url(spelling))),
+                "{spelling} takes another lock"
+            );
+        }
+        assert!(!Arc::ptr_eq(
+            &lock,
+            &table_write_lock(&url("s3://lock-registry/t2"))
         ));
     }
 

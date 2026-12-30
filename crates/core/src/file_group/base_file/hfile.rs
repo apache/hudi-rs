@@ -127,13 +127,12 @@ impl HFileBaseFileReader {
         relative_path: &str,
         options: &BaseFileReadOptions,
     ) -> Result<HFileReader> {
-        let mut whole_below =
+        let whole_below = if options.key_predicate.is_some() {
+            crate::storage::reader::hfile_whole_read_with_keys_max_size(&self.storage.hudi_configs)
+        } else {
             crate::storage::reader::hfile_whole_read_max_size(&self.storage.hudi_configs)
-                .map_err(|e| StorageError::Creation(format!("{e}")))?;
-        if options.key_predicate.is_some() {
-            whole_below =
-                whole_below.min(crate::storage::reader::HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE);
         }
+        .map_err(|e| StorageError::Creation(format!("{e}")))?;
         HFileReader::open_sized(
             &self.storage,
             relative_path,
@@ -1127,7 +1126,10 @@ mod tests {
         // The file's own size, so the below-threshold read can be asked for
         // without a size lookup.
         let file_size = std::fs::metadata(
-            PathBuf::from(Url::parse(&metadata_table_uri()).unwrap().path())
+            Url::parse(&metadata_table_uri())
+                .unwrap()
+                .to_file_path()
+                .unwrap()
                 .join(MDT_FILES_COMPACTED_BASE_FILE),
         )
         .expect("the fixture base file")

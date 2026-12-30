@@ -43,9 +43,9 @@ print(trips.table_name, trips.table_type)
 trips COPY_ON_WRITE
 ```
 
-`base_uri` is an absolute local path, a `file://` URI, or a cloud URI (`s3://`, `gs://`,
-`az://`; see [Storage and credentials](storage-and-credentials.md)). A relative path such as
-`"trips"` is not accepted and fails with `relative URL without a base`.
+`base_uri` is a local path, a `file://` URI, or a cloud URI (`s3://`, `gs://`, `az://`; see
+[Storage and credentials](storage-and-credentials.md)). A relative path such as `"trips"` is
+resolved against the current directory.
 
 ## Record key
 
