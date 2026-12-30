@@ -341,14 +341,13 @@ following Java's write client:
    files stay listed in the metadata table's `files` partition until clean,
    as with the overwrite verbs.
 
-   Under both locks, a replacecommit, or a commit with a status merged from
-   a base file or a log status, is refused while any clustering is pending:
-   Java refuses to replace or write a file group a pending clustering plan
-   reads
+   Under both locks, a commit is refused when a pending clustering plans a
+   file group it replaces, or one that a status merged from a base file or a
+   log status writes, as Java refuses it
    (`DeletePartitionUtils#checkForPendingTableServiceActions` and the
-   pending clustering candidates of its conflict resolution), and a staged
-   commit does not read clustering plans. A pending clustering is a
-   `.clustering.*` instant.
+   pending clustering candidates of its conflict resolution). The plans are
+   read only when the commit has such a file group. A pending clustering is
+   a `.clustering.*` instant.
 5. `pending_commits()` lists inflight commit or deltacommit, and
    replacecommit, instants, including those other writers left behind.
    `has_live_heartbeat(instant)` tells whether one's heartbeat is live: stored

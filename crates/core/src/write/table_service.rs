@@ -255,7 +255,11 @@ pub(crate) async fn ensure_still_inflight(
     } else {
         return Ok(());
     };
-    let held_elsewhere = held_by_another_runner(table, storage.as_ref(), instant).await?;
+    // The heartbeat first, then the timeline: a runner completes its instant
+    // before it deletes its heartbeat, so one gone by the first read is
+    // completed by the second.
+    let held_elsewhere = held_by_another_runner(table, storage.as_ref(), instant).await?
+        || completed(table, storage.as_ref(), instant).await?;
     if held_elsewhere {
         table.heartbeats.release(instant);
     } else {
@@ -273,6 +277,12 @@ pub(crate) async fn ensure_still_inflight(
         "{} {instant} was not completed because {refusal}",
         pending_action.as_ref()
     )))
+}
+
+/// Whether the timeline, listed now, has `instant` completed.
+async fn completed(table: &Table, storage: &Storage, instant: &str) -> Result<bool> {
+    let listing = crate::write::rollback::list_timeline(storage, &timeline_dir(table)).await?;
+    Ok(listing.completed.iter().any(|(ts, _)| ts == instant))
 }
 
 /// Whether a runner other than this handle holds `instant`: a live
@@ -316,9 +326,9 @@ pub(crate) async fn remove_refused_metadata_logs(
     table.heartbeats.settle(instant).await;
     let _lease = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
-    let listing =
-        crate::write::rollback::list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    if listing.completed.iter().any(|(ts, _)| ts == instant) {
+    // In this order for a runner that completes meanwhile, as above.
+    let held_elsewhere = held_by_another_runner(table, storage.as_ref(), instant).await?;
+    if completed(table, storage.as_ref(), instant).await? {
         return crate::write::metadata::remove_uncommitted_created_logs(
             storage.as_ref(),
             instant,
@@ -326,7 +336,7 @@ pub(crate) async fn remove_refused_metadata_logs(
         )
         .await;
     }
-    if held_by_another_runner(table, storage.as_ref(), instant).await? {
+    if held_elsewhere {
         return Ok(());
     }
     crate::write::metadata::remove_created_logs(storage.as_ref(), logs).await;
@@ -798,5 +808,58 @@ mod tests {
         .unwrap_err();
         assert!(is_instant_lost(&error), "{error}");
         assert!(!dir.path().join(written).exists());
+    }
+
+    /// Another runner completes the instant and deletes its heartbeat after
+    /// the refused runner listed the timeline: its metadata table logs stay.
+    #[tokio::test]
+    async fn test_ensure_still_inflight_keeps_the_logs_of_an_instant_completed_as_it_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        let (instant, written) = started(&mut table, dir.path()).await;
+        let log = dir.path().join(format!(
+            ".hoodie/metadata/files/.files-0000-0_{instant}.log.1_0-0-0"
+        ));
+        std::fs::write(&log, b"log").unwrap();
+        table.heartbeats.expire_for_test(&instant);
+        let completion = crate::write::append::generate_instant_time("local").await;
+        let heartbeat = crate::write::heartbeat::heartbeat_path(&instant);
+        let store = crate::storage::fault::BeforeRequestStore::before_head(
+            table.file_system_view.storage.object_store.clone(),
+            {
+                let heartbeat = heartbeat.clone();
+                move |location| location.as_ref().ends_with(&heartbeat)
+            },
+            Box::pin({
+                let completed = timeline(dir.path()).join(format!("{instant}_{completion}.commit"));
+                let heartbeat = dir.path().join(heartbeat);
+                async move {
+                    std::fs::write(completed, b"").unwrap();
+                    std::fs::remove_file(heartbeat).unwrap();
+                }
+            }),
+        );
+        set_store(&mut table, store.clone());
+
+        let error = ensure_still_inflight(
+            &table,
+            &instant,
+            &Action::Compaction,
+            std::slice::from_ref(&written),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(!store.is_armed());
+        assert!(is_instant_lost(&error), "{error}");
+        assert!(!dir.path().join(written).exists());
+        assert!(log.exists());
     }
 }

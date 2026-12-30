@@ -328,7 +328,8 @@ blocks of an instant that is active on neither timeline (§3.3).
   completes after another process stored a plan but before this process
   starts running it is not re-checked, and the run then drops its update, as Java's
   single-writer clustering does.
-  Staged commits keep the stricter check of the writer spec.
+  A staged commit checks its file groups against the pending plans under both
+  of its locks (see the writer spec).
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Java's RLI keeps the record in its old partition by

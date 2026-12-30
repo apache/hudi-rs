@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Scheduling, running and recovering clustering.
+//! Scheduling a clustering, and writes around a pending one.
 
 use std::collections::HashMap;
 use std::path::Path;

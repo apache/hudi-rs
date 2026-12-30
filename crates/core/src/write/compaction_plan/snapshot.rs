@@ -233,8 +233,10 @@ impl CompactionSnapshot {
     /// timeline listed now, and the latest file slices of that listing.
     ///
     /// One listing gives both, so what another writer requests or completes
-    /// meanwhile changes neither the pending file groups nor the slices. The
-    /// plan can be out of date by the time it is stored, so a caller that
+    /// meanwhile changes neither the pending file groups nor the slices. On
+    /// timeline layout 1 a log is placed by the base instant in its name, so one
+    /// appended after the listing can still enter a slice, as with Java's
+    /// name-based filter. The plan can be out of date by the time it is stored, so a caller that
     /// schedules it holds the table lock from before this call until its
     /// requested file is stored.
     pub(crate) async fn from_table(table: &mut Table, instant_time: &str) -> Result<Self> {
