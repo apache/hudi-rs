@@ -43,9 +43,9 @@ pub struct TimestampBasedKeyGenerator {
     /// Type of timestamp in the source field
     timestamp_type: TimestampType,
 
-    /// `input.dateformat` as a chrono format string (only for DATE_STRING/MIXED type);
-    /// see [`parse_input_format`].
-    input_format: Option<String>,
+    /// The patterns in `input.dateformat` as chrono format strings, in order (only for
+    /// DATE_STRING/MIXED type); see [`parse_input_formats`].
+    input_formats: Option<Vec<String>>,
 
     /// Input timezone for interpreting DATE_STRING values without embedded offset
     input_timezone: Option<Tz>,
@@ -140,7 +140,9 @@ impl TimestampBasedKeyGenerator {
     /// - `hoodie.keygen.timebased.output.dateformat` - Output format like "yyyy/MM/dd"
     ///
     /// # Optional Configurations
-    /// - `hoodie.keygen.timebased.input.dateformat` - Required if type is DATE_STRING/MIXED
+    /// - `hoodie.keygen.timebased.input.dateformat` - Required if type is DATE_STRING/MIXED;
+    ///   one pattern or a list
+    /// - `hoodie.keygen.timebased.input.dateformat.list.delimiter.regex` - Default is `,`
     /// - `hoodie.keygen.timebased.input.timezone` - Input timezone (default: UTC)
     /// - `hoodie.keygen.timebased.output.timezone` - Output timezone (default: UTC)
     /// - `hoodie.keygen.timebased.timezone` - Fallback timezone for both input/output
@@ -182,12 +184,17 @@ impl TimestampBasedKeyGenerator {
             }
         };
 
-        let input_format = if timestamp_type == TimestampType::DateString
+        let input_formats = if timestamp_type == TimestampType::DateString
             || timestamp_type == TimestampType::Mixed
         {
             let input_dateformat =
                 Self::get_config_value_with_alt(hudi_configs, "input.dateformat")?;
-            Some(parse_input_format(&input_dateformat)?)
+            let delimiter = Self::resolve_option_with_alt(
+                &hudi_configs.as_options(),
+                "input.dateformat.list.delimiter.regex",
+            )
+            .unwrap_or_default();
+            Some(parse_input_formats(&input_dateformat, &delimiter)?)
         } else {
             None
         };
@@ -247,7 +254,7 @@ impl TimestampBasedKeyGenerator {
         Ok(Self {
             source_field,
             timestamp_type,
-            input_format,
+            input_formats,
             input_timezone,
             scalar_time_unit,
             output_format,
@@ -341,21 +348,32 @@ impl TimestampBasedKeyGenerator {
                 })
             }
             TimestampType::DateString | TimestampType::Mixed => {
-                let chrono_format = self.input_format.as_deref().ok_or_else(|| {
+                let chrono_formats = self.input_formats.as_deref().ok_or_else(|| {
                     CoreError::Config(ConfigError::NotFound(
                         "Input date format is required for DATE_STRING/MIXED type".to_string(),
                     ))
                 })?;
-
                 let parse_error = |e: ParseError| {
                     CoreError::TimestampParsingError(format!(
-                        "Failed to parse date string '{value}' with format '{chrono_format}': {e}"
+                        "Failed to parse date string '{value}' with format '{}': {e}",
+                        chrono_formats.join("' or '")
                     ))
                 };
+                // The first format that reads the whole value wins, as in Joda.
                 let mut parsed = Parsed::new();
-                chrono::format::parse(&mut parsed, value, StrftimeItems::new(chrono_format))
-                    .map_err(parse_error)?;
-
+                let mut result = Ok(());
+                for chrono_format in chrono_formats {
+                    parsed = Parsed::new();
+                    result = chrono::format::parse(
+                        &mut parsed,
+                        value,
+                        StrftimeItems::new(chrono_format),
+                    );
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result.map_err(parse_error)?;
                 // Joda leaves a time field the pattern does not name at zero, so
                 // `yyyy-MM-dd` reads `2024-03-01` as midnight; chrono would reject it.
                 if parsed.hour_div_12().is_none() && parsed.hour_mod_12().is_none() {
@@ -604,8 +622,47 @@ fn parse_output_format(pattern: &str) -> Option<Vec<OutputToken>> {
         .collect()
 }
 
-/// Translates `input.dateformat` into a chrono format string, reading it the way the Java
-/// writer does; see [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH:mm:ss'Z'` parses
+/// Splits `input.dateformat` into its patterns and translates each with
+/// [`parse_input_format`]. Like the Java writer, this splits at
+/// `input.dateformat.list.delimiter.regex`, or at `,` if that is not set, and trims each
+/// pattern.
+///
+/// Fails for a delimiter that is more than literal text, since this reader does not
+/// evaluate regular expressions.
+fn parse_input_formats(patterns: &str, delimiter_regex: &str) -> Result<Vec<String>> {
+    let delimiter = match delimiter_regex.trim() {
+        "" => ",".to_string(),
+        regex => literal_regex_text(regex).ok_or_else(|| {
+            CoreError::Config(ConfigError::InvalidValue(format!(
+                "Unsupported input.dateformat.list.delimiter.regex `{regex}`: \
+                 only literal text is supported"
+            )))
+        })?,
+    };
+    patterns
+        .split(delimiter.as_str())
+        .map(|pattern| parse_input_format(pattern.trim()))
+        .collect()
+}
+
+/// The text that `regex` matches if it is only literal text, such as `;` or `\\|`.
+fn literal_regex_text(regex: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut chars = regex.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next().filter(char::is_ascii_punctuation)?),
+            '.' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '?' | '*' | '+' => {
+                return None;
+            }
+            _ => text.push(c),
+        }
+    }
+    Some(text)
+}
+
+/// Translates one pattern of `input.dateformat` into a chrono format string, reading it the
+/// way the Java writer does; see [`tokenize_joda_pattern`]. So `yyyy-MM-dd'T'HH:mm:ss'Z'` parses
 /// `2024-03-01T05:06:07Z`, matching the `Z` as text.
 ///
 /// Fails for any letter run other than `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, `Z`
@@ -702,6 +759,11 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![]);
                 }
+                if self.input_formats.as_ref().is_some_and(|f| f.len() > 1) {
+                    // Rows compare as text, and text in different formats does not sort by
+                    // date: `2024-01-20` is less than `20240116`.
+                    return Ok(vec![]);
+                }
                 let path = path_for(filter.single_value()?)?;
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
@@ -769,6 +831,88 @@ mod tests {
         assert!(err.contains("pattern `hh` is not supported"), "{err}");
         let err = parse_input_format("yyyy'T").unwrap_err().to_string();
         assert!(err.contains("unterminated quote"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_input_formats() {
+        let expected = vec!["%Y-%m-%d".to_string(), "%Y%m%d".to_string()];
+        for (patterns, delimiter) in [
+            ("yyyy-MM-dd,yyyyMMdd", ""),
+            ("yyyy-MM-dd, yyyyMMdd", ","),
+            ("yyyy-MM-dd;yyyyMMdd", ";"),
+            ("yyyy-MM-dd|yyyyMMdd", "\\|"),
+        ] {
+            assert_eq!(
+                parse_input_formats(patterns, delimiter).unwrap(),
+                expected,
+                "{patterns}"
+            );
+        }
+
+        for delimiter in ["[,;]", "\\s", "\\"] {
+            let err = parse_input_formats("yyyy-MM-dd,yyyyMMdd", delimiter).unwrap_err();
+            assert!(
+                err.to_string().contains("only literal text is supported"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_filter_with_list_of_input_formats() {
+        let configs = HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts_str"),
+            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+            (
+                "hoodie.keygen.timebased.input.dateformat",
+                "yyyy-MM-dd'T'HH:mm:ssZ,yyyy-MM-dd'T'HH:mm:ss.SSSZ,yyyyMMdd",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd"),
+        ]);
+        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+        let filter = |value: &str| Filter {
+            field: "ts_str".to_string(),
+            operator: ExprOperator::Eq,
+            values: vec![value.to_string()],
+        };
+
+        for value in [
+            "2024-03-01T05:06:07+0000",
+            "2024-03-01T05:06:07.123Z",
+            "20240301",
+        ] {
+            let filters = keygen.transform_filter(&filter(value)).unwrap();
+            assert_eq!(filters.len(), 1, "{value}");
+            assert_eq!(filters[0].values, vec!["2024/03/01"], "{value}");
+        }
+
+        let err = keygen.transform_filter(&filter("01/03/2024")).unwrap_err();
+        assert!(err.to_string().contains("'01/03/2024'"), "{err}");
+
+        let filters = keygen
+            .transform_filter(&Filter {
+                field: "ts_str".to_string(),
+                operator: ExprOperator::In,
+                values: vec!["20240301".to_string(), "20240302".to_string()],
+            })
+            .unwrap();
+        assert_eq!(filters[0].values, vec!["2024/03/01", "2024/03/02"]);
+
+        // `2024-01-20T00:00:00Z` is less than `20240116` as text, but its partition is later
+        for operator in [
+            ExprOperator::Lt,
+            ExprOperator::Lte,
+            ExprOperator::Gt,
+            ExprOperator::Gte,
+        ] {
+            let filters = keygen
+                .transform_filter(&Filter {
+                    operator,
+                    ..filter("20240116")
+                })
+                .unwrap();
+            assert!(filters.is_empty(), "{operator:?}");
+        }
     }
 
     #[test]
@@ -871,7 +1015,7 @@ mod tests {
         // mis-assembled generator; they must fail as config errors, not panic.
         let mut missing_dateformat =
             TimestampBasedKeyGenerator::from_configs(&create_test_configs_date_string()).unwrap();
-        missing_dateformat.input_format = None;
+        missing_dateformat.input_formats = None;
         let err = missing_dateformat
             .parse_timestamp("not-a-date")
             .unwrap_err();
