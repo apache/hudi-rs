@@ -377,13 +377,14 @@ impl TimestampBasedKeyGenerator {
                     .map_err(parse_error)?;
 
                 if let Some(input_tz) = &self.input_timezone {
-                    // Apply input timezone: interpret naive datetime as being in input_tz
+                    // Apply input timezone: interpret naive datetime as being in input_tz.
+                    // Joda takes the first of two instants when the clocks go back.
                     Ok(input_tz
                         .from_local_datetime(&naive_dt)
-                        .single()
+                        .earliest()
                         .ok_or_else(|| {
                             CoreError::TimestampParsingError(format!(
-                                "Ambiguous or invalid datetime '{value}' in timezone '{input_tz}'"
+                                "Datetime '{value}' does not exist in timezone '{input_tz}'"
                             ))
                         })?
                         .with_timezone(&Utc))
@@ -890,26 +891,43 @@ mod tests {
     }
 
     #[test]
-    fn test_ambiguous_wall_clock_datetime_is_rejected() {
-        let configs = HudiConfigs::new([
-            ("hoodie.table.partition.fields", "ts"),
-            ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+    fn test_date_string_in_repeated_or_skipped_hour() {
+        let keygen = |timezone: &str| {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts_str"),
+                ("hoodie.keygen.timebased.timestamp.type", "DATE_STRING"),
+                (
+                    "hoodie.keygen.timebased.input.dateformat",
+                    "yyyy-MM-dd HH:mm:ss",
+                ),
+                ("hoodie.keygen.timebased.input.timezone", timezone),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd/HH"),
+            ]);
+            TimestampBasedKeyGenerator::from_configs(&configs).unwrap()
+        };
+
+        // The clocks go back, so the local time occurs twice. The writer uses the first.
+        for (timezone, value, expected) in [
             (
-                "hoodie.keygen.timebased.input.dateformat",
-                "yyyy-MM-dd HH:mm:ss",
+                "America/New_York",
+                "2024-11-03 01:30:00",
+                "2024-11-03T05:30:00+00:00",
             ),
-            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
-            ("hoodie.keygen.timebased.input.timezone", "America/New_York"),
-        ]);
-        let keygen = TimestampBasedKeyGenerator::from_configs(&configs).unwrap();
+            (
+                "Europe/Berlin",
+                "2024-10-27 02:30:00",
+                "2024-10-27T00:30:00+00:00",
+            ),
+        ] {
+            let dt = keygen(timezone).parse_timestamp(value).unwrap();
+            assert_eq!(dt.to_rfc3339(), expected, "{timezone}");
+        }
 
-        // Spring forward: 02:30 does not exist on 2024-03-10 in New York.
-        let err = keygen.parse_timestamp("2024-03-10 02:30:00").unwrap_err();
-        assert!(err.to_string().contains("Ambiguous or invalid datetime"));
-
-        // Fall back: 01:30 occurs twice on 2024-11-03, so it is equally ambiguous.
-        let err = keygen.parse_timestamp("2024-11-03 01:30:00").unwrap_err();
-        assert!(err.to_string().contains("Ambiguous or invalid datetime"));
+        // The clocks go forward, so the local time does not exist. The writer fails, too.
+        let err = keygen("Europe/Berlin")
+            .parse_timestamp("2024-03-31 02:30:00")
+            .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
     }
 
     #[test]
