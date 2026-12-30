@@ -53,14 +53,21 @@ pub fn get_test_table_path(table_name: &str, table_type: &str) -> PyResult<Strin
 
 #[pyfunction]
 #[pyo3(signature = (table_name, cow, partitioned))]
-pub fn verify_v9_txns_table(table_name: &str, cow: bool, partitioned: bool) -> PyResult<()> {
+pub fn verify_v9_txns_table(
+    py: Python<'_>,
+    table_name: &str,
+    cow: bool,
+    partitioned: bool,
+) -> PyResult<()> {
     let table: SampleTable = table_name
         .parse()
         .map_err(|_| PyValueError::new_err(format!("Unknown sample table: {table_name}")))?;
-    rt().block_on(hudi_test::v9_verification::verify_v9_txns_table(
-        &table,
-        cow,
-        partitioned,
-    ));
+    py.detach(|| {
+        rt().block_on(hudi_test::v9_verification::verify_v9_txns_table(
+            &table,
+            cow,
+            partitioned,
+        ))
+    });
     Ok(())
 }

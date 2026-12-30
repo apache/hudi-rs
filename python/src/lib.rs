@@ -19,6 +19,7 @@
 use pyo3::prelude::*;
 
 mod internal;
+mod logging;
 mod write_handle_internal;
 
 #[cfg(feature = "datafusion")]
@@ -30,6 +31,7 @@ mod testing_internal;
 #[cfg(not(tarpaulin_include))]
 #[pymodule]
 fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    logging::init(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     use internal::{

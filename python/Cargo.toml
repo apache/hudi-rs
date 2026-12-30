@@ -46,6 +46,10 @@ datafusion-ffi = { workspace = true, optional = true}
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# logging
+log = { workspace = true }
+pyo3-log = "0.13.5"
+
 # runtime / async
 futures = { workspace = true }
 tokio = { workspace = true }

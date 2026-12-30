@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::write_handle_internal::HudiWriteStatus;
 
@@ -642,7 +643,11 @@ impl HudiRecordBatchStream {
                 .detach(|| peek_schema(&stream))
                 .map_err(|e| PyErr::from(PythonError::from(e)))?,
         };
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader { stream, schema });
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(StreamReader {
+            stream,
+            schema,
+            wait: crate::logging::wait_for_task,
+        });
         let Some(requested) = requested_schema else {
             return export_stream(py, reader);
         };
@@ -681,8 +686,23 @@ impl HudiRecordBatchStream {
 /// another Tokio runtime where blocking on this one would panic across the C
 /// boundary, so the pull runs as a task and this thread only waits for it.
 fn next_batch(stream: &Arc<Mutex<RecordBatchBoxStream>>) -> Option<HudiResult<RecordBatch>> {
+    next_batch_with(stream, futures::executor::block_on)
+}
+
+/// How a thread waits for the task that reads its next batch. A parameter because the
+/// exported stream's way calls Python, which this crate's unit tests cannot link to.
+type WaitForBatch = fn(
+    JoinHandle<Option<HudiResult<RecordBatch>>>,
+) -> Result<Option<HudiResult<RecordBatch>>, JoinError>;
+
+/// [`next_batch`] with the caller's own way to wait.
+fn next_batch_with(
+    stream: &Arc<Mutex<RecordBatchBoxStream>>,
+    wait: WaitForBatch,
+) -> Option<HudiResult<RecordBatch>> {
     let stream = stream.clone();
-    run_on_runtime(async move { stream.lock().await.next().await }).unwrap_or_else(|e| Some(Err(e)))
+    wait(rt().spawn(async move { stream.lock().await.next().await }))
+        .unwrap_or_else(|e| Some(Err(task_failed(e))))
 }
 
 /// The schema of a file group reader's stream, which it has only once its first
@@ -716,8 +736,11 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    futures::executor::block_on(rt().spawn(future))
-        .map_err(|e| CoreError::ReadFileSliceError(format!("the read task failed: {e}")))
+    futures::executor::block_on(rt().spawn(future)).map_err(task_failed)
+}
+
+fn task_failed(error: JoinError) -> CoreError {
+    CoreError::ReadFileSliceError(format!("the read task failed: {error}"))
 }
 
 /// [`run_on_runtime`] for a future that returns a Hudi result itself.
@@ -742,13 +765,15 @@ fn export_stream<'py>(
 struct StreamReader {
     stream: Arc<Mutex<RecordBatchBoxStream>>,
     schema: SchemaRef,
+    wait: WaitForBatch,
 }
 
 impl Iterator for StreamReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let batch = next_batch(&self.stream)?.map_err(|e| ArrowError::ExternalError(Box::new(e)));
+        let batch = next_batch_with(&self.stream, self.wait)?
+            .map_err(|e| ArrowError::ExternalError(Box::new(e)));
         Some(batch.and_then(|batch| conform_batch(batch, &self.schema)))
     }
 }
@@ -3512,6 +3537,7 @@ mod tests {
         let mut reader = StreamReader {
             stream: stream_of(vec![Ok(batch.clone()), Err(unsupported())]),
             schema: schema.clone(),
+            wait: futures::executor::block_on,
         };
         assert!(Arc::ptr_eq(&reader.schema(), &schema));
         let exported = reader.next().unwrap().unwrap();
