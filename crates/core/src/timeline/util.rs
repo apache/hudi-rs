@@ -73,7 +73,11 @@ pub(crate) fn parse_timeline_format(ts_str: &str) -> Result<String> {
     )))
 }
 
-fn parse_epoch_time(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<String> {
+fn format_in_timezone<Tz: TimeZone>(dt: DateTime<Utc>, tz: &Tz) -> String {
+    datetime_to_timeline_format(&dt.with_timezone(tz))
+}
+
+fn parse_epoch_time_in_timezone<Tz: TimeZone>(ts_str: &str, tz: &Tz) -> Result<String> {
     let ts: i64 = ts_str
         .parse()
         .map_err(|e| TimestampParsingError(format!("Invalid epoch time: {ts_str} due to {e:?}")))?;
@@ -98,33 +102,35 @@ fn parse_epoch_time(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<St
     };
 
     match datetime {
-        Some(dt) => match timezone {
-            TimelineTimezoneValue::UTC => Ok(datetime_to_timeline_format(&dt)),
-            TimelineTimezoneValue::Local => {
-                let local_dt = dt.with_timezone(&Local);
-                Ok(datetime_to_timeline_format(&local_dt))
-            }
-        },
+        Some(dt) => Ok(format_in_timezone(dt, tz)),
         None => Err(TimestampParsingError(format!(
             "Invalid epoch time: {ts_str}"
         ))),
     }
 }
 
-fn parse_rfc3339_format(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<String> {
+fn parse_epoch_time(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<String> {
+    match timezone {
+        TimelineTimezoneValue::UTC => parse_epoch_time_in_timezone(ts_str, &Utc),
+        TimelineTimezoneValue::Local => parse_epoch_time_in_timezone(ts_str, &Local),
+    }
+}
+
+fn parse_rfc3339_format_in_timezone<Tz: TimeZone>(ts_str: &str, tz: &Tz) -> Result<String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
-        return match timezone {
-            TimelineTimezoneValue::UTC => Ok(datetime_to_timeline_format(&dt.with_timezone(&Utc))),
-            TimelineTimezoneValue::Local => {
-                let local_dt = dt.with_timezone(&Local);
-                Ok(datetime_to_timeline_format(&local_dt))
-            }
-        };
+        return Ok(format_in_timezone(dt.with_timezone(&Utc), tz));
     }
 
     Err(TimestampParsingError(
         "Not a valid RFC3339 format".to_string(),
     ))
+}
+
+fn parse_rfc3339_format(ts_str: &str, timezone: &TimelineTimezoneValue) -> Result<String> {
+    match timezone {
+        TimelineTimezoneValue::UTC => parse_rfc3339_format_in_timezone(ts_str, &Utc),
+        TimelineTimezoneValue::Local => parse_rfc3339_format_in_timezone(ts_str, &Local),
+    }
 }
 
 fn datetime_to_timeline_format(dt: &DateTime<impl TimeZone>) -> String {
@@ -401,6 +407,43 @@ mod tests {
         assert_eq!(result, "20240101000000000");
     }
 
+    #[test]
+    fn test_fixed_offset_timezone() {
+        let singapore = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+
+        // Epoch seconds & millis converted into UTC+8 (runs on every OS without POSIX TZ)
+        assert_eq!(
+            parse_epoch_time_in_timezone("1710512730", &singapore).unwrap(),
+            "20240315222530000"
+        );
+        assert_eq!(
+            parse_epoch_time_in_timezone("1710512730123", &singapore).unwrap(),
+            "20240315222530123"
+        );
+
+        // RFC3339 with Z, +00:00, +06:00, millis, and leap year
+        let cases = vec![
+            ("2024-03-15T14:25:30Z", "20240315222530000"),
+            ("2024-03-15T14:25:30+00:00", "20240315222530000"),
+            ("2024-03-15T20:25:30+06:00", "20240315222530000"),
+            ("2024-03-15T14:25:30.123Z", "20240315222530123"),
+            ("2024-02-29T12:00:00Z", "20240229200000000"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_rfc3339_format_in_timezone(input, &singapore).unwrap(),
+                expected,
+                "Failed for fixed-offset input: {input}"
+            );
+        }
+
+        // Cross-format consistency
+        assert_eq!(
+            parse_epoch_time_in_timezone("1710512730", &singapore).unwrap(),
+            parse_rfc3339_format_in_timezone("2024-03-15T14:25:30Z", &singapore).unwrap()
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn test_local_timezone() {
@@ -408,38 +451,14 @@ mod tests {
             return;
         }
 
-        // parse_epoch_time with Local timezone (Singapore UTC+8)
-        let result = parse_epoch_time("1710512730", &TimelineTimezoneValue::Local).unwrap();
-        assert_eq!(result, "20240315222530000");
-
-        // parse_rfc3339_format with Local timezone (Singapore)
-        let result =
-            parse_rfc3339_format("2024-03-15T14:25:30Z", &TimelineTimezoneValue::Local).unwrap();
-        assert_eq!(result, "20240315222530000");
-
-        let result =
-            parse_rfc3339_format("2024-03-15T20:25:30+06:00", &TimelineTimezoneValue::Local)
-                .unwrap();
-        assert_eq!(result, "20240315222530000"); // +06:00 -> 14:25:30Z -> 22:25:30 Singapore
-
-        // format_timestamp with Local timezone (epoch, RFC3339, and leap year)
-        let local_cases = vec![
-            ("1710512730", "20240315222530000"),
-            ("1710512730123", "20240315222530123"),
-            ("2024-03-15T14:25:30Z", "20240315222530000"),
-            ("2024-03-15T14:25:30+00:00", "20240315222530000"),
-            ("2024-03-15T14:25:30.123Z", "20240315222530123"),
-            ("2024-02-29T12:00:00Z", "20240229200000000"),
-        ];
-        for (input, expected) in local_cases {
-            let result = format_timestamp(input, "Local").unwrap();
-            assert_eq!(result, expected, "Failed for Local input: {input}");
-        }
-
-        // Cross-format consistency for Local timezone
-        let epoch_local = format_timestamp("1710512730", "Local").unwrap();
-        let rfc3339_local = format_timestamp("2024-03-15T14:25:30Z", "Local").unwrap();
-        assert_eq!(epoch_local, rfc3339_local);
-        assert_eq!(epoch_local, "20240315222530000");
+        // Keep one small POSIX-TZ test to cover the TimelineTimezoneValue::Local -> chrono::Local wiring.
+        assert_eq!(
+            format_timestamp("1710512730", "Local").unwrap(),
+            "20240315222530000"
+        );
+        assert_eq!(
+            format_timestamp("2024-03-15T14:25:30Z", "Local").unwrap(),
+            "20240315222530000"
+        );
     }
 }
