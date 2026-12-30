@@ -1556,7 +1556,7 @@ mod tests {
     async fn hudi_table_v6_metadata_table_not_enabled() {
         // V6 tables should NOT have metadata table enabled, even with explicit setting
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         // Verify it's a v6 table
         let table_version: isize = hudi_table
@@ -1577,7 +1577,7 @@ mod tests {
     async fn hudi_table_is_not_metadata_table() {
         // A regular data table should not be a metadata table
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         assert!(
             !hudi_table.is_metadata_table(),
             "Regular data table should not be a metadata table"

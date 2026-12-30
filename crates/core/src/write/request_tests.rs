@@ -1607,9 +1607,11 @@ async fn test_pending_clustering_plan_requests() {
     for mor in [false, true] {
         let mut profiles = Vec::new();
         for planned in [false, true] {
+            // Keep the fresh copy alive for the whole run: the setup closure
+            // returns only the table, and the upsert below still reads files.
+            let path = hudi_test::pending_clustering_table_fresh(mor);
             let ((), requests) = requests_on(
                 async |_| {
-                    let path = hudi_test::pending_clustering_table_fresh(mor);
                     // A table opens on its timeline listing only when a
                     // timeline file is stamped in a later second than
                     // `hoodie.properties`; extraction usually stamps both in
@@ -1636,7 +1638,7 @@ async fn test_pending_clustering_plan_requests() {
                             }
                         }
                     }
-                    Table::new(path.to_str().unwrap()).await.unwrap()
+                    Table::new(path.as_str()).await.unwrap()
                 },
                 async |table| {
                     let schema = Arc::new(Schema::new(vec![
