@@ -41,7 +41,7 @@ use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
 use crate::metadata::meta_field::MetaField;
 use crate::table::Table;
-use crate::timeline::instant::{Action, Instant};
+use crate::timeline::instant::{Action, INSTANT_TIME_FORMAT, Instant};
 use crate::write::file::{
     DEFAULT_RECORD_SIZE_ESTIMATE, base_file_bloom_filter_config, encode_parquet,
     max_parquet_file_size, parquet_writer_props,
@@ -791,7 +791,7 @@ pub(crate) async fn generate_instant_time(timezone: &str) -> String {
         let now = Utc::now();
         tokio::time::sleep(std::time::Duration::from_millis(MAX_EXPECTED_CLOCK_SKEW_MS)).await;
         let candidate_millis = now.timestamp_millis();
-        let format = "%Y%m%d%H%M%S%3f";
+        let format = INSTANT_TIME_FORMAT;
         let minted = if local {
             now.with_timezone(&chrono::Local).format(format).to_string()
         } else {
@@ -899,10 +899,12 @@ fn arrow_field_to_avro_type_json(field: &arrow_schema::Field, path: &str) -> Res
         DataType::Int64 => Ok("\"long\"".to_string()),
         DataType::Float32 => Ok("\"float\"".to_string()),
         DataType::Float64 => Ok("\"double\"".to_string()),
-        DataType::Utf8 | DataType::LargeUtf8 => {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             Ok("{\"type\":\"string\",\"avro.java.string\":\"String\"}".to_string())
         }
-        DataType::Binary | DataType::LargeBinary => Ok("\"bytes\"".to_string()),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            Ok("\"bytes\"".to_string())
+        }
         DataType::Date32 => Ok("{\"type\":\"int\",\"logicalType\":\"date\"}".to_string()),
         DataType::Timestamp(unit, tz) => {
             // A timezone-less Arrow timestamp is Spark's TimestampNTZType,
@@ -1471,7 +1473,10 @@ mod tests {
             Field::new("f64", DataType::Float64, false),
             Field::new("s", DataType::Utf8, true),
             Field::new("ls", DataType::LargeUtf8, false),
+            Field::new("sv", DataType::Utf8View, false),
             Field::new("bin", DataType::Binary, false),
+            Field::new("lbin", DataType::LargeBinary, false),
+            Field::new("bview", DataType::BinaryView, false),
             Field::new("d", DataType::Date32, false),
             Field::new(
                 "ts_ms",
@@ -1497,7 +1502,7 @@ mod tests {
         let json = arrow_schema_to_avro_json(&schema).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let fields = value["fields"].as_array().unwrap();
-        assert_eq!(fields.len(), 15);
+        assert_eq!(fields.len(), 18);
         let type_of = |name: &str| -> serde_json::Value {
             fields
                 .iter()
@@ -1510,6 +1515,11 @@ mod tests {
         // Nullable fields become ["null", T] unions.
         assert_eq!(type_of("i16")[0], serde_json::json!("null"));
         assert_eq!(type_of("i64"), serde_json::json!("long"));
+        assert_eq!(type_of("ls")["type"], "string");
+        assert_eq!(type_of("sv")["type"], "string");
+        assert_eq!(type_of("bin"), serde_json::json!("bytes"));
+        assert_eq!(type_of("lbin"), serde_json::json!("bytes"));
+        assert_eq!(type_of("bview"), serde_json::json!("bytes"));
         assert_eq!(type_of("d")["logicalType"], "date");
         // Timezone-less == Spark TimestampNTZType == Avro local-timestamp-*.
         assert_eq!(type_of("ts_ms")["logicalType"], "local-timestamp-millis");
@@ -1797,7 +1807,7 @@ mod tests {
         // and they wait out the seed as well.
         let ahead = (Utc::now() + chrono::Duration::seconds(3))
             .with_timezone(&chrono::Local)
-            .format("%Y%m%d%H%M%S%3f")
+            .format(INSTANT_TIME_FORMAT)
             .to_string();
         {
             let mut last = LAST_MINTED.lock().unwrap_or_else(|e| e.into_inner());
