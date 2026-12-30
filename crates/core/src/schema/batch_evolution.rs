@@ -33,6 +33,8 @@ use crate::error::CoreError;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, FieldRef, SchemaRef, TimeUnit};
 use parquet::variant::{VariantArray, VariantType, unshred_variant};
+use std::fmt::{Display, LowerExp};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Microseconds per millisecond — the ÷1000 factor for the NTZ (local-timestamp)
@@ -627,44 +629,37 @@ pub(crate) fn evolve_array(src: &ArrayRef, target_field: &FieldRef) -> Result<Ar
     }
 }
 
-/// Classified parts of a finite, non-zero float value, computed at the value's
-/// native width (f32 vs f64) so the digits match Java's per-type shortest repr.
-struct FiniteFloatParts {
-    /// Whether `1e-3 <= |v| < 1e7` (Java's decimal-notation window).
-    in_decimal_range: bool,
-    /// `format!("{v}")` — Rust shortest decimal.
-    shortest: String,
-    /// `format!("{v:e}")`, e.g. `"1e10"`, `"-1.5e-8"`.
-    scientific: String,
-}
-
-/// Re-shape Rust's shortest-repr float strings into Java `Float`/`Double.toString`
-/// notation: decimal with >=1 fraction digit for `1e-3 <= |v| < 1e7`, else
-/// `"m.mmE±x"` scientific (no `+` after `E` for positive exponents).
-fn java_repr_finite(parts: FiniteFloatParts) -> String {
-    let FiniteFloatParts {
-        in_decimal_range,
-        shortest,
-        scientific,
-    } = parts;
-    if in_decimal_range {
-        if shortest.contains('.') || shortest.contains('e') || shortest.contains('E') {
-            shortest
-        } else {
-            format!("{shortest}.0")
-        }
+/// Java `Float`/`Double.toString` of a finite, non-zero value: decimal with >=1
+/// fraction digit for `1e-3 <= |v| < 1e7` (`in_decimal_range`), else `"m.mmE±x"`
+/// scientific (no `+` after `E` for positive exponents).
+///
+/// The digits are those of JDK 19 and later. Older JDKs print extra digits for
+/// some values, such as `9.999999999999999E22` for `1e23`.
+fn java_repr_finite<F>(v: F, in_decimal_range: bool) -> String
+where
+    F: Copy + PartialEq + Display + LowerExp + FromStr,
+{
+    let shortest = if in_decimal_range {
+        format!("{v}")
     } else {
-        // `{:e}` always emits an `e`; there is no input for which it does not.
-        let Some((m, e)) = scientific.split_once('e') else {
-            return scientific;
-        };
-        let m = if m.contains('.') {
-            m.to_string()
-        } else {
-            format!("{m}.0")
-        };
-        format!("{m}E{e}")
-    }
+        format!("{v:e}")
+    };
+    let precision = shortest.split_once('.').map_or(1, |(_, rest)| {
+        rest.bytes().take_while(u8::is_ascii_digit).count()
+    });
+    // Shortest digits round a tie up; a set precision rounds it to even, as Java does.
+    let nearest = if in_decimal_range {
+        format!("{v:.precision$}")
+    } else {
+        format!("{v:.precision$e}")
+    };
+    // At a power of two, the nearest digits can parse to the value below.
+    let repr = if nearest.parse().is_ok_and(|parsed: F| parsed == v) {
+        nearest
+    } else {
+        shortest
+    };
+    repr.replace('e', "E")
 }
 
 /// Java `Double.toString` semantics for an `f64`.
@@ -678,12 +673,7 @@ pub(crate) fn java_double_repr(v: f64) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
     }
-    let a = v.abs();
-    java_repr_finite(FiniteFloatParts {
-        in_decimal_range: (1e-3..1e7).contains(&a),
-        shortest: format!("{v}"),
-        scientific: format!("{v:e}"),
-    })
+    java_repr_finite(v, (1e-3..1e7).contains(&v.abs()))
 }
 
 /// Java `Float.toString` semantics for an `f32`. Formatting is done at f32 width
@@ -699,12 +689,7 @@ pub(crate) fn java_float_repr(v: f32) -> String {
     if v == 0.0 {
         return if v.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
     }
-    let a = v.abs();
-    java_repr_finite(FiniteFloatParts {
-        in_decimal_range: (1e-3f32..1e7f32).contains(&a),
-        shortest: format!("{v}"),
-        scientific: format!("{v:e}"),
-    })
+    java_repr_finite(v, (1e-3f32..1e7f32).contains(&v.abs()))
 }
 
 fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
@@ -1288,6 +1273,57 @@ mod tests {
         assert_eq!(col(1), "0.001"); // >= 1e-3 → decimal
         assert_eq!(col(2), "9999999.0"); // < 1e7 → decimal
         assert_eq!(col(3), "1.0E7"); // >= 1e7 → scientific
+    }
+
+    /// Expected digits are JDK 23 and 25 output. The powers of two sit between
+    /// unequal gaps, so the nearest digits of that length are another value.
+    #[test]
+    fn test_project_float_to_string_java_digits() {
+        let floats = [
+            (f32::from_bits(1), "1.4E-45"),
+            (-2612359.25, "-2612359.2"),
+            (100.0, "100.0"),
+            (2f32.powi(-96), "1.2621775E-29"),
+            (2f32.powi(90), "1.2379401E27"),
+        ];
+        let doubles = [
+            (f64::from_bits(1), "4.9E-324"),
+            (f64::from_bits(0x3ff0_0008_0000_0000), "1.0000076293945312"),
+            (1e23, "1.0E23"),
+            (2e23, "2.0E23"),
+            (2f64.powi(-1017), "7.120236347223045E-307"),
+        ];
+        let b = batch(
+            vec![
+                Field::new("f", DataType::Float32, true),
+                Field::new("d", DataType::Float64, true),
+            ],
+            vec![
+                Arc::new(Float32Array::from_iter_values(floats.map(|(v, _)| v))),
+                Arc::new(arrow_array::Float64Array::from_iter_values(
+                    doubles.map(|(v, _)| v),
+                )),
+            ],
+        );
+        let target: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Utf8, true),
+            Field::new("d", DataType::Utf8, true),
+        ]));
+        let out = project_batch_to_schema(&b, &target).unwrap();
+        let col = |i: usize| {
+            out.column(i)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        assert_eq!(
+            col(0),
+            &StringArray::from_iter_values(floats.map(|(_, s)| s))
+        );
+        assert_eq!(
+            col(1),
+            &StringArray::from_iter_values(doubles.map(|(_, s)| s))
+        );
     }
 
     #[test]
