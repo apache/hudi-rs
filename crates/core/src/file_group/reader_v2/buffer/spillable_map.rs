@@ -30,8 +30,8 @@
 //! - **In-memory tier:** a `HashMap` holding entries while
 //!   `current_in_memory_size < max_in_memory_size`.
 //! - **Disk tier:** a lazily-created RocksDB instance ([`RocksDbDiskMap`]) that
-//!   receives NEW entries once the in-memory budget is exhausted. Existing
-//!   in-memory entries stay in memory (Java parity).
+//!   receives NEW entries once the in-memory budget is exhausted. Unlike in Java,
+//!   existing in-memory entries can be spilled as well (see below).
 //!
 //! Iteration ([`SpillableRecordMap::drain_iter`]) yields all in-memory entries
 //! first, then disk entries — matching Java's `ExternalSpillableMap` iterator.
@@ -74,6 +74,9 @@
 //! (serialize each live entry to the RocksDB tier, remove the in-memory entries so
 //! the `Arc` drops — frees the whole batch, costs IO). The zero-copy `BatchRef`
 //! hot path is unchanged while under budget.
+//!
+//! `Owned` entries, such as rows merged from two log blocks, pin no source batch. If
+//! they alone keep the map above the low-water mark, they are spilled too.
 //!
 //! ## Lifecycle
 //!
@@ -665,9 +668,8 @@ impl SpillableRecordMap {
     ///   spill dense) until back under budget. The incoming entry's own batch is a
     ///   valid eviction victim, so this terminates even if it is the sole offender.
     /// - **`Owned` / `Delete` payload** (no shared source batch to evict): while
-    ///   over budget the NEW entry goes straight to the disk tier (existing
-    ///   in-memory entries stay, Java parity), since there is no batch to
-    ///   free by eviction.
+    ///   over budget the NEW entry goes straight to the disk tier, since there is
+    ///   no batch to free by eviction.
     ///
     /// Updates the size trackers and the spill-fired flag.
     pub fn insert(&mut self, key: String, value: BufferedRecord) -> Result<()> {
@@ -690,8 +692,7 @@ impl SpillableRecordMap {
 
         // New key. A `BatchRef` participates in evict-by-source-batch; an
         // `Owned`/`Delete` entry has no shared batch to free, so when over budget
-        // it spills directly (Java parity: existing entries stay, new puts go to
-        // disk).
+        // it spills directly.
         let is_batch_ref = matches!(value.payload, RecordPayload::BatchRef { .. });
         if !is_batch_ref && self.over_budget() {
             let disk = self.ensure_disk()?;
@@ -940,8 +941,8 @@ impl SpillableRecordMap {
     ///
     /// Two limits, in order:
     /// 1. the SOFT spill budget (`max_in_memory_size`): if
-    ///    [`over_budget`](Self::over_budget), evict whole source batches down to
-    ///    [`EVICTION_LOW_WATER_FRACTION`] of the budget;
+    ///    [`over_budget`](Self::over_budget), evict whole source batches, then
+    ///    `Owned` entries, down to [`EVICTION_LOW_WATER_FRACTION`] of the budget;
     /// 2. the HARD peak cap ([`CONFIG_MAX_PEAK_MEMORY`]) via
     ///    [`enforce_peak_cap`](Self::enforce_peak_cap), which spills further
     ///    toward the cap and fails loudly if it cannot get under it.
@@ -953,6 +954,7 @@ impl SpillableRecordMap {
             let low_water =
                 (self.in_memory_allowance() as f64 * EVICTION_LOW_WATER_FRACTION) as u64;
             self.evict_source_batches_until(low_water)?;
+            self.spill_owned_until(low_water)?;
         }
         self.enforce_peak_cap()
     }
@@ -978,8 +980,8 @@ impl SpillableRecordMap {
     /// amortizes the single grouping scan across the many subsequent inserts that
     /// then fit without re-scanning. A residual heap above `target` made entirely
     /// of `Owned`/overhead bytes (no pinned batch left to free) is left as-is —
-    /// the caller decides whether that is acceptable (the budget path tolerates
-    /// it; the cap path fails loudly).
+    /// the caller decides what to do about it (the budget path spills `Owned`
+    /// entries; the cap path fails loudly).
     fn evict_source_batches_until(&mut self, target: u64) -> Result<()> {
         // ── ONE grouping scan: bucket every live in-memory BatchRef entry by its
         // source-batch pointer, capturing keys + row indices + an Arc handle. ──
@@ -1028,6 +1030,32 @@ impl SpillableRecordMap {
         }
         self.track_peak();
         Ok(())
+    }
+
+    /// Spill `Owned` entries until the TRUE retained heap drops to `target` bytes or
+    /// none is left. Runs after
+    /// [`evict_source_batches_until`](Self::evict_source_batches_until), which cannot
+    /// free them: left in memory, they would keep the map over budget, and every later
+    /// write would repeat that scan.
+    fn spill_owned_until(&mut self, target: u64) -> Result<()> {
+        let mut excess = self.true_retained_bytes().saturating_sub(target);
+        let mut keys = Vec::new();
+        for (key, record) in &self.in_memory {
+            if excess == 0 {
+                break;
+            }
+            if matches!(record.payload, RecordPayload::Owned(_)) {
+                excess = excess.saturating_sub(
+                    Self::entry_key_overhead_bytes(key) + Self::owned_payload_bytes(record),
+                );
+                keys.push(key.clone());
+            }
+        }
+        // Spilling nothing would still open the disk tier.
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.spill_victim_batch(&keys)
     }
 
     /// Enforce the HARD peak-memory cap ([`CONFIG_MAX_PEAK_MEMORY`]).
@@ -1844,6 +1872,22 @@ mod tests {
         }
     }
 
+    /// A map holding the `mem` records in memory and the `disk` records on disk.
+    #[cfg(feature = "spill-rocksdb")]
+    fn map_with_both_tiers(mem: &[(&str, i32)], disk: &[(&str, i32)]) -> SpillableRecordMap {
+        let mut map = SpillableRecordMap::with_config(mem_only_config());
+        for (key, v) in mem {
+            map.insert(key.to_string(), record(key, *v)).unwrap();
+        }
+        for (key, v) in disk {
+            map.ensure_disk()
+                .unwrap()
+                .put(key, &record(key, *v))
+                .unwrap();
+        }
+        map
+    }
+
     /// A single-column (key-only) record — a NARROW schema distinct from the
     /// 2-column `record()` fixture. Stands in for a partial-update log record.
     #[cfg(feature = "spill-rocksdb")]
@@ -2041,22 +2085,66 @@ mod tests {
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn spills_at_budget_boundary() {
-        // Budget = exactly 2 entries' worth. After two inserts the running size
-        // equals the budget, so `over_budget` (>=) is true and the 3rd spills.
+        // Budget = exactly 2 entries' worth, so the 2nd insert reaches it
+        // (`over_budget` is >=) and one entry spills to get below the low-water mark.
         let one = entry_bytes("k0", &record("k0", 0));
         let mut map = SpillableRecordMap::with_config(tiny_budget_config(one * 2));
 
         map.insert("k0".to_string(), record("k0", 0)).unwrap();
+        assert!(!map.spill_fired(), "the first entry fits in memory");
         map.insert("k1".to_string(), record("k1", 1)).unwrap();
-        assert!(!map.spill_fired(), "first two entries fit in memory");
-        assert_eq!(map.in_memory.len(), 2);
+        assert!(map.spill_fired(), "the second entry reaches the budget");
+        assert_eq!(map.in_memory.len(), 1, "one entry fits below the mark");
 
-        // Now over budget → next NEW key spills.
+        // The open disk tier's reserve leaves no allowance → the next NEW key spills.
         map.insert("k2".to_string(), record("k2", 2)).unwrap();
-        assert!(map.spill_fired(), "third entry must spill");
-        assert_eq!(map.in_memory.len(), 2, "existing entries stay in memory");
+        assert_eq!(map.in_memory.len(), 1);
         assert_eq!(map.len(), 3, "all three are counted across tiers");
         assert!(map.contains_key("k2").unwrap());
+    }
+
+    /// Updating `Owned` entries past the budget spills enough of them to leave room
+    /// below it. Otherwise no later write could bring the map back under budget, and
+    /// each one would scan all of it.
+    // Exercises the on-disk spill tier, which only exists with the backend.
+    #[cfg(feature = "spill-rocksdb")]
+    #[test]
+    fn owned_entries_over_budget_spill_below_the_low_water_mark() {
+        const ROWS: i32 = 1000;
+        let wide = |key: &str, v: i32| {
+            let text = format!("{key}-{v}-{}", "x".repeat(1024));
+            BufferedRecord::new_data(
+                key.to_string(),
+                record(&text, v).get_record().unwrap(),
+                None,
+            )
+        };
+        // Room for the narrow entries, but for only half of the wide ones.
+        let room = entry_bytes("k000", &wide("k000", 0)) * ROWS as u64 / 2;
+        let mut map =
+            SpillableRecordMap::with_config(tiny_budget_config(ROCKSDB_RESERVED_BYTES + room));
+        // Opened first, so that the reserve is charged from the start.
+        map.ensure_disk().unwrap();
+        let keys: Vec<String> = (0..ROWS).map(|i| format!("k{i:03}")).collect();
+        for (v, key) in keys.iter().enumerate() {
+            map.insert(key.clone(), record(key, v as i32)).unwrap();
+        }
+        assert_eq!(map.in_memory.len(), keys.len(), "the narrow entries fit");
+
+        for (v, key) in keys.iter().enumerate() {
+            map.merge_in_place(key, |_| Ok(Some(wide(key, v as i32))))
+                .unwrap();
+            assert!(!map.over_budget(), "no room left after updating {key}");
+        }
+        assert!(!map.in_memory.is_empty(), "only the excess spills");
+        assert_eq!(map.len(), keys.len());
+        for (v, key) in keys.iter().enumerate() {
+            let expected = wide(key, v as i32);
+            assert_eq!(
+                map.get(key).unwrap().unwrap().get_record(),
+                expected.get_record()
+            );
+        }
     }
 
     /// Batched spill must cross the `SPILL_BATCH_ROWS` (1024) flush boundary:
@@ -2188,12 +2276,7 @@ mod tests {
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn get_returns_exact_data_from_both_tiers() {
-        let one = entry_bytes("k0", &record("k0", 0));
-        let mut map = SpillableRecordMap::with_config(tiny_budget_config(one));
-        map.insert("mem".to_string(), record("mem", 10)).unwrap();
-        // over budget now
-        map.insert("disk".to_string(), record("disk", 20)).unwrap();
-        assert!(map.spill_fired());
+        let map = map_with_both_tiers(&[("mem", 10)], &[("disk", 20)]);
 
         assert_eq!(
             tuple(&map.get("mem").unwrap().unwrap()),
@@ -2254,14 +2337,7 @@ mod tests {
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn drain_iter_yields_memory_then_disk_with_all_data() {
-        let one = entry_bytes("k0", &record("k0", 0));
-        let mut map = SpillableRecordMap::with_config(tiny_budget_config(one * 2));
-        map.insert("m0".to_string(), record("m0", 0)).unwrap();
-        map.insert("m1".to_string(), record("m1", 1)).unwrap();
-        // these spill
-        map.insert("d0".to_string(), record("d0", 2)).unwrap();
-        map.insert("d1".to_string(), record("d1", 3)).unwrap();
-        assert!(map.spill_fired());
+        let map = map_with_both_tiers(&[("m0", 0), ("m1", 1)], &[("d0", 2), ("d1", 3)]);
 
         let drained: Vec<BufferedRecord> = map.drain_iter().collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(drained.len(), 4, "all entries drained");
@@ -2303,11 +2379,7 @@ mod tests {
     #[cfg(feature = "spill-rocksdb")]
     #[test]
     fn remove_across_tiers_decrements_and_absents() {
-        let one = entry_bytes("k0", &record("k0", 0));
-        let mut map = SpillableRecordMap::with_config(tiny_budget_config(one));
-        map.insert("mem".to_string(), record("mem", 1)).unwrap();
-        map.insert("disk".to_string(), record("disk", 2)).unwrap();
-        assert!(map.spill_fired());
+        let mut map = map_with_both_tiers(&[("mem", 1)], &[("disk", 2)]);
 
         let size_before = map.true_retained_bytes();
         let removed_mem = map.remove("mem").unwrap().unwrap();
