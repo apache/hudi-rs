@@ -59,11 +59,13 @@ use crate::error::CoreError;
 #[cfg(test)]
 use crate::file_group::reader_v2::buffered_record::RecordPayload;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
-use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_context::{OrderingAccessor, RecordContext};
 use crate::file_group::reader_v2::record_merger::{
     BufferedRecordMergerFactory, should_keep_newer_record,
 };
 use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_processor};
+use crate::metadata::meta_field::MetaField;
+use crate::timeline::selector::InstantRange;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Int32Array, Int64Array, LargeBinaryArray,
     LargeStringArray, RecordBatch, StringArray,
@@ -131,7 +133,7 @@ pub(super) enum BaseMatch {
 pub struct KeyBasedFileGroupRecordBuffer {
     /// Common buffer state.
     pub base: FileGroupRecordBuffer,
-    emit_delete: bool,
+    pub(super) emit_delete: bool,
 
     /// Reader context (mirrors Java's readerContext).
     pub reader_context: Arc<ReaderContext>,
@@ -172,6 +174,48 @@ pub struct KeyBasedFileGroupRecordBuffer {
     /// bitmap probe instead of a decimal-string key and a hash lookup. `None`
     /// means every row is looked up.
     pub(super) position_filter: Option<roaring::RoaringTreemap>,
+}
+
+/// The ordering values of a base batch's rows.
+///
+/// A base file inside an incremental window can hold rows from before it. Such a
+/// row has no ordering value here, so every log record wins over it. If the row
+/// won, the read would drop it as outside the window, and the log record would be
+/// lost with it. The row still fills the columns that a partial update leaves out.
+///
+/// A read that emits deletes keeps every ordering value: it must not report a delete
+/// that an old base row outranks, since that row still exists.
+pub(super) struct BaseOrderings<'b> {
+    orderings: OrderingAccessor<'b>,
+    window: Option<(&'b InstantRange, &'b StringArray)>,
+}
+
+impl<'b> BaseOrderings<'b> {
+    pub(super) fn new(
+        reader_context: &'b ReaderContext,
+        record_context: &RecordContext,
+        emit_delete: bool,
+        base: &'b RecordBatch,
+    ) -> Result<Self> {
+        let window = reader_context.incremental_window().filter(|_| !emit_delete);
+        let commit_times = base
+            .column_by_name(MetaField::CommitTime.as_ref())
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>());
+        Ok(Self {
+            orderings: record_context.ordering_accessor(base)?,
+            window: window.zip(commit_times),
+        })
+    }
+
+    pub(super) fn value_at(&self, row: usize) -> Option<OrderingValue> {
+        if let Some((window, commit_times)) = self.window
+            && (commit_times.is_null(row)
+                || !window.is_in_range_lexicographic(commit_times.value(row)))
+        {
+            return None;
+        }
+        self.orderings.value_at(row)
+    }
 }
 
 /// Per-field IGNORE_DEFAULTS retention rule, mirroring Java
@@ -373,7 +417,7 @@ impl KeyBasedFileGroupRecordBuffer {
                 crate::error::CoreError::Schema("emitting deletes requires a reader schema".into())
             })?;
             if schema
-                .field_with_name(crate::metadata::meta_field::MetaField::Operation.as_ref())
+                .field_with_name(MetaField::Operation.as_ref())
                 .is_err()
             {
                 return Err(crate::error::CoreError::Schema(
@@ -484,14 +528,15 @@ impl KeyBasedFileGroupRecordBuffer {
 
         // Base-record ordering value: EVENT_TIME final_merge compares
         // base vs log by ordering value, so the base record must carry it —
-        // extracted from the same single-row slice used for the key, the same way
-        // log records get theirs (record_context.get_ordering_values, used by
-        // batch_to_buffered_records). COMMIT_TIME's merger ignores it, so this is
-        // safe (and cheap: single-row) for both modes.
-        let base_ordering = self
-            .record_context
-            .get_ordering_values(&row)?
-            .and_then(|mut v| v.drain(..).next().flatten());
+        // extracted from the same single-row slice used for the key. COMMIT_TIME's
+        // merger ignores it, so this is safe (and cheap: single-row) for both modes.
+        let base_ordering = BaseOrderings::new(
+            &self.reader_context,
+            &self.record_context,
+            self.emit_delete,
+            &row,
+        )?
+        .value_at(0);
 
         // The base record is a zero-copy BatchRef into the shared base batch
         // (no per-row `base_row.clone()` allocation).
@@ -647,7 +692,12 @@ impl KeyBasedFileGroupRecordBuffer {
                 reconcile_batch_to_schema(base, target_schema)?
             }));
         }
-        let orderings = self.record_context.ordering_accessor(base)?;
+        let orderings = BaseOrderings::new(
+            &self.reader_context,
+            &self.record_context,
+            self.emit_delete,
+            base,
+        )?;
 
         // Bit-packed keep-mask (1 bit/row) built directly, vs a `Vec<bool>`
         // (1 byte/row) that arrow would then re-pack into a bitmap.
@@ -7056,6 +7106,74 @@ mod tests {
             pu_event_drain(buffer),
             (5, 10, Some("keep".to_string())),
             "stale partial loses; base row kept intact"
+        );
+    }
+
+    /// A partial update with a lower ordering value wins over a base row outside
+    /// the incremental window and keeps that row's `note`. It still loses to a base
+    /// row inside the window. The batch and the row-by-row merge agree.
+    #[test]
+    fn test_partial_update_event_time_wins_over_a_base_row_outside_the_window() {
+        let commit_time = || Field::new("_hoodie_commit_time", DataType::Utf8, false);
+        let mut fields = pu_event_schema().fields().to_vec();
+        fields.push(Arc::new(commit_time()));
+        let target: SchemaRef = Arc::new(Schema::new(fields));
+        let base = RecordBatch::try_new(
+            target.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["old", "new"])) as _,
+                Arc::new(Int64Array::from(vec![5i64, 5])) as _,
+                Arc::new(Int32Array::from(vec![10, 10])) as _,
+                Arc::new(StringArray::from(vec!["keep", "keep"])) as _,
+                Arc::new(StringArray::from(vec!["001", "002"])) as _,
+            ],
+        )
+        .unwrap();
+        let expected = RecordBatch::try_new(
+            target.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["new", "old"])) as _,
+                Arc::new(Int64Array::from(vec![5i64, 2])) as _,
+                Arc::new(Int32Array::from(vec![10, 99])) as _,
+                Arc::new(StringArray::from(vec!["keep", "keep"])) as _,
+                Arc::new(StringArray::from(vec!["002", "003"])) as _,
+            ],
+        )
+        .unwrap();
+        let buffer = || {
+            let mut buffer = build_pu_event_buffer();
+            Arc::make_mut(&mut buffer.reader_context).log_instant_range =
+                Some(InstantRange::exact_match(["002", "003"], "UTC"));
+            for key in ["old", "new"] {
+                let row = pu_event_partial(key, 2, 99).get_record().unwrap();
+                let mut fields = row.schema().fields().to_vec();
+                fields.push(Arc::new(commit_time()));
+                let mut columns = row.columns().to_vec();
+                columns.push(Arc::new(StringArray::from(vec!["003"])));
+                let row = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+                let record =
+                    BufferedRecord::new_data(key.to_string(), row, Some(OrderingValue::Long(2)));
+                buffer.process_next_data_record(record, key).unwrap();
+            }
+            buffer
+        };
+
+        let batch = buffer().merge_base_batch(&base, &target).unwrap().unwrap();
+        assert_eq!(batch, expected);
+
+        // The row path hands a partial record on as it is; the winner is what matters.
+        let mut rows = buffer();
+        let source = arrow_array::RecordBatchIterator::new([Ok(base)], target);
+        rows.set_base_file_source(Box::new(source));
+        let mut winners = Vec::new();
+        while rows.has_next().unwrap() {
+            let record = rows.next().unwrap();
+            winners.push((record.record_key.clone(), record.ordering_value.clone()));
+        }
+        let long = |value| Some(OrderingValue::Long(value));
+        assert_eq!(
+            winners,
+            [("old".to_string(), long(2)), ("new".to_string(), long(5))]
         );
     }
 
