@@ -303,6 +303,21 @@ pub(super) fn delete_marker_rows(batch: &RecordBatch) -> Vec<bool> {
     delete_marker_rows_with_marker(batch, None)
 }
 
+/// The rows whose `custom_marker` field, a (`hoodie.payload.delete.field`,
+/// `hoodie.payload.delete.marker`) pair, holds the marker, matched as the file
+/// group reader matches it. All false without a custom marker.
+pub(super) fn custom_delete_marker_rows(
+    batch: &RecordBatch,
+    custom_marker: Option<&(String, String)>,
+) -> Vec<bool> {
+    let custom = custom_marker.and_then(|(field, marker)| {
+        CustomDeleteMarker::new(batch.column_by_name(field)?.as_ref(), marker)
+    });
+    (0..batch.num_rows())
+        .map(|row| custom.as_ref().is_some_and(|marker| marker.matches(row)))
+        .collect()
+}
+
 /// [`delete_marker_rows`], plus the rows whose `custom_marker` field, a
 /// (`hoodie.payload.delete.field`, `hoodie.payload.delete.marker`) pair, holds
 /// the marker, matched as the file group reader matches it.
@@ -313,13 +328,11 @@ pub(super) fn delete_marker_rows_with_marker(
     let built_in = batch
         .column_by_name("_hoodie_is_deleted")
         .and_then(|column| column.as_any().downcast_ref::<BooleanArray>());
-    let custom = custom_marker.and_then(|(field, marker)| {
-        CustomDeleteMarker::new(batch.column_by_name(field)?.as_ref(), marker)
-    });
+    let custom = custom_delete_marker_rows(batch, custom_marker);
     (0..batch.num_rows())
         .map(|row| {
             built_in.is_some_and(|markers| markers.is_valid(row) && markers.value(row))
-                || custom.as_ref().is_some_and(|marker| marker.matches(row))
+                || custom[row]
         })
         .collect()
 }

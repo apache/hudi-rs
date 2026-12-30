@@ -594,7 +594,6 @@ impl MergePlan {
         ctx: MergeCtx,
         old: RecordBatch,
     ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
-        let key_field = MetaField::RecordKey.as_ref();
         let configs = ctx.hudi_configs.as_ref();
         // Rows carrying the table's custom delete marker are deletes, as in Java's
         // merge handle and in this crate's merge-on-read reads.
@@ -750,8 +749,17 @@ impl MergePlan {
                 };
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
-                // written as they are.
-                let delete_markers = delete_marker_rows_with_marker(&written, custom_marker);
+                // written as they are. The custom marker is read from the
+                // incoming row, not the written one: a partial update that
+                // leaves the marker column out keeps the stored value, which
+                // must not turn the update into a delete.
+                let incoming_custom = custom_delete_marker_rows(&incoming, custom_marker);
+                let written_built_in = delete_marker_rows(&written);
+                let delete_markers: Vec<bool> = kept_incoming
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &index)| written_built_in[row] || incoming_custom[index as usize])
+                    .collect();
                 let written = if delete_markers.contains(&true) {
                     let written_keys = row_record_keys(configs, &written)?;
                     let written_partitions =
@@ -846,13 +854,18 @@ impl MergePlan {
                     .map(|row| delete_markers[row] && mask.is_valid(row) && mask.value(row))
                     .collect();
                 let updated = if doomed.contains(&true) {
-                    let updated_keys = keys(&updated, key_field)?;
-                    let partitions = string_values(&updated, MetaField::PartitionPath.as_ref())?;
+                    // Read like the upsert path, so a table without
+                    // populated meta fields takes its keys from the key fields.
+                    let updated_keys = row_record_keys(configs, &updated)?;
+                    let partitions = row_partition_paths(configs, &updated, &self.partition)?;
                     let mut survivors = Vec::with_capacity(updated.num_rows());
                     for (row, doomed) in doomed.into_iter().enumerate() {
                         if doomed {
                             marker_deletes += 1;
-                            rli_deletes.push((updated_keys[row].clone(), partitions[row].clone()));
+                            rli_deletes.push((
+                                updated_keys.value(row).to_string(),
+                                partitions.value(row).to_string(),
+                            ));
                         } else {
                             survivors.push(row as u32);
                         }

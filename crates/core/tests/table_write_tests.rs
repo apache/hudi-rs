@@ -7102,3 +7102,100 @@ async fn test_copy_on_write_upsert_keeps_stored_rows_holding_the_custom_marker()
         vec![("a".to_string(), 1), ("b".to_string(), 20)]
     );
 }
+
+/// A partial copy-on-write upsert reads the custom delete marker from the
+/// incoming row: a stored row that holds the marker's value and an incoming row
+/// that leaves the marker column out of `update_columns` is an update, not a
+/// delete.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_reads_custom_marker_from_incoming_row() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "D"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let mut table = Table::new_with_options(
+        base_uri,
+        [
+            ("hoodie.payload.delete.field", "op"),
+            ("hoodie.payload.delete.marker", "D"),
+        ],
+    )
+    .await
+    .unwrap();
+    table
+        .upsert_with(
+            [ordered_op_batch(vec![("a", 10, 150, "U")])],
+            UpsertOptions {
+                update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 10), ("b".to_string(), 2)]
+    );
+}
+
+/// `Table::update` that sets the custom delete marker deletes the row on a
+/// copy-on-write table without populated meta fields, taking the keys from the
+/// record key fields.
+#[tokio::test]
+async fn test_copy_on_write_update_setting_custom_marker_without_meta_fields() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(false)
+        .with_option("hoodie.payload.delete.field", "op")
+        .with_option("hoodie.payload.delete.marker", "D")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "I"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let set_marker = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("op", DataType::Utf8, false)])),
+        vec![Arc::new(StringArray::from(vec!["D"]))],
+    )
+    .unwrap();
+    table.update("id = 'a'", set_marker).await.unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(rows_by_id(&rows), vec![("b".to_string(), 2)]);
+}
