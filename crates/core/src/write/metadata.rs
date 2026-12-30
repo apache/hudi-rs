@@ -2912,6 +2912,7 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_group::base_file::hfile::blocks_for_predicate;
     use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;
 
@@ -2927,7 +2928,8 @@ mod tests {
             .collect();
         let bytes = encode_metadata_hfile(&entries, schema, CompressionCodec::Gzip).unwrap();
         let reader = HFileReader::new(bytes).unwrap();
-        let blocks = reader.blocks_for_predicate(
+        let blocks = blocks_for_predicate(
+            &reader,
             &crate::file_group::base_file::reader::KeyPredicate::Prefixes(vec![String::new()]),
         );
         // 30,000 cells of about 133 bytes each.

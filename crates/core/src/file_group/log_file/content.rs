@@ -19,6 +19,7 @@
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::error::CoreError;
+use crate::file_group::base_file::hfile::blocks_for_predicate;
 use crate::file_group::base_file::reader::KeyPredicate;
 use crate::file_group::log_file::avro::{AvroBlockDecoder, RegisteredWriterSchema};
 use crate::file_group::log_file::log_block::{
@@ -988,7 +989,7 @@ impl Decoder {
         // block index is in hand, so this costs an index lookup and saves parsing
         // and decompressing every other block.
         if let Some(predicate) = self.key_predicate.as_ref() {
-            let blocks = hfile_reader.blocks_for_predicate(predicate);
+            let blocks = blocks_for_predicate(&hfile_reader, predicate);
             // A block is the smallest readable unit, so a selected block holds
             // keys nobody asked for; only the admitted ones are built.
             let hfile_reader = &hfile_reader;
@@ -1356,7 +1357,7 @@ mod tests {
             .map_err(hfile_error)?;
         let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
         let all = KeyPredicate::Prefixes(vec![String::new()]);
-        let blocks = reader.blocks_for_predicate(&all).len();
+        let blocks = blocks_for_predicate(&reader, &all).len();
         assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
 
         let wanted = [19_999, 0, 7_777, 12_345, 3];
@@ -1410,7 +1411,7 @@ mod tests {
                 .to_vec(),
         );
         let reader = HFileReader::new(bytes.clone()).map_err(hfile_error)?;
-        let blocks = reader.blocks_for_predicate(&predicate).len();
+        let blocks = blocks_for_predicate(&reader, &predicate).len();
         assert!(blocks >= 8 * MIN_BLOCKS_PER_THREAD, "{blocks} blocks");
 
         let records = Decoder::new(Arc::new(HudiConfigs::empty()))
