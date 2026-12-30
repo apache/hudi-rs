@@ -911,6 +911,7 @@ impl Table {
         crate::write::ensure_writable_table_version(self)?;
         crate::keygen::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
+        crate::index::warn_non_global_index_type(&self.hudi_configs);
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
         crate::write::metadata::metadata_hfile_codec_for(self)?;
         crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
@@ -4343,7 +4344,7 @@ mod tests {
     #[tokio::test]
     async fn test_window_predating_the_active_timeline_is_reported() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let boundary = hudi_table
             .timeline
@@ -4949,7 +4950,7 @@ mod tests {
             .collect();
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let unbounded = Table::new(base_url.path()).await.unwrap();
+        let unbounded = Table::new(base_url.as_str()).await.unwrap();
         let cores = std::thread::available_parallelism().unwrap().get();
         assert_eq!(
             unbounded.bounded_read_concurrency(&slices),
@@ -4963,7 +4964,7 @@ mod tests {
             "the metadata read keeps the config's own default"
         );
         let configured = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "3")],
         )
         .await
@@ -4981,7 +4982,7 @@ mod tests {
 
         // Each slice estimates at 66 MiB + 4 x 8 MiB = 98 MiB, so 128 MiB admits one.
         let bounded = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.read.scan.max.memory.size", "134217728")],
         )
         .await
@@ -5016,7 +5017,7 @@ mod tests {
         // single-slice table this test cannot tell "read every slice" from "read
         // the first", and a `.take(1)` mutation passes it.
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let eager = Table::new(base_url.path())
+        let eager = Table::new(base_url.as_str())
             .await?
             .read(&ReadOptions::new())
             .await?;
@@ -5028,7 +5029,7 @@ mod tests {
 
         for ceiling in ["1", "8"] {
             let table = Table::new_with_options(
-                base_url.path(),
+                base_url.as_str(),
                 [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), ceiling)],
             )
             .await?;
@@ -5054,7 +5055,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenHivestyleNoMetafields.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
         let names = |schema: &Schema| -> Vec<String> {
             schema.fields().iter().map(|f| f.name().clone()).collect()
         };
@@ -5085,7 +5086,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_get_hudi_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let hudi_options = hudi_table.hudi_options();
         for (k, v) in hudi_options.iter() {
             assert!(k.starts_with("hoodie."));
@@ -5096,7 +5097,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_get_storage_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let cloud_prefixes: HashSet<_> = Storage::CLOUD_STORAGE_PREFIXES
             .iter()
@@ -5121,7 +5122,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_storage_options_accessor_and_is_mor() {
         let cow_base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let cow_table = Table::new(cow_base_url.path()).await.unwrap();
+        let cow_table = Table::new(cow_base_url.as_str()).await.unwrap();
         assert_eq!(
             cow_table.storage_options(),
             cow_table.storage_options.as_ref().clone()
@@ -5130,7 +5131,7 @@ mod tests {
 
         let mor_base_url =
             SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let mor_table = Table::new(mor_base_url.path()).await.unwrap();
+        let mor_table = Table::new(mor_base_url.as_str()).await.unwrap();
         assert!(mor_table.is_mor());
     }
 
@@ -5141,7 +5142,7 @@ mod tests {
         use std::sync::Arc;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let runtime_env = Arc::new(RuntimeEnv::default());
         hudi_table.register_storage(runtime_env);
     }
@@ -5163,7 +5164,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_schema_from_empty_table_resolves_to_table_create_schema() {
         for base_url in SampleTable::V6Empty.urls() {
-            let hudi_table = Table::new(base_url.path()).await.unwrap();
+            let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
             // Validate the Arrow schema without meta fields
             let schema = hudi_table.get_schema().await;
@@ -5204,7 +5205,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_schema() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let original_field_names = [
             "id",
             "name",
@@ -5249,7 +5250,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_partition_schema() {
         let base_url = SampleTable::V6TimebasedkeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await;
         assert!(schema.is_ok());
         let schema = schema.unwrap();
@@ -5262,7 +5263,7 @@ mod tests {
         // The returned partition schema must follow the partition.fields config order,
         // which also matches the on-disk partition path order: byteField=.../shortField=...
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await.unwrap();
         assert_arrow_field_names_eq!(schema, ["byteField", "shortField"]);
     }
@@ -5637,7 +5638,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_file_slice() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let batches = hudi_table
             .create_file_group_reader_with_options(None, empty_options())
             .await
@@ -5709,7 +5710,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_snapshot_and_as_of() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
@@ -5732,7 +5733,7 @@ mod tests {
         use futures::{StreamExt, TryStreamExt};
 
         let base_url = SampleTable::V6Empty.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
         assert!(snapshot_batches.is_empty());
@@ -5765,7 +5766,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new()
             .with_filters([("byteField", ">=", "10")])?
             .with_projection(["id"])
@@ -5796,7 +5797,7 @@ mod tests {
         use hudi_test::QuickstartTripsTable;
 
         let base_url = QuickstartTripsTable::MorUncommittedLogV6.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let stream = hudi_table.read_stream(&ReadOptions::new()).await.unwrap();
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -5835,7 +5836,7 @@ mod tests {
         use futures::StreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new().with_filters([("byteField", "=", "999")])?;
 
         let mut stream = hudi_table.read_stream(&options).await.unwrap();
@@ -5846,7 +5847,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_with_incremental_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let batches = hudi_table
             .read(
                 &ReadOptions::new()
@@ -5861,7 +5862,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_dispatches_on_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         // Default: Snapshot.
         let snapshot = hudi_table.read(&ReadOptions::new()).await.unwrap();
@@ -5889,7 +5890,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_stream_errors_on_incremental() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let result = hudi_table
             .read_stream(&ReadOptions::new().with_query_type(QueryType::Incremental))
             .await;
@@ -5905,7 +5906,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_slices_dispatches_on_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let snapshot_slices = hudi_table
             .get_file_slices(&ReadOptions::new())
@@ -5928,7 +5929,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new().with_filters([("byteField", ">=", "20")])?;
 
         let mut eager = hudi_table.get_file_slices(&options).await?;
@@ -5993,7 +5994,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         assert!(hudi_table.is_metadata_table_enabled());
 
         let mut eager = hudi_table.get_file_slices(&ReadOptions::new()).await?;
@@ -6054,7 +6055,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(EARLIEST_START_TIMESTAMP);
@@ -6075,7 +6076,7 @@ mod tests {
         // malformed value must surface as `TimestampParsingError` rather than
         // silently being treated as "latest" or sliced into a no-op result.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new().with_as_of_timestamp("not-a-timestamp");
 
         let snapshot_err = hudi_table.read(&options).await.unwrap_err();
@@ -6100,7 +6101,7 @@ mod tests {
         // mutating the table. Here we set the per-read StartTimestamp
         // via hudi_options on a snapshot read; the read should still succeed.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options =
             ReadOptions::new().with_hudi_option(HudiReadConfig::StartTimestamp.as_ref(), "0");
         let batches = hudi_table.read(&options).await.unwrap();
@@ -6113,7 +6114,7 @@ mod tests {
         // returns different slice sets. Splitter behavior is covered by
         // util::collection::split_into_chunks tests.
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         // before replacecommit
         let second_latest_timestamp = "20250121000656060";
@@ -6151,7 +6152,7 @@ mod tests {
     async fn hudi_table_get_file_slices_as_of_timestamps() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
 
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(&ReadOptions::new())
             .await
@@ -6165,7 +6166,7 @@ mod tests {
         );
 
         // as of the latest timestamp
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(&ReadOptions::new().with_as_of_timestamp("20240418173551906"))
             .await
@@ -6179,7 +6180,7 @@ mod tests {
         );
 
         // as of just smaller than the latest timestamp
-        let hudi_table = Table::new_with_options(base_url.path(), empty_options())
+        let hudi_table = Table::new_with_options(base_url.as_str(), empty_options())
             .await
             .unwrap();
         let file_slices = hudi_table
@@ -6195,7 +6196,7 @@ mod tests {
         );
 
         // as of non-exist old timestamp
-        let hudi_table = Table::new_with_options(base_url.path(), empty_options())
+        let hudi_table = Table::new_with_options(base_url.as_str(), empty_options())
             .await
             .unwrap();
         let file_slices = hudi_table
@@ -6214,7 +6215,7 @@ mod tests {
     #[tokio::test]
     async fn empty_hudi_table_get_file_slices_incremental() {
         let base_url = SampleTable::V6Empty.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(
                 &ReadOptions::new()
@@ -6229,7 +6230,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_slices_incremental() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let mut file_slices = hudi_table
             .get_file_slices(
                 &ReadOptions::new()
@@ -6307,7 +6308,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_paths_for_simple_keygen_non_hive_style() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         assert_eq!(hudi_table.timeline.completed_commits.len(), 2);
 
         let partition_filters = &[];
@@ -6353,7 +6354,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_paths_for_complex_keygen_hive_style() {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         assert_eq!(hudi_table.timeline.completed_commits.len(), 2);
 
         let partition_filters = &[];
@@ -6404,7 +6405,7 @@ mod tests {
     async fn test_get_or_init_estimator_returns_none_for_non_parquet_format() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [
                 (BaseFileFormat.as_ref(), BaseFileFormatValue::HFile.as_ref()),
                 (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -6419,7 +6420,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_or_init_estimator_retries_after_early_timestamp_without_sample() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         // No completed commits at or before this timestamp, so no sample file can be found.
         let early_ts = "19700101000000";
@@ -6438,7 +6439,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_single_file_estimates_exact_num_records() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         assert_eq!(file_slices.len(), 1);
@@ -6738,7 +6739,7 @@ mod tests {
 
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
 
-        let unbounded = Table::new(base_url.path()).await.unwrap();
+        let unbounded = Table::new(base_url.as_str()).await.unwrap();
         let expected = unbounded
             .read(&ReadOptions::new())
             .await
@@ -6750,7 +6751,7 @@ mod tests {
 
         // A ceiling of one serialises the reads and must not change the answer.
         let serial = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "1")],
         )
         .await
@@ -6771,7 +6772,7 @@ mod tests {
         // A ceiling of zero would stall the fan-out forever. It never reaches it:
         // the value is rejected when the read resolves its options.
         let zero = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "0")],
         )
         .await
@@ -6872,7 +6873,7 @@ mod tests {
         use hudi_test::SampleTable;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let inputs = table.timeline.completion_gate_inputs();
         assert!(
@@ -7305,7 +7306,7 @@ mod tests {
         use crate::config::read::HudiReadConfig;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::AsOfTimestamp.as_ref(), "20240101000000000")],
         )
         .await
@@ -7339,7 +7340,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_with_sample_mdt_table() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let stats = table.compute_table_stats(None).await;
@@ -7356,7 +7357,7 @@ mod tests {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.base_file_column_stats_configured().unwrap());
         let schema = table.get_schema_with_meta_fields().await.unwrap();
         let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -7372,7 +7373,7 @@ mod tests {
         let mut bounds_checked = 0;
         for (slice, columns) in slices.iter().zip(&stats) {
             let path = slice.base_file_relative_path().unwrap().unwrap();
-            let file = std::fs::File::open(PathBuf::from(base_url.path()).join(&path)).unwrap();
+            let file = std::fs::File::open(base_url.to_file_path().unwrap().join(&path)).unwrap();
             let reader = ParquetRecordBatchReaderBuilder::try_new(file)
                 .unwrap()
                 .build()
@@ -7425,7 +7426,7 @@ mod tests {
     #[tokio::test]
     async fn test_base_file_column_stats_of_a_repeated_slice() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let slice = table.get_file_slices(&ReadOptions::new()).await.unwrap()[0].clone();
         let single = table
             .base_file_column_stats(std::slice::from_ref(&slice))
@@ -7454,7 +7455,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_base_file_column_stats_is_none_without_the_column_stats_partition() {
-        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().as_str())
             .await
             .unwrap();
         let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -7470,7 +7471,7 @@ mod tests {
     #[tokio::test]
     async fn test_base_file_column_stats_of_no_slices_is_empty() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let stats = table.base_file_column_stats(&[]).await.unwrap();
         assert_eq!(stats.map(|stats| stats.len()), Some(0));
     }
@@ -7690,7 +7691,7 @@ mod tests {
     /// column is looked up.
     #[tokio::test]
     async fn test_column_stats_lookup_columns_without_an_index_definition_is_none() {
-        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().as_str())
             .await
             .unwrap();
         let schema = table.get_schema_with_meta_fields().await.unwrap();
@@ -7707,7 +7708,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_estimates_rows_per_base_file() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let (estimated_rows, _) = table.compute_table_stats(None).await.unwrap();
 
         let partition_schema = table.get_partition_schema().await.unwrap();
@@ -7745,7 +7746,7 @@ mod tests {
     async fn test_compute_table_stats_returns_none_when_base_file_extension_does_not_match() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [
                 (BaseFileFormat.as_ref(), BaseFileFormatValue::HFile.as_ref()),
                 (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -7760,7 +7761,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_without_mdt() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(!table.is_metadata_table_enabled());
 
         let stats = table.compute_table_stats(None).await;
@@ -7770,7 +7771,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_returns_none_for_incremental() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -7784,7 +7785,7 @@ mod tests {
     #[tokio::test]
     async fn test_clone_table_with_mdt() {
         let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let cloned = table.clone();
@@ -7806,9 +7807,10 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_falls_back_to_storage_when_metadata_table_init_fails() {
         let base_url = SampleTable::V9TxnsSimpleNometa.url_to_cow();
-        let table = Table::new_with_options(base_url.path(), [("hoodie.metadata.enable", "true")])
-            .await
-            .unwrap();
+        let table =
+            Table::new_with_options(base_url.as_str(), [("hoodie.metadata.enable", "true")])
+                .await
+                .unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -7818,7 +7820,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_with_mdt() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         // This exercises the MDT code path in get_file_slices_inner:
@@ -8332,7 +8334,7 @@ mod tests {
     }
 
     fn local_path(table: &Table, relative_path: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(table.base_url().path()).join(relative_path)
+        table.base_url().to_file_path().unwrap().join(relative_path)
     }
 
     async fn drain(
@@ -8563,12 +8565,13 @@ mod tests {
     async fn a_read_fetches_the_latest_commit_metadata_once() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
-        for base_uri in [
-            SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh(),
-            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
-        ] {
+        // Keep the fresh extraction alive for the whole loop; a bare temporary
+        // would be dropped before its directory is read.
+        let cow_fresh = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let mor_cached = SampleTable::V9TxnsSimpleMeta.path_to_mor_avro();
+        for base_uri in [cow_fresh.as_str(), mor_cached.as_str()] {
             let recording = record_storage_requests(std::time::Duration::ZERO, false);
-            let table = Table::new(&base_uri).await?;
+            let table = Table::new(base_uri).await?;
             let batches = table.read(&ReadOptions::new()).await?;
             let requests = recording.log.requests();
             drop(recording);
@@ -9214,7 +9217,10 @@ mod tests {
             (SampleTable::V9LanceTxnsSimple, ("txn_ts", ">=", "0")),
         ] {
             let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
-            let table = Table::new(&sample.path_to_cow_fresh()).await?;
+            // Keep the fresh extraction alive for this iteration; a bare
+            // temporary would delete its directory before the table is planned.
+            let fresh = sample.path_to_cow_fresh();
+            let table = Table::new(fresh.as_str()).await?;
             let options = ReadOptions::new().with_filters([filter])?;
             let plan_start = std::time::Instant::now();
             let file_slices = table.get_file_slices(&options).await?;

@@ -1224,7 +1224,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_rejects_option_conflicting_with_table_properties() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "MERGE_ON_READ");
 
         let Err(err) = builder.build().await else {
@@ -1239,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_accepts_option_matching_table_properties() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "COPY_ON_WRITE");
 
         assert!(builder.build().await.is_ok(), "first build");
@@ -1252,7 +1252,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_with_resolved_options_skips_conflict_check() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "MERGE_ON_READ");
 
         assert!(builder.build_with_resolved_options().await.is_ok());
@@ -1265,12 +1265,12 @@ mod tests {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let ordering_key = HudiTableConfig::OrderingFields.as_ref();
 
-        let mut same = TableBuilder::from_base_uri(base_url.path())
+        let mut same = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option(ordering_key, "longField");
         assert!(same.build().await.is_ok());
 
-        let mut different =
-            TableBuilder::from_base_uri(base_url.path()).with_hudi_option(ordering_key, "intField");
+        let mut different = TableBuilder::from_base_uri(base_url.as_str())
+            .with_hudi_option(ordering_key, "intField");
         assert!(different.build().await.is_err());
     }
 
@@ -1436,7 +1436,7 @@ mod tests {
     /// A private copy of `table` whose `hoodie.properties` the store stamped a
     /// day ago and whose timeline files it stamped since, as on a table that has
     /// committed after its properties last changed.
-    fn table_with_settled_properties(table: hudi_test::SampleTable) -> String {
+    fn table_with_settled_properties(table: hudi_test::SampleTable) -> hudi_test::FreshTable {
         let base_uri = table.path_to_cow_fresh();
         let hoodie = PathBuf::from(&base_uri).join(".hoodie");
         let now = std::time::SystemTime::now();
