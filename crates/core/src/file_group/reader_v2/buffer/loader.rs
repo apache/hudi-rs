@@ -49,7 +49,7 @@ use crate::file_group::reader_v2::log_record_reader::{
 use crate::file_group::reader_v2::merged_log_record_reader::HoodieMergedLogRecordReader;
 use crate::file_group::reader_v2::metadata_merger::resolve_custom_merger;
 use crate::file_group::reader_v2::read_stats::HoodieReadStats;
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 use crate::storage::Storage;
 use arrow_array::RecordBatch;
@@ -167,16 +167,7 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
         reader_parameters: &ReaderParameters,
         read_stats: &mut HoodieReadStats,
     ) -> Result<RecordBufferLoadResult> {
-        // Use merge mode from reader context directly (mirrors Java:
-        // readerContext.getMergeMode()). Normalize to upper-case so the gate
-        // below, the record-merger factory (reached via the buffer), and the
-        // schema handler (which already compares case-insensitively) agree on
-        // one spelling — Java's `getMergeMode` is likewise case-insensitive.
-        let merge_mode = if reader_context.merge_mode.is_empty() {
-            "COMMIT_TIME_ORDERING".to_string()
-        } else {
-            reader_context.merge_mode.to_uppercase()
-        };
+        let merge_mode = reader_context.merge_mode;
 
         // Guard: COMMIT_TIME_ORDERING and EVENT_TIME_ORDERING are supported on the
         // MOR scan path. This is the single chokepoint where the configured merge
@@ -189,22 +180,24 @@ impl FileGroupRecordBufferLoader for DefaultFileGroupRecordBufferLoader {
         // this crate implements; the same resolution decides the schema handler's
         // gate and the record-merger factory's, so all three agree or all three
         // refuse.
-        match merge_mode.as_str() {
-            "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING" => {}
-            "CUSTOM" if resolve_custom_merger(&reader_context.table_config).is_some() => {}
-            unsupported => {
+        match merge_mode {
+            MergeMode::CommitTimeOrdering | MergeMode::EventTimeOrdering => {}
+            MergeMode::Custom if resolve_custom_merger(&reader_context.table_config).is_some() => {}
+            MergeMode::Custom => {
                 return Err(crate::error::CoreError::ReadFileSliceError(format!(
-                    "Unsupported merge mode: '{unsupported}'. Only COMMIT_TIME_ORDERING, \
+                    "Unsupported merge mode: '{}'. Only COMMIT_TIME_ORDERING, \
                      EVENT_TIME_ORDERING, and CUSTOM with a supported payload class are \
-                     supported (MOR scan path)."
+                     supported (MOR scan path).",
+                    merge_mode.as_ref(),
                 )));
             }
         }
 
         log::debug!(
-            "[DefaultFileGroupRecordBufferLoader] getRecordBuffer: merge_mode={merge_mode} \
+            "[DefaultFileGroupRecordBufferLoader] getRecordBuffer: merge_mode={} \
              record_key_field={} ordering_fields={:?} \
              log_files={} latest_commit_time={}",
+            merge_mode.as_ref(),
             reader_context.record_key_field(),
             reader_context.ordering_field_names(),
             input_split.log_file_paths.len(),
@@ -390,9 +383,9 @@ mod tests {
 
     /// A context and split that reach the strategy gate without needing storage:
     /// every branch asserted below returns before the log scan.
-    fn context_with(merge_mode: &str) -> ReaderContext {
+    fn context_with(merge_mode: MergeMode) -> ReaderContext {
         let mut ctx = ReaderContext::empty();
-        ctx.merge_mode = merge_mode.to_string();
+        ctx.merge_mode = merge_mode;
         ctx
     }
 
@@ -430,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_record_buffer_unsupported_merge_mode_is_refused_by_name() {
         let err = load_err(
-            context_with("CUSTOM"),
+            context_with(MergeMode::Custom),
             ReaderParameters::default(),
             "CUSTOM must be refused",
         )
@@ -441,31 +434,14 @@ mod tests {
         );
     }
 
-    /// The mode is matched case-insensitively, so a table spelling it in lower
-    /// case is not mistaken for an unsupported one.
-    #[tokio::test]
-    async fn test_get_record_buffer_merge_mode_is_case_insensitive() {
-        // Reaches the log scan (and fails there on a missing file) rather than
-        // being refused at the gate — which is what distinguishes "accepted" from
-        // "rejected" without needing a real log file.
-        let err = load_err(
-            context_with("event_time_ordering"),
-            ReaderParameters::default(),
-            "the fixture log file does not exist",
-        )
-        .await;
-        assert!(
-            !err.to_string().contains("Unsupported merge mode"),
-            "a lower-case mode must pass the gate, got: {err}"
-        );
-    }
-
     /// An unset merge mode is commit-time ordering, matching what a table that
     /// declares nothing gets elsewhere; it must not be read as unsupported.
     #[tokio::test]
     async fn test_get_record_buffer_empty_merge_mode_defaults_to_commit_time() {
+        let ctx = ReaderContext::empty();
+        assert_eq!(ctx.merge_mode, MergeMode::CommitTimeOrdering);
         let err = load_err(
-            context_with(""),
+            ctx,
             ReaderParameters::default(),
             "the fixture log file does not exist",
         )
@@ -485,7 +461,7 @@ mod tests {
             ..Default::default()
         };
         let err = load_err(
-            context_with("COMMIT_TIME_ORDERING"),
+            context_with(MergeMode::CommitTimeOrdering),
             params,
             "sort_output must be refused",
         )

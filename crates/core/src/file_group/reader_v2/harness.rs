@@ -32,7 +32,7 @@ use crate::file_group::reader_v2::MAX_INSTANT_TIME;
 use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
 use crate::file_group::reader_v2::input_split::InputSplit;
 use crate::file_group::reader_v2::read_stats::HoodieReadStats;
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
 use crate::storage::{RowFilterBuilder, Storage};
@@ -159,8 +159,8 @@ pub struct FgReaderCase {
     /// When Some, the output schema's column names must equal this exactly
     /// (proves projection stripped merge-internal fields).
     pub expect_output_columns: Option<&'static [&'static str]>,
-    /// Override the merge mode (default "COMMIT_TIME_ORDERING").
-    pub merge_mode: Option<&'static str>,
+    /// Override the merge mode (default `CommitTimeOrdering`).
+    pub merge_mode: Option<MergeMode>,
     /// Override the latest-commit-time watermark (default far-future sentinel
     /// [`MAX_INSTANT_TIME`]). Matches Java: log blocks whose INSTANT_TIME
     /// header is `> latest_commit_time` are future blocks and excluded.
@@ -518,10 +518,7 @@ fn base_reader_context(case: &FgReaderCase, has_log_files: bool) -> ReaderContex
         .latest_commit_time
         .unwrap_or(MAX_INSTANT_TIME)
         .to_string();
-    reader_context.merge_mode = case
-        .merge_mode
-        .unwrap_or("COMMIT_TIME_ORDERING")
-        .to_string();
+    reader_context.merge_mode = case.merge_mode.unwrap_or(MergeMode::CommitTimeOrdering);
     reader_context.instant_range = case.instant_range.map(|f| f());
     reader_context.table_config.insert(
         HudiTableConfig::OrderingFields.as_ref().to_string(),

@@ -86,7 +86,7 @@ pub(crate) fn resolve_reader_context(
     Ok(ReaderContext {
         table_path,
         latest_commit_time,
-        merge_mode: merge_mode.as_ref().to_string(),
+        merge_mode,
         base_file_format: base_file_format.as_ref().to_string(),
         has_log_files,
         instant_range: Some(instant_range),
@@ -227,6 +227,9 @@ pub(crate) const RECORD_MERGE_STRATEGY_ID_KEYS: [&str; 2] = [
     "hoodie.record.merge.strategy.id",
     "hoodie.compaction.record.merger.strategy",
 ];
+
+/// Payload-class config keys, checked in Java `HoodieRecordPayload.getPayloadClassName`
+/// order (write class, then persisted table-config classes).
 pub(crate) const PAYLOAD_CLASS_KEYS: [&str; 3] = [
     "hoodie.compaction.payload.class",
     "hoodie.datasource.write.payload.class",
@@ -234,8 +237,12 @@ pub(crate) const PAYLOAD_CLASS_KEYS: [&str; 3] = [
 ];
 
 /// The strategy ids Hudi assigns to its built-in mergers.
-const EVENT_TIME_STRATEGY_ID: &str = "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5";
-const COMMIT_TIME_STRATEGY_ID: &str = "ce9acb64-bde0-424c-9b91-f6ebba25356d";
+pub(crate) const EVENT_TIME_STRATEGY_ID: &str = "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5";
+pub(crate) const COMMIT_TIME_STRATEGY_ID: &str = "ce9acb64-bde0-424c-9b91-f6ebba25356d";
+
+/// Java's `HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID`: the strategy id
+/// that defers the merge to the payload class rather than naming a merger.
+pub(crate) const PAYLOAD_BASED_STRATEGY_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Payload classes that imply one of the built-in orderings.
 const EVENT_TIME_PAYLOADS: [&str; 2] = [
@@ -516,7 +523,7 @@ mod tests {
         options.push(("hoodie.record.merge.mode".to_string(), "CUSTOM".to_string()));
         let ctx =
             resolve_reader_context(&HudiConfigs::new(options), false, /* base */ None).unwrap();
-        assert_eq!(ctx.merge_mode, "COMMIT_TIME_ORDERING");
+        assert_eq!(ctx.merge_mode.as_ref(), "COMMIT_TIME_ORDERING");
     }
 
     /// The same table is still refused once log files make a merge real, and
@@ -545,7 +552,7 @@ mod tests {
         ));
         let configs = HudiConfigs::new(options);
         let ctx = resolve_reader_context(&configs, false, /* base */ None).unwrap();
-        assert_eq!(ctx.merge_mode, "COMMIT_TIME_ORDERING");
+        assert_eq!(ctx.merge_mode.as_ref(), "COMMIT_TIME_ORDERING");
 
         let err = resolve_reader_context(&configs, true, /* base */ None).unwrap_err();
         assert!(
@@ -867,7 +874,10 @@ mod tests {
 
         let ctx = resolve_reader_context(&configs, true, /* base */ None).unwrap();
 
-        assert_eq!(ctx.merge_mode, MergeMode::EventTimeOrdering.as_ref());
+        assert_eq!(
+            ctx.merge_mode.as_ref(),
+            MergeMode::EventTimeOrdering.as_ref()
+        );
     }
 
     /// With nothing else set, the ordering field decides — and its absence
@@ -883,7 +893,10 @@ mod tests {
 
         let ctx = resolve_reader_context(&configs, true, /* base */ None).unwrap();
 
-        assert_eq!(ctx.merge_mode, MergeMode::CommitTimeOrdering.as_ref());
+        assert_eq!(
+            ctx.merge_mode.as_ref(),
+            MergeMode::CommitTimeOrdering.as_ref()
+        );
     }
 
     /// Whether meta fields are populated says nothing about how records merge.
@@ -900,7 +913,10 @@ mod tests {
 
         let ctx = resolve_reader_context(&configs, true, /* base */ None).unwrap();
 
-        assert_eq!(ctx.merge_mode, MergeMode::EventTimeOrdering.as_ref());
+        assert_eq!(
+            ctx.merge_mode.as_ref(),
+            MergeMode::EventTimeOrdering.as_ref()
+        );
     }
 
     /// The inputs Hudi actually writes, and what each implies. Mirrors the cases
@@ -1032,7 +1048,10 @@ mod tests {
         let ctx =
             resolve_reader_context(&HudiConfigs::new(options), true, /* base */ None).unwrap();
 
-        assert_eq!(ctx.merge_mode, MergeMode::CommitTimeOrdering.as_ref());
+        assert_eq!(
+            ctx.merge_mode.as_ref(),
+            MergeMode::CommitTimeOrdering.as_ref()
+        );
     }
 
     /// A table with its own merger is refused rather than merged as if it had
@@ -1052,6 +1071,38 @@ mod tests {
         assert!(
             err.to_string().contains("merger of its own"),
             "error should say why, got: {err}"
+        );
+    }
+
+    /// Java's `getMergeMode` is case-insensitive.
+    #[test]
+    fn a_lowercase_merge_mode_is_accepted() {
+        let mut options = minimal_configs();
+        options.push((
+            RECORD_MERGE_MODE.to_string(),
+            "commit_time_ordering".to_string(),
+        ));
+        assert_eq!(
+            resolve_merge_mode(&HudiConfigs::new(options)).unwrap(),
+            MergeMode::CommitTimeOrdering
+        );
+    }
+
+    /// A merge mode Hudi does not define is refused by name.
+    #[test]
+    fn refuses_an_unsupported_merge_mode() {
+        let mut options = minimal_configs();
+        options.push((
+            RECORD_MERGE_MODE.to_string(),
+            "UNKNOWN_ORDERING".to_string(),
+        ));
+        let configs = HudiConfigs::new(options);
+
+        let err = resolve_merge_mode(&configs).unwrap_err();
+
+        assert!(
+            matches!(&err, CoreError::Unsupported(m) if m.contains("UNKNOWN_ORDERING")),
+            "the error must name the mode it refused, got: {err}"
         );
     }
 }

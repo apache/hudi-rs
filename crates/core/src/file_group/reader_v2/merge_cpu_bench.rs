@@ -80,7 +80,7 @@ use crate::file_group::log_file::log_format::LogFormatVersion;
 use crate::file_group::reader_v2::buffer::HoodieFileGroupRecordBuffer;
 use crate::file_group::reader_v2::buffer::key_based::KeyBasedFileGroupRecordBuffer;
 use crate::file_group::reader_v2::merge_iterator::{FileGroupMergeStream, new_stream_stats_handle};
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
 use crate::file_group::record_batches::RecordBatches;
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
@@ -89,7 +89,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-const MERGE_MODE: &str = "COMMIT_TIME_ORDERING";
+const MERGE_MODE: MergeMode = MergeMode::CommitTimeOrdering;
 
 /// Base rows shared by every case, so per-chunk figures stay comparable across them.
 const TOTAL_ROWS: usize = 262_144;
@@ -176,7 +176,7 @@ fn build_buffer(schema: &SchemaRef) -> KeyBasedFileGroupRecordBuffer {
         )
         .unwrap();
     ctx.schema_handler = handler;
-    KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), MERGE_MODE.to_string(), false).unwrap()
+    KeyBasedFileGroupRecordBuffer::new(Arc::new(ctx), MERGE_MODE, false).unwrap()
 }
 
 struct Case {

@@ -419,7 +419,7 @@ impl HoodieFileGroupReader {
             reader_context.ordering_field_names(),
             &reader_context.table_config,
             has_instant_range,
-            &reader_context.merge_mode,
+            reader_context.merge_mode,
         )?;
 
         // Schema-on-read (InternalSchema) evolution is not supported in hudi-rs.
@@ -1898,6 +1898,7 @@ mod tests {
     use super::*;
     use crate::config::HudiConfigs;
     use crate::config::table::HudiTableConfig;
+    use crate::file_group::reader_v2::reader_context::MergeMode;
     use crate::storage::util::parse_uri;
     use arrow_array::Array;
     use std::collections::HashMap;
@@ -2037,7 +2038,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         reader_context.rebuild_record_context(String::new());
 
         let mut reader = HoodieFileGroupReader::new(
@@ -2583,7 +2584,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         // Trigger condition: table has bootstrap base files (skeleton/data split).
         reader_context.needs_bootstrap_merge = true;
         reader_context.rebuild_record_context(String::new());
@@ -2639,7 +2640,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         // Trigger condition: table opts into schema-on-read / InternalSchema.
         reader_context.table_config.insert(
             "hoodie.schema.on.read.enable".to_string(),
@@ -2693,7 +2694,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         // Trigger: virtual keys (no meta fields) + a multi-field record key.
         reader_context.table_config.insert(
             "hoodie.populate.meta.fields".to_string(),
@@ -2746,7 +2747,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         // Multi-field (comma-separated) precombine is supported: RecordContext splits
         // it into ordering_field_names and get_ordering_values builds a composite
         // ordering value per row — no silent first-field-only degradation, so
@@ -2911,7 +2912,7 @@ mod tests {
         let mut reader_context = ReaderContext::empty();
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-        reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+        reader_context.merge_mode = MergeMode::CommitTimeOrdering;
         // Set on purpose: the knob sizes base-file-only slices and slices under
         // the vectorized position-based merge, and has NO effect on a key-based
         // merge. The chunk assertions in the test below are what hold that,
@@ -2936,7 +2937,7 @@ mod tests {
                 &[],
                 &reader_context.table_config,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         reader_context.schema_handler = handler;
@@ -3729,7 +3730,7 @@ mod tests {
             let mut reader_context = ReaderContext::empty();
             reader_context.latest_commit_time =
                 crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-            reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+            reader_context.merge_mode = MergeMode::CommitTimeOrdering;
             reader_context.table_config.insert(
                 HudiTableConfig::OrderingFields.as_ref().to_string(),
                 "ts".to_string(),
@@ -3823,7 +3824,7 @@ mod tests {
             let mut reader_context = ReaderContext::empty();
             reader_context.latest_commit_time =
                 crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
-            reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+            reader_context.merge_mode = MergeMode::CommitTimeOrdering;
             reader_context.instant_range = range;
             reader_context.table_config.insert(
                 HudiTableConfig::OrderingFields.as_ref().to_string(),

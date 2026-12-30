@@ -404,6 +404,7 @@ mod tests {
     use crate::file_group::reader_v2::MAX_INSTANT_TIME;
     use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
     use crate::file_group::reader_v2::input_split::InputSplit;
+    use crate::file_group::reader_v2::reader_context::MergeMode;
     use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
     use crate::file_group::reader_v2::resolver::resolve_reader_context;
     use crate::hfile::{BlockIndexEntry, Key};
@@ -603,7 +604,8 @@ mod tests {
             resolve_reader_context(&configs, /* has_log_files */ true, Some(&base))?;
         context.rebuild_record_context(MDT_FILES_PARTITION.to_string());
         assert_eq!(
-            context.merge_mode, "CUSTOM",
+            context.merge_mode,
+            MergeMode::Custom,
             "the metadata table's own merge mode must reach the reader"
         );
 

@@ -256,6 +256,7 @@ impl BufferedRecordMerger for CommitTimeRecordMerger {
 use crate::file_group::reader_v2::metadata_merger::{
     CustomMerger, MetadataPayloadMerger, resolve_custom_merger,
 };
+use crate::file_group::reader_v2::reader_context::MergeMode;
 
 /// Factory for creating `BufferedRecordMerger` instances.
 ///
@@ -265,34 +266,28 @@ pub struct BufferedRecordMergerFactory;
 impl BufferedRecordMergerFactory {
     /// Create a merger for the table's merge mode.
     ///
-    /// - `"COMMIT_TIME_ORDERING"` → `CommitTimeRecordMerger` (last writer wins)
-    /// - `"EVENT_TIME_ORDERING"` → `EventTimeRecordMerger` (ordering value comparison)
-    /// - `"CUSTOM"` → the merger its payload class names, if this crate has one
-    /// - Others → Error
+    /// - `CommitTimeOrdering` → `CommitTimeRecordMerger` (last writer wins)
+    /// - `EventTimeOrdering` → `EventTimeRecordMerger` (ordering value comparison)
+    /// - `Custom` → the merger its payload class names, if this crate has one
     ///
     /// A CUSTOM table whose payload has no merger here keeps erroring rather than
     /// being merged by an ordering rule it did not ask for, which is why the table
     /// config is a parameter: the merge mode alone cannot decide it.
     pub fn create_with(
-        merge_mode: &str,
+        merge_mode: MergeMode,
         table_config: &std::collections::HashMap<String, String>,
     ) -> Result<Box<dyn BufferedRecordMerger>> {
         match merge_mode {
-            "COMMIT_TIME_ORDERING" => Ok(Box::new(CommitTimeRecordMerger)),
-            "EVENT_TIME_ORDERING" => Ok(Box::new(EventTimeRecordMerger)),
-            _ if merge_mode.eq_ignore_ascii_case("CUSTOM") => {
-                match resolve_custom_merger(table_config) {
-                    Some(CustomMerger::MetadataPayload) => Ok(Box::new(MetadataPayloadMerger)),
-                    None => Err(crate::error::CoreError::ReadFileSliceError(
-                        "CUSTOM merge mode names a payload class this crate does not \
+            MergeMode::CommitTimeOrdering => Ok(Box::new(CommitTimeRecordMerger)),
+            MergeMode::EventTimeOrdering => Ok(Box::new(EventTimeRecordMerger)),
+            MergeMode::Custom => match resolve_custom_merger(table_config) {
+                Some(CustomMerger::MetadataPayload) => Ok(Box::new(MetadataPayloadMerger)),
+                None => Err(crate::error::CoreError::ReadFileSliceError(
+                    "CUSTOM merge mode names a payload class this crate does not \
                          implement a merger for."
-                            .to_string(),
-                    )),
-                }
-            }
-            unsupported => Err(crate::error::CoreError::ReadFileSliceError(format!(
-                "Unsupported merge mode for record merger: '{unsupported}'"
-            ))),
+                        .to_string(),
+                )),
+            },
         }
     }
 }
@@ -833,7 +828,7 @@ mod tests {
     #[test]
     fn test_factory_commit_time_ordering() {
         let merger = BufferedRecordMergerFactory::create_with(
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
             &std::collections::HashMap::new(),
         )
         .unwrap();
@@ -847,7 +842,7 @@ mod tests {
     #[test]
     fn test_factory_event_time_ordering() {
         let merger = BufferedRecordMergerFactory::create_with(
-            "EVENT_TIME_ORDERING",
+            MergeMode::EventTimeOrdering,
             &std::collections::HashMap::new(),
         )
         .unwrap();

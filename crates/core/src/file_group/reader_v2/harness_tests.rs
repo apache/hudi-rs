@@ -36,7 +36,7 @@ use crate::file_group::reader_v2::MAX_INSTANT_TIME;
 use crate::file_group::reader_v2::engine::HoodieFileGroupReader;
 use crate::file_group::reader_v2::input_split::InputSplit;
 use crate::file_group::reader_v2::read_stats::HoodieReadStats;
-use crate::file_group::reader_v2::reader_context::ReaderContext;
+use crate::file_group::reader_v2::reader_context::{MergeMode, ReaderContext};
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
 use crate::timeline::selector::InstantRange;
@@ -286,7 +286,7 @@ fg_case_test!(
         ],
         schema: SchemaSpec::Projection(requested_uuid_rider()),
         expect_output_columns: Some(&["uuid", "rider"]),
-        merge_mode: Some("EVENT_TIME_ORDERING"),
+        merge_mode: Some(MergeMode::EventTimeOrdering),
         expected: Expected::Rows {
             sort_key: "uuid",
             columns: &["uuid", "rider"],
@@ -586,7 +586,7 @@ fn test_component_required_schema_is_pruned_not_full() {
             &[], // no ordering fields for COMMIT_TIME_ORDERING
             &props,
             false,
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
         )
         .unwrap();
 
@@ -673,7 +673,7 @@ fn test_component_cow_required_equals_requested() {
             &[],
             &std::collections::HashMap::new(),
             false,
-            "COMMIT_TIME_ORDERING",
+            MergeMode::CommitTimeOrdering,
         )
         .unwrap();
 
@@ -724,7 +724,7 @@ async fn test_component_builder_uses_reader_context_schema_handler() -> Result<(
 
     let mut reader_context = ReaderContext::empty();
     reader_context.latest_commit_time = MAX_INSTANT_TIME.to_string();
-    reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
+    reader_context.merge_mode = MergeMode::CommitTimeOrdering;
     reader_context.table_config.insert(
         HudiTableConfig::OrderingFields.as_ref().to_string(),
         "ts".to_string(),
@@ -1275,7 +1275,7 @@ fg_case_test!(
         partition: "city=sf",
         base_file: "fee86b18-67b1-4479-b517-075683aeb2d1-0_0-13-33_20260408053032350.parquet",
         log_files: &[".fee86b18-67b1-4479-b517-075683aeb2d1-0_20260408053037787.log.1_0-27-73"],
-        merge_mode: Some("EVENT_TIME_ORDERING"),
+        merge_mode: Some(MergeMode::EventTimeOrdering),
         expected: Expected::Rows {
             sort_key: "id",
             columns: &["id", "name", "age"],
@@ -1298,7 +1298,7 @@ fg_case_test!(
         partition: "city=sf",
         base_file: "fee86b18-67b1-4479-b517-075683aeb2d1-0_0-13-33_20260408053032350.parquet",
         log_files: &[".fee86b18-67b1-4479-b517-075683aeb2d1-0_20260408053037787.log.1_0-27-73"],
-        merge_mode: Some("CUSTOM"),
+        merge_mode: Some(MergeMode::Custom),
         expected: Expected::ErrContains("Unsupported merge mode"),
         ..Default::default()
     }
@@ -2418,34 +2418,6 @@ fg_case_test!(
         base_file: NONPART_BASE_FILE,
         log_files: NONPART_LOG_FILES,
         latest_commit_time: Some(""),
-        expected: Expected::Rows {
-            sort_key: "id",
-            columns: &["id", "name", "price"],
-            rows: &[
-                &["3", "C", "30.0"],
-                &["4", "D2", "45.0"],
-                &["5", "E2", "55.0"],
-                &["6", "F2", "65.0"],
-            ],
-        },
-        ..Default::default()
-    }
-);
-
-// A lowercase merge mode must be accepted (Java's getMergeMode is
-// case-insensitive). Poison: without the loader upper-casing merge_mode, the
-// schema handler would accept "commit_time_ordering" (eq_ignore_ascii_case) but
-// the loader gate's exact match would reject it with "Unsupported merge mode",
-// failing a semantically-supported read. With normalization the full merge runs.
-fg_case_test!(
-    harness_merge_mode_lowercase_accepted,
-    FgReaderCase {
-        name: "merge_mode_lowercase_accepted",
-        fixture: QuickstartTripsTable::V9MorNonpart3Commits,
-        partition: "",
-        base_file: NONPART_BASE_FILE,
-        log_files: NONPART_LOG_FILES,
-        merge_mode: Some("commit_time_ordering"),
         expected: Expected::Rows {
             sort_key: "id",
             columns: &["id", "name", "price"],

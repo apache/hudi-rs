@@ -29,6 +29,7 @@ use crate::expr::variant::VariantProjection;
 use crate::file_group::reader_v2::delete_context::DeleteContext;
 use crate::file_group::reader_v2::metadata_merger::{CustomMerger, resolve_custom_merger};
 use crate::file_group::reader_v2::output_converter::{OutputConverter, ProjectionConverter};
+use crate::file_group::reader_v2::reader_context::MergeMode;
 use crate::schema::avro_schema_utils::are_schemas_projection_equivalent;
 use crate::util::arrow::nested_field;
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -197,7 +198,7 @@ impl FileGroupReaderSchemaHandler {
     /// * `ordering_field_names` — Precombine/ordering field names.
     /// * `delete_context` — Delete detection context.
     /// * `has_instant_range` — Whether an instant range filter is active.
-    /// * `merge_mode` — The merge mode string (e.g. "COMMIT_TIME_ORDERING").
+    /// * `merge_mode` — How versions of a record merge.
     pub fn generate_required_schema(
         &self,
         has_log_files: bool,
@@ -205,7 +206,7 @@ impl FileGroupReaderSchemaHandler {
         ordering_field_names: &[String],
         delete_context: &DeleteContext,
         has_instant_range: bool,
-        merge_mode: &str,
+        merge_mode: MergeMode,
     ) -> Result<Option<SchemaRef>> {
         // The base schema to start from: requested_schema, or data_schema as fallback.
         let Some(base_schema) = self.requested_schema.as_ref().or(self.data_schema.as_ref()) else {
@@ -242,10 +243,10 @@ impl FileGroupReaderSchemaHandler {
         // merger this crate implements, which `prepare_required_schema` resolved
         // into `custom_merger`. Any other CUSTOM table is refused loudly rather
         // than merged by an ordering rule it did not ask for. Reachable via table
-        // config (the merge-mode string flows in from the reader context at
+        // config (the merge mode flows in from the reader context at
         // construction time, before the loader's merge-mode gate). Mirrors Java
         // lines 209-213, which delegate the same decision to the record merger.
-        if merge_mode.eq_ignore_ascii_case("CUSTOM") && self.custom_merger.is_none() {
+        if merge_mode == MergeMode::Custom && self.custom_merger.is_none() {
             return Err(CoreError::Unsupported(
                 "CUSTOM merge mode is supported only for a payload class this crate \
                  implements a merger for."
@@ -272,7 +273,7 @@ impl FileGroupReaderSchemaHandler {
 
         // Add ordering/precombine fields only for EVENT_TIME_ORDERING
         // (Java lines 260-263).
-        if merge_mode.eq_ignore_ascii_case("EVENT_TIME_ORDERING") {
+        if merge_mode.is_event_time_ordering() {
             for ordering_field in ordering_field_names {
                 mandatory_field_names.push(ordering_field.as_str());
             }
@@ -340,7 +341,7 @@ impl FileGroupReaderSchemaHandler {
     /// * `ordering_field_names` — Precombine/ordering field names.
     /// * `props` — Table config properties.
     /// * `has_instant_range` — Whether an instant range filter is active.
-    /// * `merge_mode` — The merge mode string.
+    /// * `merge_mode` — How versions of a record merge.
     pub fn prepare_required_schema(
         &mut self,
         has_log_files: bool,
@@ -348,7 +349,7 @@ impl FileGroupReaderSchemaHandler {
         ordering_field_names: &[String],
         props: &std::collections::HashMap<String, String>,
         has_instant_range: bool,
-        merge_mode: &str,
+        merge_mode: MergeMode,
     ) -> Result<()> {
         // Create and store the canonical DeleteContext (Java line 104).
         let delete_context = if let Some(table_schema) = &self.table_schema {
@@ -521,7 +522,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false, // no instant range
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -549,7 +550,7 @@ mod tests {
                 &[],
                 &delete_context,
                 true, // has instant range
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -586,7 +587,7 @@ mod tests {
                 &[],
                 &delete_context,
                 true,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -618,7 +619,7 @@ mod tests {
                 &[], // no ordering fields (COMMIT_TIME_ORDERING)
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -666,7 +667,7 @@ mod tests {
                 &[],
                 &delete_context,
                 true, // has instant range
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -702,7 +703,7 @@ mod tests {
                 &["timestamp".to_string()],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -741,7 +742,7 @@ mod tests {
                 &["timestamp".to_string()],
                 &delete_context,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -780,7 +781,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -824,7 +825,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -859,7 +860,7 @@ mod tests {
                 &["timestamp".to_string()],
                 &delete_context,
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -869,7 +870,7 @@ mod tests {
 
     /// A CUSTOM table whose payload class this crate has no merger for must
     /// return a loud `Err` (not panic), and must not be quietly remapped onto an
-    /// ordering mode. The merge-mode string flows in at reader construction
+    /// ordering mode. The merge mode flows in at reader construction
     /// before the loader's merge-mode gate, so this is the API boundary.
     #[test]
     fn test_custom_merge_mode_with_unknown_payload_returns_err() {
@@ -892,7 +893,7 @@ mod tests {
                 &[],
                 &props,
                 false,
-                "CUSTOM",
+                MergeMode::Custom,
             )
             .expect_err("an unrecognised custom payload must be a loud error");
 
@@ -904,7 +905,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "CUSTOM",
+                MergeMode::Custom,
             )
             .expect_err("CUSTOM merge mode must be a loud error");
         assert!(
@@ -942,7 +943,7 @@ mod tests {
                 &[],
                 &props,
                 false,
-                "CUSTOM",
+                MergeMode::Custom,
             )
             .expect("the metadata payload's merge mode must be admitted");
         assert!(handler.required_schema.is_some());
@@ -971,7 +972,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -1042,7 +1043,7 @@ mod tests {
                 &["timestamp".to_string()],
                 &HashMap::new(),
                 false,
-                "EVENT_TIME_ORDERING",
+                MergeMode::EventTimeOrdering,
             )
             .unwrap();
 
@@ -1084,7 +1085,7 @@ mod tests {
                 &["timestamp".to_string()],
                 &HashMap::new(),
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
 
@@ -1122,7 +1123,7 @@ mod tests {
                 &[],
                 &HashMap::new(),
                 true, // has instant range
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
 
@@ -1170,7 +1171,7 @@ mod tests {
                 &[],
                 &HashMap::new(),
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
 
@@ -1226,7 +1227,7 @@ mod tests {
                 &[],
                 &HashMap::new(),
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         let arrow_land_schema = arrow_land.required_schema.clone().unwrap();
@@ -1245,7 +1246,7 @@ mod tests {
                 &[],
                 &HashMap::new(),
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap();
         assert!(avro_land.reader_schema_json.is_some());
@@ -1309,7 +1310,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -1326,7 +1327,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -1379,7 +1380,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -1445,7 +1446,7 @@ mod tests {
                 &[],
                 &delete_context,
                 false,
-                "COMMIT_TIME_ORDERING",
+                MergeMode::CommitTimeOrdering,
             )
             .unwrap()
             .unwrap();
@@ -1503,7 +1504,7 @@ mod tests {
         ]);
 
         handler
-            .prepare_required_schema(true, &[], &[], &props, false, "CUSTOM")
+            .prepare_required_schema(true, &[], &[], &props, false, MergeMode::Custom)
             .expect("a metadata payload table resolves its merger");
 
         assert!(

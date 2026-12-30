@@ -104,7 +104,7 @@ pub struct ReaderContext {
     pub should_merge_use_record_position: bool,
     pub enable_logical_timestamp_field_repair: bool,
     pub iterator_mode: String,
-    pub merge_mode: String,
+    pub merge_mode: MergeMode,
     pub merge_strategy_id: String,
     pub instant_range: Option<InstantRange>,
     /// Exact selection for log blocks. Base files keep their separate bounds
@@ -253,7 +253,7 @@ impl std::fmt::Debug for ReaderContext {
                 &self.enable_logical_timestamp_field_repair,
             )
             .field("iterator_mode", &self.iterator_mode)
-            .field("merge_mode", &self.merge_mode)
+            .field("merge_mode", &self.merge_mode.as_ref())
             .field("merge_strategy_id", &self.merge_strategy_id)
             .field("instant_range", &self.instant_range)
             .field("record_context", &self.record_context)
@@ -288,10 +288,8 @@ impl ReaderContext {
                     .split_once('.')
                     .is_some_and(|(root, _)| root.eq_ignore_ascii_case(column))
         };
-        matches!(
-            self.merge_mode.as_str(),
-            "COMMIT_TIME_ORDERING" | "EVENT_TIME_ORDERING"
-        ) && self.partial_update_rules() == (None, false)
+        self.merge_mode.uses_builtin_ordering()
+            && self.partial_update_rules() == (None, false)
             && !self
                 .record_key_fields()
                 .iter()
@@ -397,7 +395,7 @@ impl ReaderContext {
             should_merge_use_record_position: false,
             enable_logical_timestamp_field_repair: false,
             iterator_mode: String::new(),
-            merge_mode: String::new(),
+            merge_mode: MergeMode::CommitTimeOrdering,
             merge_strategy_id: String::new(),
             instant_range: None,
             log_instant_range: None,
@@ -467,9 +465,8 @@ mod tests {
 
 /// How the reader picks a winner among versions of the same record key.
 ///
-/// The resolver works in this type and converts to the string form
-/// [`ReaderContext::merge_mode`] carries, which matches the merge modes the
-/// Hudi Java reader names.
+/// The resolver parses the table's config into this type, and
+/// [`ReaderContext::merge_mode`] carries it to the buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeMode {
     /// Latest commit wins.
@@ -484,6 +481,27 @@ pub(crate) enum MergeMode {
     /// it. A CUSTOM table whose payload has no merger here never reaches this
     /// variant; the resolver refuses it instead.
     Custom,
+}
+
+impl MergeMode {
+    pub(crate) fn is_commit_time_ordering(&self) -> bool {
+        match self {
+            Self::CommitTimeOrdering => true,
+            Self::EventTimeOrdering | Self::Custom => false,
+        }
+    }
+    pub(crate) fn is_event_time_ordering(self) -> bool {
+        match self {
+            Self::EventTimeOrdering => true,
+            Self::CommitTimeOrdering | Self::Custom => false,
+        }
+    }
+    pub(crate) fn uses_builtin_ordering(&self) -> bool {
+        match self {
+            Self::CommitTimeOrdering | Self::EventTimeOrdering => true,
+            Self::Custom => false,
+        }
+    }
 }
 
 impl AsRef<str> for MergeMode {
