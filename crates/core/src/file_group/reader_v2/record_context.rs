@@ -39,11 +39,12 @@ use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delet
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::meta_field::Operation;
+use crate::schema::batch_evolution::{java_double_repr, java_float_repr};
 use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_parts};
 use crate::util::arrow::{borrowed_nested_column, nested_column, nested_field};
 use arrow_array::{
-    Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    UnionArray,
+    Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    ListArray, RecordBatch, StringArray, StructArray, UnionArray,
 };
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use std::collections::HashMap;
@@ -84,6 +85,28 @@ enum CustomDeleteMarker<'a> {
     Boolean(&'a BooleanArray, bool),
     Int32(&'a Int32Array, i32),
     Int64(&'a Int64Array, i64),
+    Float32(&'a Float32Array, f32),
+    Float64(&'a Float64Array, f64),
+    Decimal(&'a Decimal128Array, i128),
+}
+
+/// Java `BigDecimal.toString` of `unscaled * 10^-scale`.
+fn java_decimal_repr(unscaled: i128, scale: i8) -> String {
+    let sign = if unscaled < 0 { "-" } else { "" };
+    let digits = unscaled.unsigned_abs().to_string();
+    let exponent = digits.len() as i32 - 1 - i32::from(scale);
+    if scale < 0 || exponent < -6 {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        return format!("{sign}{first}{point}{rest}E{exponent:+}");
+    }
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let scale = scale as usize;
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{sign}{whole}.{fraction}")
 }
 
 impl<'a> CustomDeleteMarker<'a> {
@@ -93,6 +116,31 @@ impl<'a> CustomDeleteMarker<'a> {
         }
         if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
             return marker.parse().ok().map(|b| Self::Boolean(array, b));
+        }
+        // Java compares text, so only the spelling it prints for a value matches.
+        if let Some(array) = array.as_any().downcast_ref::<Float32Array>() {
+            return marker
+                .parse()
+                .ok()
+                .filter(|n| java_float_repr(*n) == marker)
+                .map(|n| Self::Float32(array, n));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<Float64Array>() {
+            return marker
+                .parse()
+                .ok()
+                .filter(|n| java_double_repr(*n) == marker)
+                .map(|n| Self::Float64(array, n));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<Decimal128Array>() {
+            // Without point and exponent, Java's text is the unscaled value.
+            let mantissa = marker.split_once('E').map_or(marker, |(m, _)| m);
+            return mantissa
+                .replace('.', "")
+                .parse()
+                .ok()
+                .filter(|n| java_decimal_repr(*n, array.scale()) == marker)
+                .map(|n| Self::Decimal(array, n));
         }
         // The marker was compared to the integer's decimal string. Reject
         // spellings such as "01" and "+1" before using numeric equality.
@@ -115,6 +163,20 @@ impl<'a> CustomDeleteMarker<'a> {
             Self::Boolean(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            // Bits tell -0.0 from 0.0, but every NaN prints the same.
+            Self::Float32(array, marker) => {
+                array.is_valid(row) && {
+                    let value = array.value(row);
+                    value.to_bits() == marker.to_bits() || (value.is_nan() && marker.is_nan())
+                }
+            }
+            Self::Float64(array, marker) => {
+                array.is_valid(row) && {
+                    let value = array.value(row);
+                    value.to_bits() == marker.to_bits() || (value.is_nan() && marker.is_nan())
+                }
+            }
+            Self::Decimal(array, marker) => array.is_valid(row) && array.value(row) == marker,
         }
     }
 }
@@ -2520,6 +2582,394 @@ mod tests {
             let markers = DeleteMarkers::new(&batch, Some(&ctx));
             assert_eq!([0, 1, 2].map(|row| markers.is_delete(row)), expected);
         }
+    }
+
+    #[test]
+    fn test_batch_to_buffered_records_matches_numeric_custom_delete_marker() {
+        let ctx = RecordContext::default();
+        let batch = Arc::new(
+            RecordBatch::try_from_iter_with_nullable([
+                (
+                    "_hoodie_record_key",
+                    Arc::new(StringArray::from(vec!["k1", "k2", "k3"])) as ArrayRef,
+                    false,
+                ),
+                (
+                    "decimal_1_0",
+                    Arc::new(
+                        arrow_array::Decimal128Array::from(vec![Some(1), Some(0), None])
+                            .with_precision_and_scale(1, 0)
+                            .unwrap(),
+                    ),
+                    true,
+                ),
+                (
+                    "decimal_5_2",
+                    Arc::new(
+                        arrow_array::Decimal128Array::from(vec![Some(100), Some(1), None])
+                            .with_precision_and_scale(5, 2)
+                            .unwrap(),
+                    ),
+                    true,
+                ),
+                (
+                    "float",
+                    Arc::new(arrow_array::Float32Array::from(vec![
+                        Some(1.0),
+                        Some(0.0),
+                        None,
+                    ])),
+                    true,
+                ),
+                (
+                    "double",
+                    Arc::new(arrow_array::Float64Array::from(vec![
+                        Some(1.0),
+                        Some(1e10),
+                        None,
+                    ])),
+                    true,
+                ),
+            ])
+            .unwrap(),
+        );
+        let no_marker = DeleteContext {
+            custom_delete_marker: None,
+            has_built_in_delete_field: false,
+            hoodie_operation_pos: None,
+            reader_schema: batch.schema(),
+        };
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("decimal_1_0".to_string(), "1".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [true, false, false], "decimal(1,0) marker 1");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("decimal_1_0".to_string(), "1.0".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, false, false], "decimal(1,0) marker 1.0");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("decimal_5_2".to_string(), "1.00".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [true, false, false], "decimal(5,2) marker 1.00");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("decimal_5_2".to_string(), "1".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, false, false], "decimal(5,2) marker 1");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("float".to_string(), "1.0".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [true, false, false], "float marker 1.0");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("float".to_string(), "1".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, false, false], "float marker 1");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("double".to_string(), "1.0".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [true, false, false], "double marker 1.0");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("double".to_string(), "1".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, false, false], "double marker 1");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("double".to_string(), "1.0E10".to_string())),
+            ..no_marker.clone()
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, true, false], "double marker 1.0E10");
+
+        let delete_ctx = DeleteContext {
+            custom_delete_marker: Some(("double".to_string(), "10000000000".to_string())),
+            ..no_marker
+        };
+        let records = ctx
+            .batch_to_buffered_records(&batch, Some(&delete_ctx))
+            .unwrap();
+        let deleted: Vec<_> = records.iter().map(|(_, r)| r.is_delete()).collect();
+        assert_eq!(deleted, [false, false, false], "double marker 10000000000");
+    }
+
+    /// Expected texts are `BigDecimal.toString` output from JDK 17.
+    #[test]
+    fn test_custom_delete_marker_matches_decimal_java_text() {
+        let scale_2 =
+            arrow_array::Decimal128Array::from(vec![Some(-5), Some(0), Some(12345), None])
+                .with_precision_and_scale(5, 2)
+                .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_2, "-0.05")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([true, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_2, "0.00")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([false, true, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_2, "123.45")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([false, false, true, false])
+        );
+        assert!(CustomDeleteMarker::new(&scale_2, "-.05").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "-0.050").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "-0.00").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "0").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "+123.45").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "0123.45").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "123.450").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "12.3.45").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "1.2345E2").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, " 123.45").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, ".").is_none());
+        assert!(CustomDeleteMarker::new(&scale_2, "true").is_none());
+
+        // Java keeps plain notation down to an exponent of -6.
+        let scale_6 = arrow_array::Decimal128Array::from(vec![1, 0])
+            .with_precision_and_scale(10, 6)
+            .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_6, "0.000001")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([true, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_6, "0.000000")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([false, true])
+        );
+        assert!(CustomDeleteMarker::new(&scale_6, "1E-6").is_none());
+
+        let scale_10 = arrow_array::Decimal128Array::from(vec![-123, 0, 1000, 10000])
+            .with_precision_and_scale(20, 10)
+            .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_10, "-1.23E-8")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([true, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_10, "0E-10")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([false, true, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_10, "1.000E-7")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([false, false, true, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_10, "0.0000010000")
+                .map(|marker| [0, 1, 2, 3].map(|row| marker.matches(row))),
+            Some([false, false, false, true])
+        );
+        assert!(CustomDeleteMarker::new(&scale_10, "-0.0000000123").is_none());
+        assert!(CustomDeleteMarker::new(&scale_10, "-1.23e-8").is_none());
+        assert!(CustomDeleteMarker::new(&scale_10, "-1.23E-9").is_none());
+        assert!(CustomDeleteMarker::new(&scale_10, "1E-7").is_none());
+
+        let widest = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+        let scale_0 = arrow_array::Decimal128Array::from(vec![widest, widest - 1])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_0, "99999999999999999999999999999999999999")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([true, false])
+        );
+        // One past `i128::MAX`.
+        assert!(
+            CustomDeleteMarker::new(&scale_0, "170141183460469231731687303715884105728").is_none()
+        );
+
+        let scale_38 = arrow_array::Decimal128Array::from(vec![-widest, 1])
+            .with_precision_and_scale(38, 38)
+            .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_38, "-0.99999999999999999999999999999999999999")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([true, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&scale_38, "1E-38")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([false, true])
+        );
+
+        let negative_scale = arrow_array::Decimal128Array::from(vec![123, 0])
+            .with_precision_and_scale(10, -3)
+            .unwrap();
+        assert_eq!(
+            CustomDeleteMarker::new(&negative_scale, "1.23E+5")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([true, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&negative_scale, "0E+3")
+                .map(|marker| [0, 1].map(|row| marker.matches(row))),
+            Some([false, true])
+        );
+        assert!(CustomDeleteMarker::new(&negative_scale, "123000").is_none());
+    }
+
+    /// Expected texts are `Float.toString` and `Double.toString` output from
+    /// JDK 17.
+    #[test]
+    fn test_custom_delete_marker_matches_float_java_text() {
+        let float = arrow_array::Float32Array::from(vec![
+            Some(0.1),
+            Some(0.0),
+            Some(-0.0),
+            Some(f32::NAN),
+            Some(f32::from_bits(0xffc0_0001)),
+            Some(f32::INFINITY),
+            None,
+        ]);
+        assert_eq!(
+            CustomDeleteMarker::new(&float, "0.1")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6].map(|row| marker.matches(row))),
+            Some([true, false, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&float, "0.0")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6].map(|row| marker.matches(row))),
+            Some([false, true, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&float, "-0.0")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6].map(|row| marker.matches(row))),
+            Some([false, false, true, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&float, "NaN")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6].map(|row| marker.matches(row))),
+            Some([false, false, false, true, true, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&float, "Infinity")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6].map(|row| marker.matches(row))),
+            Some([false, false, false, false, false, true, false])
+        );
+        // 0.1f32 widened to f64, which `Float.toString` never prints.
+        assert!(CustomDeleteMarker::new(&float, "0.10000000149011612").is_none());
+        assert!(CustomDeleteMarker::new(&float, "0").is_none());
+        assert!(CustomDeleteMarker::new(&float, "-0").is_none());
+        assert!(CustomDeleteMarker::new(&float, "nan").is_none());
+        assert!(CustomDeleteMarker::new(&float, "inf").is_none());
+        assert!(CustomDeleteMarker::new(&float, "1.0E39").is_none());
+
+        let double = arrow_array::Float64Array::from(vec![
+            Some(0.001),
+            Some(-0.000999),
+            Some(9999999.0),
+            Some(1e7),
+            Some(-0.0),
+            Some(f64::from_bits(0xfff8_0000_0000_0001)),
+            Some(f64::NEG_INFINITY),
+            None,
+        ]);
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "0.001")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([true, false, false, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "-9.99E-4")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, true, false, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "9999999.0")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, true, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "1.0E7")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, false, true, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "-0.0")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, false, false, true, false, false, false])
+        );
+        // No zero in the column is positive, so nothing matches.
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "0.0")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, false, false, false, false, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "NaN")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, false, false, false, true, false, false])
+        );
+        assert_eq!(
+            CustomDeleteMarker::new(&double, "-Infinity")
+                .map(|marker| [0, 1, 2, 3, 4, 5, 6, 7].map(|row| marker.matches(row))),
+            Some([false, false, false, false, false, false, true, false])
+        );
+        assert!(CustomDeleteMarker::new(&double, "1.0E-3").is_none());
+        assert!(CustomDeleteMarker::new(&double, "1.0E+7").is_none());
+        assert!(CustomDeleteMarker::new(&double, "1.0e7").is_none());
+        assert!(CustomDeleteMarker::new(&double, "10000000.0").is_none());
+        assert!(CustomDeleteMarker::new(&double, "+9999999.0").is_none());
+        assert!(CustomDeleteMarker::new(&double, "9999999.00").is_none());
+        assert!(CustomDeleteMarker::new(&double, "1.0E309").is_none());
+        assert!(CustomDeleteMarker::new(&double, "true").is_none());
+        assert!(CustomDeleteMarker::new(&double, "").is_none());
     }
 
     /// A projected read's reader schema appends `_hoodie_operation` after the

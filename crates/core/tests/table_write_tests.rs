@@ -20,7 +20,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
+use arrow::array::{
+    Array, BooleanArray, Decimal128Array, Int32Array, Int64Array, StringArray, StructArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -6672,6 +6674,70 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
         .read(&with_marker(projected_v2_options()))
         .await
         .unwrap();
+    assert_projected_to_id_and_value(&projected);
+    assert_eq!(rows_by_id(&projected), expected);
+}
+
+/// A custom delete marker on a decimal column deletes the upserted row, whether
+/// or not the projection keeps the column.
+#[tokio::test]
+async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("removed", DataType::Decimal128(5, 2), true),
+    ]));
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .with_option("hoodie.payload.delete.field", "removed")
+        .with_option("hoodie.payload.delete.marker", "1.00")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(
+                    Decimal128Array::from(vec![0, 0, 0])
+                        .with_precision_and_scale(5, 2)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()])
+        .await
+        .unwrap();
+    table
+        .upsert([RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(
+                    Decimal128Array::from(vec![100, 1])
+                        .with_precision_and_scale(5, 2)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()])
+        .await
+        .unwrap();
+
+    let reopened = Table::new(base_uri).await.unwrap();
+    let expected = vec![("b".to_string(), 20), ("c".to_string(), 3)];
+    let full = reopened.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(rows_by_id(&full), expected);
+
+    let projected = reopened.read(&projected_v2_options()).await.unwrap();
     assert_projected_to_id_and_value(&projected);
     assert_eq!(rows_by_id(&projected), expected);
 }

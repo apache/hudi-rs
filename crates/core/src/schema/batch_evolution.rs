@@ -668,7 +668,7 @@ fn java_repr_finite(parts: FiniteFloatParts) -> String {
 }
 
 /// Java `Double.toString` semantics for an `f64`.
-fn java_double_repr(v: f64) -> String {
+pub(crate) fn java_double_repr(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }
@@ -689,7 +689,7 @@ fn java_double_repr(v: f64) -> String {
 /// Java `Float.toString` semantics for an `f32`. Formatting is done at f32 width
 /// so the shortest representation matches Java (e.g. `0.1f32 -> "0.1"`, NOT the
 /// widened `"0.10000000149011612"`).
-fn java_float_repr(v: f32) -> String {
+pub(crate) fn java_float_repr(v: f32) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }
