@@ -105,6 +105,10 @@ pub struct PartitionPruner {
     is_url_encoded: bool,
     is_partitioned: bool,
     and_filters: Vec<SchemableFilter>,
+    /// The caller's own filters on `_hoodie_partition_path`. That column holds the path as
+    /// stored, so these compare with the path before url-decoding, while a filter rewritten
+    /// for the key generator holds a decoded value.
+    stored_path_filters: Vec<SchemableFilter>,
     /// Filters that reached the pruner but could not be bound to the partition schema, and
     /// so prune nothing. Retained so a caller can tell "no partition matches your
     /// predicate" apart from "your predicate was discarded and every partition was
@@ -148,6 +152,10 @@ impl PartitionPruner {
             );
         }
 
+        let (stored_path, prunable): (Vec<Filter>, Vec<Filter>) = prunable
+            .into_iter()
+            .partition(|filter| filter.field == MetaField::PartitionPath.as_ref());
+
         // Transform filters based on key generator configuration
         let (transformed_filters, keygen_unavailable) =
             Self::transform_filters_for_keygen(&prunable, partition_schema, hudi_configs)?;
@@ -157,20 +165,25 @@ impl PartitionPruner {
         // silently disappears when its key generator could not rewrite it. Dropping it
         // quietly then reads as a successful unfiltered scan, so record every drop.
         let mut unapplied_filters = deferred;
-        let mut and_filters: Vec<SchemableFilter> = Vec::new();
-        for filter in &transformed_filters {
-            match SchemableFilter::try_from((filter.clone(), partition_schema)) {
-                Ok(bound) => and_filters.push(bound),
-                Err(e) => {
-                    log::debug!(
-                        "Filter on `{}` does not apply to the partition schema ({e}); \
-                         it will not prune any partition.",
-                        filter.field
-                    );
-                    unapplied_filters.push(filter.clone());
+        let mut bind = |filters: Vec<Filter>| -> Vec<SchemableFilter> {
+            let mut bound_filters = Vec::new();
+            for filter in filters {
+                match SchemableFilter::try_from((filter.clone(), partition_schema)) {
+                    Ok(bound) => bound_filters.push(bound),
+                    Err(e) => {
+                        log::debug!(
+                            "Filter on `{}` does not apply to the partition schema ({e}); \
+                             it will not prune any partition.",
+                            filter.field
+                        );
+                        unapplied_filters.push(filter);
+                    }
                 }
             }
-        }
+            bound_filters
+        };
+        let and_filters = bind(transformed_filters);
+        let stored_path_filters = bind(stored_path);
 
         let schema = Arc::new(partition_schema.clone());
         let is_hive_style: bool = hudi_configs
@@ -186,6 +199,7 @@ impl PartitionPruner {
             is_url_encoded,
             is_partitioned,
             and_filters,
+            stored_path_filters,
             unapplied_filters,
             keygen_unavailable,
         })
@@ -199,6 +213,7 @@ impl PartitionPruner {
             is_url_encoded: false,
             is_partitioned: false,
             and_filters: Vec::new(),
+            stored_path_filters: Vec::new(),
             unapplied_filters: Vec::new(),
             keygen_unavailable: false,
         }
@@ -232,7 +247,7 @@ impl PartitionPruner {
 
     /// Returns `true` if the partition pruner does not have any filters.
     pub fn is_empty(&self) -> bool {
-        self.and_filters.is_empty()
+        self.and_filters.is_empty() && self.stored_path_filters.is_empty()
     }
 
     /// Returns `true` if the table is partitioned.
@@ -242,6 +257,10 @@ impl PartitionPruner {
 
     /// Returns `true` if the partition path should be included based on the filters.
     pub fn should_include(&self, partition_path: &str) -> bool {
+        if !self.matches_stored_path(partition_path) {
+            return false;
+        }
+
         let segments = match self.parse_segments(partition_path) {
             Ok(s) => s,
             Err(_) => return true, // Include the partition regardless of parsing error
@@ -260,6 +279,14 @@ impl PartitionPruner {
                 Some(None) => filter.operator == ExprOperator::NotIn && filter.values.is_empty(),
                 None => true, // Include the partition when filtering field does not match any field in the partition
             }
+        })
+    }
+
+    fn matches_stored_path(&self, partition_path: &str) -> bool {
+        self.stored_path_filters.iter().all(|filter| {
+            SchemableFilter::cast_value(&[partition_path], filter.field.data_type())
+                .and_then(|path| filter.apply_comparison(&path))
+                .map_or(true, |matches| matches.value(0))
         })
     }
 
@@ -672,6 +699,51 @@ mod tests {
         // storage is `ts_str=2023%2F04%2F01%2F12`.
         assert!(pruner.should_include("ts_str=2023%2F04%2F01%2F12"));
         assert!(!pruner.should_include("ts_str=2023%2F05%2F01%2F08"));
+    }
+
+    /// A caller's filter on `_hoodie_partition_path` names the value that column holds, which
+    /// is the encoded path. A filter on the source column still compares decoded values.
+    #[test]
+    fn test_hoodie_partition_path_filter_matches_stored_url_encoded_path() {
+        let stored = "2026%2F12%2F26";
+        let other = "2026%2F12%2F27";
+        let includes = |filters: &[(&str, &str, &str)], path: &str| {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.table.keygenerator.class",
+                    "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+                ),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMILLISECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy/MM/dd"),
+                ("hoodie.datasource.write.partitionpath.urlencode", "true"),
+            ]);
+            let filters: Vec<Filter> = filters
+                .iter()
+                .map(|filter| Filter::try_from(*filter).unwrap())
+                .collect();
+            let pruner =
+                PartitionPruner::new(&filters, &partition_path_schema(), &configs).unwrap();
+            assert!(!pruner.is_empty());
+            assert!(pruner.unapplied_filters().is_empty());
+            pruner.should_include(path)
+        };
+        let path_field = MetaField::PartitionPath.as_ref();
+
+        assert!(includes(&[(path_field, "=", stored)], stored));
+        assert!(!includes(&[(path_field, "=", stored)], other));
+        assert!(!includes(&[(path_field, "!=", stored)], stored));
+        assert!(includes(&[(path_field, ">", stored)], other));
+        assert!(!includes(&[(path_field, "=", "2026/12/26")], stored));
+
+        let on_source = ("ts", "=", "1798243200000");
+        assert!(includes(&[on_source], stored));
+        assert!(includes(&[on_source, (path_field, "=", stored)], stored));
+        assert!(!includes(&[on_source, (path_field, "=", other)], other));
+        assert!(!includes(&[on_source, (path_field, "=", other)], stored));
     }
 
     #[test]
