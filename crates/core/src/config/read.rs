@@ -87,28 +87,30 @@ pub enum HudiReadConfig {
     ///
     /// # Which timestamp this is
     ///
-    /// On timeline layout v2 (table version 8+) this bounds a commit's
-    /// **completion** time, matching Hudi 1.x — whose
+    /// On a table read of timeline layout v2 (table version 8+) this bounds a commit's
+    /// **completion** time, matching Hudi 1.x, whose
     /// `IncrementalQueryAnalyzer` names the same bound `startCompletionTime`. A
-    /// commit becomes visible when it completes, so that is what a window has to
-    /// bound: one requested before the window but completing inside it *is* a
-    /// change in that window, and bounding requested times skipped it silently.
+    /// commit becomes visible when it completes, so a commit requested before the
+    /// window that completes inside it is a change in that window.
     ///
-    /// Layout v1 records no completion times, so there it bounds the requested
-    /// time, as it always did.
+    /// Layout v1 records no completion times, so there it bounds the requested time.
     ///
-    /// **Breaking change.** This used to bound requested times on every layout.
-    /// Code that passes instant times read off the timeline — `Instant::requested_time`,
-    /// or a `{requested}_{completion}` file name's first half — now excludes the
-    /// commit it names, because that commit completed strictly later. Pass the
-    /// completion half instead (`Instant::completion_time`).
+    /// On layout v2, pass completion times (`Instant::completion_time`). A commit
+    /// completes after it is requested, so a requested time
+    /// (`Instant::requested_time`, or the first half of a
+    /// `{requested}_{completion}` file name) includes the commit it names as a
+    /// start, and leaves that commit out as an end.
+    ///
+    /// A reader built with
+    /// [`FileGroupReader::new_with_resolved_options`](crate::file_group::reader::FileGroupReader::new_with_resolved_options)
+    /// takes both bounds as requested times on every layout.
     StartTimestamp,
 
     /// End of an incremental window, inclusive. Bounds the same timestamp as
-    /// [`Self::StartTimestamp`] — see there, including the breaking change.
+    /// [`Self::StartTimestamp`]; see there for which timestamp to pass.
     ///
-    /// Defaults to the greatest completion time among completed commits, i.e.
-    /// everything committed so far.
+    /// Defaults to the greatest completion time among completed commits (the latest
+    /// requested time on layout v1), i.e. everything committed so far.
     EndTimestamp,
 
     /// Number of input partitions to read the data in parallel.
