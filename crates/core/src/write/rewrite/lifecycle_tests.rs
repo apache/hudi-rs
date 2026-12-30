@@ -521,6 +521,376 @@ fn arm_completion_put_fault(
     store
 }
 
+async fn create_with_partition_fields(
+    dir: &std::path::Path,
+    table_type: TableTypeValue,
+    partition_fields: &[&str],
+    metadata: bool,
+) -> Table {
+    Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(partition_fields.iter().copied())
+        .with_ordering_fields(["ts"])
+        .with_metadata_table_enabled(metadata)
+        .create()
+        .await
+        .unwrap()
+}
+
+fn root_partition_metadata(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(".hoodie_partition_metadata")).ok()
+}
+
+fn root_partition_metadata_of(instant: &str) -> Option<String> {
+    Some(format!(
+        "#partition metadata\ncommitTime={instant}\npartitionDepth=0\n"
+    ))
+}
+
+#[tokio::test]
+async fn test_first_commit_stores_the_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for verb in ["append", "upsert", "overwrite"] {
+                let ctx = format!("{table_type:?} metadata: {metadata} {verb}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut table =
+                    create_with_partition_fields(dir.path(), table_type.clone(), &[], metadata)
+                        .await;
+                assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
+                let first = batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)]);
+                let result = match verb {
+                    "append" => table.append([first]).await,
+                    "upsert" => table.upsert([first]).await,
+                    _ => table.overwrite([first]).await,
+                }
+                .unwrap();
+                let expected = root_partition_metadata_of(&result.requested_time.unwrap());
+                assert_eq!(root_partition_metadata(dir.path()), expected, "{ctx}");
+                table.append([batch(&[("c", "sf", 2, 30)])]).await.unwrap();
+                assert_eq!(root_partition_metadata(dir.path()), expected, "{ctx}");
+                let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+                assert_eq!(rows(&reopened).await, 3, "{ctx}");
+            }
+        }
+    }
+}
+
+/// Tables of releases that never stored the file, reproduced by removing it.
+#[tokio::test]
+async fn test_later_commit_stores_missing_root_partition_metadata() {
+    let verbs = ["append", "upsert", "delete", "overwrite", "compact"];
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for verb in verbs {
+                if verb == "compact" && table_type == TableTypeValue::CopyOnWrite {
+                    continue;
+                }
+                let ctx = format!("{table_type:?} metadata: {metadata} {verb}");
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                let mut table =
+                    create_with_partition_fields(dir.path(), table_type.clone(), &[], metadata)
+                        .await;
+                let first = batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)]);
+                table.append([first]).await.unwrap();
+                table.upsert([batch(&[("a", "sf", 2, 11)])]).await.unwrap();
+                std::fs::remove_file(dir.path().join(".hoodie_partition_metadata")).unwrap();
+                for unrelated in ["metadata", "_delta_log", "_temporary", "checkpoint"] {
+                    std::fs::create_dir(dir.path().join(unrelated)).unwrap();
+                    std::fs::write(dir.path().join(unrelated).join("0.json"), "{}").unwrap();
+                }
+
+                let mut table = Table::new(uri).await.unwrap();
+                let next = batch(&[("c", "sf", 3, 30)]);
+                let (requested_time, expected_rows) = match verb {
+                    "append" => (table.append([next]).await.unwrap().requested_time, 3),
+                    "upsert" => (table.upsert([next]).await.unwrap().requested_time, 3),
+                    "delete" => {
+                        let key = crate::index::HoodieKey {
+                            record_key: "a".to_string(),
+                            partition_path: String::new(),
+                        };
+                        (table.delete_keys([key]).await.unwrap().requested_time, 1)
+                    }
+                    "overwrite" => (table.overwrite([next]).await.unwrap().requested_time, 1),
+                    _ => (table.compact().await.unwrap().requested_time, 2),
+                };
+                assert_eq!(
+                    root_partition_metadata(dir.path()),
+                    root_partition_metadata_of(&requested_time.unwrap()),
+                    "{ctx}"
+                );
+                let reopened = Table::new(uri).await.unwrap();
+                assert_eq!(rows(&reopened).await, expected_rows, "{ctx}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_partitioned_table_gets_no_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for verb in ["append", "upsert", "overwrite"] {
+            let ctx = format!("{table_type:?} {verb}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table =
+                create_with_partition_fields(dir.path(), table_type.clone(), &["city"], false)
+                    .await;
+            let first = batch(&[("a", "sf", 1, 10)]);
+            match verb {
+                "append" => table.append([first]).await,
+                "upsert" => table.upsert([first]).await,
+                _ => table.overwrite([first]).await,
+            }
+            .unwrap();
+            assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
+            let partition = dir.path().join("city=sf/.hoodie_partition_metadata");
+            assert!(partition.is_file(), "{ctx}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_table_without_its_partition_fields_gets_no_root_partition_metadata() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            for (hive_style, city, partition) in
+                [(true, "sf", "city=sf"), (false, "metadata", "metadata")]
+            {
+                for verb in ["append", "upsert"] {
+                    let ctx = format!("{table_type:?} metadata: {metadata} {partition} {verb}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut table = Table::create(dir.path().to_str().unwrap())
+                        .with_table_name("t")
+                        .with_table_type(table_type.clone())
+                        .with_record_key_fields(["id"])
+                        .with_partition_fields(["city"])
+                        .with_ordering_fields(["ts"])
+                        .with_metadata_table_enabled(metadata)
+                        .with_hive_style_partitioning(hive_style)
+                        .create()
+                        .await
+                        .unwrap();
+                    table.append([batch(&[("a", city, 1, 10)])]).await.unwrap();
+                    let stored = dir
+                        .path()
+                        .join(partition)
+                        .join(".hoodie_partition_metadata");
+                    assert!(stored.is_file(), "{ctx}");
+
+                    let properties = dir.path().join(".hoodie/hoodie.properties");
+                    let stripped: String = std::fs::read_to_string(&properties)
+                        .unwrap()
+                        .lines()
+                        .filter(|line| !line.starts_with("hoodie.table.partition.fields="))
+                        .map(|line| format!("{line}\n"))
+                        .collect();
+                    std::fs::write(&properties, stripped).unwrap();
+                    let mut table = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+                    assert!(
+                        !crate::table::partition::is_table_partitioned(&table.hudi_configs)
+                            .unwrap(),
+                        "{ctx}"
+                    );
+                    let next = batch(&[("b", city, 1, 20)]);
+                    match verb {
+                        "append" => table.append([next]).await,
+                        _ => table.upsert([next]).await,
+                    }
+                    .unwrap();
+                    let root_files = std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .filter(|entry| entry.as_ref().unwrap().path().is_file())
+                        .count();
+                    assert!(root_files > 0, "{ctx}: the write must reach the root");
+                    assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
+                }
+            }
+        }
+    }
+}
+
+/// An object store path cannot hold a control character, so listing the folder
+/// fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unlistable_folder_does_not_fail_the_commit() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        for metadata in [true, false] {
+            let ctx = format!("{table_type:?} metadata: {metadata}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut table =
+                create_with_partition_fields(dir.path(), table_type.clone(), &[], metadata).await;
+            std::fs::create_dir(dir.path().join("unlistable")).unwrap();
+            std::fs::write(dir.path().join("unlistable/a\u{1}b"), "x").unwrap();
+            let storage = table.file_system_view.storage.clone();
+            assert!(
+                crate::write::has_partition_metadata(storage.as_ref())
+                    .await
+                    .is_err(),
+                "{ctx}"
+            );
+            table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+            assert_eq!(root_partition_metadata(dir.path()), None, "{ctx}");
+            let reopened = Table::new(dir.path().to_str().unwrap()).await.unwrap();
+            assert_eq!(rows(&reopened).await, 1, "{ctx}");
+            std::fs::remove_dir_all(dir.path().join("unlistable")).unwrap();
+            let next = table.append([batch(&[("b", "sf", 1, 20)])]).await.unwrap();
+            let instant = next.requested_time.unwrap();
+            assert_eq!(
+                root_partition_metadata(dir.path()),
+                root_partition_metadata_of(&instant),
+                "{ctx}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_handle_of_a_recreated_table_stores_the_root_partition_metadata() {
+    for metadata in [true, false] {
+        let ctx = format!("metadata: {metadata}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("t");
+        let create =
+            || create_with_partition_fields(&base, TableTypeValue::CopyOnWrite, &[], metadata);
+        std::fs::create_dir(&base).unwrap();
+        let mut table = create().await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        create().await;
+        let first = table.append([batch(&[("b", "sf", 1, 20)])]).await.unwrap();
+        assert_eq!(
+            root_partition_metadata(&base),
+            root_partition_metadata_of(&first.requested_time.unwrap()),
+            "{ctx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_handle_of_a_table_recreated_with_partitions_stores_no_root_partition_metadata() {
+    for metadata in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("t");
+        let create = |fields| {
+            create_with_partition_fields(&base, TableTypeValue::CopyOnWrite, fields, metadata)
+        };
+        std::fs::create_dir(&base).unwrap();
+        let mut table = create(&[]).await;
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        create(&["city"]).await;
+        table.append([batch(&[("a", "sf", 1, 10)])]).await.unwrap();
+        assert!(
+            !base.join(".hoodie_partition_metadata").exists(),
+            "metadata: {metadata}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_writers_store_the_root_partition_metadata_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let table =
+        create_with_partition_fields(dir.path(), TableTypeValue::CopyOnWrite, &[], true).await;
+    let whole: Vec<String> = (0..16).map(|n| format!("2026010100000{n:04}")).collect();
+    for _ in 0..20 {
+        let writers = whole.iter().map(|instant| {
+            let (table, instant) = (table.clone(), instant.clone());
+            let (path, all) = (dir.path().to_path_buf(), whole.clone());
+            tokio::spawn(async move {
+                crate::write::ensure_root_partition_metadata(&table, &instant)
+                    .await
+                    .unwrap();
+                let read = root_partition_metadata(&path);
+                assert!(
+                    all.iter().any(|i| read == root_partition_metadata_of(i)),
+                    "{read:?}"
+                );
+            })
+        });
+        futures::future::try_join_all(writers).await.unwrap();
+        std::fs::remove_file(dir.path().join(".hoodie_partition_metadata")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_failed_first_commit_keeps_only_the_root_partition_metadata() {
+    use crate::storage::fault::PutFault;
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let ctx = format!("{table_type:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table =
+            create_with_partition_fields(dir.path(), table_type.clone(), &[], true).await;
+        let store = arm_completion_put_fault(&mut table, PutFault::NotLanded);
+        let first = batch(&[("a", "sf", 1, 10), ("b", "ny", 1, 20)]);
+        assert!(table.append([first]).await.is_err(), "{ctx}");
+        assert!(!store.is_armed(), "{ctx}");
+        let stored = root_partition_metadata(dir.path());
+        assert!(stored.is_some(), "{ctx}");
+        assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 0, "{ctx}");
+
+        let mut retry = Table::new(uri).await.unwrap();
+        let result = retry.append([batch(&[("c", "sf", 1, 30)])]).await.unwrap();
+        let instant = result.requested_time.unwrap();
+        assert_eq!(root_partition_metadata(dir.path()), stored, "{ctx}");
+        let data_files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with(".hoodie"))
+            .collect();
+        assert_eq!(data_files.len(), 1, "{ctx}: {data_files:?}");
+        assert!(data_files[0].contains(&instant), "{ctx}: {data_files:?}");
+        assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 1, "{ctx}");
+    }
+}
+
+#[tokio::test]
+async fn test_failed_root_partition_metadata_put_fails_the_first_commit() {
+    use crate::storage::fault::{FaultyPutStore, PutFault};
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let ctx = format!("{table_type:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut table =
+            create_with_partition_fields(dir.path(), table_type.clone(), &[], true).await;
+        let storage = table.file_system_view.storage.clone();
+        let store = FaultyPutStore::new_for_any_put(
+            storage.object_store.clone(),
+            PutFault::NotLanded,
+            |path| {
+                path.as_ref().ends_with("/.hoodie_partition_metadata")
+                    && !path.as_ref().contains("/.hoodie/")
+            },
+        );
+        table.file_system_view.storage = crate::storage::Storage::new_with_object_store(
+            storage.base_url.as_ref().clone(),
+            store.clone(),
+            storage.hudi_configs.clone(),
+        );
+        let first = batch(&[("a", "sf", 1, 10)]);
+        assert!(table.append([first]).await.is_err(), "{ctx}");
+        assert!(!store.is_armed(), "{ctx}");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != ".hoodie")
+            .collect();
+        assert!(left.is_empty(), "{ctx}: {left:?}");
+
+        let mut retry = Table::new(uri).await.unwrap();
+        retry.append([batch(&[("b", "sf", 1, 20)])]).await.unwrap();
+        assert!(root_partition_metadata(dir.path()).is_some(), "{ctx}");
+        assert_eq!(rows(&Table::new(uri).await.unwrap()).await, 1, "{ctx}");
+    }
+}
+
 /// A write whose requested or inflight instant file already exists, as when
 /// another writer started the same instant, stops with a write conflict and
 /// leaves the table's rows as they were.

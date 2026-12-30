@@ -288,6 +288,7 @@ impl TableBuilder {
             completed_writes_before_listing: None,
             write_scope: Default::default(),
             committed_file_ids: Default::default(),
+            root_partition_metadata_settled: Default::default(),
             heartbeats: Default::default(),
         })
     }

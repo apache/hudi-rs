@@ -139,6 +139,9 @@ pub struct Table {
     /// What staged commits on this handle have learned of committed file IDs.
     pub(crate) committed_file_ids:
         Arc<std::sync::Mutex<Option<crate::write::transaction::CommittedFileIds>>>,
+    /// Whether the table root holds partition metadata, or must not because the
+    /// table is partitioned, as a write on this handle or a clone has seen.
+    pub(crate) root_partition_metadata_settled: Arc<std::sync::atomic::AtomicBool>,
     /// The heartbeats of the instants this handle writes, shared by its clones.
     pub(crate) heartbeats: Arc<crate::write::heartbeat::HeartbeatClient>,
 }
@@ -223,6 +226,7 @@ impl Clone for Table {
             completed_writes_before_listing: self.completed_writes_before_listing,
             write_scope: self.write_scope.clone(),
             committed_file_ids: self.committed_file_ids.clone(),
+            root_partition_metadata_settled: self.root_partition_metadata_settled.clone(),
             heartbeats: self.heartbeats.clone(),
         }
     }
@@ -764,7 +768,8 @@ impl Table {
                 // its reader to take again and report.
                 let (listed, ..) = futures::join!(
                     timeline.list_active_timeline(),
-                    this.list_metadata_partitions_for_write()
+                    this.list_metadata_partitions_for_write(),
+                    crate::write::find_root_partition_metadata(&this)
                 );
                 listed
             })
@@ -839,7 +844,11 @@ impl Table {
         self.clear_read_caches();
         self.validate_for_write(async { Ok(()) }).await?;
         self.completed_writes_before_listing = None;
-        crate::write::rollback::rollback_pending_compactions(self).await?;
+        let (rolled_back, ()) = futures::join!(
+            crate::write::rollback::rollback_pending_compactions(self),
+            crate::write::find_root_partition_metadata(self)
+        );
+        rolled_back?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();
         Ok(())

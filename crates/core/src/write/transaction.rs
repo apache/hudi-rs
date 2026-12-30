@@ -754,6 +754,11 @@ pub(crate) async fn commit(
             )));
         }
         ensure_not_rolling_back(table, &files, instant).await?;
+        if timeline_listing(&files).completed.is_empty() {
+            table
+                .root_partition_metadata_settled
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         evolved = evolved_schema(table, &files, instant, schema).await?;
         let operation = started_operation(table, instant, inflight).await?;
         let partition_paths = if action == Action::ReplaceCommit {
@@ -800,12 +805,13 @@ pub(crate) async fn commit(
         .map(|partition| ensure_partition_metadata(storage.as_ref(), partition, instant))
         .collect();
     // Independent: the partitions are those of the files the commit keeps.
-    // Both run to the end, and reconciliation's error is reported first.
-    let (reconciled, ensured) = futures::join!(
+    // All run to the end, and reconciliation's error is reported first.
+    let (reconciled, ensured, ()) = futures::join!(
         reconcile_against_markers(storage.as_ref(), instant, &paths, parallelism),
         futures::stream::iter(ensured)
             .buffer_unordered(parallelism)
             .try_collect::<Vec<()>>(),
+        super::find_root_partition_metadata(table),
     );
     let marker_files = reconciled?;
     ensured?;
