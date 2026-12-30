@@ -1903,3 +1903,107 @@ async fn parity_n2_spark_savepoint_rs_honours() {
     assert_eq!(rs_read(path).await, expected);
     assert_eq!(spark_read(&env, path), expected);
 }
+
+// ---------------------------------------------------------------------------
+// Scenario O: Spark drops or enables indexes while an rs handle is open.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_o_open_handle_follows_spark_index_changes() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    let keys = |range: std::ops::Range<usize>, ts: i64| -> Vec<Row> {
+        range
+            .map(|i| row(&format!("k{i:03}"), Some("sf"), ts, ts * 1000 + i as i64))
+            .collect()
+    };
+    let counts = |r: hudi_core::table::WriteResult| (r.num_updates, r.num_inserts, r.num_deletes);
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        // A Spark write with default settings drops the record index.
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        // Inserts open new file groups, so a key looked up as missing is stored twice.
+        let options = [("hoodie.parquet.small.file.limit", "0")];
+        let mut table = rs_create_with(path, table_type.clone(), true, &options).await;
+        table.append([batch(&keys(0..200, 1))]).await.unwrap();
+        let index_dir = path.join(".hoodie/metadata/record_index");
+        assert!(index_dir.exists(), "[{type_name}] rs creates the index");
+        spark_write(&env, path, "upsert", type_name, true, &keys(0..1, 2));
+        assert!(!index_dir.exists(), "[{type_name}] spark drops the index");
+
+        // Enough new keys to reach every shard of the index.
+        let inserted = table.upsert([batch(&keys(200..300, 3))]).await.unwrap();
+        assert_eq!(counts(inserted), (0, 100, 0), "[{type_name}] new keys");
+        let updated = table.upsert([batch(&keys(0..100, 4))]).await.unwrap();
+        assert_eq!(counts(updated), (100, 0, 0), "[{type_name}] old keys");
+        let deleted = table
+            .delete_keys((100..200).map(|i| HoodieKey {
+                record_key: format!("k{i:03}"),
+                partition_path: "part=sf".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(counts(deleted), (0, 0, 100), "[{type_name}] deleted keys");
+        let expected = [keys(0..100, 4), keys(200..300, 3)].concat();
+        assert_eq!(rs_read(path).await, expected, "[{type_name}] rs read");
+        assert_eq!(spark_read(&env, path), expected, "[{type_name}] spark read");
+
+        // Spark enables the record index and its default column stats.
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = Table::create(path.to_str().unwrap())
+            .with_table_name("parity")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .with_ordering_fields(["ts"])
+            .with_partition_fields(["part"])
+            .with_record_index_enabled(false)
+            .with_column_stats_enabled(false)
+            .with_partition_stats_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        let a = row("a", Some("sf"), 1, 10);
+        table
+            .append([batch(std::slice::from_ref(&a))])
+            .await
+            .unwrap();
+        spark_write_with(
+            &env,
+            path,
+            "upsert",
+            type_name,
+            true,
+            &[row("b", Some("sf"), 1, 20)],
+            &[
+                "--write-option",
+                "hoodie.metadata.global.record.level.index.enable=true",
+            ],
+        );
+        for partition in ["record_index", "column_stats", "partition_stats"] {
+            assert!(
+                path.join(".hoodie/metadata").join(partition).exists(),
+                "[{type_name}] spark builds {partition}"
+            );
+        }
+        let far = |ts| row("c", Some("sf"), ts, 10_000 + ts);
+        let inserted = table.upsert([batch(&[far(1)])]).await.unwrap();
+        assert_eq!(counts(inserted), (0, 1, 0), "[{type_name}] a new key");
+        assert_eq!(
+            spark_read_where(&env, path, "value > 5000"),
+            [far(1)],
+            "[{type_name}] spark data skipping"
+        );
+        let mut fresh = Table::new(path.to_str().unwrap()).await.unwrap();
+        let updated = fresh.upsert([batch(&[far(2)])]).await.unwrap();
+        assert_eq!(counts(updated), (1, 0, 0), "[{type_name}] the indexed key");
+        let expected = vec![a, row("b", Some("sf"), 1, 20), far(2)];
+        assert_eq!(rs_read(path).await, expected, "[{type_name}] rs read");
+        assert_eq!(spark_read(&env, path), expected, "[{type_name}] spark read");
+    }
+}

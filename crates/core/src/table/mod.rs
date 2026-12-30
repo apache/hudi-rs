@@ -49,6 +49,7 @@ use crate::Result;
 use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
+use crate::config::properties::parse_properties;
 use crate::config::read::HudiReadConfig;
 use crate::config::table::HudiTableConfig::PartitionFields;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
@@ -74,6 +75,7 @@ use crate::schema::resolver::{
 use crate::statistics::BaseFileColumnStats;
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
@@ -852,16 +854,79 @@ impl Table {
         beside: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         self.validate_configs_for_write()?;
-        let (layout, beside) = futures::join!(
+        let (properties, layout, beside) = futures::join!(
+            self.reread_table_properties(),
             crate::write::metadata::ensure_supported_metadata_layout(self),
             beside
         );
-        layout?;
+        let properties = properties?;
+        if self.adopt_metadata_partitions(&properties) {
+            self.validate_configs_for_write()?;
+            crate::write::metadata::ensure_supported_metadata_layout(self).await?;
+        } else {
+            layout?;
+        }
         let beside = beside?;
         // Boxed so the file slice listing's future does not deepen every write
         // future's layout past the compiler's query depth limit.
         Box::pin(self.refuse_write_to_bootstrap_skeletons()).await?;
         Ok(beside)
+    }
+
+    async fn reread_table_properties(&self) -> Result<HashMap<String, String>> {
+        let storage = &self.file_system_view.storage;
+        let file = ".hoodie/hoodie.properties";
+        let backup = ".hoodie/hoodie.properties.backup";
+        for path in [file, backup, file] {
+            let bytes = match storage.get_file_data(path).await {
+                Ok(bytes) => bytes,
+                Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if let Ok(properties) = parse_properties(&bytes)
+                && properties.contains_key(HudiTableConfig::TableName.as_ref())
+            {
+                return Ok(properties);
+            }
+        }
+        Err(CoreError::Write(format!(
+            "cannot write to '{}': neither {file} nor {backup} holds a {}",
+            self.base_url(),
+            HudiTableConfig::TableName.as_ref()
+        )))
+    }
+
+    /// Take which metadata partitions the table has from its stored
+    /// `properties`, and return whether they changed since this handle read them.
+    fn adopt_metadata_partitions(&mut self, properties: &HashMap<String, String>) -> bool {
+        let keys = [
+            HudiTableConfig::MetadataTablePartitions.as_ref(),
+            crate::write::metadata::INFLIGHT_PARTITIONS_KEY,
+            crate::write::metadata::INDEX_DEFINITION_PATH_KEY,
+        ];
+        if keys
+            .iter()
+            .all(|key| properties.get(*key).map(String::as_str) == self.hudi_configs.get_raw(key))
+        {
+            return false;
+        }
+        let mut configs = self.hudi_configs.as_options();
+        for key in keys {
+            match properties.get(key) {
+                Some(value) => configs.insert(key.to_string(), value.clone()),
+                None => configs.remove(key),
+            };
+        }
+        self.hudi_configs = Arc::new(HudiConfigs::new(configs));
+        self.file_system_view.hudi_configs = self.hudi_configs.clone();
+        if self.write_in_progress() {
+            self.clear_read_caches_for_write();
+        } else {
+            self.clear_read_caches();
+        }
+        true
     }
 
     /// The checks of [`Self::validate_for_write`] that read only the table's configs.

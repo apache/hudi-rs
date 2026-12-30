@@ -145,16 +145,22 @@ print(v8.hudi_options()["hoodie.table.version"])
 
 ## Metadata table and record index
 
-By default a new table has a metadata table holding file listings, column stats, partition
-stats and the record-level index, all kept up to date on every write. The record index lets an
-upsert or delete find the file holding each key without scanning the table. It also lets a
-read with an `=` or `IN` filter open only the files that hold those keys, when the record key is
-a single string field and the filter is on it or on `_hoodie_record_key`.
+By default a new table has a metadata table holding file listings, column stats, partition stats and
+the record-level index, all kept up to date by every write through this package. The record index
+lets an upsert or delete find the file holding each key without scanning the table. It also lets a
+read with an `=` or `IN` filter open only the files that hold those keys, when the record key is a
+single string field and the filter is on it or on `_hoodie_record_key`.
 
 The create arguments `metadata_table_enabled`, `record_index_enabled`,
 `column_stats_enabled` and `partition_stats_enabled` turn these off. Turning the metadata
 table off turns off the indexes stored in it; upserts then find keys by scanning the keys of
 the latest file slices.
+
+Spark drops the record index when it writes the table without enabling it. To keep the index on a
+table that Spark also writes, set `hoodie.metadata.global.record.level.index.enable=true`
+(`hoodie.metadata.record.index.enable=true` in Hudi 1.0) on every Spark write, or, from Hudi 1.2,
+`hoodie.metadata.auto.delete.partitions=false`. Without the index, upserts and deletes still find
+every key, by scanning.
 
 ## Other table settings
 
