@@ -125,15 +125,28 @@ None
 
 ## Clustering
 
-`schedule_clustering()` plans a clustering with Apache Hudi's default size-based strategy and
-the table's `hoodie.clustering.*` options, as `plan_clustering()` previews it, and stores the plan
-as a requested clustering instant. It returns the instant time, or `None` when there is nothing
-to cluster. Running the plan in hudi-rs is not yet implemented; Spark can run it. The clustering
-API is marked experimental.
+`schedule_clustering()` plans to rewrite small file groups together, as `plan_clustering()`
+previews it, and stores the plan as a requested clustering instant. It returns the instant time,
+or `None` when there is nothing to cluster. Running the plan in hudi-rs is not yet implemented;
+Spark can run it. The clustering API is marked experimental.
 
 ```python
-instant = table.schedule_clustering()
+instant = table.schedule_clustering(sort_columns=["city", "ts"])
 ```
+
+Both methods take the same keyword arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `sort_columns` | none | Columns to sort each group's rows by |
+| `partitions` | those written since the last clustering, and those it left out | Partitions to cluster, by relative path |
+| `small_file_bytes` | 300 MiB | Take only file groups whose base file is smaller |
+| `target_file_bytes` | 1 GiB | Size of the input each new file is written for |
+| `max_input_bytes` | 100 GiB | The most stored bytes one clustering reads; `None` sets no limit |
+
+A clustering takes the groups that fit `max_input_bytes` and records the partitions of the rest,
+which the next clustering takes up. If none fits, it fails before writing anything. The table's
+`hoodie.clustering.*` configs are not applied; a warning names the ones that are set.
 
 ## Timeline archival
 

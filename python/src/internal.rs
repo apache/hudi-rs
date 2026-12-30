@@ -55,12 +55,11 @@ use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
-use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
+use hudi::table::{ClusteringOptions, CompactionOptions, CompactionResult};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
-use hudi::write::clustering::plan_clustering;
 use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
@@ -71,6 +70,28 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
 use std::error::Error;
+
+/// The default of the clustering methods' `max_input_bytes`, that of
+/// [`ClusteringOptions`]: 100 GiB.
+const DEFAULT_CLUSTERING_INPUT_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+/// The arguments the clustering methods share, as options.
+fn clustering_options(
+    sort_columns: Option<Vec<String>>,
+    partitions: Option<Vec<String>>,
+    small_file_bytes: Option<u64>,
+    target_file_bytes: Option<u64>,
+    max_input_bytes: Option<u64>,
+) -> ClusteringOptions {
+    let defaults = ClusteringOptions::default();
+    ClusteringOptions {
+        sort_columns: sort_columns.unwrap_or_default(),
+        partitions,
+        small_file_bytes: small_file_bytes.unwrap_or(defaults.small_file_bytes),
+        target_file_bytes: target_file_bytes.unwrap_or(defaults.target_file_bytes),
+        max_input_bytes,
+    }
+}
 
 type RecordBatchBoxStream = BoxStream<'static, HudiResult<RecordBatch>>;
 
@@ -2082,23 +2103,24 @@ impl HudiTable {
         Ok(HudiCompactionResult::from(result))
     }
 
-    /// Return the compaction plan Java would schedule for this merge-on-read table
-    /// now, as JSON, without writing it; ``None`` when Java would schedule nothing.
+    /// Return the compaction plan of this merge-on-read table now, as JSON,
+    /// without writing it; ``None`` when there is nothing to compact.
     ///
-    /// The plan follows Java's ``ScheduleCompactionActionExecutor`` with the table's
-    /// options: the trigger (``hoodie.compact.inline.trigger.strategy``,
-    /// ``hoodie.compact.inline.max.delta.commits``,
-    /// ``hoodie.compact.inline.max.delta.seconds``), incremental partitions
-    /// (``hoodie.table.services.incremental.enabled``), file groups under a pending
-    /// compaction or clustering left out, and the strategy
-    /// (``hoodie.compaction.strategy``: ``LogFileSizeBasedCompactionStrategy``, the
-    /// default, ``LogFileNumBasedCompactionStrategy``, ``BoundedIOCompactionStrategy``
-    /// or ``UnBoundedCompactionStrategy``, with ``hoodie.compaction.target.io`` and the
-    /// log file thresholds). This reloads the table's timeline.
+    /// The plan takes every file group with log files that the arguments let
+    /// through, by log size, largest first. File groups under a pending
+    /// compaction or clustering are left out. This reloads the table's timeline.
     ///
     /// Parameters:
-    ///     instant_time (Optional[str]): The compaction instant to plan for; ``None``
-    ///         mints one in the table's timeline timezone.
+    ///     partitions (Optional[List[str]]): Compact only these partitions, by
+    ///         relative path (``""`` on an unpartitioned table); ``None`` means
+    ///         every partition.
+    ///     min_log_files (Optional[int]): Leave out file groups with fewer log
+    ///         files.
+    ///     min_log_bytes (Optional[int]): Leave out file groups whose log files
+    ///         total fewer bytes.
+    ///     max_input_bytes (Optional[int]): The most bytes of base and log files,
+    ///         as stored, that the compaction reads. File groups are taken while
+    ///         they fit; ``None`` sets no limit.
     ///
     /// Returns:
     ///     Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
@@ -2106,17 +2128,26 @@ impl HudiTable {
     ///     ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
     ///
     /// Raises:
-    ///     HudiCoreError: If the table is copy-on-write, a compaction option is invalid
-    ///         or unsupported, or the timeline or file slices cannot be read.
-    #[pyo3(signature = (instant_time=None))]
+    ///     HudiCoreError: If the table is copy-on-write, no file group to compact fits
+    ///         ``max_input_bytes``, or the timeline or file slices cannot be read.
+    #[pyo3(signature = (*, partitions=None, min_log_files=None, min_log_bytes=None, max_input_bytes=None))]
     fn plan_compaction(
         &mut self,
-        instant_time: Option<String>,
+        partitions: Option<Vec<String>>,
+        min_log_files: Option<usize>,
+        min_log_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
         py: Python,
     ) -> PyResult<Option<String>> {
+        let options = CompactionOptions {
+            partitions,
+            min_log_files,
+            min_log_bytes,
+            max_input_bytes,
+        };
         py.detach(|| {
             let plan = rt()
-                .block_on(self.inner.plan_compaction(instant_time.as_deref()))
+                .block_on(self.inner.plan_compaction(&options))
                 .map_err(PythonError::from)?;
             plan.map(|plan| {
                 serde_json::to_string(&plan).map_err(|e| {
@@ -2147,25 +2178,59 @@ impl HudiTable {
         Ok(result.map(HudiCompactionResult::from))
     }
 
-    /// Preview the clustering plan that Apache Hudi's default size-based strategy
-    /// would schedule on this table now, with the table's clustering options
-    /// (``hoodie.clustering.*``), or ``None`` when it would schedule none. Nothing
-    /// is written to the table.
+    /// Return the clustering plan of this table now, without writing it; ``None``
+    /// when no file group is to be clustered.
     ///
-    /// The plan has the fields of the ``HoodieClusteringPlan`` Avro record in
-    /// camelCase: ``inputGroups`` (each with ``slices``, ``numOutputFileGroups``
-    /// and ``metrics``), ``strategy``, ``extraMetadata``, ``version``,
-    /// ``preserveHoodieMetadata`` and ``missingSchedulePartitions``.
+    /// The plan rewrites small file groups together, a partition at a time, into
+    /// files of about ``target_file_bytes``. File groups under a pending compaction
+    /// or clustering are left out.
+    ///
+    /// Parameters:
+    ///     sort_columns (Optional[List[str]]): Columns to sort each group's rows by,
+    ///         ascending with nulls first; ``None`` keeps the rows in the order they
+    ///         are read.
+    ///     partitions (Optional[List[str]]): Cluster only these partitions, by relative
+    ///         path (``""`` on an unpartitioned table). ``None`` means the partitions
+    ///         written since the last clustering and those it left out, or every
+    ///         partition without one.
+    ///     small_file_bytes (Optional[int]): Take only file groups whose base file is
+    ///         smaller than this; ``None`` means 300 MiB.
+    ///     target_file_bytes (Optional[int]): The size of the input each new file is
+    ///         written for; ``None`` means 1 GiB.
+    ///     max_input_bytes (Optional[int]): The most bytes of base and log files, as
+    ///         stored, that the clustering reads, by default 100 GiB. ``None`` sets no
+    ///         limit.
     ///
     /// Returns:
-    ///     Optional[Dict[str, Any]]: The plan, or ``None``.
+    ///     Optional[Dict[str, Any]]: The plan, with the fields of the
+    ///     ``HoodieClusteringPlan`` Avro record in camelCase: ``inputGroups`` (each with
+    ///     ``slices``, ``numOutputFileGroups`` and ``metrics``), ``strategy``,
+    ///     ``extraMetadata``, ``version``, ``preserveHoodieMetadata`` and
+    ///     ``missingSchedulePartitions``.
     ///
     /// Raises:
-    ///     HudiCoreError: If a clustering option is unsupported or invalid, or the
-    ///         timeline cannot be read.
-    fn plan_clustering(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
+    ///     HudiCoreError: If an argument is invalid, no group of small files fits
+    ///         ``max_input_bytes``, the table cannot be clustered, or the timeline cannot
+    ///         be read.
+    #[pyo3(signature = (*, sort_columns=None, partitions=None, small_file_bytes=None, target_file_bytes=None, max_input_bytes=Some(DEFAULT_CLUSTERING_INPUT_BYTES)))]
+    fn plan_clustering(
+        &self,
+        sort_columns: Option<Vec<String>>,
+        partitions: Option<Vec<String>>,
+        small_file_bytes: Option<u64>,
+        target_file_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
+        py: Python,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let options = clustering_options(
+            sort_columns,
+            partitions,
+            small_file_bytes,
+            target_file_bytes,
+            max_input_bytes,
+        );
         let plan = py.detach(|| {
-            rt().block_on(plan_clustering(&self.inner))
+            rt().block_on(self.inner.plan_clustering(&options))
                 .map_err(PythonError::from)
         })?;
         let Some(plan) = plan else {
@@ -2185,17 +2250,34 @@ impl HudiTable {
     /// ``.clustering.requested`` instant for any engine to run. While it is pending,
     /// writes that would change a file group in its plan are refused.
     ///
+    /// The keyword arguments are those of :meth:`plan_clustering`.
+    ///
     /// Returns:
     ///     Optional[str]: The clustering instant time, or ``None`` when there is
     ///     nothing to cluster and no instant is written.
     ///
     /// Raises:
-    ///     HudiCoreError: If a clustering option is unsupported or invalid, the table
-    ///         version is not written by this library, or the table does not populate
-    ///         meta fields.
-    fn schedule_clustering(&mut self, py: Python) -> PyResult<Option<String>> {
+    ///     HudiCoreError: As :meth:`plan_clustering`, and if the table version is not
+    ///         written by this library or the table does not populate meta fields.
+    #[pyo3(signature = (*, sort_columns=None, partitions=None, small_file_bytes=None, target_file_bytes=None, max_input_bytes=Some(DEFAULT_CLUSTERING_INPUT_BYTES)))]
+    fn schedule_clustering(
+        &mut self,
+        sort_columns: Option<Vec<String>>,
+        partitions: Option<Vec<String>>,
+        small_file_bytes: Option<u64>,
+        target_file_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
+        py: Python,
+    ) -> PyResult<Option<String>> {
+        let options = clustering_options(
+            sort_columns,
+            partitions,
+            small_file_bytes,
+            target_file_bytes,
+            max_input_bytes,
+        );
         py.detach(|| {
-            rt().block_on(self.inner.schedule_clustering())
+            rt().block_on(self.inner.schedule_clustering(&options))
                 .map_err(PythonError::from)
         })
         .map_err(PyErr::from)

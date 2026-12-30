@@ -19,12 +19,11 @@
 
 //! Clustering in the steps of Java's table service client.
 //!
-//! [`schedule_clustering`] plans with Java's default plan strategy under the
-//! table lock and stores the plan in a `.clustering.requested` instant, as
+//! [`schedule_clustering`] plans under the table lock and stores the plan in a `.clustering.requested` instant, as
 //! Java's `ClusteringPlanActionExecutor` does on timeline layout 2.
 
 use super::*;
-use crate::write::clustering::{ClusteringPlanConfig, ClusteringSnapshot, build_clustering_plan};
+use crate::write::clustering::{ClusteringOptions, check_options, plan_clustering_at};
 
 /// Refuse a clustering this crate cannot run on `table`.
 fn ensure_clusterable(table: &Table) -> Result<()> {
@@ -45,10 +44,14 @@ fn ensure_clusterable(table: &Table) -> Result<()> {
 }
 
 /// [`Table::schedule_clustering`].
-pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<String>> {
+pub(crate) async fn schedule_clustering(
+    table: &mut Table,
+    options: &ClusteringOptions,
+) -> Result<Option<String>> {
     ensure_clusterable(table)?;
+    check_options(table, options)?;
     table.reload_timeline_for_clustering().await?;
-    let scheduled = schedule(table).await?;
+    let scheduled = schedule(table, options).await?;
     // Nothing runs the plan yet, and a live heartbeat would hold off the run
     // that takes it up; Java keeps none for a requested clustering.
     if let Some(instant) = &scheduled {
@@ -59,18 +62,19 @@ pub(crate) async fn schedule_clustering(table: &mut Table) -> Result<Option<Stri
 
 /// Java `ClusteringPlanActionExecutor`: under the table lock, mint the
 /// instant, plan for it from the timeline listed now and store the plan.
-/// `None`, with no instant stored, when the strategy plans nothing.
+/// `None`, with no instant stored, when nothing is to be clustered.
 ///
 /// The plan leaves out the file groups of pending compactions and
 /// clusterings, and its incremental window ends at the instant, so both the
 /// listing and the minting happen under the lock: a plan made from an older
 /// listing could read a file group another service planned since.
-pub(super) async fn schedule(table: &mut Table) -> Result<Option<String>> {
-    let config = ClusteringPlanConfig::from_table(table)?;
+pub(super) async fn schedule(
+    table: &mut Table,
+    options: &ClusteringOptions,
+) -> Result<Option<String>> {
     let schedule = crate::write::table_service::lock_for_schedule(table).await?;
     let instant = schedule.new_instant_time(table).await;
-    let snapshot = ClusteringSnapshot::from_table(table, &config, Some(&instant)).await?;
-    let Some(plan) = build_clustering_plan(&snapshot, &config) else {
+    let Some(plan) = plan_clustering_at(table, &instant, options).await? else {
         return Ok(None);
     };
     schedule

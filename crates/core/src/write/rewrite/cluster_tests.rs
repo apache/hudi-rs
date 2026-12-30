@@ -28,6 +28,7 @@ use arrow_schema::{Field, Schema};
 use super::*;
 use crate::config::table::TableTypeValue;
 use crate::metadata::clustering::ClusteringPlan;
+use crate::write::{ClusteringOptions, CompactionOptions};
 
 fn batch(rows: &[(&str, &str, i64)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
@@ -97,14 +98,24 @@ async fn test_schedule_clustering_stores_a_plan_its_file_groups_refuse_writes_to
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let dir = tempfile::tempdir().unwrap();
         let mut table = table_of(dir.path(), table_type.clone(), &[]).await;
-        assert_eq!(table.schedule_clustering().await.unwrap(), None);
+        assert_eq!(
+            table
+                .schedule_clustering(&ClusteringOptions::default())
+                .await
+                .unwrap(),
+            None
+        );
         assert!(timeline_names(dir.path()).is_empty());
 
         table
             .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
             .await
             .unwrap();
-        let instant = table.schedule_clustering().await.unwrap().unwrap();
+        let instant = table
+            .schedule_clustering(&ClusteringOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
         let names = timeline_names(dir.path());
         assert_eq!(
             names.last().unwrap(),
@@ -128,7 +139,13 @@ async fn test_schedule_clustering_stores_a_plan_its_file_groups_refuse_writes_to
         partitions.sort();
         assert_eq!(partitions, ["city=ny", "city=sf"]);
 
-        assert_eq!(table.schedule_clustering().await.unwrap(), None);
+        assert_eq!(
+            table
+                .schedule_clustering(&ClusteringOptions::default())
+                .await
+                .unwrap(),
+            None
+        );
         let error = table
             .upsert([batch(&[("a", "sf", 2)])])
             .await
@@ -190,7 +207,11 @@ async fn test_write_commits_past_a_plan_another_process_stored_meanwhile_as_java
             );
             async move {
                 let mut other = Table::new(elsewhere.to_str().unwrap()).await.unwrap();
-                let instant = other.schedule_clustering().await.unwrap().unwrap();
+                let instant = other
+                    .schedule_clustering(&ClusteringOptions::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let name = format!("{instant}.clustering.requested");
                 std::fs::copy(
                     elsewhere.join(".hoodie/timeline").join(&name),
@@ -267,7 +288,10 @@ async fn test_write_into_a_group_a_clustering_planned_meanwhile_is_refused_at_co
             let (uri, scheduled) = (uri.clone(), scheduled.clone());
             async move {
                 let mut other = Table::new(&uri).await.unwrap();
-                *scheduled.lock().unwrap() = other.schedule_clustering().await.unwrap();
+                *scheduled.lock().unwrap() = other
+                    .schedule_clustering(&ClusteringOptions::default())
+                    .await
+                    .unwrap();
             }
         }),
     );
@@ -335,7 +359,11 @@ async fn test_replace_of_groups_outside_a_pending_plan_commits() {
         .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
         .await
         .unwrap();
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     table.append([batch(&[("c", "la", 1)])]).await.unwrap();
     table
         .dynamic_partition_overwrite([batch(&[("d", "la", 2)])])
@@ -350,25 +378,78 @@ async fn test_replace_of_groups_outside_a_pending_plan_commits() {
     );
 }
 
+/// The options go into the stored plan, and options no plan can carry or a
+/// limit no group fits store nothing.
+#[tokio::test]
+async fn test_schedule_clustering_stores_what_its_options_choose() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    table
+        .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
+        .await
+        .unwrap();
+    let before = timeline_names(dir.path());
+    let options = ClusteringOptions {
+        sort_columns: vec!["ts".to_string(), "id".to_string()],
+        partitions: Some(vec!["city=sf".to_string()]),
+        ..Default::default()
+    };
+    let refused = [
+        ClusteringOptions {
+            max_input_bytes: Some(1),
+            ..options.clone()
+        },
+        ClusteringOptions {
+            sort_columns: vec!["ts,id".to_string()],
+            ..options.clone()
+        },
+    ];
+    for refused in refused {
+        let error = table.schedule_clustering(&refused).await.unwrap_err();
+        assert!(matches!(error, CoreError::InvalidValue(_)), "{error}");
+        assert_eq!(timeline_names(dir.path()), before);
+    }
+    let instant = table.schedule_clustering(&options).await.unwrap().unwrap();
+    let plan = requested_plan(dir.path(), &instant);
+    let partitions: Vec<String> = plan
+        .file_group_ids()
+        .map(|(partition, _)| partition)
+        .collect();
+    assert_eq!(partitions, ["city=sf"]);
+    assert_eq!(
+        plan.missing_schedule_partitions,
+        Some(vec!["city=ny".to_string()])
+    );
+    let params = plan.strategy.unwrap().strategy_params.unwrap();
+    assert_eq!(params.into_values().collect::<Vec<_>>(), ["ts,id"]);
+}
+
 /// A pending compaction belongs to the engine that scheduled it: scheduling a
 /// clustering neither refuses nor rolls it back, and leaves its file group out.
 #[tokio::test]
 async fn test_schedule_clustering_goes_around_a_pending_compaction() {
     let dir = tempfile::tempdir().unwrap();
-    let options = [("hoodie.compact.inline.max.delta.commits", "1")];
-    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
+    let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &[]).await;
     table
         .append([batch(&[("a", "sf", 1), ("b", "ny", 1)])])
         .await
         .unwrap();
     table.upsert([batch(&[("a", "sf", 2)])]).await.unwrap();
-    let plan = table.plan_compaction(None).await.unwrap().unwrap();
+    let plan = table
+        .plan_compaction(&CompactionOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let compaction = dir
         .path()
         .join(".hoodie/timeline/20260101000000001.compaction.requested");
     std::fs::write(&compaction, plan.to_avro_bytes().unwrap()).unwrap();
 
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     let partitions: Vec<String> = requested_plan(dir.path(), &instant)
         .file_group_ids()
         .map(|(partition, _)| partition)
@@ -385,7 +466,11 @@ async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_re
     let dir = tempfile::tempdir().unwrap();
     let mut table = table_of(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
     table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         requested_plan(dir.path(), &instant)
             .file_group_ids()
@@ -397,7 +482,10 @@ async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_re
     let mut table = table_of(dir.path(), TableTypeValue::MergeOnRead, &options).await;
     table.append([batch(&[("a", "sf", 1)])]).await.unwrap();
     let before = timeline_names(dir.path());
-    let error = table.schedule_clustering().await.unwrap_err();
+    let error = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&error, CoreError::Unsupported(reason)
             if reason.contains("clustering on a MERGE_ON_READ table")),

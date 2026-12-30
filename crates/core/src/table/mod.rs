@@ -39,7 +39,10 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, ClusteringOptions, CompactionOptions, CompactionResult, Savepoint,
+    UpsertOptions, WriteResult,
+};
 pub use history::HistoryEntry;
 
 use crate::Result;
@@ -1269,9 +1272,7 @@ impl Table {
     }
 
     /// Schedule a clustering (experimental): plan it as
-    /// [`plan_clustering`](crate::write::clustering::plan_clustering) does,
-    /// with Java's default size-based strategy and the table's
-    /// `hoodie.clustering.*` options, under the table lock, and store the plan
+    /// [`Self::plan_clustering`] does, under the table lock, and store the plan
     /// in a `.clustering.requested` instant for any engine to run. Returns the
     /// instant time, or `None` when nothing is to be clustered and no instant
     /// is written (Java `scheduleClustering`).
@@ -1281,16 +1282,17 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// The errors of
-    /// [`ClusteringPlanConfig::from_options`](crate::write::clustering::ClusteringPlanConfig::from_options),
-    /// [`CoreError::Unsupported`] on a table version this crate does not
+    /// The errors of [`Self::plan_clustering`], [`CoreError::Unsupported`] on a table version this crate does not
     /// write (version 6 included), on a table that does not populate meta
     /// fields, while the table holds a bootstrap skeleton, and on a merge-on-read
     /// table when `hoodie.read.file.group.reader.version` is `1`, and
     /// [`CoreError::WriteConflict`] when another writer took the instant time.
-    pub async fn schedule_clustering(&mut self) -> Result<Option<String>> {
+    pub async fn schedule_clustering(
+        &mut self,
+        options: &ClusteringOptions,
+    ) -> Result<Option<String>> {
         let _scope = self.begin_write_scope();
-        let result = boxed(crate::write::schedule_clustering(self)).await;
+        let result = boxed(crate::write::schedule_clustering(self, options)).await;
         self.end_write(result).await
     }
 

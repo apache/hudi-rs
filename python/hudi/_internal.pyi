@@ -1172,25 +1172,33 @@ class HudiTable:
                 ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
-    def plan_compaction(self, instant_time: Optional[str] = None) -> Optional[str]:
+    def plan_compaction(
+        self,
+        *,
+        partitions: Optional[List[str]] = None,
+        min_log_files: Optional[int] = None,
+        min_log_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = None,
+    ) -> Optional[str]:
         """
-        Return the compaction plan Java would schedule for this merge-on-read table
-        now, as JSON, without writing it; ``None`` when Java would schedule nothing.
+        Return the compaction plan of this merge-on-read table now, as JSON,
+        without writing it; ``None`` when there is nothing to compact.
 
-        The plan follows Java's ``ScheduleCompactionActionExecutor`` with the table's
-        options: the trigger (``hoodie.compact.inline.trigger.strategy``,
-        ``hoodie.compact.inline.max.delta.commits``,
-        ``hoodie.compact.inline.max.delta.seconds``), incremental partitions
-        (``hoodie.table.services.incremental.enabled``), file groups under a pending
-        compaction or clustering left out, and the strategy
-        (``hoodie.compaction.strategy``: ``LogFileSizeBasedCompactionStrategy``, the
-        default, ``LogFileNumBasedCompactionStrategy``, ``BoundedIOCompactionStrategy``
-        or ``UnBoundedCompactionStrategy``, with ``hoodie.compaction.target.io`` and the
-        log file thresholds). This reloads the table's timeline.
+        The plan takes every file group with log files that the arguments let
+        through, by log size, largest first. File groups under a pending
+        compaction or clustering are left out. This reloads the table's timeline.
 
         Parameters:
-            instant_time (Optional[str]): The compaction instant to plan for; ``None``
-                mints one in the table's timeline timezone.
+            partitions (Optional[List[str]]): Compact only these partitions, by
+                relative path (``""`` on an unpartitioned table); ``None`` means
+                every partition.
+            min_log_files (Optional[int]): Leave out file groups with fewer log
+                files.
+            min_log_bytes (Optional[int]): Leave out file groups whose log files
+                total fewer bytes.
+            max_input_bytes (Optional[int]): The most bytes of base and log files,
+                as stored, that the compaction reads. File groups are taken while
+                they fit; ``None`` sets no limit.
 
         Returns:
             Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
@@ -1198,8 +1206,8 @@ class HudiTable:
             ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
 
         Raises:
-            HudiCoreError: If the table is copy-on-write, a compaction option is invalid
-                or unsupported, or the timeline or file slices cannot be read.
+            HudiCoreError: If the table is copy-on-write, no file group to compact fits
+                ``max_input_bytes``, or the timeline or file slices cannot be read.
         """
         ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
@@ -1215,41 +1223,76 @@ class HudiTable:
             HudiCoreError: If the background compaction failed.
         """
         ...
-    def plan_clustering(self) -> Optional[Dict[str, Any]]:
+    def plan_clustering(
+        self,
+        *,
+        sort_columns: Optional[List[str]] = None,
+        partitions: Optional[List[str]] = None,
+        small_file_bytes: Optional[int] = None,
+        target_file_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = 107374182400,
+    ) -> Optional[Dict[str, Any]]:
         """
-        Preview the clustering plan that Apache Hudi's default size-based strategy
-        would schedule on this table now, with the table's clustering options
-        (``hoodie.clustering.*``), or ``None`` when it would schedule none. Nothing
-        is written to the table.
+        Return the clustering plan of this table now, without writing it; ``None``
+        when no file group is to be clustered.
 
-        The plan has the fields of the ``HoodieClusteringPlan`` Avro record in
-        camelCase: ``inputGroups`` (each with ``slices``, ``numOutputFileGroups``
-        and ``metrics``), ``strategy``, ``extraMetadata``, ``version``,
-        ``preserveHoodieMetadata`` and ``missingSchedulePartitions``.
+        The plan rewrites small file groups together, a partition at a time, into
+        files of about ``target_file_bytes``. File groups under a pending compaction
+        or clustering are left out.
+
+        Parameters:
+            sort_columns (Optional[List[str]]): Columns to sort each group's rows by,
+                ascending with nulls first; ``None`` keeps the rows in the order they
+                are read.
+            partitions (Optional[List[str]]): Cluster only these partitions, by relative
+                path (``""`` on an unpartitioned table). ``None`` means the partitions
+                written since the last clustering and those it left out, or every
+                partition without one.
+            small_file_bytes (Optional[int]): Take only file groups whose base file is
+                smaller than this; ``None`` means 300 MiB.
+            target_file_bytes (Optional[int]): The size of the input each new file is
+                written for; ``None`` means 1 GiB.
+            max_input_bytes (Optional[int]): The most bytes of base and log files, as
+                stored, that the clustering reads, by default 100 GiB. ``None`` sets no
+                limit.
 
         Returns:
-            Optional[Dict[str, Any]]: The plan, or ``None``.
+            Optional[Dict[str, Any]]: The plan, with the fields of the
+            ``HoodieClusteringPlan`` Avro record in camelCase: ``inputGroups`` (each with
+            ``slices``, ``numOutputFileGroups`` and ``metrics``), ``strategy``,
+            ``extraMetadata``, ``version``, ``preserveHoodieMetadata`` and
+            ``missingSchedulePartitions``.
 
         Raises:
-            HudiCoreError: If a clustering option is unsupported or invalid, or the
-                timeline cannot be read.
+            HudiCoreError: If an argument is invalid, no group of small files fits
+                ``max_input_bytes``, the table cannot be clustered, or the timeline cannot
+                be read.
         """
         ...
-    def schedule_clustering(self) -> Optional[str]:
+    def schedule_clustering(
+        self,
+        *,
+        sort_columns: Optional[List[str]] = None,
+        partitions: Optional[List[str]] = None,
+        small_file_bytes: Optional[int] = None,
+        target_file_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = 107374182400,
+    ) -> Optional[str]:
         """
         Schedule a clustering (experimental): plan it as :meth:`plan_clustering`
         previews it, under the table lock, and store the plan in a
         ``.clustering.requested`` instant for any engine to run. While it is pending,
         writes that would change a file group in its plan are refused.
 
+        The keyword arguments are those of :meth:`plan_clustering`.
+
         Returns:
             Optional[str]: The clustering instant time, or ``None`` when there is
             nothing to cluster and no instant is written.
 
         Raises:
-            HudiCoreError: If a clustering option is unsupported or invalid, the table
-                version is not written by this library, or the table does not populate
-                meta fields.
+            HudiCoreError: As :meth:`plan_clustering`, and if the table version is not
+                written by this library or the table does not populate meta fields.
         """
         ...
     def start_commit(
