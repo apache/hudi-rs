@@ -257,26 +257,42 @@ impl RecordKeyFooter {
         }
     }
 
-    pub(crate) fn add(&mut self, key: &str) -> Result<()> {
-        if key.is_empty() {
-            return Err(CoreError::Write(
-                "a record key added to the bloom filter must not be empty".to_string(),
-            ));
+    pub(crate) fn add_batch<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = Result<&'a str>>,
+    ) -> Result<()> {
+        let mut batch_min: Option<&str> = None;
+        let mut batch_max: Option<&str> = None;
+        for key in keys {
+            let key = key?;
+            if key.is_empty() {
+                return Err(CoreError::Write(
+                    "a record key added to the bloom filter must not be empty".to_string(),
+                ));
+            }
+            self.filter.add(key.as_bytes());
+            if batch_min.is_none_or(|min| java_cmp(key, min).is_lt()) {
+                batch_min = Some(key);
+            }
+            if batch_max.is_none_or(|max| java_cmp(key, max).is_gt()) {
+                batch_max = Some(key);
+            }
         }
-        self.filter.add(key.as_bytes());
-        if self
-            .min_key
-            .as_deref()
-            .is_none_or(|min| java_cmp(key, min).is_lt())
+        if let Some(min) = batch_min
+            && self
+                .min_key
+                .as_deref()
+                .is_none_or(|previous| java_cmp(min, previous).is_lt())
         {
-            self.min_key = Some(key.to_string());
+            self.min_key = Some(min.to_owned());
         }
-        if self
-            .max_key
-            .as_deref()
-            .is_none_or(|max| java_cmp(key, max).is_gt())
+        if let Some(max) = batch_max
+            && self
+                .max_key
+                .as_deref()
+                .is_none_or(|previous| java_cmp(max, previous).is_gt())
         {
-            self.max_key = Some(key.to_string());
+            self.max_key = Some(max.to_owned());
         }
         Ok(())
     }
@@ -407,9 +423,9 @@ mod tests {
     #[test]
     fn test_footer_holds_filter_type_code_and_key_range() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
-        for key in ["k2", "k10", "é", "k1"] {
-            footer.add(key).unwrap();
-        }
+        footer.add_batch(["k2", "k10"].map(Ok)).unwrap();
+        footer.add_batch(std::iter::empty()).unwrap();
+        footer.add_batch(["é", "k1"].map(Ok)).unwrap();
         let entries = footer.finish();
         let keys: Vec<&str> = entries.iter().map(|(key, _)| *key).collect();
         assert_eq!(
@@ -429,9 +445,8 @@ mod tests {
     fn test_footer_key_range_uses_java_string_order() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
         // U+FF21 sorts after U+1F600 in UTF-16 and before it in UTF-8.
-        for key in ["\u{FF21}", "\u{1F600}"] {
-            footer.add(key).unwrap();
-        }
+        footer.add_batch(["\u{FF21}", "\u{1F600}"].map(Ok)).unwrap();
+        footer.add_batch(["\u{FEFF}"].map(Ok)).unwrap();
         let entries = footer.finish();
         assert_eq!(
             (entries[2].1.as_str(), entries[3].1.as_str()),
@@ -449,7 +464,26 @@ mod tests {
     #[test]
     fn test_footer_rejects_an_empty_key() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
-        assert!(matches!(footer.add(""), Err(CoreError::Write(_))));
+        assert!(matches!(
+            footer.add_batch([Ok("")]),
+            Err(CoreError::Write(_))
+        ));
+    }
+
+    #[test]
+    fn test_footer_batches_keep_bloom_insertion_order() {
+        let config = small(BloomFilterType::DynamicV0);
+        let keys = keys(45);
+        let mut footer = RecordKeyFooter::new(&config);
+        for batch in keys.chunks(7) {
+            footer
+                .add_batch(batch.iter().map(|key| Ok(key.as_str())))
+                .unwrap();
+        }
+        assert_eq!(
+            footer.finish()[0].1,
+            filter_with(&config, &keys).serialize_to_string()
+        );
     }
 
     #[test]
