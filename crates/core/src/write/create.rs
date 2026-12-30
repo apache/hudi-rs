@@ -607,6 +607,7 @@ impl TableCreateBuilder {
         // Refuse what opening the table would reject before any file is written.
         crate::table::validation::validate_configs(&configs)?;
         crate::write::archival::validated_keep_range(&configs)?;
+        crate::write::archival::cleaner_retention(&configs)?;
         // Reads and writes refuse half a custom delete marker, so a table
         // stored with one could be opened but never read or written.
         crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(

@@ -262,7 +262,11 @@ After each completed action (inside the second critical section), the data
 timeline is archived when completed commits exceed `hoodie.keep.max.commits`
 (default 30), retaining `hoodie.keep.min.commits` (default 20): the oldest
 instants move into `.hoodie/timeline/history/` as `HoodieLSMTimelineInstant`
-parquet files tracked by `manifest_N` + `_version_` files. Archival keeps
+parquet files tracked by `manifest_N` + `_version_` files. The cleaner settings
+can raise both limits, as Java's `ArchivalUtils.getMinAndMaxInstantsToKeep`
+does: archival keeps every commit the cleaner retains and the one before it,
+with the earliest commit to retain taken from the commits timeline, so a pending
+compaction doesn't move it. Archival keeps
 the last completed commit before the earliest pending write instant (including
 Spark-scheduled compaction and clustering), so the reader's archival boundary
 never passes a pending instant. Commit visibility never opens the history: an

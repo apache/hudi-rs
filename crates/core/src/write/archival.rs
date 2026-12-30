@@ -73,6 +73,169 @@ pub(crate) fn validated_keep_range(
     Ok((min_keep, max_keep))
 }
 
+/// The cleaner setting that archival keeps commits for (Java `HoodieCleanConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CleanerRetention {
+    /// `KEEP_LATEST_FILE_VERSIONS`: the cleaner names no commit to retain.
+    #[default]
+    None,
+    /// `KEEP_LATEST_COMMITS` with `hoodie.clean.commits.retained`.
+    Commits(usize),
+    /// `KEEP_LATEST_BY_HOURS` with `hoodie.clean.hours.retained`, instant times
+    /// read in UTC or in local time (`hoodie.table.timeline.timezone`).
+    Hours { hours: i64, utc: bool },
+}
+
+/// Java `hoodie.clean.policy` with the retention it reads, under the current
+/// keys or their `hoodie.cleaner.*` alternatives. Without a policy, Java infers
+/// it from the one retention setting that is set, and takes
+/// `KEEP_LATEST_COMMITS` when none or several are.
+pub(crate) fn cleaner_retention(
+    hudi_configs: &crate::config::HudiConfigs,
+) -> Result<CleanerRetention> {
+    let options = hudi_configs.raw_options();
+    let get = |key: &str, alternative: &str| options.get(key).or_else(|| options.get(alternative));
+    // Read as `i32`, as Java does, which also keeps the hours in range of a date.
+    let count = |key: &str, alternative: &str, default: i32| -> Result<i64> {
+        get(key, alternative).map_or(Ok(default.into()), |value| {
+            value
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .map(i64::from)
+                .ok_or_else(|| CoreError::Write(format!("{key}={value} is not a count")))
+        })
+    };
+    let is_set = |key: &str, alternative: &str| get(key, alternative).is_some();
+    let inferred = match (
+        is_set(
+            "hoodie.clean.commits.retained",
+            "hoodie.cleaner.commits.retained",
+        ),
+        is_set(
+            "hoodie.clean.hours.retained",
+            "hoodie.cleaner.hours.retained",
+        ),
+        is_set(
+            "hoodie.clean.fileversions.retained",
+            "hoodie.cleaner.fileversions.retained",
+        ),
+    ) {
+        (false, true, false) => "KEEP_LATEST_BY_HOURS",
+        (false, false, true) => "KEEP_LATEST_FILE_VERSIONS",
+        _ => "KEEP_LATEST_COMMITS",
+    };
+    let policy =
+        get("hoodie.clean.policy", "hoodie.cleaner.policy").map_or(inferred, |value| value.trim());
+    match policy {
+        "KEEP_LATEST_COMMITS" => Ok(CleanerRetention::Commits(count(
+            "hoodie.clean.commits.retained",
+            "hoodie.cleaner.commits.retained",
+            10,
+        )? as usize)),
+        "KEEP_LATEST_BY_HOURS" => {
+            let timezone: String = hudi_configs
+                .get_or_default(crate::config::table::HudiTableConfig::TimelineTimezone)
+                .into();
+            Ok(CleanerRetention::Hours {
+                hours: count(
+                    "hoodie.clean.hours.retained",
+                    "hoodie.cleaner.hours.retained",
+                    24,
+                )?,
+                utc: timezone.eq_ignore_ascii_case("utc"),
+            })
+        }
+        "KEEP_LATEST_FILE_VERSIONS" => Ok(CleanerRetention::None),
+        other => Err(CoreError::Write(format!(
+            "hoodie.clean.policy={other} is not KEEP_LATEST_COMMITS, KEEP_LATEST_BY_HOURS or KEEP_LATEST_FILE_VERSIONS"
+        ))),
+    }
+}
+
+/// The commit the cleaner keeps everything from (Java
+/// `CleanerUtils.getEarliestCommitToRetain`, without a cap on commits to
+/// clean). `commits` are the completed commits' instant times in order.
+fn earliest_commit_to_retain<'a>(
+    commits: &[&'a str],
+    earliest_pending: Option<&str>,
+    cleaner: CleanerRetention,
+) -> Option<&'a str> {
+    match cleaner {
+        CleanerRetention::None => None,
+        CleanerRetention::Commits(retained) => {
+            if commits.len() <= retained {
+                return None;
+            }
+            // With 0 retained there is no such commit, as Java's `nthInstant`
+            // past the last instant is empty.
+            let nth = *commits.get(commits.len() - retained)?;
+            match earliest_pending {
+                // Never later than the earliest pending commit.
+                Some(pending) if nth > pending => commits.iter().copied().rfind(|c| *c < pending),
+                _ => Some(nth),
+            }
+        }
+        CleanerRetention::Hours { hours, utc } => {
+            let latest = commits.last()?;
+            let earliest_time = hours_before(latest, hours, utc)?;
+            commits
+                .iter()
+                .copied()
+                .find(|c| *c >= earliest_time.as_str())
+        }
+    }
+}
+
+/// The instant time `hours` before `instant` (`yyyyMMddHHmmss` with optional
+/// milliseconds), in the timeline's zone; `None` for a time that does not
+/// parse, as Java skips it.
+fn hours_before(instant: &str, hours: i64, utc: bool) -> Option<String> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let (seconds, millis) = instant.split_at(instant.len().min(14));
+    let naive = NaiveDateTime::parse_from_str(seconds, "%Y%m%d%H%M%S").ok()?;
+    let naive = naive + chrono::Duration::milliseconds(millis.parse::<i64>().unwrap_or(0));
+    let hours = chrono::Duration::try_hours(hours)?;
+    let shifted = if utc {
+        naive.checked_sub_signed(hours)?
+    } else {
+        Local
+            .from_local_datetime(&naive)
+            .earliest()?
+            .checked_sub_signed(hours)?
+            .naive_local()
+    };
+    Some(shifted.format("%Y%m%d%H%M%S%3f").to_string())
+}
+
+/// `min_keep` and `max_keep` raised so archival keeps every commit the
+/// cleaner retains, and the one before it (Java
+/// `ArchivalUtils.getMinAndMaxInstantsToKeep`): with archival configured
+/// below the cleaner, Java raises both by the same amount and logs a warning.
+fn keep_range_for_cleaner(
+    commits: &[&str],
+    earliest_pending: Option<&str>,
+    cleaner: CleanerRetention,
+    min_keep: usize,
+    max_keep: usize,
+) -> (usize, usize) {
+    let Some(earliest) = earliest_commit_to_retain(commits, earliest_pending, cleaner) else {
+        return (min_keep, max_keep);
+    };
+    let min_for_cleaning = commits.iter().filter(|c| **c > earliest).count() + 2;
+    if min_keep >= min_for_cleaning {
+        return (min_keep, max_keep);
+    }
+    log::warn!(
+        "hoodie.keep.min.commits={min_keep} is more aggressive than the cleaning configs ({cleaner:?}), \
+         whose earliest commit to retain is {earliest}; archival keeps \
+         hoodie.keep.min.commits={min_for_cleaning} and hoodie.keep.max.commits={}",
+        min_for_cleaning + max_keep - min_keep
+    );
+    (min_for_cleaning, min_for_cleaning + max_keep - min_keep)
+}
+
 /// Java `hoodie.archive.automatic` (default `true`): when `false`, writes
 /// skip timeline archival entirely (Java's `autoArchiveOnCommit` early
 /// return), so completed commits stay on the active timeline past
@@ -100,9 +263,9 @@ struct CompletedInstant {
 }
 
 /// Archive the timeline at `timeline_dir` into `history_dir` if it exceeds
-/// `max_keep` completed commits, retaining the newest `min_keep`.
-/// `metadata_timeline_dir` is the metadata table's active timeline, when the
-/// table has one.
+/// `max_keep` completed commits, retaining the newest `min_keep`, both raised
+/// to keep the commits `cleaner` retains. `metadata_timeline_dir` is the
+/// metadata table's active timeline, when the table has one.
 pub(crate) async fn archive_timeline_if_needed(
     storage: &Storage,
     timeline_dir: &str,
@@ -110,6 +273,7 @@ pub(crate) async fn archive_timeline_if_needed(
     metadata_timeline_dir: Option<&str>,
     min_keep: usize,
     max_keep: usize,
+    cleaner: CleanerRetention,
 ) -> Result<()> {
     let listed = match storage.list_files(Some(timeline_dir)).await {
         Ok(files) => files,
@@ -122,6 +286,7 @@ pub(crate) async fn archive_timeline_if_needed(
     let mut completed: Vec<CompletedInstant> = Vec::new();
     let mut fencing_by_instant: HashMap<String, Vec<String>> = HashMap::new();
     let mut earliest_pending: Option<String> = None;
+    let mut earliest_pending_commit: Option<String> = None;
     for file in &listed {
         let name = &file.name;
         let Some(first) = name.chars().next() else {
@@ -176,6 +341,19 @@ pub(crate) async fn archive_timeline_if_needed(
         {
             earliest_pending = Some(ts.clone());
         }
+        // The cleaner looks at Java's commits timeline, which has no compaction.
+        let is_commit = names.iter().any(|name| {
+            matches!(
+                action_from_fencing_name(name, ts).as_str(),
+                "" | "commit" | "deltacommit" | "replacecommit" | "clustering"
+            )
+        });
+        if is_commit
+            && !completed_set.contains(ts.as_str())
+            && earliest_pending_commit.as_ref().is_none_or(|e| ts < e)
+        {
+            earliest_pending_commit = Some(ts.clone());
+        }
     }
 
     completed.sort_by(|a, b| a.requested.cmp(&b.requested));
@@ -187,7 +365,7 @@ pub(crate) async fn archive_timeline_if_needed(
     // compaction/clustering instants do not count as commits there, so
     // archiving up to the pending instant would make its partial output
     // readable.
-    let retain_from_pending = earliest_pending.map(|pending| {
+    let retain_from_pending = earliest_pending.clone().map(|pending| {
         completed
             .iter()
             .filter(|c| is_commit_action(&c.action) && c.requested < pending)
@@ -214,10 +392,19 @@ pub(crate) async fn archive_timeline_if_needed(
         .filter(|c| c.action == "savepoint")
         .map(|c| c.requested.clone())
         .min();
-    let commit_count = completed
+    let commits: Vec<&str> = completed
         .iter()
         .filter(|c| is_commit_action(&c.action))
-        .count();
+        .map(|c| c.requested.as_str())
+        .collect();
+    let commit_count = commits.len();
+    let (min_keep, max_keep) = keep_range_for_cleaner(
+        &commits,
+        earliest_pending_commit.as_deref(),
+        cleaner,
+        min_keep,
+        max_keep,
+    );
     if commit_count <= max_keep {
         return Ok(());
     }
@@ -644,6 +831,76 @@ mod lifecycle_tests {
         })
     }
 
+    /// With archival configured below the cleaner, archival keeps the commits
+    /// the cleaner retains and the one before them, as Java raises
+    /// `hoodie.keep.min.commits` and `hoodie.keep.max.commits` (issue #1535).
+    #[tokio::test]
+    async fn test_archival_keeps_the_commits_the_cleaner_retains() {
+        async fn commits_left(cleaner: (&str, &str)) -> usize {
+            let dir = tempfile::tempdir().unwrap();
+            let mut table = Table::create(dir.path().to_str().unwrap())
+                .with_table_name("t")
+                .with_record_key_fields(["id"])
+                .with_option("hoodie.keep.min.commits", "2")
+                .with_option("hoodie.keep.max.commits", "6")
+                .with_option("hoodie.metadata.compact.max.delta.commits", "1")
+                .with_option(cleaner.0, cleaner.1)
+                .create()
+                .await
+                .unwrap();
+            for i in 0..12 {
+                table.append([batch(&format!("k{i}"), i)]).await.unwrap();
+            }
+            completed_commit_count(&dir.path().join(".hoodie/timeline"))
+        }
+        // Past 6 commits the cleaner names the earliest of the last 5 to retain:
+        // archival keeps those and the one before (6), and starts again only
+        // past 6 + (6 - 2). Archiving down to 2 at the 7th commit would leave 2.
+        let kept = commits_left(("hoodie.clean.commits.retained", "5")).await;
+        assert!((6..=7).contains(&kept), "kept {kept} commits, not 6 or 7");
+        // The alternative key reads the same.
+        let kept = commits_left(("hoodie.cleaner.commits.retained", "5")).await;
+        assert!((6..=7).contains(&kept), "kept {kept} commits, not 6 or 7");
+        // A cleaner that keeps file versions names no commit to retain.
+        let kept = commits_left(("hoodie.clean.policy", "KEEP_LATEST_FILE_VERSIONS")).await;
+        assert!(
+            kept <= 6,
+            "kept {kept} commits, more than hoodie.keep.max.commits=6"
+        );
+    }
+
+    /// An invalid cleaner setting fails before anything is written: at create,
+    /// and at a write before its commit, rather than in archival after it.
+    #[tokio::test]
+    async fn test_an_invalid_cleaner_setting_fails_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let created = Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .with_option("hoodie.clean.commits.retained", "ten")
+            .create()
+            .await;
+        assert!(created.is_err());
+        assert!(!dir.path().join(".hoodie").exists());
+
+        Table::create(path)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut table = Table::new_with_options(path, [("hoodie.cleaner.policy", "KEEP_NOTHING")])
+            .await
+            .unwrap();
+        let error = table.append([batch("k", 1)]).await.unwrap_err();
+        assert!(error.to_string().contains("KEEP_NOTHING"), "{error}");
+        assert_eq!(
+            completed_commit_count(&dir.path().join(".hoodie/timeline")),
+            0
+        );
+    }
+
     /// `hoodie.archive.automatic=false` (issue #1475 row 10): writes past
     /// `hoodie.keep.max.commits` archive nothing, so every completed commit
     /// stays on the active timeline and no history files are written.
@@ -806,7 +1063,7 @@ mod lifecycle_tests {
 
 #[cfg(test)]
 mod delete_failure_tests {
-    use super::archive_timeline_if_needed;
+    use super::{CleanerRetention, archive_timeline_if_needed};
     use crate::config::HudiConfigs;
     use crate::storage::Storage;
     use crate::storage::fault::{DeleteFails, GetFails};
@@ -842,6 +1099,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await;
 
@@ -931,6 +1189,7 @@ mod delete_failure_tests {
             None,
             1,
             3,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1013,6 +1272,7 @@ mod delete_failure_tests {
             None,
             2,
             3,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1042,6 +1302,49 @@ mod delete_failure_tests {
                 plan(4, Some(b"log compaction plan")),
             ]
         );
+    }
+
+    /// A pending compaction doesn't hold back the cleaner's earliest commit to
+    /// retain, as Java's commits timeline has no compaction; archival still
+    /// stops at the last commit before it.
+    #[tokio::test]
+    async fn test_a_pending_compaction_does_not_move_the_cleaners_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline).unwrap();
+        let ts = |i: u32| format!("20260101000000{i:03}");
+        let write = |name: String| std::fs::write(timeline.join(name), b"{}").unwrap();
+        for i in (10..=200).step_by(10) {
+            write(format!("{}.commit.requested", ts(i)));
+            write(format!("{}.inflight", ts(i)));
+            write(format!("{0}_{0}.commit", ts(i)));
+        }
+        // Pending after the 12th commit.
+        write(format!("{}.compaction.requested", ts(125)));
+        write(format!("{}.compaction.inflight", ts(125)));
+        let storage = Storage::new_with_object_store(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            Arc::new(LocalFileSystem::new()),
+            Arc::new(HudiConfigs::empty()),
+        );
+
+        archive_timeline_if_needed(
+            storage.as_ref(),
+            ".hoodie/timeline",
+            ".hoodie/timeline/history",
+            None,
+            2,
+            6,
+            CleanerRetention::Commits(5),
+        )
+        .await
+        .unwrap();
+
+        // The cleaner keeps the last 5 commits; the pending compaction keeps
+        // the 12th commit on, so the 11 before it are archived.
+        let archived = archived_instants(&timeline);
+        let expected: Vec<String> = (10..=110).step_by(10).map(ts).collect();
+        assert_eq!(archived, expected);
     }
 
     /// A plan that cannot be read aborts archival with its file intact, so a
@@ -1078,6 +1381,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await;
         assert!(result.is_err());
@@ -1095,6 +1399,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1150,6 +1455,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await;
         for ts in &instants {
@@ -1171,6 +1477,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1216,6 +1523,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await;
         assert!(result.is_err() && !faulty.is_armed());
@@ -1232,6 +1540,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1265,6 +1574,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await;
         assert!(
@@ -1287,6 +1597,7 @@ mod delete_failure_tests {
             None,
             1,
             2,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1330,6 +1641,7 @@ mod delete_failure_tests {
             compactions.map(|_| ".hoodie/metadata/.hoodie/timeline"),
             1,
             2,
+            CleanerRetention::None,
         )
         .await
         .unwrap();
@@ -1360,5 +1672,224 @@ mod delete_failure_tests {
             ["10", "20", "30", "40", "50"]
         );
         assert_eq!(active_after_archival(None).await, ["50"]);
+    }
+}
+
+#[cfg(test)]
+mod cleaner_tests {
+    use super::{
+        CleanerRetention, cleaner_retention, earliest_commit_to_retain, hours_before,
+        keep_range_for_cleaner,
+    };
+    use crate::config::HudiConfigs;
+
+    fn instants(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("202601011{i:02}000000"))
+            .collect()
+    }
+
+    #[test]
+    fn test_keep_range_is_raised_to_the_commits_the_cleaner_retains() {
+        let owned = instants(12);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // The cleaner retains the last 10, from commits[2]: 9 commits after it, plus 2.
+        assert_eq!(
+            keep_range_for_cleaner(&commits, None, CleanerRetention::Commits(10), 2, 3),
+            (11, 12)
+        );
+        // Settings already above the cleaner's stay as they are (the defaults).
+        assert_eq!(
+            keep_range_for_cleaner(&commits, None, CleanerRetention::Commits(10), 20, 30),
+            (20, 30)
+        );
+        // Too few commits for the cleaner to name one: nothing changes.
+        assert_eq!(
+            keep_range_for_cleaner(&commits[..10], None, CleanerRetention::Commits(10), 2, 3),
+            (2, 3)
+        );
+        assert_eq!(
+            keep_range_for_cleaner(&commits, None, CleanerRetention::None, 2, 3),
+            (2, 3)
+        );
+    }
+
+    #[test]
+    fn test_earliest_commit_to_retain_is_not_later_than_a_pending_commit() {
+        let owned = instants(12);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(
+            earliest_commit_to_retain(&commits, None, CleanerRetention::Commits(3)),
+            Some(commits[9])
+        );
+        // A commit pending since before commits[5]: the last completed one before it.
+        let pending = "20260101104500000";
+        assert_eq!(
+            earliest_commit_to_retain(&commits, Some(pending), CleanerRetention::Commits(3)),
+            Some(commits[4])
+        );
+        // A pending commit after the nth changes nothing.
+        assert_eq!(
+            earliest_commit_to_retain(
+                &commits,
+                Some("20260101999999999"),
+                CleanerRetention::Commits(3)
+            ),
+            Some(commits[9])
+        );
+    }
+
+    #[test]
+    fn test_earliest_commit_to_retain_by_hours() {
+        let commits = [
+            "20260101000000000",
+            "20260101010000000",
+            "20260101020000000",
+            "20260101033000000",
+            "20260101040000000",
+        ];
+        // Two hours before the latest is 02:00: the first commit at or after it.
+        assert_eq!(
+            earliest_commit_to_retain(
+                &commits,
+                None,
+                CleanerRetention::Hours {
+                    hours: 2,
+                    utc: true
+                }
+            ),
+            Some("20260101020000000")
+        );
+        assert_eq!(
+            hours_before("20260101040000123", 5, true).as_deref(),
+            Some("20251231230000123")
+        );
+        // Second-precision instants parse too; a time that does not parse names none.
+        assert_eq!(
+            hours_before("20260101040000", 1, true).as_deref(),
+            Some("20260101030000000")
+        );
+        assert_eq!(hours_before("00000000000000", 1, true), None);
+    }
+
+    #[test]
+    fn test_cleaner_retention_reads_the_policy_and_its_retention() {
+        let read = |pairs: &[(&str, &str)]| {
+            cleaner_retention(&HudiConfigs::new(
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            ))
+        };
+        assert_eq!(read(&[]).unwrap(), CleanerRetention::Commits(10));
+        assert_eq!(
+            read(&[("hoodie.cleaner.commits.retained", "4")]).unwrap(),
+            CleanerRetention::Commits(4)
+        );
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.policy", "KEEP_LATEST_BY_HOURS"),
+                ("hoodie.table.timeline.timezone", "UTC")
+            ])
+            .unwrap(),
+            CleanerRetention::Hours {
+                hours: 24,
+                utc: true
+            }
+        );
+        assert_eq!(
+            read(&[("hoodie.cleaner.policy", "KEEP_LATEST_FILE_VERSIONS")]).unwrap(),
+            CleanerRetention::None
+        );
+        assert!(read(&[("hoodie.clean.policy", "KEEP_NOTHING")]).is_err());
+        assert!(read(&[("hoodie.clean.commits.retained", "-1")]).is_err());
+        // Counts are Java ints.
+        assert!(read(&[("hoodie.clean.hours.retained", "2147483648")]).is_err());
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.hours.retained", "2147483647"),
+                ("hoodie.table.timeline.timezone", "UTC")
+            ])
+            .unwrap(),
+            CleanerRetention::Hours {
+                hours: i64::from(i32::MAX),
+                utc: true
+            }
+        );
+    }
+
+    /// The largest count of hours still names a time, so every commit is kept.
+    #[test]
+    fn test_hours_before_takes_the_largest_count() {
+        let owned = instants(3);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for utc in [true, false] {
+            let hours = i64::from(i32::MAX);
+            assert!(hours_before(commits[2], hours, utc).is_some());
+            assert_eq!(
+                earliest_commit_to_retain(&commits, None, CleanerRetention::Hours { hours, utc }),
+                Some(commits[0])
+            );
+        }
+    }
+
+    /// Without a policy, Java infers it from the one retention setting that is
+    /// set (`HoodieCleanConfig.CLEANER_POLICY`), and keeps the default when
+    /// several are.
+    #[test]
+    fn test_cleaner_policy_is_inferred_from_the_retention_set() {
+        let read = |pairs: &[(&str, &str)]| {
+            cleaner_retention(&HudiConfigs::new(
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            read(&[
+                ("hoodie.cleaner.hours.retained", "5"),
+                ("hoodie.table.timeline.timezone", "UTC")
+            ]),
+            CleanerRetention::Hours {
+                hours: 5,
+                utc: true
+            }
+        );
+        assert_eq!(
+            read(&[("hoodie.clean.fileversions.retained", "3")]),
+            CleanerRetention::None
+        );
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.commits.retained", "4"),
+                ("hoodie.clean.hours.retained", "5")
+            ]),
+            CleanerRetention::Commits(4)
+        );
+        // A policy that is set wins over the inference.
+        assert_eq!(
+            read(&[
+                ("hoodie.clean.policy", "KEEP_LATEST_COMMITS"),
+                ("hoodie.clean.hours.retained", "5")
+            ]),
+            CleanerRetention::Commits(10)
+        );
+    }
+
+    /// With 0 commits retained, Java's `nthInstant` past the last commit is
+    /// empty: the cleaner names no commit, and archival keeps its own range.
+    #[test]
+    fn test_zero_commits_retained_names_no_commit() {
+        let owned = instants(5);
+        let commits: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(
+            earliest_commit_to_retain(&commits, None, CleanerRetention::Commits(0)),
+            None
+        );
+        assert_eq!(
+            earliest_commit_to_retain(&commits, Some(commits[2]), CleanerRetention::Commits(0)),
+            None
+        );
+        assert_eq!(
+            keep_range_for_cleaner(&commits, None, CleanerRetention::Commits(0), 2, 3),
+            (2, 3)
+        );
     }
 }

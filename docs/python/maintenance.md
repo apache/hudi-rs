@@ -125,7 +125,9 @@ None
 
 On table version 8 and later, every write ends by archiving the oldest completed instants once
 the active timeline holds more than `hoodie.keep.max.commits` (default 30) completed commits,
-down to the newest `hoodie.keep.min.commits` (default 20). Appends to a version 6 table do not
+down to the newest `hoodie.keep.min.commits` (default 20). The cleaner settings can raise both
+limits, as in Spark: archival keeps every commit the cleaner retains (`hoodie.clean.commits.retained`
+or `hoodie.clean.hours.retained`) and the one before it. Appends to a version 6 table do not
 archive. Set `hoodie.archive.automatic` to `"false"` to skip archival on write entirely, leaving
 completed commits on the active timeline past `hoodie.keep.max.commits`. Archival stops earlier in four cases:
 
