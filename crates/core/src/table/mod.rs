@@ -3645,9 +3645,8 @@ impl Table {
     /// instant started wrote or replaced a file group it replaces. On a COW
     /// table, a file group such a commit, other than a replacecommit, created
     /// is not replaced and survives; on a MOR table it conflicts, so roll the
-    /// instant back and start again. A replacecommit, or a commit that merges
-    /// into a base file or appends a log, fails while any clustering is
-    /// pending.
+    /// instant back and start again. A commit fails when a pending clustering
+    /// plans a file group it replaces, merges into or appends a log to.
     ///
     /// A refusal caused by another writer is a
     /// [`CoreError::WriteConflict`](crate::error::CoreError::WriteConflict),

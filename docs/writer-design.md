@@ -53,9 +53,9 @@ design as implemented in `crates/core/src/write/`.
 
 - Write bindings for C++ (the read path covers it; Python has the full write
   API).
-- Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
-  clustering and cleaning, but does not schedule or execute them natively);
-  log compaction; compaction strategies other than "every file slice with log
+- Running a clustering (hudi-rs plans and schedules one, for Spark to run) and
+  cleaning as a *driver* (it interoperates with Spark-run cleaning); log
+  compaction; compaction strategies other than "every file slice with log
   files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
@@ -320,7 +320,8 @@ blocks of an instant that is active on neither timeline (§3.3).
   another process schedules while the write runs is seen only when the write
   starts, as in Java, whose single-writer commit runs no conflict check;
   catching it takes a multi-writer concurrency mode, not yet implemented.
-  Staged commits keep the stricter check of the writer spec.
+  A staged commit checks its file groups against the pending plans under both
+  of its locks (see the writer spec).
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Java's RLI keeps the record in its old partition by
