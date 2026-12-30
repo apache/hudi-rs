@@ -86,12 +86,12 @@ use log::warn;
 use crate::footer_cache::FooterCachingReaderFactory;
 use crate::hudi_exec::HudiScanExec;
 use crate::util::expr::{exprs_to_filters, literal_survives_text};
+use hudi_core::config::ConfigParser;
 use hudi_core::config::read::HudiReadConfig::{
     FileSliceReadConcurrency, InputPartitions, UseReadOptimizedMode,
 };
 use hudi_core::config::table::{BaseFileFormatValue, HudiTableConfig};
 use hudi_core::config::util::empty_options;
-use hudi_core::config::{ConfigParser, HudiConfigs};
 use hudi_core::expr::variant::VariantScan;
 use hudi_core::file_group::file_slice::FileSlice;
 use hudi_core::statistics::BaseFileColumnStats;
@@ -210,13 +210,6 @@ where
     E: Error + Send + Sync + 'static,
 {
     DataFusionError::External(Box::new(error)).context(context)
-}
-
-fn filter_field_matches_partition_column(filter_field: &str, partition_column: &str) -> bool {
-    filter_field == partition_column
-        || filter_field
-            .rsplit_once('.')
-            .is_some_and(|(_, name)| name == partition_column)
 }
 
 /// A DataFusion table provider for Apache Hudi tables.
@@ -789,39 +782,6 @@ impl TableSnapshot {
         Ok(read_options)
     }
 
-    /// Build the [`ReadOptions`] passed to `HudiScanExec` for per-slice reads.
-    ///
-    /// Hudi table-level planning has already applied partition filters. When
-    /// partition fields are dropped from data files, passing those filters to
-    /// `FileGroupReader` would fail its strict batch-schema validation.
-    fn read_options_for_hudi_exec(
-        hudi_configs: &HudiConfigs,
-        options: &ReadOptions,
-    ) -> ReadOptions {
-        let drops_partition_columns: bool = hudi_configs
-            .get_or_default(HudiTableConfig::DropsPartitionFields)
-            .into();
-        if !drops_partition_columns || options.filters.is_empty() {
-            return options.clone();
-        }
-
-        let partition_columns: Vec<String> = hudi_configs
-            .get_or_default(HudiTableConfig::PartitionFields)
-            .into();
-        let mut applicable = options.clone();
-        applicable.filters = options
-            .filters
-            .iter()
-            .filter(|filter| {
-                !partition_columns
-                    .iter()
-                    .any(|p| filter_field_matches_partition_column(&filter.field, p))
-            })
-            .cloned()
-            .collect();
-        applicable
-    }
-
     /// Returns true iff every file slice has a `.parquet` base file.
     /// Empty input returns `false` so the scan is routed to `HudiScanExec`,
     /// which handles the empty case via `RecordBatchStreamAdapter::new(.., empty())`.
@@ -870,11 +830,8 @@ impl TableSnapshot {
         if !parquet_base_files || !Self::file_slices_have_sizes(file_slices) {
             return Ok(false);
         }
-        if !self.table.is_mor() {
-            return Ok(true);
-        }
-        read_options
-            .is_read_optimized()
+        self.table
+            .is_base_file_only(read_options)
             .map_err(|e| external_error("Invalid read-optimized option", e))
     }
 
@@ -1114,10 +1071,10 @@ impl TableSnapshot {
         {
             return Ok(Some(false));
         }
-        if self.table.is_mor()
-            && !read_options
-                .is_read_optimized()
-                .map_err(|e| external_error("Invalid read-optimized option", e))?
+        if !self
+            .table
+            .is_base_file_only(read_options)
+            .map_err(|e| external_error("Invalid read-optimized option", e))?
         {
             return Ok(Some(false));
         }
@@ -1293,7 +1250,7 @@ impl TableSnapshot {
         let slice_log_bytes: Vec<Option<u64>> =
             flat_slices.iter().map(FileSlice::log_size_bytes).collect();
         let file_slice_read_concurrency = hudi_core::file_group::admission::slices_in_flight(
-            self.scan_max_memory_size(),
+            self.table.scan_max_memory_size(),
             input_partitions,
             &slice_log_bytes,
             self.file_slice_read_concurrency,
@@ -1310,8 +1267,7 @@ impl TableSnapshot {
                 .with_variant_scan(scan),
         );
 
-        let mut hudi_read_options =
-            Self::read_options_for_hudi_exec(&self.table.hudi_configs, &read_options);
+        let mut hudi_read_options = self.table.options_for_file_group(&read_options);
         if let Some(proj) = projection {
             let col_names: Vec<String> = proj
                 .iter()
@@ -1330,20 +1286,6 @@ impl TableSnapshot {
             projection.cloned(),
             limit,
         )))
-    }
-
-    /// The scan's memory budget, when the table or read set one.
-    ///
-    /// Absent means the concurrency knob stands on its own, which is the
-    /// behaviour every existing table keeps.
-    fn scan_max_memory_size(&self) -> Option<u64> {
-        self.table
-            .hudi_configs
-            .try_get(hudi_core::config::read::HudiReadConfig::ScanMaxMemorySize)
-            .ok()
-            .flatten()
-            .map(|v| -> usize { v.into() })
-            .map(|v| v as u64)
     }
 
     fn get_input_partitions_for_scan(&self, state: &dyn Session) -> usize {
@@ -2107,12 +2049,28 @@ mod tests {
         assert_eq!(all_fields, ["byteField", "name", "byteField"]);
     }
 
-    #[test]
-    fn test_read_options_for_hudi_exec_strips_dropped_partition_filters() {
-        let hudi_configs = HudiConfigs::new([
-            (HudiTableConfig::DropsPartitionFields, "true"),
-            (HudiTableConfig::PartitionFields, "region,country"),
-        ]);
+    #[tokio::test]
+    async fn test_scan_hudi_strips_dropped_partition_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let hoodie_dir = dir.path().join(".hoodie");
+        std::fs::create_dir_all(&hoodie_dir).unwrap();
+        std::fs::write(
+            hoodie_dir.join("hoodie.properties"),
+            format!(
+                "{}=txns\n{}=COPY_ON_WRITE\n{}=true\n{}=region,country\n",
+                HudiTableConfig::TableName.as_ref(),
+                HudiTableConfig::TableType.as_ref(),
+                HudiTableConfig::DropsPartitionFields.as_ref(),
+                HudiTableConfig::PartitionFields.as_ref(),
+            ),
+        )
+        .unwrap();
+        let hudi = TableSnapshot::new_with_options(
+            dir.path().to_str().unwrap(),
+            [(HudiInternalConfig::SkipConfigValidation.as_ref(), "true")],
+        )
+        .await
+        .unwrap();
         let read_options = ReadOptions::new()
             .with_filters([
                 ("region", "=", "us"),
@@ -2122,7 +2080,21 @@ mod tests {
             .unwrap()
             .with_projection(["txn_id", "amount"]);
 
-        let actual = TableSnapshot::read_options_for_hudi_exec(&hudi_configs, &read_options);
+        let plan = hudi
+            .scan_hudi(
+                None,
+                None,
+                1,
+                Arc::new(Vec::new()),
+                read_options.clone(),
+                VariantScan::default(),
+            )
+            .await
+            .unwrap();
+        let exec = plan
+            .downcast_ref::<HudiScanExec>()
+            .expect("scan_hudi should return HudiScanExec");
+        let actual = exec.read_options();
 
         assert_eq!(actual.filters.len(), 1);
         assert_eq!(actual.filters[0].field, "amount");

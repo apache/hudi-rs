@@ -1351,7 +1351,20 @@ impl Table {
         Ok(self.hudi_configs.get_or_default(config).into())
     }
 
-    fn is_base_file_only(&self, options: &ReadOptions) -> crate::Result<bool> {
+    /// Whether a read with `options` reads only base files, without merging log files.
+    ///
+    /// Copy-on-write tables always return `true`. Merge-on-read tables return `true` only when
+    /// `options` enables read-optimized mode (`hoodie.read.use.read_optimized.mode`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this is a merge-on-read table and `hoodie.read.use.read_optimized.mode`
+    /// in `options` cannot be parsed as a boolean.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same condition as [`Self::table_type`].
+    pub fn is_base_file_only(&self, options: &ReadOptions) -> Result<bool> {
         Ok(!self.is_mor() || options.is_read_optimized()?)
     }
 
@@ -2768,11 +2781,12 @@ impl Table {
         )
     }
 
-    /// The scan's memory budget, when the table set one.
+    /// The scan's memory budget in bytes (`hoodie.read.scan.max.memory.size`), when the table set
+    /// one.
     ///
     /// Absent means `hoodie.read.file.slice.read.concurrency` stands on its own,
     /// which is the behaviour every existing table keeps.
-    fn scan_max_memory_size(&self) -> Option<u64> {
+    pub fn scan_max_memory_size(&self) -> Option<u64> {
         self.hudi_configs
             .try_get(HudiReadConfig::ScanMaxMemorySize)
             .ok()
@@ -3110,15 +3124,17 @@ impl Table {
             .await
     }
 
-    /// Build the [`ReadOptions`] passed to `FileGroupReader` for a per-slice read,
+    /// Build the [`ReadOptions`] passed to [`FileGroupReader`] for a per-slice read,
     /// stripping filters that target a partition column dropped from data files.
     ///
-    /// `FileGroupReader` validates filter columns strictly against the read batch
+    /// [`FileGroupReader`] validates filter columns strictly against the read batch
     /// schema; when `hoodie.datasource.write.drop.partition.columns` is enabled,
     /// partition columns aren't in parquet, so a partition filter would surface as
-    /// an error there. The partition pruner has already used those filters at
-    /// table level, so dropping them here is safe and avoids the false-positive.
-    fn options_for_file_group(&self, options: &ReadOptions) -> ReadOptions {
+    /// an error there. Both bare (`country`) and table-qualified (`txns.country`)
+    /// filter fields are matched against partition columns. The partition pruner has
+    /// already used those filters at table level, so dropping them here is safe and
+    /// avoids the false-positive.
+    pub fn options_for_file_group(&self, options: &ReadOptions) -> ReadOptions {
         let drops: bool = self
             .hudi_configs
             .get_or_default(HudiTableConfig::DropsPartitionFields)
@@ -3134,7 +3150,11 @@ impl Table {
         applicable.filters = options
             .filters
             .iter()
-            .filter(|filter| !partition_columns.iter().any(|p| p == &filter.field))
+            .filter(|filter| {
+                !partition_columns
+                    .iter()
+                    .any(|p| filter_field_matches_partition_column(&filter.field, p))
+            })
             .cloned()
             .collect();
         applicable
@@ -4167,6 +4187,13 @@ fn ensure_record_key_list_parsable(hudi_configs: &HudiConfigs, filter: &Filter) 
     Ok(())
 }
 
+fn filter_field_matches_partition_column(filter_field: &str, partition_column: &str) -> bool {
+    filter_field == partition_column
+        || filter_field
+            .rsplit_once('.')
+            .is_some_and(|(_, name)| name == partition_column)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5005,6 +5032,88 @@ mod tests {
             SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
         let mor_table = Table::new(mor_base_url.as_str()).await.unwrap();
         assert!(mor_table.is_mor());
+    }
+
+    #[tokio::test]
+    async fn test_is_base_file_only() {
+        let cow_base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let cow_table = Table::new(cow_base_url.path()).await.unwrap();
+        let default_opts = ReadOptions::new();
+        let read_optimized = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
+        let invalid_opt = ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "invalid");
+
+        assert!(cow_table.is_base_file_only(&default_opts).unwrap());
+        assert!(cow_table.is_base_file_only(&read_optimized).unwrap());
+        assert!(cow_table.is_base_file_only(&invalid_opt).unwrap());
+
+        let mor_base_url =
+            SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
+        let mor_table = Table::new(mor_base_url.path()).await.unwrap();
+        assert!(!mor_table.is_base_file_only(&default_opts).unwrap());
+        assert!(mor_table.is_base_file_only(&read_optimized).unwrap());
+        assert!(mor_table.is_base_file_only(&invalid_opt).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_scan_max_memory_size() {
+        let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let unbounded = Table::new(base_url.path()).await.unwrap();
+        assert_eq!(unbounded.scan_max_memory_size(), None);
+
+        let bounded = Table::new_with_options(
+            base_url.path(),
+            [(HudiReadConfig::ScanMaxMemorySize.as_ref(), "134217728")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded.scan_max_memory_size(), Some(134_217_728));
+    }
+
+    #[tokio::test]
+    async fn test_options_for_file_group_strips_dropped_partition_filters() {
+        let read_options = ReadOptions::new()
+            .with_filters([
+                ("region", "=", "us"),
+                ("amount", ">", "10"),
+                ("txns.country", "=", "ca"),
+            ])
+            .unwrap()
+            .with_projection(["txn_id", "amount"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let hoodie_dir = dir.path().join(".hoodie");
+        std::fs::create_dir_all(&hoodie_dir).unwrap();
+        std::fs::write(
+            hoodie_dir.join("hoodie.properties"),
+            format!(
+                "{}=txns\n{}=COPY_ON_WRITE\n{}=true\n{}=region,country\n",
+                HudiTableConfig::TableName.as_ref(),
+                HudiTableConfig::TableType.as_ref(),
+                HudiTableConfig::DropsPartitionFields.as_ref(),
+                HudiTableConfig::PartitionFields.as_ref(),
+            ),
+        )
+        .unwrap();
+        let drops_table = Table::new_with_options(
+            dir.path().to_str().unwrap(),
+            [(HudiInternalConfig::SkipConfigValidation.as_ref(), "true")],
+        )
+        .await
+        .unwrap();
+
+        let actual = drops_table.options_for_file_group(&read_options);
+        assert_eq!(actual.filters.len(), 1);
+        assert_eq!(actual.filters[0].field, "amount");
+        assert_eq!(actual.projection, read_options.projection);
+        assert_eq!(actual.hudi_options, read_options.hudi_options);
+
+        let keeps_table = Table::new(SampleTable::V9TxnsSimpleMeta.url_to_cow().path())
+            .await
+            .unwrap();
+        let kept = keeps_table.options_for_file_group(&read_options);
+        assert_eq!(kept.filters.len(), 3);
     }
 
     #[cfg(feature = "datafusion")]
