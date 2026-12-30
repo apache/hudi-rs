@@ -643,7 +643,9 @@ class HudiInstant:
         The timeline action of the instant.
 
         Returns:
-            str: ``"commit"``, ``"deltacommit"`` or ``"replacecommit"``.
+            str: ``"commit"``, ``"deltacommit"``, ``"replacecommit"``, ``"clean"``,
+            ``"rollback"``, ``"restore"``, ``"compaction"``,
+            ``"logcompaction"``, ``"clustering"`` or ``"savepoint"``.
         """
         ...
     @property
@@ -653,7 +655,8 @@ class HudiInstant:
 
         Returns:
             str: ``"requested"``, ``"inflight"``, or an empty string for a completed instant.
-                Instants returned by :class:`HudiTimeline` are all completed.
+                Only :meth:`HudiTimeline.get_instants` returns instants that are not
+                completed.
         """
         ...
     @property
@@ -1768,15 +1771,55 @@ class HudiTimeline:
             List[HudiInstant]: The completed clustering instants.
         """
         ...
-    def get_instant_metadata_in_json(self, instant: HudiInstant) -> str:
+    def get_instants(
+        self,
+        actions: Optional[List[str]] = None,
+        states: Optional[List[str]] = None,
+        desc: bool = False,
+    ) -> List[HudiInstant]:
         """
-        Returns the commit metadata stored in the instant's timeline file, as JSON.
+        Returns the instants of the active timeline with the given actions and states.
+
+        A compaction, log compaction or clustering is listed under its own action only
+        while pending; once complete, a compaction appears as ``commit``, a log
+        compaction as ``deltacommit`` and a clustering as ``replacecommit``. On table
+        version 6 a pending clustering is a pending ``replacecommit``. Timeline files of
+        other actions, such as indexing, are not listed.
 
         Parameters:
-            instant (HudiInstant): A completed instant from this timeline.
+            actions (Optional[List[str]]): Actions to list, as :attr:`HudiInstant.action`
+                names them; every action when omitted or empty.
+            states (Optional[List[str]]): ``"requested"``, ``"inflight"`` or
+                ``"completed"`` (or ``""``, as :attr:`HudiInstant.state` names it);
+                every state when omitted or empty.
+            desc (bool): Sort by instant time in descending order instead of ascending.
 
         Returns:
-            str: The commit metadata as a JSON string.
+            List[HudiInstant]: Each instant once, in the latest state it reached, as
+            Hudi's Java timeline lists it.
+
+        Raises:
+            HudiCoreError: If an action or a state is not one of the names above.
+        """
+        ...
+    def get_instant_metadata_in_json(self, instant: HudiInstant) -> str:
+        """
+        Returns the contents of the instant's timeline file, as JSON.
+
+        An inflight or completed ``commit``, ``deltacommit`` or ``replacecommit``
+        gives its commit metadata. Any other instant gives the record its file holds,
+        with every field:
+        the clean, rollback, restore or savepoint metadata of a completed instant, or
+        the plan of a requested compaction, clustering, clean or rollback.
+
+        Parameters:
+            instant (HudiInstant): An instant from this timeline.
+
+        Returns:
+            str: The contents as a JSON string, or an empty string when a requested or
+            inflight file is empty: the requested file of a ``commit`` or ``deltacommit``,
+            and the inflight file of a table service such as a compaction, clustering or
+            clean. On table version 6 an empty completed file is also an empty string.
         """
         ...
     def get_latest_commit_time(self) -> str:
