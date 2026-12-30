@@ -64,6 +64,7 @@ pub(crate) async fn read_file_slice(
     data_schema: Option<SchemaRef>,
     requested_schema: Option<SchemaRef>,
     completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
+    parameters: ReaderParameters,
 ) -> Result<RecordBatch> {
     let mut reader = build_reader(
         hudi_configs,
@@ -77,7 +78,7 @@ pub(crate) async fn read_file_slice(
         requested_schema,
         completion_gate_inputs,
         None,
-        ReaderParameters::default(),
+        parameters,
     )?;
 
     reader.read().await
@@ -153,6 +154,10 @@ fn build_reader(
     // timeline; `None` leaves the gate a no-op, which is what a caller reading
     // from paths alone (the cxx bridge) can offer.
     context.completion_gate_inputs = completion_gate_inputs;
+    if parameters.whole_base_file {
+        // The scan still skips log blocks after the end, by `latest_commit_time`.
+        context.instant_range = None;
+    }
     if let Some(pushdown) = pushdown {
         // `repair_risk_columns` stays empty: the pushdown refuses any file that
         // stores a filter column in a type other than the table's, which covers
@@ -204,7 +209,7 @@ fn build_reader(
 /// by its instant. Without it the reader merges by key instead, so an
 /// unparseable name costs correctness nothing — it just declines the faster
 /// path rather than trusting positions it cannot check.
-fn base_file_commit_time(base_file_path: &str) -> Option<String> {
+pub(crate) fn base_file_commit_time(base_file_path: &str) -> Option<String> {
     let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
     file_name
         .parse::<crate::file_group::base_file::BaseFile>()

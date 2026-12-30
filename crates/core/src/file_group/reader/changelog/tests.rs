@@ -136,11 +136,20 @@ fn parquet_file(dir: &tempfile::TempDir, name: &str, batch: &RecordBatch) {
 }
 
 fn base_file(dir: &tempfile::TempDir, name: &str, instant: &str, keys: &[&str], vals: &[i64]) {
-    let rows = keys.len();
+    base_file_of_commits(dir, name, &vec![instant; keys.len()], keys, vals);
+}
+
+fn base_file_of_commits(
+    dir: &tempfile::TempDir,
+    name: &str,
+    instants: &[&str],
+    keys: &[&str],
+    vals: &[i64],
+) {
     let batch = RecordBatch::try_from_iter([
         (
             "_hoodie_commit_time",
-            Arc::new(StringArray::from(vec![instant; rows])) as ArrayRef,
+            Arc::new(StringArray::from(instants.to_vec())) as ArrayRef,
         ),
         (
             "_hoodie_record_key",
@@ -672,6 +681,94 @@ async fn cdc_data_before_loads_after_image_and_rejects_missing_image() -> Result
             .contains("has no image for key Some(\"missing\")"),
         "{error}"
     );
+    Ok(())
+}
+
+/// With concurrent writers, a later commit can have written the base file of an
+/// image, so the file holds rows newer than the change. The image keeps them.
+#[tokio::test]
+async fn cdc_images_keep_every_row_of_a_base_file_a_later_commit_wrote() -> Result<()> {
+    const THIRD: &str = "20261201000000005";
+    const LATER_BASE: &str = "group-0_0-1-0_20261201000000005.parquet";
+    let dir = tempfile::tempdir().unwrap();
+    base_file_of_commits(
+        &dir,
+        LATER_BASE,
+        &[FIRST, SECOND, THIRD],
+        &["a", "b", "c"],
+        &[10, 20, 30],
+    );
+    std::fs::write(
+        dir.path().join(FIRST_LOG),
+        intermediate_block(FIRST, &[("a", "U", 11)]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(SECOND_LOG),
+        intermediate_block(SECOND, &[("c", "U", 31)]),
+    )
+    .unwrap();
+    let rows = RecordBatch::try_from_iter([
+        ("op", Arc::new(StringArray::from(vec!["d"])) as ArrayRef),
+        (
+            "record_key",
+            Arc::new(StringArray::from(vec!["c"])) as ArrayRef,
+        ),
+    ])?;
+    parquet_file(&dir, NATIVE_CDC, &rows);
+
+    let slice = |log_files: &[&str]| FileSlicePaths {
+        base_file: Some(LATER_BASE.into()),
+        log_files: log_files.iter().map(|path| path.to_string()).collect(),
+    };
+    let cases = [
+        (
+            CdcFileSplit::ReplaceCommit(slice(&[])),
+            vec![(3, 10), (3, 20), (3, 30)],
+        ),
+        (
+            CdcFileSplit::BaseFileDelete(slice(&[FIRST_LOG])),
+            vec![(3, 11), (3, 20), (3, 30)],
+        ),
+        (
+            CdcFileSplit::AsIs {
+                cdc_files: vec![NATIVE_CDC.into()],
+                before_file_slice: Some(slice(&[])),
+                after_file_slice: None,
+            },
+            vec![(3, 30)],
+        ),
+        (
+            CdcFileSplit::LogFile {
+                before_file_slice: slice(&[]),
+                log_file: SECOND_LOG.into(),
+            },
+            vec![(1, 30), (2, 31)],
+        ),
+    ];
+    for version in ["1", "2"] {
+        let mut reader = test_reader(&dir, "MERGE_ON_READ")?;
+        let mut configs = reader.hudi_configs.as_options();
+        configs.insert(
+            HudiReadConfig::FileGroupReaderVersion.as_ref().into(),
+            version.into(),
+        );
+        reader.hudi_configs = Arc::new(crate::config::HudiConfigs::new(configs));
+        for (split, expected) in &cases {
+            // Version 1 cannot merge this log block, which has a column more than the base file.
+            if version == "1" && matches!(split, CdcFileSplit::BaseFileDelete(_)) {
+                continue;
+            }
+            let changes: Vec<_> = reader
+                .read_cdc_file_split_stream(SECOND, split, &projected())
+                .await?
+                .try_collect()
+                .await?;
+            let mut changes = value_rows(&changes);
+            changes.sort();
+            assert_eq!(&changes, expected, "version {version}, {split:?}");
+        }
+    }
     Ok(())
 }
 

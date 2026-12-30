@@ -23,10 +23,12 @@ use std::sync::Arc;
 use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use futures::TryStreamExt;
 use hudi_core::config::error::ConfigError;
 use hudi_core::config::read::HudiReadConfig;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
 use hudi_core::error::CoreError;
+use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::index::{HoodieIndex, HoodieKey, SimpleIndex};
 use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::table::partition::PartitionPruner;
@@ -7351,6 +7353,77 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
             located[&keys[2]].is_some(),
             "dynamic={dynamic}: x was written"
         );
+    }
+}
+
+/// A commit that rewrites a base file copies the rows it does not change, and
+/// they keep the commit time of the commit that wrote them. A read that ends
+/// before the rewrite still has to return them.
+#[tokio::test]
+async fn end_bound_keeps_rows_an_earlier_commit_wrote_to_a_rewritten_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let first = table
+        .append([batch(vec![("a", 1), ("b", 2)])])
+        .await
+        .unwrap();
+    table
+        .upsert([batch(vec![("a", 10), ("c", 3)])])
+        .await
+        .unwrap();
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 1);
+
+    let end = first.requested_time.unwrap();
+    let start = "20000101000000000";
+    let projected = ReadOptions::new().with_projection(["id", "value"]);
+    for version in ["1", "2"] {
+        for bounds in [
+            vec![("end", end.as_str())],
+            vec![("start", start), ("end", &end)],
+        ] {
+            let mut configs = vec![(
+                HudiReadConfig::FileGroupReaderVersion.as_ref().to_string(),
+                version.to_string(),
+            )];
+            configs.extend(
+                bounds
+                    .iter()
+                    .map(|(bound, at)| (format!("hoodie.read.{bound}.timestamp"), at.to_string())),
+            );
+            let reader = FileGroupReader::new_with_options(path, configs)
+                .await
+                .unwrap();
+            for options in [ReadOptions::new(), projected.clone()] {
+                let case = format!("version {version}, {bounds:?}, {:?}", options.projection);
+                let eager = reader.read_file_slice(&slices[0], &options).await.unwrap();
+                let stream: Vec<RecordBatch> = reader
+                    .read_file_slice_stream(&slices[0], &options)
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+
+                let expected = vec![("b".to_string(), 2)];
+                assert_eq!(
+                    rows_by_id(std::slice::from_ref(&eager)),
+                    expected,
+                    "eager, {case}"
+                );
+                assert_eq!(rows_by_id(&stream), expected, "stream, {case}");
+                if options.projection.is_some() {
+                    assert_eq!(eager.num_columns(), 2, "eager, {case}");
+                    assert_eq!(stream[0].num_columns(), 2, "stream, {case}");
+                }
+            }
+        }
     }
 }
 

@@ -386,6 +386,9 @@ impl FileGroupReader {
         options.insert(HudiReadConfig::EndTimestamp.as_ref().into(), instant.into());
         let mut reader = self.clone();
         reader.hudi_configs = Arc::new(HudiConfigs::new(options));
+        // With concurrent writers, a commit after `instant` can have written the
+        // slice's base file. Its rows still belong to the image.
+        reader.whole_base_file = true;
         reader
     }
 

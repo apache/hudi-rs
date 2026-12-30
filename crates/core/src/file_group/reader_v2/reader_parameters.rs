@@ -19,7 +19,7 @@
 
 //! Mirrors `org.apache.hudi.common.table.read.ReaderParameters`.
 //!
-//! Pure query-object holding the four boolean flags that control how the
+//! Pure query-object holding the flags that control how the
 //! file group reader behaves.
 
 /// Configuration flags for the file group reader.
@@ -42,4 +42,8 @@ pub struct ReaderParameters {
 
     /// Whether to allow in-flight (uncommitted) instants during log scanning.
     pub allow_inflight_instants: bool,
+
+    /// Whether to keep every base row, whatever commit wrote it. The end of the
+    /// read then bounds the log blocks only.
+    pub whole_base_file: bool,
 }

@@ -398,13 +398,6 @@ pub struct RecordContext {
     /// When false, computes key from configured record key columns.
     /// Carried from the table config for parity; key extraction keys off the record
     /// key fields directly.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Java picks key extraction by it; this crate keys off the record key fields, so only the tests read it"
-        )
-    )]
     pub populate_meta_fields: bool,
 
     /// Partition path for constructing delete rows.
