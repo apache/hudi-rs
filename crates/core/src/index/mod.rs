@@ -30,6 +30,7 @@ pub use simple::SimpleIndex;
 use std::collections::{HashMap, HashSet};
 
 use crate::Result;
+use crate::config::HudiConfigs;
 use crate::table::Table;
 
 /// A record key and its partition path.
@@ -321,9 +322,71 @@ pub async fn for_table_checked(table: &Table) -> TableIndex {
     }
 }
 
+/// Return whether `index_type` names a non-global Java Hudi index type.
+pub(crate) fn is_non_global_index_type(index_type: &str) -> bool {
+    matches!(
+        index_type.trim().to_ascii_uppercase().as_str(),
+        "SIMPLE" | "BLOOM" | "BUCKET" | "RECORD_LEVEL_INDEX"
+    )
+}
+
+/// Warn when `hoodie.index.type` names a non-global Java Hudi index.
+///
+/// Tagging in `hudi-rs` is always global and moves an existing record to its
+/// new partition on upsert; `hoodie.index.type` only selects whether Parquet
+/// base files carry a bloom filter.
+pub(crate) fn warn_non_global_index_type(configs: &HudiConfigs) {
+    let Some(raw) = configs
+        .get_raw("hoodie.index.type")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    if is_non_global_index_type(raw) {
+        log::warn!(
+            "hoodie.index.type={raw} is non-global in Java Hudi, but hudi-rs always tags \
+             globally and moves updated keys to their new partition"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_non_global_index_type() {
+        for non_global in [
+            "SIMPLE",
+            "simple",
+            "BLOOM",
+            "BUCKET",
+            "RECORD_LEVEL_INDEX",
+            " record_level_index ",
+        ] {
+            assert!(
+                is_non_global_index_type(non_global),
+                "expected {non_global:?} to be recognized as a non-global index type"
+            );
+        }
+
+        for global_or_unknown in [
+            "",
+            "   ",
+            "GLOBAL_SIMPLE",
+            "GLOBAL_BLOOM",
+            "RECORD_INDEX",
+            "GLOBAL_RECORD_LEVEL_INDEX",
+            "SIMPLE_BUCKET",
+            "CONSISTENT_HASHING_BUCKET",
+        ] {
+            assert!(
+                !is_non_global_index_type(global_or_unknown),
+                "did not expect {global_or_unknown:?} to be flagged as non-global"
+            );
+        }
+    }
 
     #[test]
     fn test_copy_grouper_keeps_a_record_key_once_per_group() {

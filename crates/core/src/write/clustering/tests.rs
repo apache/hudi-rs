@@ -150,8 +150,9 @@ fn restore_modification_times(name: &str, root: &Path) {
 /// and compare. Earlier plans stay pending, so their file groups must be
 /// excluded as Java excluded them.
 async fn assert_plans_match_java(name: &str, options: &[(&str, &str)]) {
-    let root = hudi_test::extract_test_table_fresh(&fixture_zip(name));
-    restore_modification_times(name, &root);
+    let fresh = hudi_test::extract_test_table_fresh(&fixture_zip(name));
+    let root = fresh.as_path();
+    restore_modification_times(name, root);
     let table_path = root.join(name);
     let plans = java_plans(&table_path);
     let options: HashMap<String, String> = options
@@ -231,8 +232,8 @@ java_parity_tests! {
 /// `.clustering.requested` file whose requested metadata says `CLUSTER`, with
 /// empty extra metadata, and nothing else on the timeline.
 async fn assert_scheduled_plan_matches_java(name: &str) {
-    let root = hudi_test::extract_test_table_fresh(&fixture_zip(name));
-    let table_path = root.join(name);
+    let fresh = hudi_test::extract_test_table_fresh(&fixture_zip(name));
+    let table_path = fresh.as_path().join(name);
     let (_, path, java_plan) = java_plans(&table_path).pop().unwrap();
     let java_bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -283,8 +284,8 @@ async fn test_schedule_clustering_matches_java_v9_mor() {
 /// Table version 6 is refused before anything is written.
 #[tokio::test]
 async fn test_schedule_clustering_refuses_table_version_6() {
-    let root = hudi_test::extract_test_table_fresh(&fixture_zip("v6_cow"));
-    let table_path = root.join("v6_cow");
+    let fresh = hudi_test::extract_test_table_fresh(&fixture_zip("v6_cow"));
+    let table_path = fresh.as_path().join("v6_cow");
     let names = |dir: &Path| -> HashSet<_> {
         std::fs::read_dir(dir)
             .unwrap()
