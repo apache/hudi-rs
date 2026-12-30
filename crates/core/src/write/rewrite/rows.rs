@@ -73,12 +73,7 @@ pub(super) async fn data_for_filter_matches(
     filter: &Filter,
 ) -> Result<Option<(RecordBatch, Vec<String>, Vec<Option<String>>, Vec<String>)>> {
     let slices = table.plan_file_slices(&ReadOptions::new()).await?;
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     let mut batches = Vec::new();
     let mut kept_ids = Vec::new();
     let mut kept_paths = Vec::new();
@@ -546,30 +541,25 @@ pub(super) async fn resolve_partial_moves(
     table: &Table,
     incoming: &RecordBatch,
     tagged_keys: &[HoodieKey],
-    moved: &HashMap<String, Vec<String>>,
-    slices: &HashMap<String, crate::file_group::file_slice::FileSlice>,
+    moved: &HashMap<FileGroupKey, Vec<HoodieKey>>,
+    slices: &HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice>,
     rejected: &HashSet<String>,
     update_columns: &[String],
 ) -> Result<(RecordBatch, Vec<HoodieKey>)> {
     let wanted: HashSet<&str> = moved
         .values()
         .flatten()
-        .map(String::as_str)
+        .map(|key| key.record_key.as_str())
         .filter(|key| !rejected.contains(*key))
         .collect();
     let mut route_keys = tagged_keys.to_vec();
     if wanted.is_empty() {
         return Ok((incoming.clone(), route_keys));
     }
-    let reader = table
-        .create_file_group_reader_with_options(
-            Some(&ReadOptions::new()),
-            std::iter::empty::<(&str, String)>(),
-        )
-        .await?;
+    let reader = table.create_file_group_reader_for_write().await?;
     let mut stored = Vec::new();
-    for file_id in moved.keys() {
-        let Some(slice) = slices.get(file_id) else {
+    for group in moved.keys() {
+        let Some(slice) = slices.get(group) else {
             continue;
         };
         let old = reader.read_file_slice(slice, &ReadOptions::new()).await?;

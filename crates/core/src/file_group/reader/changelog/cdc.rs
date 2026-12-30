@@ -48,6 +48,7 @@ use crate::file_group::reader_v2::record_merger::BufferedRecordMergerFactory;
 use crate::file_group::reader_v2::resolver::resolve_reader_context;
 use crate::schema::batch_evolution::project_batch_to_schema;
 use crate::table::ReadOptions;
+use crate::timeline::instant::{instant_time_sort_key, previous_instant_time};
 use crate::timeline::selector::InstantRange;
 use crate::timeline::util::parse_timeline_format;
 
@@ -97,6 +98,16 @@ impl FileGroupReader {
         split: &CdcFileSplit,
         options: &ReadOptions,
     ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        crate::util::boxed(self.read_cdc_file_split_stream_inner(instant, split, options)).await
+    }
+
+    async fn read_cdc_file_split_stream_inner(
+        &self,
+        instant: &str,
+        split: &CdcFileSplit,
+        options: &ReadOptions,
+    ) -> Result<BoxStream<'static, Result<ChangelogBatch>>> {
+        options.refuse_connector_keys()?;
         let instant = parse_timeline_format(instant)?;
         let mut reader = self.clone();
         reader.hudi_configs = self.v2_reader_configs(options)?;
@@ -183,7 +194,7 @@ impl FileGroupReader {
         let delta = self.cdc_snapshot_reader(instant);
         let range = delta.create_instant_range_for_log_file_scan()?;
         let range = InstantRange::exact_match([instant], range.timezone());
-        let blocks = delta
+        let mut blocks = delta
             .changelog_log_blocks(&[path.to_owned()], range)
             .await?;
         let mut context =
@@ -195,7 +206,7 @@ impl FileGroupReader {
         context.rebuild_record_context(partition);
         let merger =
             BufferedRecordMergerFactory::create_with(&context.merge_mode, &context.table_config)?;
-        let record_context = context.get_record_context().clone();
+        let mut record_context = context.record_context;
         let spill = SpillConfig::from_config(&context.hoodie_reader_config)?;
         let mut images = SpillableRecordMap::with_config(spill.clone());
         let mut schema = if before.base_file.is_some() || !before.log_files.is_empty() {
@@ -231,6 +242,29 @@ impl FileGroupReader {
         } else {
             delta.data_schema_override.clone()
         };
+        if schema.is_none()
+            && !record_context.ordering_field_names.is_empty()
+            && blocks.iter().any(|block| block.is_delete_block())
+        {
+            // A new log-only group can start with a delete. Use the first
+            // data batch's actual Arrow units even for that first delete.
+            // The decoder reuses the loaded block in its original position.
+            let decoder = delta.changelog_decoder();
+            for block in blocks.iter_mut().filter(|b| is_data_block(&b.block_type)) {
+                block.load_content(&decoder).await?;
+                if let Some(batch) = block
+                    .content
+                    .as_records()
+                    .and_then(|r| r.data_batches.first())
+                {
+                    schema = Some(batch.schema());
+                    break;
+                }
+            }
+        }
+        if let Some(schema) = &schema {
+            record_context.bind_ordering_units(schema);
+        }
         let mut batches = delta.decode_changelog_blocks(blocks.into_iter().filter(|block| {
             is_data_block(&block.block_type) || block.block_type == BlockType::Delete
         }));
@@ -414,20 +448,8 @@ impl FileGroupReader {
 // V6 logs can be appended in place, so a before slice can name a file
 // that now also holds the CDC instant's blocks.
 fn previous_instant(instant: &str) -> Result<String> {
-    let format = if instant.len() == 14 {
-        "%Y%m%d%H%M%S"
-    } else {
-        "%Y%m%d%H%M%S%3f"
-    };
-    let time = chrono::NaiveDateTime::parse_from_str(instant, format).map_err(|err| {
-        CoreError::TimestampParsingError(format!("invalid CDC instant '{instant}': {err}"))
-    })?;
-    let previous = time
-        .checked_sub_signed(chrono::TimeDelta::milliseconds(1))
-        .ok_or_else(|| {
-            CoreError::TimestampParsingError(format!("no instant precedes '{instant}'"))
-        })?;
-    Ok(previous.format("%Y%m%d%H%M%S%3f").to_string())
+    previous_instant_time(&instant_time_sort_key(instant))
+        .ok_or_else(|| CoreError::TimestampParsingError(format!("invalid CDC instant '{instant}'")))
 }
 
 fn with_kind(
@@ -637,5 +659,26 @@ fn same_image(left: &BufferedRecord, right: &BufferedRecord) -> bool {
             .zip(b.columns())
             .all(|(a, b)| Arc::ptr_eq(a, b)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_previous_instant_of_14_digits_has_17_digits() {
+        assert_eq!(
+            previous_instant("20250101000000").unwrap(),
+            "20241231235959999"
+        );
+    }
+
+    #[test]
+    fn test_previous_instant_rejects_a_time_that_is_not_a_date() {
+        assert!(matches!(
+            previous_instant("00000000000001"),
+            Err(CoreError::TimestampParsingError(_))
+        ));
     }
 }

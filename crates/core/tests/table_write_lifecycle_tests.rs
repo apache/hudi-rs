@@ -21,13 +21,16 @@
 //! append → upsert → delete → overwrite, with on-disk file-layout assertions
 //! (base vs log) and metadata-table consistency checks.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use futures::TryStreamExt;
 use hudi_core::config::table::TableTypeValue;
+use hudi_core::file_group::reader::FileGroupReader;
 use hudi_core::index::HoodieKey;
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table};
@@ -509,6 +512,86 @@ async fn test_cow_and_mor_mutable_ops_roundtrip() {
     }
 }
 
+/// A `hoodie.base.path` in `hoodie.properties` that names another table does
+/// not redirect a handle: reads and writes stay in the table that was opened.
+async fn assert_stored_base_path_is_ignored(table_type: TableTypeValue) {
+    let is_mor = table_type == TableTypeValue::MergeOnRead;
+    let dir = tempdir().unwrap();
+    let (opened, named) = (dir.path().join("opened"), dir.path().join("named"));
+    for (root, id) in [(&opened, "a"), (&named, "b")] {
+        let mut table = Table::create(root.to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        table.append([batch(vec![(id, 1)])]).await.unwrap();
+    }
+    // The metadata table has a properties file of its own.
+    for table in ["", ".hoodie/metadata"] {
+        let properties = opened.join(table).join(".hoodie/hoodie.properties");
+        let mut text = std::fs::read_to_string(&properties).unwrap();
+        let target = named.join(table);
+        text.push_str(&format!("\nhoodie.base.path={}\n", target.display()));
+        std::fs::write(&properties, text).unwrap();
+    }
+    let contents_of = |root: &Path| {
+        let mut files = Vec::new();
+        visit_files(root, &mut files);
+        files
+            .into_iter()
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let named_contents = contents_of(&named);
+
+    let mut table = Table::new(opened.to_str().unwrap()).await.unwrap();
+    assert_snapshot_async(&table, vec![("a", 1)]).await;
+    let metadata_table = table.new_metadata_table().await.unwrap();
+    let metadata_path = metadata_table.base_url().path().to_string();
+    assert!(
+        metadata_path.ends_with("/opened/.hoodie/metadata"),
+        "{metadata_path}"
+    );
+    let options = ReadOptions::new();
+    let slices = table.get_file_slices(&options).await.unwrap();
+    let reader = FileGroupReader::new_with_options(
+        opened.to_str().unwrap(),
+        [("hoodie.table.name", "trips")],
+    )
+    .await
+    .unwrap();
+    let rows = reader.read_file_slice(&slices[0], &options).await.unwrap();
+    assert_eq!(rows_by_id(&[rows]), vec![("a".to_string(), 1)]);
+
+    table.upsert([batch(vec![("a", 2)])]).await.unwrap();
+    if is_mor {
+        assert_eq!(table.compact().await.unwrap().num_log_files, 1);
+    }
+    assert_snapshot_async(&table, vec![("a", 2)]).await;
+    table.overwrite([batch(vec![("c", 3)])]).await.unwrap();
+    assert_snapshot_async(&table, vec![("c", 3)]).await;
+
+    assert!(
+        contents_of(&named) == named_contents,
+        "{} changed",
+        named.display()
+    );
+    let named = Table::new(named.to_str().unwrap()).await.unwrap();
+    assert_snapshot_async(&named, vec![("b", 1)]).await;
+}
+
+#[tokio::test]
+async fn test_cow_ignores_a_stored_base_path() {
+    assert_stored_base_path_is_ignored(TableTypeValue::CopyOnWrite).await;
+}
+
+#[tokio::test]
+async fn test_mor_ignores_a_stored_base_path() {
+    assert_stored_base_path_is_ignored(TableTypeValue::MergeOnRead).await;
+}
+
 fn partitioned_batch(rows: Vec<(&str, &str, i64)>) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -745,6 +828,67 @@ async fn test_partitioned_cow_hive_style_keeps_partition_columns() {
         .and_then(|v| v.as_ref())
         .expect("RLI should locate key a");
     assert_eq!(location.partition_path, "city=sf");
+}
+
+/// Without a metadata table, a partition with a subdirectory is still read,
+/// updated and replaced, and files in the subdirectory are not.
+#[tokio::test]
+async fn test_partition_with_a_subdirectory_without_metadata_table() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_metadata_table_enabled(false)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("a", "sf", 1), ("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    let partition = dir.path().join("city=sf");
+    std::fs::create_dir(partition.join("notes")).unwrap();
+    std::fs::write(partition.join("notes/readme.txt"), b"").unwrap();
+    assert_snapshot_async(&table, vec![("a", 1), ("b", 2)]).await;
+
+    let mut files = Vec::new();
+    visit_files(&partition, &mut files);
+    let base_file = files
+        .iter()
+        .find(|file| file.extension().is_some_and(|e| e == "parquet"))
+        .unwrap();
+    std::fs::create_dir(partition.join("backup")).unwrap();
+    std::fs::copy(
+        base_file,
+        partition
+            .join("backup")
+            .join(base_file.file_name().unwrap()),
+    )
+    .unwrap();
+    assert_snapshot_async(&table, vec![("a", 1), ("b", 2)]).await;
+    let slices: Vec<_> = table
+        .get_file_slices_stream(&ReadOptions::new())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut streamed: Vec<_> = slices.iter().map(|s| s.partition_path.as_str()).collect();
+    streamed.sort();
+    assert_eq!(streamed, ["city=nyc", "city=sf"]);
+
+    table
+        .upsert([partitioned_batch(vec![("a", "sf", 10)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+
+    table
+        .overwrite([partitioned_batch(vec![("c", "nyc", 3)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("c", 3)]).await;
 }
 
 #[tokio::test]
@@ -1101,4 +1245,172 @@ async fn test_record_index_lookup_across_shards_blocks_and_tombstones() {
     assert_eq!(value(deleted[2]), None);
     assert_eq!(value(updated[2]), Some(2));
     assert_eq!(value("never-written"), Some(3));
+}
+
+/// A read with `hoodie.metadata.enable=false` lists storage, so it returns rows
+/// that a stale metadata table leaves out. Writes keep using the metadata table.
+#[tokio::test]
+async fn test_read_with_metadata_table_disabled() {
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    async fn streamed(table: &Table, options: &ReadOptions) -> Vec<(String, i64)> {
+        let batches: Vec<_> = table
+            .read_stream(options)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        rows_by_id(&batches)
+    }
+
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("table");
+    let path = base.to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_column_stats_enabled(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .upsert([partitioned_batch(vec![("a", "sf", 1)])])
+        .await
+        .unwrap();
+    let metadata = base.join(".hoodie/metadata");
+    let stale = dir.path().join("stale");
+    copy_dir(&metadata, &stale);
+    table
+        .upsert([partitioned_batch(vec![("b", "nyc", 2)])])
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&metadata).unwrap();
+    copy_dir(&stale, &metadata);
+
+    let rows = |rows: &[(&str, i64)]| -> Vec<(String, i64)> {
+        rows.iter().map(|(id, v)| (id.to_string(), *v)).collect()
+    };
+    let disabled = ("hoodie.metadata.enable", "false");
+    let on = ReadOptions::new();
+    let off = ReadOptions::new().with_hudi_option(disabled.0, disabled.1);
+
+    // The first read caches the stale listing on the table.
+    let table = Table::new(path).await.unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&on).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+    let all = rows(&[("a", 1), ("b", 2)]);
+    assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
+    assert_eq!(streamed(&table, &off).await, all);
+    assert_eq!(table.get_file_slices(&off).await.unwrap().len(), 2);
+    let slices: Vec<_> = table
+        .get_file_slices_stream(&off)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(slices.len(), 2);
+    let by_key = off.clone().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        rows(&[("b", 2)])
+    );
+    let incremental = off
+        .clone()
+        .with_query_type(QueryType::Incremental)
+        .with_start_timestamp("20000101000000000");
+    assert_eq!(rows_by_id(&table.read(&incremental).await.unwrap()), all);
+    assert!(table.compute_table_stats(Some(&on)).await.is_some());
+    assert!(table.compute_table_stats(Some(&off)).await.is_none());
+
+    // A value other than `true` or `false` is refused.
+    for invalid in ["flase", "False"] {
+        let invalid = ReadOptions::new().with_hudi_option(disabled.0, invalid);
+        for error in [
+            table.read(&invalid).await.err(),
+            table.read_stream(&invalid).await.err(),
+            table.get_file_slices(&invalid).await.err(),
+            table.get_file_slices_stream(&invalid).await.err(),
+        ] {
+            assert!(error.unwrap().to_string().contains(disabled.0));
+        }
+    }
+
+    // A read can turn off what the table sets to `true`.
+    let table = Table::new_with_options(path, [(disabled.0, "true")])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&on).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+    assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
+
+    // Set on the table, a read can still override it.
+    let table = Table::new_with_options(path, [disabled]).await.unwrap();
+    assert_eq!(rows_by_id(&table.read(&on).await.unwrap()), all);
+    let by_key = ReadOptions::new().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        rows(&[("b", 2)])
+    );
+    assert!(table.compute_table_stats(None).await.is_none());
+    let slices = table.get_file_slices(&on).await.unwrap();
+    assert!(
+        table
+            .base_file_column_stats(&slices)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let enabled = ReadOptions::new().with_hudi_option(disabled.0, "true");
+    assert_eq!(
+        rows_by_id(&table.read(&enabled).await.unwrap()),
+        rows(&[("a", 1)])
+    );
+}
+
+/// A write on a table opened with `hoodie.metadata.enable=false` still updates
+/// the metadata table, so later reads through it see the write.
+#[tokio::test]
+async fn test_write_with_metadata_table_disabled_updates_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let mut table = Table::new_with_options(path, [("hoodie.metadata.enable", "false")])
+        .await
+        .unwrap();
+    table.upsert([batch(vec![("a", 1)])]).await.unwrap();
+    table
+        .upsert([batch(vec![("a", 10), ("b", 2)])])
+        .await
+        .unwrap();
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+
+    let table = Table::new(path).await.unwrap();
+    assert!(table.is_metadata_table_enabled());
+    assert_snapshot_async(&table, vec![("a", 10), ("b", 2)]).await;
+    let by_key = ReadOptions::new().with_filters([("id", "=", "b")]).unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&by_key).await.unwrap()),
+        [("b".to_string(), 2)]
+    );
 }

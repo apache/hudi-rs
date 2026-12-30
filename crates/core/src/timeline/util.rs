@@ -144,11 +144,12 @@ fn datetime_to_timeline_format(dt: &DateTime<impl TimeZone>) -> String {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use hudi_test::util::{reset_timezone, set_fixed_timezone};
-    use serial_test::serial;
+    use hudi_test::util::in_child_with_timezone;
 
-    fn set_singapore_timezone() {
-        set_fixed_timezone("Asia/Singapore");
+    /// Runs the named test of this module in a child process whose local time is Singapore's
+    /// (UTC+8), and returns whether this is that child.
+    fn in_singapore(test: &str) -> bool {
+        in_child_with_timezone(&format!("timeline::util::tests::{test}"), "Asia/Singapore")
     }
 
     #[test]
@@ -169,19 +170,19 @@ mod tests {
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_parse_epoch_time() {
+        if !in_singapore("test_parse_epoch_time") {
+            return;
+        }
         // Test epoch time in seconds (10 digits or fewer)
         let result = parse_epoch_time("1710512730", &TimelineTimezoneValue::UTC).unwrap();
         // March 15, 2024 14:25:30 UTC
         assert_eq!(result, "20240315142530000");
 
         // Test with Local timezone (Singapore UTC+8)
-        set_singapore_timezone();
         let result = parse_epoch_time("1710512730", &TimelineTimezoneValue::Local).unwrap();
         // March 15, 2024 14:25:30 UTC = March 15, 2024 22:25:30 Singapore time
         assert_eq!(result, "20240315222530000");
-        reset_timezone();
 
         // Test milliseconds
         let result = parse_epoch_time("1710512730123", &TimelineTimezoneValue::UTC).unwrap();
@@ -201,8 +202,10 @@ mod tests {
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_parse_rfc3339_format() {
+        if !in_singapore("test_parse_rfc3339_format") {
+            return;
+        }
         // RFC3339 with timezone offset
         let result =
             parse_rfc3339_format("2024-03-15T14:25:30+00:00", &TimelineTimezoneValue::UTC).unwrap();
@@ -219,7 +222,6 @@ mod tests {
         assert_eq!(result, "20240315142530123");
 
         // Test conversion to local timezone (Singapore)
-        set_singapore_timezone();
         let result =
             parse_rfc3339_format("2024-03-15T14:25:30Z", &TimelineTimezoneValue::Local).unwrap();
         assert_eq!(result, "20240315222530000"); // Convert UTC to Singapore time
@@ -229,7 +231,6 @@ mod tests {
             parse_rfc3339_format("2024-03-15T20:25:30+06:00", &TimelineTimezoneValue::Local)
                 .unwrap();
         assert_eq!(result, "20240315222530000"); // +06:00 = UTC+6, so 20:25:30+06:00 = 14:25:30Z = 22:25:30 Singapore
-        reset_timezone();
 
         // Invalid RFC3339 format
         assert!(parse_rfc3339_format("2024-03-15 14:25:30", &TimelineTimezoneValue::UTC).is_err());
@@ -274,9 +275,10 @@ mod tests {
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_format_timestamp_epoch_time() {
-        set_singapore_timezone();
+        if !in_singapore("test_format_timestamp_epoch_time") {
+            return;
+        }
 
         // Epoch time with UTC
         let result = format_timestamp("1710512730", "UTC").unwrap();
@@ -292,14 +294,13 @@ mod tests {
 
         let result = format_timestamp("1710512730123", "Local").unwrap();
         assert_eq!(result, "20240315222530123");
-
-        reset_timezone();
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_format_timestamp_rfc3339() {
-        set_singapore_timezone();
+        if !in_singapore("test_format_timestamp_rfc3339") {
+            return;
+        }
 
         // RFC3339 with timezone info
         let result = format_timestamp("2024-03-15T14:25:30Z", "UTC").unwrap();
@@ -321,14 +322,13 @@ mod tests {
 
         let result = format_timestamp("2024-03-15T14:25:30.123Z", "Local").unwrap();
         assert_eq!(result, "20240315222530123");
-
-        reset_timezone();
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_format_timestamp_comprehensive() {
-        set_singapore_timezone();
+        if !in_singapore("test_format_timestamp_comprehensive") {
+            return;
+        }
 
         // Test all supported formats
         let test_cases = vec![
@@ -358,8 +358,6 @@ mod tests {
                 "Failed for input: {input} with timezone: {timezone}"
             );
         }
-
-        reset_timezone();
     }
 
     #[test]
@@ -426,9 +424,10 @@ mod tests {
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_timezone_conversion_consistency() {
-        set_singapore_timezone();
+        if !in_singapore("test_timezone_conversion_consistency") {
+            return;
+        }
 
         // Test that the same timestamp produces consistent results with different input formats
         let timestamp_epoch = "1710512730"; // March 15, 2024 14:25:30 UTC
@@ -446,14 +445,13 @@ mod tests {
         // All Local results should be the same
         assert_eq!(epoch_local, rfc3339_local);
         assert_eq!(epoch_local, "20240315222530000"); // Singapore time
-
-        reset_timezone();
     }
 
     #[test]
-    #[serial(env_vars)]
     fn test_edge_cases() {
-        set_singapore_timezone();
+        if !in_singapore("test_edge_cases") {
+            return;
+        }
 
         // Test leap year date
         let result = format_timestamp("2024-02-29T12:00:00Z", "UTC").unwrap();
@@ -469,7 +467,5 @@ mod tests {
         // Test beginning of year
         let result = format_timestamp("2024-01-01T00:00:00Z", "UTC").unwrap();
         assert_eq!(result, "20240101000000000");
-
-        reset_timezone();
     }
 }

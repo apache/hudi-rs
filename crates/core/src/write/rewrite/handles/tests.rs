@@ -19,7 +19,10 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -34,6 +37,7 @@ use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
 use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::rewrite::rows::string_column;
 
 const URI: &str = "memory://bucket/table";
 const FIRST: &str = "20261201000000001";
@@ -101,6 +105,88 @@ fn create(store: &Arc<InMemory>, instant: &str) -> WriteHandleBuilder<CreateHand
         .with_resolved_options(OPTIONS)
 }
 
+#[test]
+fn test_staged_string_array_supports_arrow_string_representations() -> Result<()> {
+    let utf8 = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+    )])?;
+    assert!(staged_string_array(&utf8, "_hoodie_record_key").is_err());
+
+    let large = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(LargeStringArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&large, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let view = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringViewArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&view, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let missing = RecordBatch::try_from_iter([(
+        "other",
+        Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&missing, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("is missing")
+    );
+
+    let unsupported = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&unsupported, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("Utf8, LargeUtf8, or Utf8View")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_handle_refuses_unrelated_input_type_cast() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST).build()?;
+    let rows = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+        ),
+        ("value", Arc::new(Float64Array::from(vec![1.7])) as ArrayRef),
+        ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+        ),
+    ])?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("input column 'value' has type Float64, expected Int64"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
+    Ok(())
+}
+
 fn merge(store: &Arc<InMemory>, input: &str) -> WriteHandleBuilder<MergeHandle> {
     group(MergeHandle::builder(URI), store)
         .with_instant_time(SECOND)
@@ -120,6 +206,43 @@ async fn read_base(store: &InMemory, relative: &str) -> Result<RecordBatch> {
     let schema = arrow_array::RecordBatchReader::schema(&reader);
     let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
+}
+
+#[tokio::test]
+async fn test_create_handle_ignores_null_typed_metadata() -> Result<()> {
+    for label in [
+        Arc::new(StringArray::from(vec!["hello"])) as ArrayRef,
+        Arc::new(StringViewArray::from(vec!["hello"])) as ArrayRef,
+    ] {
+        let store = Arc::new(InMemory::new());
+        let mut handle = create(&store, FIRST)
+            .with_data_schema(schema_with(Field::new("label", DataType::Utf8, false)))
+            .build()?;
+        let path = handle.path().to_owned();
+        let rows = RecordBatch::try_from_iter([
+            (
+                "_hoodie_record_key",
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ),
+            ("value", Arc::new(Int64Array::from(vec![10])) as ArrayRef),
+            ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+            ("label", label),
+            (
+                "_hoodie_commit_time",
+                Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
+            ),
+        ])?;
+        handle.write(&rows).await?;
+        handle.close().await?;
+
+        let saved = read_base(&store, &path).await?;
+        assert_eq!(string_column(&saved, "label")?.value(0), "hello");
+        assert_eq!(
+            string_column(&saved, "_hoodie_commit_time")?.value(0),
+            FIRST
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -500,6 +623,329 @@ async fn test_append_reads_back_against_mor_base() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+fn timestamp_rows(
+    keys: &[&str],
+    millis: Vec<i64>,
+    micros: Vec<i64>,
+    deleted: bool,
+) -> Result<RecordBatch> {
+    use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+
+    Ok(RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMillisecondArray::from(millis)) as ArrayRef,
+        ),
+        (
+            "source_time",
+            Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef,
+        ),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![deleted; keys.len()])) as ArrayRef,
+        ),
+    ])?)
+}
+
+async fn timestamp_delete_fixture(
+    store: &Arc<InMemory>,
+) -> Result<(String, SchemaRef, RecordBatch)> {
+    use arrow_schema::TimeUnit;
+
+    let timestamp = |name: &str, unit| Field::new(name, DataType::Timestamp(unit, None), false);
+    let schema = Arc::new(Schema::new(vec![
+        timestamp("time", TimeUnit::Millisecond),
+        timestamp("source_time", TimeUnit::Microsecond),
+    ]));
+    let keys = &["older", "equal", "newer", "epoch"];
+    let mut base = create(store, FIRST)
+        .with_resolved_options(MOR)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base_path = base.path().to_owned();
+    base.write(&timestamp_rows(
+        keys,
+        vec![20, 20, -20, 1],
+        vec![1001; 4],
+        false,
+    )?)
+    .await?;
+    base.close().await?;
+    let deletes = timestamp_rows(
+        keys,
+        vec![19, 20, -19, 0],
+        vec![1001, 1000, 1001, 1002],
+        true,
+    )?;
+    Ok((base_path, schema, deletes))
+}
+
+fn sorted_record_keys(batch: &RecordBatch) -> Result<Vec<&str>> {
+    let mut keys: Vec<_> = string_column(batch, "_hoodie_record_key")?
+        .iter()
+        .flatten()
+        .collect();
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+#[tokio::test]
+async fn test_append_timestamp_deletes_respect_event_time_in_both_readers() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, deletes) = timestamp_delete_fixture(&store).await?;
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append.write(&deletes).await?;
+    append.close().await?;
+
+    assert_timestamp_keys(&store, &base_path, &[&log_path], &["epoch", "older"]).await
+}
+
+#[tokio::test]
+async fn test_cdc_delta_compares_timestamp_deletes_in_milliseconds() -> Result<()> {
+    use crate::cdc::CdcFileSplit;
+    use crate::file_group::file_slice::FileSlicePaths;
+    use crate::metadata::meta_field::Operation;
+    use futures::TryStreamExt;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    // Keep both mutations for each key so CDC must merge them within the delta.
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time(SECOND)
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[])
+        .with_data_schema(schema)
+        .with_precombine(false)
+        .build()?;
+    let log_file = append.path().to_owned();
+    let keys = &["older", "equal"];
+    append
+        .write(&timestamp_rows(keys, vec![22, 22], vec![1001; 2], false)?)
+        .await?;
+    append
+        .write(&timestamp_rows(keys, vec![21, 22], vec![1001; 2], true)?)
+        .await?;
+    append.close().await?;
+
+    let reader = FileGroupReader::builder(URI)
+        .with_object_store(store)
+        .with_resolved_options(
+            MOR.into_iter()
+                .chain([("hoodie.timeline.layout.version", "2")]),
+        )
+        .build()?;
+    for (base_file, expected) in [
+        (
+            Some(base_path),
+            vec![
+                ("older", Operation::UpdateBefore),
+                ("older", Operation::UpdateAfter),
+                ("equal", Operation::Delete),
+            ],
+        ),
+        (None, vec![("older", Operation::Insert)]),
+    ] {
+        let split = CdcFileSplit::LogFile {
+            before_file_slice: FileSlicePaths {
+                base_file,
+                log_files: vec![],
+            },
+            log_file: log_file.clone(),
+        };
+        let changes: Vec<_> = reader
+            .read_cdc_file_split_stream(SECOND, &split, &ReadOptions::new())
+            .await?
+            .try_collect()
+            .await?;
+        let mut actual = Vec::new();
+        for change in &changes {
+            let keys = string_column(&change.rows, "_hoodie_record_key")?;
+            for (i, op) in change.operations.values().iter().enumerate() {
+                actual.push((keys.value(i), Operation::try_from(*op)?));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_submillisecond_delete_beats_a_later_upsert_in_both_readers() -> Result<()> {
+    use arrow_array::TimestampMicrosecondArray;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, schema, _) = timestamp_delete_fixture(&store).await?;
+    let keys = &["older", "equal", "newer", "epoch"];
+    // The delete block can carry finer timestamps than the data column.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                19_999, 20_000, 20_001, 21_000,
+            ])) as ArrayRef,
+        ),
+    ])?;
+    let delete_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(&deletes, &[0, 1, 2, 3], SECOND, "p=1", &["time".into()])?;
+    store
+        .put(&Path::from(format!("table/{delete_path}")), block.into())
+        .await
+        .map_err(crate::storage::error::StorageError::from)?;
+
+    let mut append = group(AppendHandle::builder(URI), &store)
+        .with_instant_time("20261201000000003")
+        .with_log_version(1)
+        .with_resolved_options(MOR)
+        .with_file_slice(Some(&base_path), &[&delete_path])
+        .with_data_schema(schema)
+        .build()?;
+    let log_path = append.path().to_owned();
+    append
+        .write(&timestamp_rows(keys, vec![20; 4], vec![1001; 4], false)?)
+        .await?;
+    append.close().await?;
+
+    // Only an exact tie at 20 ms lets commit time decide the winner.
+    assert_timestamp_keys(
+        &store,
+        &base_path,
+        &[&delete_path, &log_path],
+        &["equal", "older"],
+    )
+    .await
+}
+
+async fn assert_timestamp_keys(
+    store: &Arc<InMemory>,
+    base_path: &str,
+    log_paths: &[&str],
+    expected: &[&str],
+) -> Result<()> {
+    for version in ["1", "2"] {
+        let reader = FileGroupReader::builder(URI)
+            .with_object_store(store.clone())
+            .with_resolved_options(MOR.into_iter().chain([
+                ("hoodie.timeline.layout.version", "2"),
+                ("hoodie.read.file.group.reader.version", version),
+            ]))
+            .build()?;
+        let result = reader
+            .read_file_slice_from_paths(base_path, log_paths, &ReadOptions::new())
+            .await?;
+        assert_eq!(sorted_record_keys(&result)?, expected, "reader v{version}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_block_timestamp_ordering_compares_each_composite_field_in_v2() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, deletes) = timestamp_delete_fixture(&store).await?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["source_time", "time"]).await?;
+    // A 1 µs difference decides "equal" and "epoch". For the other keys
+    // the first field ties, so the millisecond field must break the tie.
+    assert_eq!(sorted_record_keys(&result)?, ["equal", "older"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_composite_delete_long_wrapper_preserves_milliseconds() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, _) = timestamp_delete_fixture(&store).await?;
+    // Java can store native column ticks in LongWrapper. Both rows tie
+    // on source_time, so only the delete at exactly 20 ms should win.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["older", "equal"])) as ArrayRef,
+        ),
+        ("time", Arc::new(Int64Array::from(vec![19, 20])) as ArrayRef),
+        (
+            "source_time",
+            Arc::new(Int64Array::from(vec![1001; 2])) as ArrayRef,
+        ),
+    ])?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["source_time", "time"]).await?;
+    assert_eq!(sorted_record_keys(&result)?, ["epoch", "newer", "older"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delete_block_submillisecond_difference_precedes_next_field() -> Result<()> {
+    use arrow_array::TimestampMicrosecondArray;
+
+    let store = Arc::new(InMemory::new());
+    let (base_path, _, _) = timestamp_delete_fixture(&store).await?;
+    // Both base rows start at (20 ms, 1001 µs). Only an exact tie on
+    // the first field lets the lower second field save the row.
+    let deletes = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["older", "equal"])) as ArrayRef,
+        ),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![20_000, 20_001])) as ArrayRef,
+        ),
+        (
+            "source_time",
+            Arc::new(TimestampMicrosecondArray::from(vec![1000; 2])) as ArrayRef,
+        ),
+    ])?;
+    let result =
+        read_composite_deletes(store, &base_path, &deletes, ["time", "source_time"]).await?;
+    assert_eq!(sorted_record_keys(&result)?, ["epoch", "newer", "older"]);
+    Ok(())
+}
+
+async fn read_composite_deletes(
+    store: Arc<InMemory>,
+    base_path: &str,
+    deletes: &RecordBatch,
+    fields: [&str; 2],
+) -> Result<RecordBatch> {
+    // Table config validation accepts only one ordering field. Exercise the
+    // composite block encoder and v2 reader with an externally planned slice.
+    let configs = Arc::new(HudiConfigs::new(MOR.into_iter().chain([
+        ("hoodie.base.path", URI),
+        ("hoodie.timeline.layout.version", "2"),
+        ("hoodie.read.file.group.reader.version", "2"),
+        ("hoodie.table.ordering.fields", &fields.join(",")),
+    ])));
+    let storage =
+        Storage::new_with_object_store(url::Url::parse(URI).unwrap(), store, configs.clone());
+    let log_path = format!("p=1/.group-0_{SECOND}.log.1_0-1-0");
+    let block = delete_block(
+        deletes,
+        &(0..deletes.num_rows() as u32).collect::<Vec<_>>(),
+        SECOND,
+        "p=1",
+        &fields.map(str::to_owned),
+    )?;
+    storage.put_file(&log_path, block).await?;
+    FileGroupReader::from_storage(configs, storage)?
+        .read_file_slice_from_paths(base_path, [&log_path], &ReadOptions::new())
+        .await
 }
 
 #[tokio::test]
@@ -1291,7 +1737,6 @@ fn test_build_refuses_schemas_a_table_cannot_store() {
             variant_field("c"),
             Some("Variant writes require table version 9"),
         ),
-        ("9", column(DataType::Utf8View), None),
         ("9", column(DataType::UInt8), None),
         ("9", column(DataType::UInt16), None),
         ("9", column(DataType::UInt32), None),
@@ -1440,6 +1885,97 @@ async fn test_handle_rejects_invalid_variant_and_stages_nothing() -> Result<()> 
         .map_err(crate::storage::error::StorageError::from)?;
         assert!(staged.is_empty(), "{data_type}: {staged:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_refuses_shredded_variant_before_cast() -> Result<()> {
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let target = DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into());
+    let shredded = parquet::variant::shred_variant(&logical, &target)?;
+    let shredded_field = shredded.field("v");
+    let variant_values: ArrayRef = Arc::new(shredded.into_inner());
+
+    let store = Arc::new(InMemory::new());
+    let schema = schema_with(variant_field("v"));
+    let mut handle = create(&store, FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(shredded_field));
+    let mut columns = base.columns().to_vec();
+    columns.push(variant_values);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply logical unshredded Variant values"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_accepts_variant_data_matching_declared_type_without_extension() -> Result<()> {
+    use arrow_array::StructArray;
+
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let variant_schema = Field::new(
+        "v",
+        DataType::Struct(
+            vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("metadata", DataType::Binary, true),
+            ]
+            .into(),
+        ),
+        false,
+    )
+    .with_extension_type(parquet::variant::VariantType);
+    let array: ArrayRef = Arc::new(StructArray::try_new(
+        match variant_schema.data_type() {
+            DataType::Struct(fields) => fields.clone(),
+            _ => unreachable!(),
+        },
+        vec![
+            arrow::compute::cast(logical.value_column(), &DataType::Binary)?,
+            arrow::compute::cast(logical.metadata_column(), &DataType::Binary)?,
+        ],
+        None,
+    )?);
+    let schema = schema_with(variant_schema.clone());
+    let mut handle = create(&Arc::new(InMemory::new()), FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(Field::new(
+        "v",
+        variant_schema.data_type().clone(),
+        false,
+    )));
+    let mut columns = base.columns().to_vec();
+    columns.push(array);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    handle.write(&rows).await?;
+    handle.close().await?;
     Ok(())
 }
 

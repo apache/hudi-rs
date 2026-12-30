@@ -24,10 +24,11 @@ mod ordering;
 
 pub use builder::WriteHandleBuilder;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow_array::{
     Array, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, new_null_array,
 };
@@ -36,9 +37,10 @@ use arrow_select::filter::filter_record_batch;
 
 use self::ordering::delete_block;
 use super::cow::{GroupOp, MergeCtx, MergePlan};
-use super::rows::{delete_marker_rows, string_column, take_batch, winning_rows};
+use super::rows::{delete_marker_rows, take_batch, winning_rows};
 use crate::Result;
 use crate::config::HudiConfigs;
+use crate::config::table::HudiTableConfig::TableVersion;
 use crate::error::CoreError;
 use crate::file_group::base_file::BaseFile;
 use crate::file_group::file_slice::FileSlice;
@@ -48,11 +50,12 @@ use crate::metadata::meta_field::MetaField;
 use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::table::ReadOptions;
+use crate::util::boxed;
 use crate::write::append::{arrow_schema_to_avro_json, repeated_strings, with_meta_columns};
 use crate::write::file::{base_file_bloom_filter_config, parquet_writer_props};
 use crate::write::markers::{self, Marker, MarkerIoType};
 use crate::write::metadata::is_column_stats_listed;
-use crate::write::{ParquetFileWriter, align_batch_to_schema};
+use crate::write::{ParquetFileWriter, align_batch_to_schema, normalize_write_schema};
 
 const DELETE_FIELD: &str = "_hoodie_is_deleted";
 
@@ -122,6 +125,37 @@ struct StagedWrite {
     marked: Arc<AtomicBool>,
 }
 
+fn staged_string_array(batch: &RecordBatch, field: &str) -> Result<StringArray> {
+    let array = batch
+        .column_by_name(field)
+        .ok_or_else(|| CoreError::Schema(format!("field '{field}' is missing")))?;
+    let array = if matches!(array.data_type(), DataType::Utf8) {
+        array.clone()
+    } else if matches!(array.data_type(), DataType::LargeUtf8 | DataType::Utf8View) {
+        cast_with_options(
+            array.as_ref(),
+            &DataType::Utf8,
+            &CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| CoreError::Schema(format!("field '{field}' must be string: {e}")))?
+    } else {
+        return Err(CoreError::Unsupported(format!(
+            "field '{field}' must be Utf8, LargeUtf8, or Utf8View"
+        )));
+    };
+    let strings = array
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| CoreError::Schema(format!("field '{field}' must be string")))?;
+    if strings.null_count() > 0 {
+        return Err(CoreError::Write(format!("field '{field}' cannot be null")));
+    }
+    Ok(strings.clone())
+}
+
 impl StagedWrite {
     fn base_writer(&self) -> Result<ParquetFileWriter> {
         ParquetFileWriter::for_base_file(self.physical_schema())
@@ -173,21 +207,21 @@ impl StagedWrite {
         mutations: bool,
         file_name: &str,
     ) -> Result<RecordBatch> {
-        let keys = string_column(batch, MetaField::RecordKey.as_ref())?;
-        if let Some(partitions) = batch.column_by_name(MetaField::PartitionPath.as_ref())
-            && partitions
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .is_none_or(|paths| {
-                    paths
-                        .iter()
-                        .any(|path| path != Some(self.partition.as_str()))
-                })
+        let keys = staged_string_array(batch, MetaField::RecordKey.as_ref())?;
+        if batch
+            .column_by_name(MetaField::PartitionPath.as_ref())
+            .is_some()
         {
-            return Err(write_error(format!(
-                "input partition does not match '{}'",
-                self.partition
-            )));
+            let partitions = staged_string_array(batch, MetaField::PartitionPath.as_ref())?;
+            if partitions
+                .iter()
+                .any(|path| path != Some(self.partition.as_str()))
+            {
+                return Err(write_error(format!(
+                    "input partition does not match '{}'",
+                    self.partition
+                )));
+            }
         }
 
         let marker = batch
@@ -206,22 +240,53 @@ impl StagedWrite {
         let mut fields = Vec::with_capacity(self.schema.fields().len() + 1);
         let mut targets = Vec::with_capacity(fields.capacity());
         let mut arrays = Vec::with_capacity(fields.capacity());
-        for (field, target) in self.input.fields().iter().zip(self.schema.fields()) {
-            let name = field.name();
+        for (input, target) in self.input.fields().iter().zip(self.schema.fields()) {
+            let name = input.name();
             let array = match batch.column_by_name(name) {
-                Some(array) if array.data_type() == field.data_type() => array.clone(),
+                Some(array) if array.data_type() == target.data_type() => array.clone(),
                 Some(array) => {
-                    return Err(CoreError::Schema(format!(
-                        "input column '{name}' has type {}, expected {}",
-                        array.data_type(),
-                        field.data_type()
-                    )));
+                    let source = batch.schema();
+                    let field = source.field_with_name(name).map_err(|e| {
+                        CoreError::Schema(format!("cannot find input column '{name}': {e}"))
+                    })?;
+                    let source_field = if array.data_type() == input.data_type() {
+                        input.as_ref()
+                    } else {
+                        field
+                    };
+                    crate::write::variant::validate(source_field, array)?;
+                    let version = self.configs.get(TableVersion).map_or(0, isize::from);
+                    let normalized =
+                        normalize_write_schema(&Schema::new(vec![source_field.clone()]), version)?;
+                    let normalized_type = normalized.field(0).data_type();
+                    if normalized_type != target.data_type() {
+                        return Err(CoreError::Schema(format!(
+                            "input column '{name}' has type {}, expected {}",
+                            array.data_type(),
+                            target.data_type()
+                        )));
+                    }
+                    cast_with_options(
+                        array.as_ref(),
+                        target.data_type(),
+                        &CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| {
+                        CoreError::Schema(format!(
+                            "cannot convert input column '{name}' from {} to {}: {e}",
+                            array.data_type(),
+                            target.data_type()
+                        ))
+                    })?
                 }
-                None if name == DELETE_FIELD && !field.is_nullable() => {
+                None if name == DELETE_FIELD && !target.is_nullable() => {
                     Arc::new(BooleanArray::from(vec![false; rows]))
                 }
                 None if name == DELETE_FIELD || !has_data => {
-                    new_null_array(field.data_type(), rows)
+                    new_null_array(target.data_type(), rows)
                 }
                 None => {
                     return Err(CoreError::Schema(format!(
@@ -229,7 +294,7 @@ impl StagedWrite {
                     )));
                 }
             };
-            if !field.is_nullable()
+            if !target.is_nullable()
                 && array.null_count() > 0
                 && (0..rows).any(|row| array.is_null(row) && !deleted(row))
             {
@@ -237,7 +302,7 @@ impl StagedWrite {
                     "write batch has a null in required column '{name}'"
                 )));
             }
-            crate::write::variant::validate(field, &array)?;
+            crate::write::variant::validate(target, &array)?;
             let nullable = |field: &Arc<Field>| {
                 if mutations {
                     Arc::new(field.as_ref().clone().with_nullable(true))
@@ -245,7 +310,7 @@ impl StagedWrite {
                     field.clone()
                 }
             };
-            fields.push(nullable(field));
+            fields.push(nullable(target));
             targets.push(nullable(target));
             arrays.push(array);
         }
@@ -345,7 +410,7 @@ impl StagedWrite {
             .map_err(|e| write_error(format!("create footer task failed: {e}")))??;
         let rows = encoded.num_records() as i64;
         let column_ranges = encoded.column_ranges.take();
-        let mut stat = self.put(encoded.into_bytes()).await?;
+        let mut stat = boxed(self.put(encoded.into_bytes())).await?;
         stat.base_file = Some(self.file_name);
         stat.prev_commit = Some("null".into());
         stat.num_writes = Some(rows);
@@ -657,6 +722,7 @@ impl MergeHandle {
             event_time: !staged.ordering.is_empty(),
             variant_shredding: Arc::default(),
             collect_rli_deletes: false,
+            pending_clustering: None,
         };
         let ordering = staged.ordering.clone();
         let out_name = staged.file_name.clone();
@@ -670,7 +736,7 @@ impl MergeHandle {
                 op: GroupOp::Upsert {
                     incoming,
                     partial_columns: None,
-                    evict_keys: Arc::new(HashSet::new()),
+                    evictions: Arc::new(HashMap::new()),
                     by_event_time: !ordering.is_empty(),
                 },
                 prev_commit: base.commit_time.clone(),
@@ -696,7 +762,7 @@ impl MergeHandle {
         .await
         .map_err(|e| write_error(format!("merge encoding task failed: {e}")))??;
         let column_ranges = encoded.column_ranges.take();
-        let mut stat = staged.put(encoded.into_bytes()).await?;
+        let mut stat = boxed(staged.put(encoded.into_bytes())).await?;
         if let Some(base) = staged.base {
             stat.prev_base_file = Some(base.file_name());
             stat.prev_commit = Some(base.commit_time);
@@ -888,7 +954,7 @@ impl AppendHandle {
                 &staged.ordering,
             )?);
         }
-        let mut stat = staged.put(bytes).await?;
+        let mut stat = boxed(staged.put(bytes)).await?;
         let data_rows = data.len() as i64;
         let deleted_rows = deletes.len() as i64;
         // Java's v8+ append stats use the delta instant and start a new log

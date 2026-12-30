@@ -362,18 +362,35 @@ pub(super) struct MergeCtx {
         std::sync::Arc<std::collections::BTreeMap<String, arrow_schema::DataType>>,
     /// Collect (key, partition) of removed rows for RLI tombstones.
     pub(super) collect_rli_deletes: bool,
+    /// File groups in pending clustering, and the operation a worker that
+    /// would rewrite one of them is refused as.
+    pub(super) pending_clustering: Option<PendingClusteringGuard>,
 }
 
-/// What a merge worker does to its file group's rows.
+/// [`MergeCtx::pending_clustering`].
+#[derive(Clone)]
+pub(super) struct PendingClusteringGuard {
+    pub(super) planned: std::sync::Arc<crate::write::clustering::PendingClustering>,
+    pub(super) operation: &'static str,
+}
+
+/// Why a row leaves its old partition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EvictionKind {
+    PartitionMove,
+    DeleteMarker,
+}
+
+/// What a merge worker does to a file group's rows.
 pub(super) enum GroupOp {
     /// Merge `incoming` (meta-stamped) rows into the group; `partial_columns`
     /// limits which data columns matched rows take from the input.
-    /// `evict_keys` are rows leaving this group for another partition
-    /// (update-partition-path semantics): removed here, inserted there.
+    /// `evictions` are rows leaving this group for another partition.
     Upsert {
         incoming: RecordBatch,
         partial_columns: Option<Vec<String>>,
-        evict_keys: std::sync::Arc<HashSet<String>>,
+        /// Keys evicted from this group, classified by why they are removed.
+        evictions: std::sync::Arc<HashMap<String, EvictionKind>>,
         /// Whether incoming rows merge with stored ones by ordering value
         /// rather than by commit time.
         by_event_time: bool,
@@ -383,6 +400,8 @@ pub(super) enum GroupOp {
     DeleteKeys {
         exact: std::sync::Arc<HashMap<String, HashSet<String>>>,
         keys_only: std::sync::Arc<HashSet<String>>,
+        /// Partition-move evictions, classified to distinguish marker deletes.
+        evictions: std::sync::Arc<HashMap<String, EvictionKind>>,
     },
     /// Remove rows matching the filter.
     DeleteWhere { filter: Filter },
@@ -413,9 +432,12 @@ pub(super) struct MergeOutput {
     pub(super) matched: usize,
     /// Input rows this group gained as inserts.
     pub(super) inserted: usize,
-    /// Rows a winning delete marker removed. Java's merge handle counts these
-    /// as deletes on top of the update or insert they arrived as.
+    /// Matched rows removed by winning incoming delete markers.
     pub(super) marker_deletes: usize,
+    /// Evicted rows removed by moved delete markers.
+    pub(super) evicted_marker_deletes: usize,
+    /// Stored rows removed because their keys moved to another partition.
+    pub(super) evicted_deletes: usize,
     pub(super) ranges: Option<Vec<crate::metadata::table::column_stats::ColumnRangeStats>>,
     /// (record key, partition) tombstones for removed rows.
     pub(super) rli_deletes: Vec<(String, String)>,
@@ -431,6 +453,8 @@ impl MergeOutput {
             matched: 0,
             inserted: 0,
             marker_deletes: 0,
+            evicted_marker_deletes: 0,
+            evicted_deletes: 0,
             ranges: None,
             rli_deletes: Vec::new(),
         }
@@ -534,11 +558,32 @@ pub(super) fn merge_file_group_task(
         let storage = ctx.storage.clone();
         let (props, bloom, collect_ranges) = (ctx.props.clone(), ctx.bloom, ctx.collect_ranges);
         let path = relative_data_path(&plan.partition, &plan.out_name);
+        // Checked once the merge shows the group changes, as a filter's
+        // matches are known only then.
+        let clustering = ctx.pending_clustering.clone().and_then(|guard| {
+            let instant = guard
+                .planned
+                .instant_of(&plan.partition, &plan.file_id)?
+                .to_string();
+            Some((
+                guard.operation,
+                plan.partition.clone(),
+                plan.file_id.clone(),
+                instant,
+            ))
+        });
         // The merge is a long synchronous section; on the blocking pool it
         // cannot stall the async workers other tasks run on.
         let (mut output, merged) = tokio::task::spawn_blocking(move || plan.merge(ctx, old))
             .await
             .map_err(|e| CoreError::Write(format!("merge task panicked: {e}")))??;
+        if merged.is_some()
+            && let Some((operation, partition, file_id, instant)) = clustering
+        {
+            return Err(crate::write::clustering::refusal(
+                operation, &partition, &file_id, &instant,
+            ));
+        }
         if let Some(merged) = merged {
             let encoded =
                 crate::write::file::encode_parquet(props, bloom, merged, collect_ranges).await?;
@@ -567,12 +612,14 @@ impl MergePlan {
         let configs = ctx.hudi_configs.as_ref();
         let mut rli_deletes = Vec::new();
         let mut marker_deletes = 0usize;
+        let mut evicted_marker_deletes = 0usize;
+        let mut evicted_deletes = 0usize;
         let mut inserted = 0;
         let (merged, matched) = match self.op {
             GroupOp::Upsert {
                 incoming,
                 partial_columns,
-                evict_keys,
+                evictions,
                 by_event_time,
             } => {
                 let incoming = if old.num_rows() > 0 {
@@ -589,13 +636,24 @@ impl MergePlan {
                 };
                 let original_rows = old.num_rows();
                 // Rows whose key moved to another partition leave this group.
-                let old = if evict_keys.is_empty() {
+                let old = if evictions.is_empty() {
                     old
                 } else {
                     // `row_record_keys` refuses a null key, so every row is valid.
                     let old_keys = row_record_keys(configs, &old)?;
                     let keep: BooleanArray = (0..old.num_rows())
-                        .map(|row| Some(!evict_keys.contains(old_keys.value(row))))
+                        .map(|row| {
+                            let key = old_keys.value(row);
+                            if let Some(kind) = evictions.get(key) {
+                                evicted_deletes += 1;
+                                if *kind == EvictionKind::DeleteMarker {
+                                    evicted_marker_deletes += 1;
+                                }
+                                Some(false)
+                            } else {
+                                Some(true)
+                            }
+                        })
                         .collect();
                     filter_record_batch(&old, &keep)?
                 };
@@ -739,27 +797,45 @@ impl MergePlan {
                 };
                 (merged, matched)
             }
-            GroupOp::DeleteKeys { exact, keys_only } => {
+            GroupOp::DeleteKeys {
+                exact,
+                keys_only,
+                evictions,
+            } => {
                 let old_keys = row_record_keys(configs, &old)?;
                 let old_partitions = row_partition_paths(configs, &old, &self.partition)?;
-                let mut keep = Vec::with_capacity(old.num_rows());
+                let evict_only = !evictions.is_empty();
+                let mut selected = Vec::with_capacity(old.num_rows());
                 for row in 0..old.num_rows() {
-                    let (key, partition) = (old_keys.value(row), old_partitions.value(row));
+                    let key = old_keys.value(row);
+                    let partition = old_partitions.value(row);
                     let doomed = keys_only.contains(key)
+                        || evictions.contains_key(key)
                         || exact
                             .get(key)
                             .is_some_and(|partitions| partitions.contains(partition));
-                    if doomed && ctx.collect_rli_deletes {
-                        rli_deletes.push((key.to_string(), partition.to_string()));
+                    if doomed {
+                        if evictions.get(key) == Some(&EvictionKind::DeleteMarker) {
+                            evicted_marker_deletes += 1;
+                        }
+                        if evict_only {
+                            evicted_deletes += 1;
+                        }
+                        if ctx.collect_rli_deletes {
+                            rli_deletes.push((key.to_string(), partition.to_string()));
+                        }
+                    } else {
+                        selected.push(row as u32);
                     }
-                    keep.push(!doomed);
                 }
-                let keep = BooleanArray::from(keep);
-                let matched = keep.false_count();
+                let matched = old.num_rows() - selected.len();
                 if matched == 0 {
                     return Ok((MergeOutput::unchanged(), None));
                 }
-                (vec![filter_record_batch(&old, &keep)?], matched)
+                (
+                    vec![take_batch(&old, &selected)?],
+                    if evict_only { 0 } else { matched },
+                )
             }
             GroupOp::DeleteWhere { filter } => {
                 let mask = filters_to_row_mask_strict(std::slice::from_ref(&filter), &old)?;
@@ -839,6 +915,8 @@ impl MergePlan {
                 matched,
                 inserted,
                 marker_deletes,
+                evicted_marker_deletes,
+                evicted_deletes,
                 ranges: None,
                 rli_deletes,
             },
@@ -874,6 +952,7 @@ pub(super) struct MergeCommitOptions {
     pub(super) matched_slot: MatchedSlot,
     pub(super) abort_on_noop: bool,
     pub(super) variant_shredding: std::collections::BTreeMap<String, arrow_schema::DataType>,
+    pub(super) pending_clustering: Option<PendingClusteringGuard>,
 }
 
 /// A pre-stamped new file group write (inserts that open new groups).
@@ -905,6 +984,7 @@ pub(super) async fn commit_merge_plans(
         matched_slot,
         abort_on_noop,
         variant_shredding,
+        pending_clustering,
     } = options;
     let storage = table.file_system_view.storage.clone();
     let props = crate::write::file::parquet_writer_props(&table.hudi_configs);
@@ -926,12 +1006,7 @@ pub(super) async fn commit_merge_plans(
             None
         } else {
             Some(std::sync::Arc::new(
-                table
-                    .create_file_group_reader_with_options(
-                        Some(&ReadOptions::new()),
-                        std::iter::empty::<(&str, String)>(),
-                    )
-                    .await?,
+                table.create_file_group_reader_for_write().await?,
             ))
         },
         instant: instant.to_string(),
@@ -941,6 +1016,7 @@ pub(super) async fn commit_merge_plans(
         event_time: uses_event_time_merge(&table.hudi_configs)?,
         variant_shredding: std::sync::Arc::new(variant_shredding),
         collect_rli_deletes: rli_enabled && matched_slot == MatchedSlot::Deletes,
+        pending_clustering,
     };
 
     // Markers before any data write: MERGE for rewrites, CREATE for new groups.
@@ -1019,6 +1095,8 @@ pub(super) async fn commit_merge_plans(
                 matched: 0,
                 inserted: num_rows,
                 marker_deletes: 0,
+                evicted_marker_deletes: 0,
+                evicted_deletes: 0,
                 ranges: output.ranges,
                 rli_deletes: Vec::new(),
             })
@@ -1037,6 +1115,7 @@ pub(super) async fn commit_merge_plans(
     let mut old_paths = Vec::new();
     let mut matched_total = 0usize;
     let mut marker_deletes_total = 0usize;
+    let mut evicted_marker_deletes_total = 0usize;
     let mut num_writes = 0usize;
     let mut first_error = stored.err();
     let group_info: Vec<(String, String, String, String, Option<String>)> = plan_meta
@@ -1082,13 +1161,17 @@ pub(super) async fn commit_merge_plans(
                             num_writes: Some(output.num_rows as i64),
                             num_update_writes: Some(match matched_slot {
                                 MatchedSlot::Deletes => 0,
-                                _ => output.matched as i64,
+                                MatchedSlot::Updates => {
+                                    output.matched.saturating_sub(output.marker_deletes) as i64
+                                }
+                                MatchedSlot::None => output.matched as i64,
                             }),
                             num_deletes: Some(
                                 match matched_slot {
                                     MatchedSlot::Deletes => output.matched as i64,
                                     _ => 0,
-                                } + output.marker_deletes as i64,
+                                } + output.evicted_deletes as i64
+                                    + output.marker_deletes as i64,
                             ),
                             num_inserts: Some(output.inserted as i64),
                             partition_path: Some(partition.clone()),
@@ -1100,6 +1183,7 @@ pub(super) async fn commit_merge_plans(
                 }
                 matched_total += output.matched;
                 marker_deletes_total += output.marker_deletes;
+                evicted_marker_deletes_total += output.evicted_marker_deletes;
                 outputs.push(output);
             }
             Err(error) => {
@@ -1126,8 +1210,11 @@ pub(super) async fn commit_merge_plans(
     }
 
     let (updates, deletes) = match matched_slot {
-        MatchedSlot::None => (updates, marker_deletes_total),
-        MatchedSlot::Updates => (matched_total, marker_deletes_total),
+        MatchedSlot::None => (updates, marker_deletes_total + evicted_marker_deletes_total),
+        MatchedSlot::Updates => (
+            matched_total.saturating_sub(marker_deletes_total),
+            marker_deletes_total + evicted_marker_deletes_total,
+        ),
         MatchedSlot::Deletes => (updates, matched_total + marker_deletes_total),
     };
 
