@@ -158,8 +158,9 @@ pub(crate) fn layout_two_active_timeline_dir(hudi_configs: &HudiConfigs) -> Stri
     format!("{HUDI_METADATA_DIR}/{timeline_path}")
 }
 
-/// A listing of a directory taken before the table's layout was known, so the
-/// layout-2 active timeline loader can reuse it instead of listing again.
+/// A listing of an active timeline directory, of either layout, that the
+/// loader reuses instead of listing again. The table builder takes one before
+/// the table's layout is known.
 #[derive(Debug)]
 pub(crate) struct PrelistedTimeline {
     pub(crate) base_url: Arc<Url>,
