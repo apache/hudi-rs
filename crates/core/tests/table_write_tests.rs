@@ -7199,3 +7199,59 @@ async fn test_copy_on_write_update_setting_custom_marker_without_meta_fields() {
         .unwrap();
     assert_eq!(rows_by_id(&rows), vec![("b".to_string(), 2)]);
 }
+
+/// In a partial copy-on-write upsert, an incoming custom delete marker deletes
+/// a stored row only when `update_columns` holds the marker column. Otherwise
+/// the row is updated, as Spark's `MERGE INTO` that sets only the value does.
+/// A marked row of a key with no stored row writes nothing either way.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_counts_custom_marker_only_when_updated() {
+    for (update_columns, expected) in [
+        (
+            vec!["value"],
+            vec![("a".to_string(), 10), ("b".to_string(), 2)],
+        ),
+        (vec!["value", "op"], vec![("b".to_string(), 2)]),
+    ] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([ordered_op_batch(vec![
+                ("a", 1, 100, "I"),
+                ("b", 2, 100, "I"),
+            ])])
+            .await
+            .unwrap();
+        table
+            .upsert_with(
+                [ordered_op_batch(vec![
+                    ("a", 10, 150, "D"),
+                    ("c", 30, 150, "D"),
+                ])],
+                UpsertOptions {
+                    update_columns: Some(update_columns.iter().map(|c| c.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let rows = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(rows_by_id(&rows), expected, "{update_columns:?}");
+    }
+}

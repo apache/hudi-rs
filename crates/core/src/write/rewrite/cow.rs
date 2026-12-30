@@ -650,6 +650,30 @@ impl MergePlan {
                     .iter()
                     .map(|&index| old_keys.value(index as usize))
                     .collect();
+                // An incoming row's custom marker deletes only when the write
+                // sets the marker column, or the key has no stored row. A
+                // partial update that leaves the marker column out of its
+                // columns updates the stored row, as Spark's `MERGE INTO`
+                // that sets only other columns does.
+                let marker_in_update = match (&partial_columns, custom_marker) {
+                    (Some(columns), Some((field, _))) => columns.iter().any(|c| c == field),
+                    _ => true,
+                };
+                let incoming_custom: Vec<bool> =
+                    custom_delete_marker_rows(&incoming, custom_marker)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(row, marked)| {
+                            marked
+                                && (marker_in_update
+                                    || !matched_keys.contains(incoming_keys.value(row)))
+                        })
+                        .collect();
+                let incoming_markers: Vec<bool> = delete_marker_rows(&incoming)
+                    .into_iter()
+                    .zip(&incoming_custom)
+                    .map(|(built_in, &custom)| built_in || custom)
+                    .collect();
                 let mut keep_old = vec![true; old.num_rows()];
                 for &index in &matched_old {
                     keep_old[index as usize] = false;
@@ -662,7 +686,7 @@ impl MergePlan {
                     // Only incoming rows count the custom marker as a delete:
                     // stored rows are kept as they are, as the reader returns them.
                     let mut markers = delete_marker_rows(&stored);
-                    markers.extend(delete_marker_rows_with_marker(&incoming, custom_marker));
+                    markers.extend(&incoming_markers);
                     let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
                     let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
                     for winner in winning_rows_with_markers(&candidates, &fields, &markers)? {
@@ -677,7 +701,7 @@ impl MergePlan {
                 };
                 // A losing upsert or a delete of a missing key contributes
                 // nothing to the file's write counts.
-                let markers = delete_marker_rows_with_marker(&incoming, custom_marker);
+                let markers = &incoming_markers;
                 kept_incoming.retain(|&index| {
                     let row = index as usize;
                     !markers[row] || matched_keys.contains(incoming_keys.value(row))
@@ -753,7 +777,6 @@ impl MergePlan {
                 // incoming row, not the written one: a partial update that
                 // leaves the marker column out keeps the stored value, which
                 // must not turn the update into a delete.
-                let incoming_custom = custom_delete_marker_rows(&incoming, custom_marker);
                 let written_built_in = delete_marker_rows(&written);
                 let delete_markers: Vec<bool> = kept_incoming
                     .iter()
