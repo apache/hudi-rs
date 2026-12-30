@@ -1582,6 +1582,7 @@ pub(crate) async fn complete_updated_write(
     let critical_section = lock.lock().await?;
     let is_staged = staged.is_some();
     let is_table_service = table_service_action.is_some();
+    let is_clustering = table_service_action == Some(Action::Clustering);
     if let Some(staged) = staged {
         transaction::ensure_committable(table, instant, staged).await?;
     } else if table_service_action.is_none() {
@@ -1655,8 +1656,7 @@ pub(crate) async fn complete_updated_write(
     // listed before may be writing; the write's completion re-checks them
     // when this count moved since it listed. The move as the run started
     // already covers this; this one is kept as a second guard.
-    let clustering_runs = matches!(table_service_action, Some(Action::Clustering))
-        .then(|| lock::scheduled_clustering_count(table));
+    let clustering_runs = is_clustering.then(|| lock::scheduled_clustering_count(table));
     // Keep the heartbeat running in the client if the caller stops waiting once
     // completion starts, so one spawned task holds the table lock across the
     // metadata delta commit, rollback check, and data commit put.
@@ -1800,6 +1800,9 @@ pub(crate) async fn complete_updated_write(
     let delete_markers = async {
         if let Some(staged) = staged {
             markers::delete_markers(storage.as_ref(), instant, staged.marker_files).await;
+        } else if is_clustering {
+            // Each attempt at a clustering has a markers file of its own.
+            markers::delete_marker_dir(storage.as_ref(), instant).await;
         } else {
             markers::delete_written_markers(storage.as_ref(), instant).await;
         }

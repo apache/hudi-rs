@@ -253,7 +253,8 @@ its unmerged log blocks (§5.1).
 - Markers use the timeline-server-based **format** without a server (single
   node): `.hoodie/.temp/{instant}/MARKERS{N}` files listing
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
-  file.
+  file. `N` is 0, except that each attempt at a clustering takes a number of
+  its own, so a runner another one overtook leaves that one's markers alone.
 - Failed writes are rolled back **eagerly** on the next table load for write.
   A pending write is failed when its heartbeat (§3.2) is missing or expired,
   checked against a second listing, since a write that completed meanwhile has

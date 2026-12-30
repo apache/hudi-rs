@@ -571,7 +571,8 @@ async fn execute_clustering(
     // Every output's marker is stored before any data file, so a crash leaves
     // nothing a rollback from the markers does not find. A group with fewer
     // rows than outputs leaves some unwritten, which the rollback skips.
-    crate::write::markers::write_markers(storage.as_ref(), instant, &markers).await?;
+    crate::write::markers::write_attempt_markers(storage.as_ref(), instant, attempt, &markers)
+        .await?;
 
     // Every file a group may have stored, whichever group fails.
     let planned_paths: Vec<String> = groups

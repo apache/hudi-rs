@@ -1373,3 +1373,70 @@ async fn test_run_clustering_expired_during_its_revert_deletes_nothing() {
     table.run_clustering(&crashed).await.unwrap();
     assert_recovered(&table, dir.path(), &crashed, &before, &crashed_files).await;
 }
+
+/// A runner stalls past its heartbeat's expiry before it stores its markers;
+/// another takes the clustering over, and fails with one data file stored. The
+/// stalled runner's markers do not replace the other's, so the next run finds
+/// that file and removes it.
+#[tokio::test]
+async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_markers() {
+    use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let before = without_files(&snapshot(&table).await);
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let heartbeats = Arc::new(std::sync::Mutex::new(None));
+    let store = BeforeRequestStore::before_put(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        {
+            let markers = format!("/.temp/{instant}/MARKERS");
+            move |location| {
+                location.as_ref().contains(&markers) && !location.as_ref().ends_with(".type")
+            }
+        },
+        Box::pin({
+            let (instant, heartbeats, uri) = (instant.clone(), heartbeats.clone(), uri.clone());
+            async move {
+                let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                    heartbeats.lock().unwrap().clone().unwrap();
+                stalled.expire_for_test(&instant);
+                std::fs::remove_file(
+                    Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant)),
+                )
+                .unwrap();
+                let puts = std::sync::atomic::AtomicUsize::new(0);
+                let suffix = format!("_{instant}.parquet");
+                let failing = FaultyPutStore::new_for_any_put(
+                    Arc::new(object_store::local::LocalFileSystem::new()),
+                    PutFault::NotLanded,
+                    move |location| {
+                        location.as_ref().ends_with(&suffix)
+                            && puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                    },
+                );
+                let mut other = open_over(&uri, failing.clone()).await;
+                other.run_clustering(&instant).await.unwrap_err();
+                assert!(!failing.is_armed());
+                assert_eq!(data_files_of(Path::new(&uri), &instant).len(), 1);
+            }
+        }),
+    );
+    let mut stalled = open_over(&uri, store.clone()).await;
+    *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+    let error = stalled.run_clustering(&instant).await.unwrap_err();
+    assert!(!store.is_armed());
+    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+
+    let mut table = Table::new(&uri).await.unwrap();
+    table.run_clustering(&instant).await.unwrap();
+    assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+    // Listed from storage, where a file no commit names would show.
+    let listed = Table::new_with_options(&uri, [("hoodie.metadata.enable", "false")])
+        .await
+        .unwrap();
+    assert_eq!(without_files(&snapshot(&listed).await), before);
+    let markers = dir.path().join(format!(".hoodie/.temp/{instant}"));
+    let left = std::fs::read_dir(markers).map_or(0, |entries| entries.count());
+    assert_eq!(left, 0, "markers left");
+}

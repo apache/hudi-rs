@@ -105,6 +105,29 @@ pub(crate) async fn write_markers(
     instant: &str,
     markers: &[Marker],
 ) -> Result<()> {
+    write_markers_file(storage, instant, 0, markers).await
+}
+
+/// [`write_markers`] for one `attempt` at an instant that several runners may
+/// attempt, in a file of its own: a runner another one overtook must not
+/// replace the markers a rollback finds that runner's files by. A rollback, as
+/// in Java, reads every `MARKERS*` file. Java's timeline server parses what
+/// follows the prefix as an `int`, so the number is the attempt's low 31 bits.
+pub(crate) async fn write_attempt_markers(
+    storage: &Storage,
+    instant: &str,
+    attempt: i64,
+    markers: &[Marker],
+) -> Result<()> {
+    write_markers_file(storage, instant, attempt & i64::from(i32::MAX), markers).await
+}
+
+async fn write_markers_file(
+    storage: &Storage,
+    instant: &str,
+    index: i64,
+    markers: &[Marker],
+) -> Result<()> {
     if markers.is_empty() {
         return Ok(());
     }
@@ -117,7 +140,7 @@ pub(crate) async fn write_markers(
     // Either file alone marks nothing a rollback acts on, and no data file is
     // put until both are stored, so the two need no order between them.
     let type_file = format!("{dir}/{MARKER_TYPE_FILENAME}");
-    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}0");
+    let markers_file = format!("{dir}/{MARKERS_FILENAME_PREFIX}{index}");
     // Both are awaited before a failure is reported: a put dropped while in
     // flight could land after a rollback has read the markers.
     let (type_put, markers_put) = futures::join!(
@@ -196,7 +219,8 @@ pub(crate) async fn create_direct_marker(
 
 /// Delete the files [`write_markers`] stored for an instant, after it commits.
 /// Best-effort like [`delete_marker_dir`], which lists the directory first
-/// and so also removes markers another writer laid out differently.
+/// and so also removes markers another writer laid out differently, and those
+/// of every attempt ([`write_attempt_markers`]).
 pub(crate) async fn delete_written_markers(storage: &Storage, instant: &str) {
     delete_markers(
         storage,
@@ -351,6 +375,33 @@ mod tests {
         assert_eq!(counts.lists() - lists, 2);
         assert_eq!(counts.delete_streams(), 1);
         assert!(read_markers(&storage, instant).await.unwrap().is_empty());
+    }
+
+    /// Each attempt's markers are kept in a file Java's timeline server can
+    /// parse the number of, and all are read, then deleted, together.
+    #[tokio::test]
+    async fn test_attempts_keep_each_others_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = url::Url::from_directory_path(dir.path()).unwrap();
+        let (storage, _) = CountingObjectStore::local_storage(base_url);
+        let instant = "20260101000000000";
+        for (attempt, file) in [(1_790_000_000_000, "a"), (1_790_000_000_001, "b")] {
+            write_attempt_markers(&storage, instant, attempt, &[Marker::create("p=1", file)])
+                .await
+                .unwrap();
+        }
+        let (mut markers, files) = list_markers(&storage, instant).await.unwrap();
+        markers.sort();
+        assert_eq!(markers, ["p=1/a.marker.CREATE", "p=1/b.marker.CREATE"]);
+        let numbers: Vec<i32> = files
+            .iter()
+            .filter(|name| *name != MARKER_TYPE_FILENAME)
+            .map(|name| name[MARKERS_FILENAME_PREFIX.len()..].parse().unwrap())
+            .collect();
+        assert_eq!(numbers.len(), 2);
+        assert!(numbers.iter().all(|number| *number >= 0));
+        delete_marker_dir(&storage, instant).await;
+        assert!(list_markers(&storage, instant).await.unwrap().1.is_empty());
     }
 
     /// A marker listing cut short by NotFound after its first object fails
