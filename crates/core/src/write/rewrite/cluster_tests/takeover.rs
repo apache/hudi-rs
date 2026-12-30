@@ -149,13 +149,9 @@ async fn test_run_clustering_expired_leaves_the_heartbeat_of_the_runner_holding_
                 std::fs::remove_file(&heartbeat).unwrap();
                 let other = Table::new(&uri).await.unwrap();
                 assert!(
-                    crate::write::rollback::claim_pending_table_service(
-                        &other,
-                        &instant,
-                        &Action::Clustering
-                    )
-                    .await
-                    .unwrap()
+                    crate::write::rollback::claim_pending_clustering(&other, &instant)
+                        .await
+                        .unwrap()
                 );
                 std::fs::write(&log, b"theirs").unwrap();
                 *holder.lock().await = Some(other);
@@ -219,13 +215,9 @@ async fn test_run_clustering_dropped_after_expiry_reads_the_new_claim_as_live() 
                 std::fs::remove_file(&heartbeat).unwrap();
                 let other = Table::new(&uri).await.unwrap();
                 assert!(
-                    crate::write::rollback::claim_pending_table_service(
-                        &other,
-                        &instant,
-                        &Action::Clustering
-                    )
-                    .await
-                    .unwrap()
+                    crate::write::rollback::claim_pending_clustering(&other, &instant)
+                        .await
+                        .unwrap()
                 );
                 *holder.lock().await = Some(other);
                 claimed_tx.send(()).unwrap();
@@ -288,8 +280,7 @@ async fn test_claim_waits_for_a_pending_stop_outside_the_table_lock() {
     // Dropped: its stop waits on the gated delete.
     table.heartbeats.abandon(instant);
 
-    let claim =
-        crate::write::rollback::claim_pending_table_service(&table, instant, &Action::Clustering);
+    let claim = crate::write::rollback::claim_pending_clustering(&table, instant);
     let other_writer = async {
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -1244,29 +1235,6 @@ async fn test_cluster_finishes_the_rollback_of_a_clustering_whose_plan_is_gone()
     assert_eq!(result.num_new_file_groups, 2);
     assert_eq!(without_files(&snapshot(&table).await), before);
     assert!(pending_timestamps(&timeline).is_empty());
-}
-
-/// Listing the pending clusterings leaves what the handle records about one it
-/// dropped, for the claim that decides on it.
-#[tokio::test]
-async fn test_pending_clusterings_leaves_the_abandoned_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
-    let instant = table.schedule_clustering().await.unwrap().unwrap();
-    let storage = table.file_system_view.storage.clone();
-    let settings =
-        crate::write::heartbeat::HeartbeatSettings::from_configs(&table.hudi_configs).unwrap();
-    table
-        .heartbeats
-        .start(storage, &instant, settings, None)
-        .await
-        .unwrap();
-    table.heartbeats.abandon(&instant);
-    let pending = crate::write::rollback::pending_table_services(&table, &Action::Clustering)
-        .await
-        .unwrap();
-    assert_eq!(pending, vec![(instant.clone(), false)]);
-    assert!(table.heartbeats.take_abandoned(&instant));
 }
 
 /// A table at `uri` over `store` whose clusterings rewrite one group at a time.

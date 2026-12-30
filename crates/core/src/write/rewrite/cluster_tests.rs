@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Scheduling a clustering, and writes around a pending one.
+//! Scheduling, running and recovering clustering.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -976,7 +976,7 @@ async fn test_run_clustering_overtaken_at_its_record_index_log_keeps_the_winners
 async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrote() {
     use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
     use crate::write::heartbeat::{HeartbeatClient, heartbeat_path};
-    use crate::write::rollback::{claim_pending_table_service, revert_clustering_to_requested};
+    use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
 
     for completes in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -1023,9 +1023,7 @@ async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrot
                     if completes {
                         runner.run_clustering(&instant).await.unwrap();
                     } else {
-                        claim_pending_table_service(&runner, &instant, &Action::Clustering)
-                            .await
-                            .unwrap();
+                        claim_pending_clustering(&runner, &instant).await.unwrap();
                         revert_clustering_to_requested(&runner, &instant)
                             .await
                             .unwrap();

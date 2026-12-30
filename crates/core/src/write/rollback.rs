@@ -47,7 +47,6 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
-use crate::timeline::instant::Action;
 use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
@@ -233,88 +232,48 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
     Ok(())
 }
 
-/// The pending table services of `action` on the timeline, oldest first, each
-/// with whether its heartbeat looks live now. Only a hint, for ordering and for
-/// deciding whether to start a runner: [`claim_pending_table_service`] decides,
-/// and this reads the heartbeats without consuming what the handle records
-/// about them.
-///
-/// A table service keeps a heartbeat while it runs, so one whose heartbeat is
-/// live is running in another handle or process, not crashed.
-pub(crate) async fn pending_table_services(
-    table: &Table,
-    action: &Action,
-) -> Result<Vec<(String, bool)>> {
-    ensure_planned_table_service(action)?;
+/// The pending clusterings on the timeline, oldest first. Whether one runs
+/// elsewhere is for [`claim_pending_clustering`] to decide.
+pub(crate) async fn pending_clusterings(table: &Table) -> Result<Vec<String>> {
     let storage = table.file_system_view.storage.clone();
     let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    let expiry = HeartbeatSettings::from_configs(&table.hudi_configs)?.expiry();
-    let mut services = Vec::new();
-    for instant in listing
+    Ok(listing
         .pending
-        .iter()
-        .filter(|i| i.action == action.as_ref())
-    {
-        table.heartbeats.settle(&instant.timestamp).await;
-        let live = match table.heartbeats.is_live_here(&instant.timestamp) {
-            Some(live) => live,
-            None => heartbeat_age(storage.as_ref(), &instant.timestamp)
-                .await?
-                .is_some_and(|age| age <= expiry),
-        };
-        services.push((instant.timestamp.clone(), live));
-    }
-    Ok(services)
+        .into_iter()
+        .filter(|instant| PendingKind::Clustering.matches(&instant.action))
+        .map(|instant| instant.timestamp)
+        .collect())
 }
 
-/// Refuse an action that is not a table service run from a plan in its
-/// requested file. A replace commit in particular is also an insert
-/// overwrite's, a data write whose requested file is no plan to claim.
-fn ensure_planned_table_service(action: &Action) -> Result<()> {
-    match action {
-        Action::Compaction | Action::Clean | Action::Clustering => Ok(()),
-        other => Err(CoreError::InvalidValue(format!(
-            "{} is not a table service that runs from a plan",
-            other.as_ref()
-        ))),
-    }
-}
-
-/// Claim the pending table service `instant` of `action` for this handle to
-/// run (Java `BaseHoodieTableServiceClient#compact` and its peers): under the
-/// table lock, refuse it when it is not pending with a plan, or when its
-/// heartbeat is live because another handle or process runs it, and start its
-/// heartbeat. Checking and starting in one critical section keeps two runners
-/// from both taking it. Returns whether this call started the heartbeat, which
-/// only then is this handle's to stop.
+/// Claim the pending clustering `instant` for this handle to run (Java
+/// `BaseHoodieTableServiceClient#cluster`): under the table lock, refuse it
+/// when it is not pending with a plan, or when its heartbeat is live because
+/// another handle or process runs it, and start its heartbeat. Checking and
+/// starting in one critical section keeps two runners from both taking it.
+/// Returns whether this call started the heartbeat, which only then is this
+/// handle's to stop.
 ///
 /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
-/// `action` with a plan, and with [`CoreError::WriteConflict`] when its
+/// clustering with a plan, and with [`CoreError::WriteConflict`] when its
 /// heartbeat is live.
-pub(crate) async fn claim_pending_table_service(
-    table: &Table,
-    instant: &str,
-    action: &Action,
-) -> Result<bool> {
-    ensure_planned_table_service(action)?;
-    let action = action.as_ref();
+pub(crate) async fn claim_pending_clustering(table: &Table, instant: &str) -> Result<bool> {
     // A stop of this handle's dropped run of the instant can wait on a slow
     // refresh; waited for under the lock, it would hold up every writer.
     table.heartbeats.settle(instant).await;
     let _lease = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let listing = list_timeline(storage.as_ref(), &timeline_dir(table)).await?;
-    if let Some((_, completed_action)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
+    if let Some((_, completed)) = listing.completed.iter().find(|(ts, _)| ts == instant) {
         return Err(CoreError::InvalidValue(format!(
-            "{service} {instant} cannot run: {completed} {instant} is already completed",
-            service = action,
-            completed = completed_action
+            "clustering {instant} cannot run: {completed} {instant} is already completed"
         )));
     }
     let pending = listing
         .pending
         .iter()
-        .find(|pending| pending.timestamp == instant && pending.action == action)
+        .find(|pending| {
+            pending.timestamp == instant && PendingKind::Clustering.matches(&pending.action)
+        })
         .filter(|pending| {
             pending
                 .fencing_files
@@ -323,7 +282,7 @@ pub(crate) async fn claim_pending_table_service(
         })
         .ok_or_else(|| {
             CoreError::InvalidValue(format!(
-                "{action} {instant} cannot run: the timeline holds no requested {action} \
+                "clustering {instant} cannot run: the timeline holds no requested clustering \
                  at that instant"
             ))
         })?;
@@ -1336,116 +1295,45 @@ mod tests {
 }
 
 #[cfg(test)]
-mod table_service_tests {
-    use super::{claim_pending_table_service, pending_table_services};
-    use crate::config::table::TableTypeValue;
+mod pending_clustering_tests {
+    use super::{claim_pending_clustering, pending_clusterings};
     use crate::error::CoreError;
     use crate::table::Table;
-    use crate::timeline::instant::Action;
 
-    async fn table_with_pending(path: &std::path::Path, names: &[&str]) -> Table {
-        let table = Table::create(path.to_str().unwrap())
+    /// Only a clustering is listed and claimed, which starts its heartbeat. A
+    /// pending insert overwrite is a replace commit too, and a data write no
+    /// runner may claim.
+    #[tokio::test]
+    async fn test_only_a_pending_clustering_is_listed_and_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
             .with_table_name("t")
-            .with_table_type(TableTypeValue::MergeOnRead)
             .with_record_key_fields(["id"])
             .with_ordering_fields(["ts"])
             .with_metadata_table_enabled(false)
             .create()
             .await
             .unwrap();
-        for name in names {
-            std::fs::write(path.join(".hoodie/timeline").join(name), b"plan").unwrap();
+        let (clustering, overwrite) = ("20260101000000001", "20260101000000002");
+        for name in [
+            format!("{clustering}.clustering.requested"),
+            format!("{overwrite}.replacecommit.requested"),
+            "20260101000000003.compaction.requested".to_string(),
+        ] {
+            std::fs::write(dir.path().join(".hoodie/timeline").join(name), b"plan").unwrap();
         }
-        table
-    }
+        assert_eq!(pending_clusterings(&table).await.unwrap(), [clustering]);
 
-    /// The listing reads every pending action, not only those the eager
-    /// rollback of failed writes considers.
-    #[tokio::test]
-    async fn test_pending_table_services_lists_only_the_given_action() {
-        let dir = tempfile::tempdir().unwrap();
-        let table = table_with_pending(
-            dir.path(),
-            &[
-                "20260101000000001.clean.requested",
-                "20260101000000002.compaction.requested",
-                "20260101000000003.clean.requested",
-                "20260101000000003.clean.inflight",
-            ],
-        )
-        .await;
-        let instants = |listed: Vec<(String, bool)>| -> Vec<String> {
-            listed.into_iter().map(|(instant, _)| instant).collect()
-        };
-        assert_eq!(
-            instants(
-                pending_table_services(&table, &Action::Clean)
-                    .await
-                    .unwrap()
-            ),
-            ["20260101000000001", "20260101000000003"]
-        );
-        assert_eq!(
-            instants(
-                pending_table_services(&table, &Action::Compaction)
-                    .await
-                    .unwrap()
-            ),
-            ["20260101000000002"]
-        );
+        let heartbeats = dir.path().join(".hoodie/.heartbeat");
+        let refused = claim_pending_clustering(&table, overwrite).await;
         assert!(
-            claim_pending_table_service(&table, "20260101000000001", &Action::Clean)
-                .await
-                .unwrap()
+            matches!(refused, Err(CoreError::InvalidValue(_))),
+            "{refused:?}"
         );
-    }
-
-    /// A pending clustering is listed by its own action and claimed through
-    /// the generic claim, which starts its heartbeat.
-    #[tokio::test]
-    async fn test_a_pending_clustering_is_a_planned_table_service() {
-        let dir = tempfile::tempdir().unwrap();
-        let instant = "20260101000000001";
-        let table = table_with_pending(
-            dir.path(),
-            &[
-                &format!("{instant}.clustering.requested"),
-                "20260101000000002.replacecommit.requested",
-            ],
-        )
-        .await;
-        let listed = pending_table_services(&table, &Action::Clustering)
-            .await
-            .unwrap();
-        assert_eq!(listed, [(instant.to_string(), false)]);
-        assert!(
-            claim_pending_table_service(&table, instant, &Action::Clustering)
-                .await
-                .unwrap()
-        );
-        assert!(dir.path().join(".hoodie/.heartbeat").join(instant).exists());
-        table.heartbeats.stop(instant).await;
-    }
-
-    /// A pending insert overwrite is a replace commit too: neither the listing
-    /// nor the claim takes a replace commit, so no runner claims a data write.
-    #[tokio::test]
-    async fn test_a_replace_commit_is_not_a_planned_table_service() {
-        let dir = tempfile::tempdir().unwrap();
-        let instant = "20260101000000001";
-        let table =
-            table_with_pending(dir.path(), &[&format!("{instant}.replacecommit.requested")]).await;
-        let listed = pending_table_services(&table, &Action::ReplaceCommit).await;
-        assert!(
-            matches!(listed, Err(CoreError::InvalidValue(_))),
-            "{listed:?}"
-        );
-        let claimed = claim_pending_table_service(&table, instant, &Action::ReplaceCommit).await;
-        assert!(
-            matches!(claimed, Err(CoreError::InvalidValue(_))),
-            "{claimed:?}"
-        );
-        assert!(!dir.path().join(".hoodie/.heartbeat").join(instant).exists());
+        assert!(!heartbeats.join(overwrite).exists());
+        assert!(claim_pending_clustering(&table, clustering).await.unwrap());
+        assert!(heartbeats.join(clustering).exists());
+        table.heartbeats.stop(clustering).await;
     }
 }
 

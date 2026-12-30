@@ -139,9 +139,7 @@ pub(crate) async fn cluster_table(table: &mut Table) -> Result<ClusteringResult>
     let mut result = ClusteringResult::default();
     // The listing only orders the candidates: each is claimed again before it
     // runs, since another runner may take one meanwhile.
-    for (instant, _) in
-        crate::write::rollback::pending_table_services(table, &Action::Clustering).await?
-    {
+    for instant in crate::write::rollback::pending_clusterings(table).await? {
         if let Some(ran) = run_pending(table, &instant, Claim::Pending, true).await? {
             result = ran;
         }
@@ -186,13 +184,7 @@ async fn run_pending(
     let started_here = match claim {
         Claim::Scheduled => true,
         Claim::Pending => {
-            match crate::write::rollback::claim_pending_table_service(
-                table,
-                instant,
-                &Action::Clustering,
-            )
-            .await
-            {
+            match crate::write::rollback::claim_pending_clustering(table, instant).await {
                 Ok(started) => started,
                 Err(refusal @ (CoreError::WriteConflict { .. } | CoreError::InvalidValue(_)))
                     if skip_unrunnable =>
