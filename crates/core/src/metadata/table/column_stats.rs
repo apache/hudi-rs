@@ -631,14 +631,15 @@ pub(crate) fn stat_value_to_array(
     if is_bytes(natural.data_type()) != is_bytes(target) {
         return None;
     }
-    // Rows widen a float to a double through its decimal string (0.1f reads as
-    // 0.1, not 0.10000000149), so its bound must be widened the same way.
-    if matches!(
-        (natural.data_type(), target),
-        (DataType::Float32, DataType::Float64)
-    ) {
+    // Rows convert a float to a double or decimal through its decimal string (0.1f
+    // reads as 0.1, not 0.10000000149), so its bound must be converted the same way.
+    if natural.data_type().is_floating()
+        && matches!(target, DataType::Float64 | DataType::Decimal128(_, _))
+    {
         let field = Arc::new(arrow_schema::Field::new("", target.clone(), true));
-        return crate::schema::batch_evolution::evolve_array(&natural, &field).ok();
+        return crate::schema::batch_evolution::evolve_array(&natural, &field)
+            .ok()
+            .filter(|array| array.is_valid(0));
     }
     // A safe cast yields a null for a value it cannot represent (bytes that are
     // not UTF-8 read as text), and a null bound must not prune.
@@ -1041,6 +1042,8 @@ mod tests {
     fn test_stat_value_to_array_matrix() {
         use super::stat_value_to_array;
         use crate::metadata::table::encode::ColumnStatValue as V;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Decimal128Type;
         use arrow_schema::{DataType, TimeUnit};
 
         let cases: Vec<(V, DataType)> = vec![
@@ -1077,6 +1080,15 @@ mod tests {
 
         // Impossible cast: bytes onto a boolean column -> None (conservative).
         assert!(stat_value_to_array(&V::Bytes(vec![1]), &DataType::Boolean).is_none());
+        // Rounded as the rows are; a value the decimal cannot hold bounds nothing.
+        let decimal = DataType::Decimal128(4, 2);
+        for value in [V::Double(1.005), V::Float(1.005)] {
+            let bound = stat_value_to_array(&value, &decimal).unwrap();
+            assert_eq!(bound.as_primitive::<Decimal128Type>().value(0), 101);
+        }
+        for value in [V::Double(100.0), V::Double(f64::INFINITY)] {
+            assert!(stat_value_to_array(&value, &decimal).is_none());
+        }
 
         // Casts between text and other types do not keep the bounds ordered.
         for (value, target) in [
