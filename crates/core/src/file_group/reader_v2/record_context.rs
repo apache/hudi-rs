@@ -30,20 +30,22 @@
 //! struct.
 
 use crate::Result;
+use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
-use crate::config::table::HudiTableConfig;
+use crate::config::table::{HudiTableConfig, split_list};
 use crate::error::CoreError;
 use crate::file_group::reader_v2::buffered_record::{BufferedRecord, OrderingValue};
 use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delete_column};
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::meta_field::Operation;
-use crate::util::arrow::{borrowed_nested_column, nested_column};
+use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_parts};
+use crate::util::arrow::{borrowed_nested_column, nested_column, nested_field};
 use arrow_array::{
     Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
     UnionArray,
 };
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,6 +58,18 @@ use std::sync::Arc;
 /// LOUDLY on the delete path (matching every other unsupported ordering type).
 const MAX_DECIMAL_ORDERING_SCALE: i8 = 38;
 
+fn delete_timestamp_ordering(micros: i64, unit: TimeUnit) -> Result<OrderingValue> {
+    let (ticks, extra_micros) = delete_timestamp_parts(micros, unit)?;
+    Ok(if extra_micros == 0 {
+        OrderingValue::Long(ticks)
+    } else {
+        OrderingValue::FractionalTimestamp {
+            ticks,
+            extra_micros,
+        }
+    })
+}
+
 /// Resolve delete columns once per decoded log batch. The reader schema
 /// controls which built-in markers apply, but the arrays come from the batch
 /// because a projected Avro log block keeps its writer's field order.
@@ -67,6 +81,7 @@ struct DeleteMarkers<'a> {
 
 enum CustomDeleteMarker<'a> {
     String(&'a StringArray, &'a str),
+    Boolean(&'a BooleanArray, bool),
     Int32(&'a Int32Array, i32),
     Int64(&'a Int64Array, i64),
 }
@@ -75,6 +90,9 @@ impl<'a> CustomDeleteMarker<'a> {
     fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
         if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
             return Some(Self::String(array, marker));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
+            return marker.parse().ok().map(|b| Self::Boolean(array, b));
         }
         // The marker was compared to the integer's decimal string. Reject
         // spellings such as "01" and "+1" before using numeric equality.
@@ -94,6 +112,7 @@ impl<'a> CustomDeleteMarker<'a> {
     fn matches(&self, row: usize) -> bool {
         match *self {
             Self::String(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Boolean(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
         }
@@ -197,7 +216,6 @@ impl<'b> OrderingAccessor<'b> {
     /// is intentionally separate: it errors loudly on an unsupported/complex
     /// ordering type rather than falling back silently.
     fn from_column(col: &'b dyn Array) -> Self {
-        use arrow_schema::TimeUnit;
         macro_rules! dc {
             ($arr_ty:ty, $variant:ident) => {
                 col.as_any()
@@ -371,6 +389,10 @@ pub struct RecordContext {
     /// Mirrors Java's `orderingFieldNames` used in `getOrderingValue()`.
     pub ordering_field_names: Vec<String>,
 
+    /// Data rows carry native Arrow ticks. A timestamp delete always carries
+    /// microseconds, even when it is one component of a composite key.
+    pub(crate) ordering_timestamp_units: Vec<Option<TimeUnit>>,
+
     /// Whether meta fields are populated (affects key extraction strategy).
     /// When true, reads `_hoodie_record_key` directly.
     /// When false, computes key from configured record key columns.
@@ -445,14 +467,10 @@ impl RecordContext {
     pub(crate) fn configured_record_key_fields(
         table_config: &HashMap<String, String>,
     ) -> Vec<String> {
-        table_config
-            .get(HudiTableConfig::RecordKeyFields.as_ref())
-            .into_iter()
-            .flat_map(|fields| fields.split(','))
-            .map(str::trim)
-            .filter(|field| !field.is_empty())
-            .map(str::to_string)
-            .collect()
+        HudiTableConfig::RecordKeyFields
+            .parse_value(table_config)
+            .map(Into::into)
+            .unwrap_or_default()
     }
 
     /// Create a new RecordContext from table configuration.
@@ -464,7 +482,8 @@ impl RecordContext {
     /// `initOrderingValueConverter(schema, orderingFieldNames)` is called via
     /// `setSchemaHandler()`.
     ///
-    /// In hudi-rs, we derive all fields from the `table_config` map in one shot:
+    /// The table config supplies the names. Once the table schema is known,
+    /// [`Self::bind_ordering_units`] resolves the timestamp units for deletes.
     /// - `populate_meta_fields` from `hoodie.populate.meta.fields` (default: true)
     /// - `record_key_field` from `_hoodie_record_key` (meta) or `hoodie.table.recordkey.fields` (virtual)
     /// - `ordering_field_names` from `hoodie.table.precombine.field` or `hoodie.table.ordering.fields`
@@ -493,12 +512,7 @@ impl RecordContext {
             .or_else(|| table_config.get("hoodie.table.precombine.field"))
             // ordering.fields is comma-separated; split so a multi-field config is
             // represented as a real list (rather than one bogus "a,b" column name).
-            .map(|f| {
-                f.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
+            .map(|f| split_list(f))
             .unwrap_or_default();
 
         let encode_single_key_field = Self::should_encode_single_complex_key_field(
@@ -511,9 +525,26 @@ impl RecordContext {
             record_key_field,
             record_key_fields,
             ordering_field_names,
+            ordering_timestamp_units: Vec::new(),
             populate_meta_fields,
             partition_path,
             encode_single_key_field,
+        }
+    }
+
+    /// Resolve units in ordering-key order, independent of projection or schema order.
+    pub(crate) fn bind_ordering_units(&mut self, schema: &arrow_schema::Schema) {
+        self.ordering_timestamp_units.clear();
+        for (index, name) in self.ordering_field_names.iter().enumerate() {
+            let field = schema
+                .fields()
+                .find(name)
+                .map(|(_, f)| f)
+                .or_else(|| nested_field(schema.fields(), name));
+            if let Some(DataType::Timestamp(unit, _)) = field.map(|f| f.data_type()) {
+                self.ordering_timestamp_units.resize(index + 1, None);
+                self.ordering_timestamp_units[index] = Some(*unit);
+            }
         }
     }
 
@@ -786,8 +817,10 @@ impl RecordContext {
     /// rejects any other type rather than silently dropping the ordering value
     /// (which would make the delete win unconditionally — the bug).
     fn decode_delete_wrapper_ordering(
+        &self,
         union: &UnionArray,
         row: usize,
+        field: usize,
     ) -> Result<Option<OrderingValue>> {
         let wrapper = union.value(row); // length-1 array of the active variant
         if wrapper.is_null(0) {
@@ -802,7 +835,16 @@ impl RecordContext {
                 )
             })?;
         match st.column_by_name("value") {
-            Some(value) => Self::scalar_ordering_value(value.as_ref(), 0),
+            Some(value) => {
+                let ordering = Self::scalar_ordering_value(value.as_ref(), 0)?;
+                if union.type_id(row) == TIMESTAMP_MICROS_WRAPPER
+                    && let Some(OrderingValue::Long(micros)) = ordering
+                    && let Some(Some(unit)) = self.ordering_timestamp_units.get(field)
+                {
+                    return Ok(Some(delete_timestamp_ordering(micros, *unit)?));
+                }
+                Ok(ordering)
+            }
             // No scalar `value` field => a composite wrapper (`ArrayWrapper`), a
             // MULTI-FIELD ordering value (e.g. MySql Debezium's
             // `(_event_bin_file, _event_pos)`). The Avro `array<union<*Wrapper>>`
@@ -811,7 +853,7 @@ impl RecordContext {
             // build an `OrderingValue::Composite`. Mirrors Java `OrderingValues`
             // for a multi-field key. Any null component → no ordering value (the
             // natural-order default), matching the scalar path.
-            None => Self::decode_composite_wrapper_ordering(st),
+            None => self.decode_composite_wrapper_ordering(st),
         }
     }
 
@@ -822,7 +864,7 @@ impl RecordContext {
     /// [`decode_delete_wrapper_ordering`]. Any null component yields `None` (the
     /// natural-order default), matching the scalar path. Diagnostic errors carry
     /// the observed Arrow type so an unexpected shape is identifiable.
-    fn decode_composite_wrapper_ordering(st: &StructArray) -> Result<Option<OrderingValue>> {
+    fn decode_composite_wrapper_ordering(&self, st: &StructArray) -> Result<Option<OrderingValue>> {
         let wrapped = st.column_by_name("wrappedValues").ok_or_else(|| {
             CoreError::ReadFileSliceError(format!(
                 "delete ArrayWrapper missing scalar `value` and `wrappedValues`; struct type: {:?}",
@@ -854,7 +896,7 @@ impl RecordContext {
         })?;
         let mut parts = Vec::with_capacity(inner.len());
         for j in 0..inner.len() {
-            match Self::decode_delete_wrapper_ordering(inner, j)? {
+            match self.decode_delete_wrapper_ordering(inner, j, j)? {
                 Some(v) => parts.push(v),
                 None => return Ok(None),
             }
@@ -895,7 +937,6 @@ impl RecordContext {
                 )
             }};
         }
-        use arrow_schema::TimeUnit;
         let ordering = match value.data_type() {
             DataType::Int64 => long_at!(arrow_array::Int64Array),
             // An `int` (Int32) wrapper value of `0` is Java `Integer(0)` — the
@@ -1101,7 +1142,19 @@ impl RecordContext {
                         )
                     })?;
                     (0..union.len())
-                        .map(|i| Self::decode_delete_wrapper_ordering(union, i))
+                        .map(|i| self.decode_delete_wrapper_ordering(union, i, 0))
+                        .collect::<Result<Vec<_>>>()?
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, _)
+                    if let Some(Some(unit)) = self.ordering_timestamp_units.first() =>
+                {
+                    use arrow_array::cast::AsArray;
+                    col.as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                        .iter()
+                        .map(|value| match value {
+                            Some(us) => delete_timestamp_ordering(us, *unit).map(Some),
+                            None => Ok(Some(OrderingValue::Default)),
+                        })
                         .collect::<Result<Vec<_>>>()?
                 }
                 // Fallback: a bare primitive orderingVal column (older format /
@@ -2123,6 +2176,20 @@ mod tests {
     }
 
     #[test]
+    fn test_timestamp_deletes_order_within_a_tick_across_the_epoch() -> Result<()> {
+        use OrderingValue::{Default, Long};
+
+        let before = delete_timestamp_ordering(-1, TimeUnit::Millisecond)?;
+        let after = delete_timestamp_ordering(1, TimeUnit::Millisecond)?;
+        let later = delete_timestamp_ordering(2, TimeUnit::Millisecond)?;
+        assert!(before.is_same_class(&Long(0)));
+        assert!(!after.is_default());
+        assert!(Long(-1) < before && before < Default);
+        assert!(Default < after && after < later && later < Long(1));
+        Ok(())
+    }
+
+    #[test]
     fn test_delete_batch_to_keys_with_ordering_extracts_ordering() {
         // Mirrors a HoodieDeleteBlock batch: recordKey (0), partitionPath (1),
         // orderingVal (2). Regression guard: the ordering value
@@ -2338,12 +2405,16 @@ mod tests {
         let union = UnionArray::try_new(union_fields, type_ids, Some(offsets), children).unwrap();
 
         assert_eq!(
-            RecordContext::decode_delete_wrapper_ordering(&union, 0).unwrap(),
+            RecordContext::default()
+                .decode_delete_wrapper_ordering(&union, 0, 0)
+                .unwrap(),
             Some(OrderingValue::Long(99)),
             "LongWrapper variant must decode to Long(99)"
         );
         assert!(
-            RecordContext::decode_delete_wrapper_ordering(&union, 1).is_err(),
+            RecordContext::default()
+                .decode_delete_wrapper_ordering(&union, 1, 0)
+                .is_err(),
             "composite (multi-field) ArrayWrapper ordering must be a loud error"
         );
     }
@@ -2424,6 +2495,30 @@ mod tests {
                     .collect();
                 assert_eq!(deleted, [first_is_deleted, false, false]);
             }
+        }
+    }
+
+    #[test]
+    fn test_custom_delete_marker_matches_boolean_column() {
+        let batch = RecordBatch::try_from_iter([(
+            "deleted",
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])) as ArrayRef,
+        )])
+        .unwrap();
+        for (marker, expected) in [
+            ("true", [true, false, false]),
+            ("false", [false, true, false]),
+            ("True", [false; 3]),
+            ("1", [false; 3]),
+        ] {
+            let ctx = DeleteContext {
+                custom_delete_marker: Some(("deleted".to_string(), marker.to_string())),
+                has_built_in_delete_field: false,
+                hoodie_operation_pos: None,
+                reader_schema: batch.schema(),
+            };
+            let markers = DeleteMarkers::new(&batch, Some(&ctx));
+            assert_eq!([0, 1, 2].map(|row| markers.is_delete(row)), expected);
         }
     }
 

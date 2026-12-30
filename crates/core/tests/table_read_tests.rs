@@ -56,7 +56,7 @@ async fn assert_incremental_refused_without_meta_fields(table: SampleTable) -> R
         }
     }
     for base_url in table.urls() {
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(EARLIEST_START_TIMESTAMP);
@@ -359,6 +359,33 @@ async fn v6_archived_commits_leave_versions_uncounted() -> Result<()> {
     assert!(
         matches!(err, CoreError::Unsupported(_)) && err.to_string().contains("archived commits"),
         "{err}"
+    );
+    Ok(())
+}
+
+/// A version-6 window bounds requested times and its start is exclusive, so a
+/// window starting at the earliest active instant would leave that commit out.
+/// The refusal of a window reaching archived commits names only the snapshot
+/// route there.
+#[tokio::test]
+async fn v6_incremental_refusal_gives_only_the_snapshot_route() -> Result<()> {
+    let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+    let archive = std::path::Path::new(&path).join(".hoodie/archived");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join(".commits_.archive.1_1-0-1"), b"").unwrap();
+
+    let table = Table::new(&path).await?;
+    let err = table
+        .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        matches!(err, CoreError::Unsupported(_))
+            && message.contains("has no start")
+            && message.contains("snapshot read")
+            && !message.contains("start the window at"),
+        "{message}"
     );
     Ok(())
 }
@@ -816,7 +843,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_empty_table() -> Result<()> {
             for base_url in SampleTable::V6Empty.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let records = hudi_table.read(&ReadOptions::new()).await?;
                 assert!(records.is_empty());
             }
@@ -826,7 +853,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_non_partitioned() -> Result<()> {
             for base_url in SampleTable::V6Nonpartitioned.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let records = hudi_table.read(&ReadOptions::new()).await?;
                 let schema = &records[0].schema();
                 let records = concat_batches(schema, &records)?;
@@ -848,7 +875,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_non_partitioned_read_optimized() -> Result<()> {
             let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let commit_timestamps = hudi_table
                 .timeline
                 .completed_commits
@@ -882,7 +909,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_read_optimized_file_slices_have_no_log_files() -> Result<()> {
             let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let ro_opts = ReadOptions::new()
                 .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
             let file_slices = hudi_table.get_file_slices(&ro_opts).await?;
@@ -899,7 +926,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_read_optimized_via_read_options() -> Result<()> {
             let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let ro_options = ReadOptions::new()
                 .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "true");
             let file_slices = hudi_table.get_file_slices(&ro_options).await?;
@@ -922,7 +949,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_non_partitioned_rollback() -> Result<()> {
             let base_url = SampleTable::V6NonpartitionedRollback.url_to_mor_parquet();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let records = hudi_table.read(&ReadOptions::new()).await?;
             let schema = &records[0].schema();
             let records = concat_batches(schema, &records)?;
@@ -942,7 +969,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_complex_keygen_hive_style_with_filters() -> Result<()> {
             for base_url in SampleTable::V6ComplexkeygenHivestyle.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
 
                 let filters = vec![
                     ("byteField", ">=", "10"),
@@ -964,7 +991,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_partition_filter_reduces_file_slices() -> Result<()> {
             let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let all_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             let filtered_options = ReadOptions::new().with_filters([("byteField", "=", "10")])?;
@@ -988,7 +1015,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_simple_keygen_hivestyle_no_metafields() -> Result<()> {
             for base_url in SampleTable::V6SimplekeygenHivestyleNoMetafields.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let records = hudi_table.read(&ReadOptions::new()).await?;
                 let schema = &records[0].schema();
                 let records = concat_batches(schema, &records)?;
@@ -1014,7 +1041,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_simple_keygen_nonhivestyle_time_travel() -> Result<()> {
             for base_url in SampleTable::V6SimplekeygenNonhivestyle.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let commit_timestamps = hudi_table
                     .timeline
                     .completed_commits
@@ -1044,7 +1071,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_quickstart_trips_inserts_updates() -> Result<()> {
             let base_url = QuickstartTripsTable::V6Trips8I1U.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let updated_rider = "rider-D";
 
@@ -1093,7 +1120,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_quickstart_trips_inserts_deletes() -> Result<()> {
             let base_url = QuickstartTripsTable::V6Trips8I3D.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let deleted_riders = ["rider-A", "rider-C", "rider-D"];
 
@@ -1279,12 +1306,7 @@ mod v6_tables {
             .unwrap();
             for reader_version in ["1", "2"] {
                 assert_eq!(
-                    fares(
-                        table_dir.to_str().unwrap(),
-                        reader_version,
-                        ReadOptions::new()
-                    )
-                    .await?,
+                    fares(table_dir.as_str(), reader_version, ReadOptions::new()).await?,
                     rows(&[("a", 11.0), ("b", 22.0), ("c", 33.0), ("d", 40.0)]),
                     "reader version {reader_version}"
                 );
@@ -1305,7 +1327,7 @@ mod v6_tables {
             std::fs::remove_file(table_dir.join(format!(".hoodie/{UPDATE_B}.deltacommit")))
                 .unwrap();
             assert_eq!(
-                fares(table_dir.to_str().unwrap(), "2", ReadOptions::new()).await?,
+                fares(table_dir.as_str(), "2", ReadOptions::new()).await?,
                 rows(&[("a", 11.0), ("b", 20.0), ("c", 33.0), ("d", 40.0)])
             );
             Ok(())
@@ -1326,7 +1348,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_empty_table() -> Result<()> {
             for base_url in SampleTable::V6Empty.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let records = hudi_table
                     .read(
                         &ReadOptions::new()
@@ -1342,7 +1364,7 @@ mod v6_tables {
         #[tokio::test]
         async fn test_simplekeygen_nonhivestyle_overwritetable() -> Result<()> {
             for base_url in SampleTable::V6SimplekeygenNonhivestyleOverwritetable.urls() {
-                let hudi_table = Table::new(base_url.path()).await?;
+                let hudi_table = Table::new(base_url.as_str()).await?;
                 let commit_timestamps = hudi_table
                     .timeline
                     .completed_commits
@@ -1453,7 +1475,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_empty_table() -> Result<()> {
             let base_url = SampleTable::V8Empty.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let records = hudi_table.read(&ReadOptions::new()).await?;
             assert!(records.is_empty());
             Ok(())
@@ -1462,7 +1484,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_non_partitioned() -> Result<()> {
             let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let records = hudi_table.read(&ReadOptions::new()).await?;
             let schema = &records[0].schema();
             let records = concat_batches(schema, &records)?;
@@ -1483,7 +1505,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_complex_keygen_hive_style() -> Result<()> {
             let base_url = SampleTable::V8ComplexkeygenHivestyle.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let records = hudi_table.read(&ReadOptions::new()).await?;
             let schema = &records[0].schema();
@@ -1505,7 +1527,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_simple_keygen_nonhivestyle() -> Result<()> {
             let base_url = SampleTable::V8SimplekeygenNonhivestyle.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let records = hudi_table.read(&ReadOptions::new()).await?;
             let schema = &records[0].schema();
@@ -1527,7 +1549,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_simple_keygen_hivestyle_no_metafields() -> Result<()> {
             let base_url = SampleTable::V8SimplekeygenHivestyleNoMetafields.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let records = hudi_table.read(&ReadOptions::new()).await?;
             let schema = &records[0].schema();
@@ -1555,7 +1577,7 @@ mod v8_tables {
         async fn test_quickstart_trips_inserts_updates_deletes() -> Result<()> {
             // V8Trips8I3U1D: 8 inserts, 3 updates (A, J, G fare=0), 2 deletes (F, J)
             let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let deleted_riders = ["rider-F", "rider-J"];
 
@@ -1631,7 +1653,7 @@ mod v8_tables {
             // hand-off is wired correctly: schema narrows, rows are filtered,
             // and the count matches the table-level read with the same options.
             let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let all_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             let mor_slice = all_slices
                 .iter()
@@ -1702,7 +1724,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_empty_table() -> Result<()> {
             let base_url = SampleTable::V8Empty.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let options = ReadOptions::new().with_projection(["txn_id", "txn_type", "txn_ts"]);
             let mut stream = hudi_table.read_stream(&options).await?;
 
@@ -1718,7 +1740,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_basic() -> Result<()> {
             let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let options = ReadOptions::new();
             let mut stream = hudi_table.read_stream(&options).await?;
 
@@ -1750,7 +1772,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_with_batch_size() -> Result<()> {
             let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let options = ReadOptions::new().with_batch_size(1)?;
             let mut stream = hudi_table.read_stream(&options).await?;
@@ -1767,7 +1789,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_with_partition_filters() -> Result<()> {
             let base_url = SampleTable::V8ComplexkeygenHivestyle.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let options = ReadOptions::new().with_filters([
                 ("byteField", ">=", "10"),
@@ -1797,7 +1819,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_file_slice_stream_basic() -> Result<()> {
             let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             // Get file slices first
             let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
@@ -1834,7 +1856,7 @@ mod v8_tables {
         #[tokio::test]
         async fn test_read_file_slice_stream_with_batch_size() -> Result<()> {
             let base_url = SampleTable::V8Nonpartitioned.url_to_cow();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             let file_slice = &file_slices[0];
@@ -1862,7 +1884,7 @@ mod v8_tables {
             // Test MOR table with log files - should still work (falls back to collect+merge)
             // V8Trips8I3U1D: 8 inserts, 3 updates (A, J, G fare=0), 2 deletes (F, J)
             let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             let options = ReadOptions::new();
             let file_slices = hudi_table.get_file_slices(&options).await?;
@@ -1943,7 +1965,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_timebasedkeygen_epochmillis_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenEpochmillis.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot(&hudi_table).await?;
             assert_eq!(
@@ -1963,7 +1985,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_timebasedkeygen_nonhivestyle_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot(&hudi_table).await?;
             assert_eq!(
@@ -1982,7 +2004,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_timebasedkeygen_unixtimestamp_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenUnixtimestamp.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot(&hudi_table).await?;
             assert_eq!(
@@ -2003,7 +2025,7 @@ mod v9_tables {
         async fn test_timebasedkeygen_unixtimestamp_cow_snapshot_with_negative_filters()
         -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenUnixtimestamp.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
             let all_rows = read_txn_rows_from_snapshot(&hudi_table).await?;
 
             // TXN-001 shares the 2024/01/15 partition with TXN-002, and TXN-005 shares
@@ -2032,7 +2054,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_txns_simple_overwrite_cow_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot(&hudi_table).await?;
             assert_eq!(
@@ -2049,7 +2071,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_timebasedkeygen_nonhivestyle_mor_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot_ro(&hudi_table).await?;
             assert_eq!(
@@ -2070,7 +2092,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_txns_simple_overwrite_mor_snapshot() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot_ro(&hudi_table).await?;
             assert_eq!(
@@ -2087,7 +2109,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_nonpartitioned_rollback_mor_snapshot() -> Result<()> {
             let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let rows = read_txn_rows_from_snapshot(&hudi_table).await?;
             assert_eq!(
@@ -2108,7 +2130,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_nested_ordering_field_mor_snapshot() -> Result<()> {
             let base_url = SampleTable::V9NestedOrderingField.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
             for (reader_version, by_position) in [("1", "false"), ("2", "false"), ("2", "true")] {
                 let options = ReadOptions::new()
                     .with_hudi_option(
@@ -2153,7 +2175,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_txns_simple_overwrite_cow_time_travel() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let commits = hudi_table.timeline.get_completed_commits(false).await?;
             let replace_commits = hudi_table
@@ -2203,7 +2225,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_nonpartitioned_rollback_mor_time_travel() -> Result<()> {
             let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let deltacommits = hudi_table
                 .timeline
@@ -2246,7 +2268,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_txns_simple_overwrite_cow_incremental() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             // An incremental window bounds COMPLETION times, so the bounds come
             // from the completion half of each instant rather than its requested
@@ -2362,7 +2384,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_nonpartitioned_rollback_mor_incremental() -> Result<()> {
             let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let deltacommits = hudi_table
                 .timeline
@@ -2451,7 +2473,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_basic() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let options = ReadOptions::new();
             let stream = hudi_table.read_stream(&options).await?;
@@ -2474,7 +2496,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_with_batch_size() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let options = ReadOptions::new().with_batch_size(1)?;
             let stream = hudi_table.read_stream(&options).await?;
@@ -2487,7 +2509,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_with_partition_filters() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let options = ReadOptions::new().with_filters([("region", "=", "us")])?;
             let stream = hudi_table.read_stream(&options).await?;
@@ -2508,7 +2530,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_with_non_matching_partition_filter() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let options = ReadOptions::new().with_filters([("region", "=", "latam")])?;
             let stream = hudi_table.read_stream(&options).await?;
@@ -2524,7 +2546,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_file_slice_stream_basic() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             assert!(
@@ -2554,7 +2576,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_file_slice_stream_with_batch_size() -> Result<()> {
             let base_url = SampleTable::V9TxnsSimpleOverwrite.url_to_cow();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             let file_slice = &file_slices[0];
@@ -2585,7 +2607,7 @@ mod v9_tables {
             // Test MOR table with log files in snapshot mode (non read-optimized)
             // so streaming falls back to collect+merge.
             let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
             assert!(
@@ -2611,7 +2633,7 @@ mod v9_tables {
         #[tokio::test]
         async fn test_read_snapshot_stream_mor_read_optimized() -> Result<()> {
             let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_mor_avro();
-            let hudi_table = open_table(base_url.path()).await?;
+            let hudi_table = open_table(base_url.as_str()).await?;
 
             let options = read_optimized_options();
             let stream = hudi_table.read_stream(&options).await?;
@@ -2770,7 +2792,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_empty_table() -> Result<()> {
         for base_url in SampleTable::V6Empty.urls() {
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let options = ReadOptions::new();
             let stream = hudi_table.read_stream(&options).await?;
             let batches = collect_stream_batches(stream).await?;
@@ -2782,7 +2804,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_basic() -> Result<()> {
         for base_url in SampleTable::V6Nonpartitioned.urls() {
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let options = ReadOptions::new();
             let stream = hudi_table.read_stream(&options).await?;
             let batches = collect_stream_batches(stream).await?;
@@ -2810,7 +2832,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_with_batch_size() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let options = ReadOptions::new().with_batch_size(1)?;
         let stream = hudi_table.read_stream(&options).await?;
@@ -2823,7 +2845,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_with_partition_filters() -> Result<()> {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let options = ReadOptions::new().with_filters([
             ("byteField", ">=", "10"),
@@ -2848,7 +2870,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_file_slice_stream_basic() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Get file slices first
         let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
@@ -2880,7 +2902,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_file_slice_stream_with_batch_size() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let file_slices = hudi_table.get_file_slices(&ReadOptions::new()).await?;
         let file_slice = &file_slices[0];
@@ -2902,7 +2924,7 @@ mod streaming_queries {
     async fn test_read_snapshot_stream_mor_with_log_files() -> Result<()> {
         // Test MOR table with log files - should still work (falls back to collect+merge)
         let base_url = QuickstartTripsTable::V6Trips8I1U.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let options = ReadOptions::new();
         let file_slices = hudi_table.get_file_slices(&options).await?;
@@ -2924,7 +2946,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_stream_incremental_returns_unsupported() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let err = match hudi_table
             .read_stream(&ReadOptions::new().with_query_type(QueryType::Incremental))
@@ -2944,7 +2966,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_with_projection() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Only request id and name columns (not isActive)
         let options = ReadOptions::new().with_projection(["id", "name"]);
@@ -2978,7 +3000,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_with_non_partition_filter() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Filter on a non-partition column. The filter applies as a row mask
         // during reading even though file pruning can't use it.
@@ -3003,7 +3025,7 @@ mod streaming_queries {
         use arrow::array::Int32Array;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Project only id and isActive, filter where isActive = true
         let options = ReadOptions::new()
@@ -3042,7 +3064,7 @@ mod streaming_queries {
         use arrow::array::Int32Array;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Filter on `isActive` but project only `id` (filter column NOT projected).
         // The filter must still apply at row level — implementation augments the
@@ -3083,7 +3105,7 @@ mod streaming_queries {
         // fixture intentionally has fewer rows at the first commit than at the
         // latest commit, so a stream that silently reads latest would diverge.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let first_commit = hudi_table
             .get_timeline()
             .get_completed_commits(false)
@@ -3120,7 +3142,7 @@ mod streaming_queries {
         // streaming snapshot). Streaming surfaces the error synchronously,
         // before the stream is constructed, so callers don't have to poll.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new().with_filters([("rider_idd", "=", "x")])?;
 
         let snapshot_err = hudi_table.read(&options).await.unwrap_err();
@@ -3155,11 +3177,13 @@ mod streaming_queries {
         // skipping them in `filters_to_row_mask`.
         use hudi_core::file_group::reader::FileGroupReader;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let file_slice = hudi_table.get_file_slices(&ReadOptions::new()).await?[0].clone();
-        let reader =
-            FileGroupReader::new_with_options(base_url.path(), std::iter::empty::<(&str, &str)>())
-                .await?;
+        let reader = FileGroupReader::new_with_options(
+            base_url.as_str(),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .await?;
         let options = ReadOptions::new().with_filters([("rider_idd", "=", "x")])?;
 
         let eager_err = reader
@@ -3199,10 +3223,10 @@ mod streaming_queries {
         // so the user-visible schema still matches `options.projection`.
         use hudi_core::file_group::reader::FileGroupReader;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let file_slice = hudi_table.get_file_slices(&ReadOptions::new()).await?[0].clone();
         let reader = FileGroupReader::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::StartTimestamp.as_ref(), "0")],
         )
         .await?;
@@ -3225,7 +3249,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_read_snapshot_stream_projection_invalid_column() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // Request a non-existent column
         let options = ReadOptions::new().with_projection(["id", "nonexistent_column"]);
@@ -3259,7 +3283,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_table_read_accepts_meta_field_filter() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // _hoodie_record_key is in the returned batch but not in the data
         // schema. A typo'd column name should still error.
@@ -3315,7 +3339,7 @@ mod streaming_queries {
     #[tokio::test]
     async fn test_streaming_agrees_with_eager_on_both_reader_versions() -> Result<()> {
         let base_url = QuickstartTripsTable::MorLayoutCorruptTailBlock.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         // One file slice, so batch counts describe one merged slice and not a
         // chain of several.
@@ -3416,7 +3440,7 @@ mod manual_reader_matches_table_read {
     #[tokio::test]
     async fn test_mor_time_travel_manual_reader_matches_table_read() -> Result<()> {
         let base_url = QuickstartTripsTable::V6Trips8I1U.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let first_commit = hudi_table
             .timeline
@@ -3457,7 +3481,7 @@ mod manual_reader_matches_table_read {
     #[tokio::test]
     async fn test_incremental_with_explicit_range_manual_reader_matches_table_read() -> Result<()> {
         let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let deltacommits: Vec<_> = hudi_table
             .timeline
@@ -3501,7 +3525,7 @@ mod manual_reader_matches_table_read {
     #[tokio::test]
     async fn test_incremental_with_start_only_manual_reader_matches_table_read() -> Result<()> {
         let base_url = SampleTable::V9NonpartitionedRollback.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let deltacommits: Vec<_> = hudi_table
             .timeline
@@ -3537,7 +3561,7 @@ mod lance_tables {
         base_url: Url,
         projection: impl IntoIterator<Item = &'static str>,
     ) -> Result<RecordBatch> {
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let batches = hudi_table
             .read(&ReadOptions::new().with_projection(projection))
             .await?;
@@ -4117,7 +4141,7 @@ mod mdt_enabled_tables {
         #[tokio::test]
         async fn test_v9_nonpartitioned_with_mdt() -> Result<()> {
             let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             // Verify MDT is enabled
             assert!(
@@ -4148,14 +4172,14 @@ mod mdt_enabled_tables {
         #[tokio::test]
         async fn test_mdt_read_matches_nometa_read() -> Result<()> {
             let mdt_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
-            let mdt_table = Table::new(mdt_url.path()).await?;
+            let mdt_table = Table::new(mdt_url.as_str()).await?;
             assert!(
                 mdt_table.is_metadata_table_enabled(),
                 "metadata-enabled fixture should use MDT listing"
             );
 
             let nometa_url = SampleTable::V9TxnsNonpartNometa.url_to_mor_avro();
-            let nometa_table = Table::new(nometa_url.path()).await?;
+            let nometa_table = Table::new(nometa_url.as_str()).await?;
             assert!(
                 !nometa_table.is_metadata_table_enabled(),
                 "nometa fixture should use storage listing"
@@ -4178,7 +4202,7 @@ mod mdt_enabled_tables {
         #[tokio::test]
         async fn test_v9_nonpartitioned_mdt_partition_normalization() -> Result<()> {
             let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
 
             // Read MDT files partition records
             let partition_pruner = PartitionPruner::empty();
@@ -4242,7 +4266,7 @@ mod incremental_over_a_compacted_base_file {
 
     async fn read_window(reader_version: &str) -> Result<Vec<(String, String, f64)>> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
 
         // The reader version has to travel with the read: `Table::build` strips
         // every `hoodie.read.*` key from the table's own configs.
@@ -4296,7 +4320,7 @@ mod incremental_over_a_compacted_base_file {
     #[tokio::test]
     async fn a_projection_without_commit_time_still_drops_d() -> Result<()> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
         let records = table
             .read(
                 &ReadOptions::new()
@@ -4341,7 +4365,7 @@ mod incremental_over_append_only_delta_commits {
     #[tokio::test]
     async fn a_log_only_delta_commit_no_longer_breaks_the_read() -> Result<()> {
         let base_url = QuickstartTripsTable::V9MorNonpart3Commits.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
 
         let records = table
             .read(
@@ -4370,6 +4394,8 @@ mod incremental_over_append_only_delta_commits {
 /// than against its own incumbent reader.
 mod incremental_windows_match_hudi {
     use super::*;
+    use hudi_core::cdc::CdcFileSplit;
+    use hudi_core::file_group::file_slice::FileSlicePaths;
 
     /// Both reader versions, so the comparison covers the reader being shipped
     /// as well as the one it replaces.
@@ -4377,7 +4403,7 @@ mod incremental_windows_match_hudi {
 
     async fn read_window(reader_version: &str, start: &str, end: &str) -> Result<RecordBatch> {
         let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
         // The reader version has to travel with the read: `Table::build` strips
         // every `hoodie.read.*` key from the table's own configs.
         let records = table
@@ -4419,6 +4445,50 @@ mod incremental_windows_match_hudi {
                     "window '{window}', reader version '{reader_version}': {e}"
                 ))
             })?;
+        }
+        Ok(())
+    }
+
+    /// These used to be ignored, so the read returned the whole table.
+    #[tokio::test]
+    async fn a_window_given_with_the_keys_spark_uses_is_refused() -> Result<()> {
+        let base_url = QuickstartTripsTable::V9MorCompactedIncremental.url_to_mor_avro();
+        let table = Table::new(base_url.as_str()).await?;
+        let slice = &table.get_file_slices(&ReadOptions::new()).await?[0];
+        let reader = table
+            .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
+            .await?;
+        let paths = FileSlicePaths {
+            base_file: slice.base_file_relative_path()?,
+            log_files: vec![],
+        };
+        let split = CdcFileSplit::ReplaceCommit(paths.clone());
+        for (key, value) in [
+            ("hoodie.datasource.query.type", "incremental"),
+            (
+                "hoodie.datasource.read.begin.instanttime",
+                "20260807223524868",
+            ),
+            (
+                "hoodie.datasource.read.end.instanttime",
+                "20260807223530767",
+            ),
+        ] {
+            let options = ReadOptions::new().with_hudi_option(key, value);
+            for error in [
+                table.read(&options).await.err(),
+                table.read_stream(&options).await.err(),
+                reader.read_file_slice(slice, &options).await.err(),
+                reader.read_file_slice_stream(slice, &options).await.err(),
+                reader.read_changelog_stream(&paths, &options).await.err(),
+                reader
+                    .read_cdc_file_split_stream("20260807223524868", &split, &options)
+                    .await
+                    .err(),
+            ] {
+                let error = error.unwrap().to_string();
+                assert!(error.contains(key), "{error}");
+            }
         }
         Ok(())
     }
@@ -4491,7 +4561,7 @@ mod incremental_window_boundaries {
 
     async fn uuids_in_window(reader_version: &str, start: &str, end: &str) -> Result<Vec<String>> {
         let base_url = QuickstartTripsTable::V8MorBoundaryWindows.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
         // The reader version has to travel with the read: `Table::build` strips
         // every `hoodie.read.*` key from the table's own configs.
         let records = table
@@ -4628,7 +4698,7 @@ mod hive_style_keygen_partition_pruning {
     async fn day_granularity_selects_only_the_requested_days() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleDay.url_to_cow();
         let hudi_table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.keygen.timebased.timestamp.type", "DATE_STRING")],
         )
         .await?;
@@ -4672,7 +4742,7 @@ mod hive_style_keygen_partition_pruning {
     async fn impossible_predicate_selects_no_files() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleDay.url_to_cow();
         let hudi_table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.keygen.timebased.timestamp.type", "DATE_STRING")],
         )
         .await?;
@@ -4696,7 +4766,7 @@ mod hive_style_keygen_partition_pruning {
     async fn hour_granularity_keeps_one_hive_prefix_over_nested_directories() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleHour.url_to_cow();
         let hudi_table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.keygen.timebased.timestamp.type", "DATE_STRING")],
         )
         .await?;
@@ -4734,7 +4804,7 @@ mod hive_style_keygen_partition_pruning {
     #[tokio::test]
     async fn v9_table_prunes_through_its_persisted_keygen_config() -> Result<()> {
         let base_url = SampleTable::V9TimebasedkeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let all = hudi_table.get_file_slices(&ReadOptions::new()).await?;
         assert_eq!(
@@ -4768,7 +4838,7 @@ mod hive_style_keygen_partition_pruning {
     async fn pruned_read_returns_exactly_the_matching_rows() -> Result<()> {
         let base_url = SampleTable::V6TimebasedkeygenHivestyleDay.url_to_cow();
         let hudi_table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.keygen.timebased.timestamp.type", "DATE_STRING")],
         )
         .await?;
@@ -4814,7 +4884,7 @@ mod schema_on_read_evolution {
     #[tokio::test]
     async fn test_renamed_column_is_refused_when_planning_a_read() -> Result<()> {
         for base_url in SampleTable::V6SchemaOnReadRename.urls() {
-            let hudi_table = Table::new(base_url.path()).await?;
+            let hudi_table = Table::new(base_url.as_str()).await?;
             let first_commit = hudi_table.timeline.completed_commits[0]
                 .requested_time
                 .clone();
@@ -4867,7 +4937,7 @@ mod schema_on_read_evolution {
             // A reader the table hands out reads the same files by name. A fresh
             // table, as no plan has checked the schema history on it yet.
             assert_rename_refused(
-                Table::new(base_url.path())
+                Table::new(base_url.as_str())
                     .await?
                     .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
                     .await,
@@ -4970,7 +5040,7 @@ mod schema_on_write_evolution {
         let path = hudi_test::extract_test_table_fresh(&zip).join("int_to_string_cow");
         for metadata_enabled in ["true", "false"] {
             let table = Table::new_with_options(
-                path.to_str().unwrap(),
+                path.as_str(),
                 [("hoodie.metadata.enable", metadata_enabled)],
             )
             .await?;
@@ -5007,11 +5077,10 @@ mod postgres_debezium_tables {
     /// Completion time of the table's first commit, the insert of `a` and `b`.
     const INSERT_COMPLETED: &str = "20261225070937174";
 
-    fn extract(table: &str) -> String {
+    fn extract(table: &str) -> hudi_test::FreshTable {
         let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../test/data/postgres_debezium/{table}.zip"));
-        let path = hudi_test::extract_test_table_fresh(&zip).join(table);
-        path.to_str().unwrap().to_string()
+        hudi_test::extract_test_table_fresh(&zip).join(table)
     }
 
     async fn rows(uri: &str, options: ReadOptions) -> Result<Vec<(String, i32, String)>> {
@@ -5035,7 +5104,8 @@ mod postgres_debezium_tables {
         a: (i32, &str),
         b: (i32, &str),
     ) -> Result<()> {
-        let uri = &extract(table);
+        let extracted = extract(table);
+        let uri = extracted.as_str();
         let expected = vec![
             ("a".to_string(), a.0, a.1.to_string()),
             ("b".to_string(), b.0, b.1.to_string()),
@@ -5077,8 +5147,9 @@ mod postgres_debezium_tables {
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(INSERT_COMPLETED)
             .with_projection(["id", "n", "big"]);
+        let extracted = extract("postgres_debezium_mor");
         assert_eq!(
-            rows(&extract("postgres_debezium_mor"), options).await?,
+            rows(extracted.as_str(), options).await?,
             vec![(
                 "b".to_string(),
                 20,
@@ -5315,7 +5386,7 @@ mod custom_keygen_partition_paths {
 
     async fn table_and_partitions(table: SampleTable) -> Result<(Table, Vec<String>)> {
         let base_url = table.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let all = hudi_table.get_file_slices(&ReadOptions::new()).await?;
         let partitions = partitions_of(&all);
         Ok((hudi_table, partitions))
@@ -5636,7 +5707,7 @@ mod streams_polled_past_their_end {
     async fn lance_base_files() -> Result<()> {
         let fixture = QuickstartTripsTable::V9TripsLance;
         for url in [fixture.url_to_cow(), fixture.url_to_mor_avro()] {
-            let table = Table::new(url.path()).await?;
+            let table = Table::new(url.as_str()).await?;
             let reader = table
                 .create_file_group_reader_with_options(None, std::iter::empty::<(&str, &str)>())
                 .await?;

@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use arrow_schema::DataType;
 use datafusion::logical_expr::Operator;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::InList;
@@ -108,6 +109,10 @@ fn binary_expr_to_filter(binary_expr: &BinaryExpr) -> Option<HudiFilter> {
         _ => return None,
     };
 
+    if !literal_survives_text(literal) {
+        return None;
+    }
+
     let field = col(column.name());
     let lit_str = scalar_to_filter_value(literal);
 
@@ -151,6 +156,12 @@ fn between_to_filters(between: &Between) -> Vec<HudiFilter> {
             return vec![];
         }
     };
+
+    let survives =
+        |expr: &Expr| !matches!(expr, Expr::Literal(lit, _) if !literal_survives_text(lit));
+    if !survives(&between.low) || !survives(&between.high) {
+        return vec![];
+    }
 
     // Extract literal values from low and high bounds
     let low_str = match &*between.low {
@@ -202,13 +213,15 @@ fn inlist_expr_to_filter(in_list: &InList) -> Option<HudiFilter> {
         .list
         .iter()
         .filter_map(|expr| match expr {
-            Expr::Literal(lit, _) => Some(scalar_to_filter_value(lit)),
+            Expr::Literal(lit, _) if literal_survives_text(lit) => {
+                Some(scalar_to_filter_value(lit))
+            }
             _ => None,
         })
         .collect();
 
     if values.len() != in_list.list.len() {
-        debug!("IN list contains non-literal values, cannot be pushed down");
+        debug!("IN list contains values that cannot be pushed down");
         return None;
     }
 
@@ -227,6 +240,34 @@ fn inlist_expr_to_filter(in_list: &InList) -> Option<HudiFilter> {
     } else {
         Some(field.in_list(values))
     }
+}
+
+/// Whether the literal's text form converts back to the same value.
+///
+/// Hudi's `Filter` API takes values as text. A binary literal prints as hex,
+/// which casts back to the bytes of the hex digits, and a timestamp prints as a
+/// bare integer, which does not cast back at all. A null prints as `NULL`,
+/// which does not cast to other types. Predicates on such literals are left to
+/// DataFusion.
+pub(crate) fn literal_survives_text(literal: &ScalarValue) -> bool {
+    if let ScalarValue::Dictionary(_, value) = literal {
+        return literal_survives_text(value);
+    }
+    let data_type = literal.data_type();
+    !literal.is_null()
+        && !data_type.is_nested()
+        && !matches!(
+            data_type,
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+                | DataType::Timestamp(..)
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Duration(_)
+                | DataType::Interval(_)
+        )
 }
 
 /// Stringifies a DataFusion literal for Hudi's string-typed `Filter` API.
@@ -301,6 +342,24 @@ mod tests {
     use hudi_core::expr::ExprOperator;
     use std::str::FromStr;
     use std::sync::Arc;
+
+    #[test]
+    fn literals_that_do_not_survive_text_are_not_converted() {
+        let binary = || lit(ScalarValue::Binary(Some(vec![1, 2])));
+        let timestamp = || lit(ScalarValue::TimestampMicrosecond(Some(1), None));
+        for literal in [binary(), timestamp()] {
+            let exprs = [
+                col("c").eq(literal.clone()),
+                col("c").gt(literal.clone()),
+                col("c").between(literal.clone(), literal.clone()),
+                col("c").in_list(vec![literal.clone()], false),
+            ];
+            assert_eq!(exprs_to_filters(&exprs), vec![], "{literal}");
+        }
+
+        let date = col("c").eq(lit(ScalarValue::Date32(Some(19723))));
+        assert_eq!(exprs_to_filters(&[date])[0].2, "2024-01-01");
+    }
 
     #[test]
     fn test_convert_simple_binary_expr() {

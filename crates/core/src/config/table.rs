@@ -27,7 +27,6 @@ use crate::config::Result;
 use crate::config::error::ConfigError;
 use crate::config::error::ConfigError::{InvalidValue, ParseBool, ParseInt, UnsupportedValue};
 use crate::config::{ConfigAlias, ConfigParser, HudiConfigValue};
-use crate::merge::RecordMergeStrategyValue;
 
 /// Configurations for Hudi tables, most of them are persisted in `hoodie.properties`.
 ///
@@ -149,6 +148,13 @@ pub enum HudiTableConfig {
     MetadataTablePartitions,
 }
 
+/// Values of [`HudiTableConfig::TableVersion`] that can be read.
+pub(crate) const READABLE_TABLE_VERSIONS: [isize; 3] = [6, 8, 9];
+
+/// Values of [`HudiTableConfig::TableVersion`] that can be written or created.
+/// Appends to table version 6 have their own checks.
+pub(crate) const WRITABLE_TABLE_VERSIONS: [isize; 2] = [8, 9];
+
 impl AsRef<str> for HudiTableConfig {
     fn as_ref(&self) -> &str {
         match self {
@@ -185,6 +191,16 @@ impl Display for HudiTableConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_ref())
     }
+}
+
+/// The entries of a comma-separated value, trimmed, with empty ones dropped.
+pub(crate) fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl ConfigParser for HudiTableConfig {
@@ -283,12 +299,7 @@ impl ConfigParser for HudiTableConfig {
                 // Java filters empties after the split; keeping [""] would make
                 // an empty property look like a configured ordering field and
                 // engage event-time merging with nothing to order by.
-                let fields: Vec<String> = v
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                let fields = split_list(v);
                 if fields.len() > 1 {
                     return Err(UnsupportedValue(format!(
                         "Multiple ordering fields '{v}' are not yet supported"
@@ -301,8 +312,7 @@ impl ConfigParser for HudiTableConfig {
                     bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
                 })
                 .map(HudiConfigValue::Boolean),
-            Self::RecordKeyFields => get_result
-                .map(|v| HudiConfigValue::List(v.split(',').map(str::to_string).collect())),
+            Self::RecordKeyFields => get_result.map(|v| HudiConfigValue::List(split_list(v))),
             Self::RecordMergeStrategy => get_result
                 .and_then(RecordMergeStrategyValue::from_str)
                 .map(|v| HudiConfigValue::String(v.as_ref().to_string())),
@@ -331,8 +341,9 @@ impl ConfigParser for HudiTableConfig {
                     bool::from_str(v).map_err(|e| ParseBool(self.key(), v.to_string(), e))
                 })
                 .map(HudiConfigValue::Boolean),
-            Self::MetadataTablePartitions => get_result
-                .map(|v| HudiConfigValue::List(v.split(',').map(str::to_string).collect())),
+            Self::MetadataTablePartitions => {
+                get_result.map(|v| HudiConfigValue::List(split_list(v)))
+            }
         }
     }
 
@@ -513,6 +524,27 @@ impl FromStr for TimelineTimezoneValue {
         match s.to_ascii_lowercase().as_str() {
             "utc" => Ok(Self::UTC),
             "local" => Ok(Self::Local),
+            v => Err(InvalidValue(v.to_string())),
+        }
+    }
+}
+
+/// Config value for [crate::config::table::HudiTableConfig::RecordMergeStrategy].
+#[derive(Clone, Debug, PartialEq, AsRefStr)]
+pub enum RecordMergeStrategyValue {
+    #[strum(serialize = "append_only")]
+    AppendOnly,
+    #[strum(serialize = "overwrite_with_latest")]
+    OverwriteWithLatest,
+}
+
+impl FromStr for RecordMergeStrategyValue {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "append_only" => Ok(Self::AppendOnly),
+            "overwrite_with_latest" => Ok(Self::OverwriteWithLatest),
             v => Err(InvalidValue(v.to_string())),
         }
     }
@@ -836,6 +868,34 @@ mod tests {
             RecordMergeStrategyValue::OverwriteWithLatest.as_ref(),
             "Should derive overwrite-with-latest from deprecated precombine field"
         );
+    }
+
+    #[test]
+    fn test_list_configs_trim_entries_and_drop_empty_ones() {
+        let hudi_configs = HudiConfigs::new(vec![
+            (HudiTableConfig::RecordKeyFields, " id , region,, "),
+            (
+                HudiTableConfig::MetadataTablePartitions,
+                "files, column_stats , ,record_index",
+            ),
+        ]);
+        let record_keys: Vec<String> = hudi_configs
+            .get(HudiTableConfig::RecordKeyFields)
+            .unwrap()
+            .into();
+        assert_eq!(record_keys, vec!["id", "region"]);
+        let partitions: Vec<String> = hudi_configs
+            .get(HudiTableConfig::MetadataTablePartitions)
+            .unwrap()
+            .into();
+        assert_eq!(partitions, vec!["files", "column_stats", "record_index"]);
+
+        let hudi_configs = HudiConfigs::new(vec![(HudiTableConfig::RecordKeyFields, "")]);
+        let record_keys: Vec<String> = hudi_configs
+            .get(HudiTableConfig::RecordKeyFields)
+            .unwrap()
+            .into();
+        assert!(record_keys.is_empty());
     }
 
     #[test]
