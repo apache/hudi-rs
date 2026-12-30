@@ -2894,10 +2894,9 @@ impl Table {
 
     /// Refuse an incremental window that reaches below the active timeline.
     ///
-    /// Archived instants are not read (see
-    /// [`TimelineLoader::load_archived_instants`](crate::timeline::loader::TimelineLoader::load_archived_instants)),
-    /// so a window whose start predates the archival boundary can only ever
-    /// report the commits still in the active timeline. Java's
+    /// Incremental reads do not read archived instants, so a window whose start
+    /// predates the archival boundary can only ever report the commits still in
+    /// the active timeline. Java's
     /// `IncrementalQueryAnalyzer` reads the archived timeline for this case, and
     /// its Spark relations fall back to a full table scan. Until either is
     /// implemented, a read of a table with archived commits fails rather than
@@ -4207,8 +4206,7 @@ mod tests {
 
     /// The condition an incremental read is refused on.
     ///
-    /// Archived commits are not enumerated unless
-    /// `hoodie.internal.timeline.archived.enabled` is set, so a window reaching
+    /// Incremental reads do not enumerate archived commits, so a window reaching
     /// below the active timeline would report fewer changes than it covers.
     ///
     /// Both directions are asserted: a window inside the active timeline must

@@ -111,6 +111,104 @@ fn read_frame(reader: &mut impl Read, len: usize, frame: &mut Vec<u8>) -> Result
     Ok(())
 }
 
+/// The Avro data block versions a data log file is read at.
+const DATA_LOG_AVRO_BLOCK_VERSIONS: &[LogBlockVersion] =
+    &[LogBlockVersion::V2, LogBlockVersion::V3];
+
+/// The Avro data block versions an archive file is read at: also V1, which
+/// Hudi 0.10.1 and earlier wrote, so an archive file left by such a writer
+/// reads as it does in Java.
+const ARCHIVE_AVRO_BLOCK_VERSIONS: &[LogBlockVersion] = &[
+    LogBlockVersion::V1,
+    LogBlockVersion::V2,
+    LogBlockVersion::V3,
+];
+
+/// Read an Avro data block's version, refusing one not in `supported`, and its
+/// record count, which precede its records, and return the count.
+///
+/// V1, V2 and V3 Avro data blocks share one layout (version, record count,
+/// records): Hudi's HoodieAvroDataBlockVersion reports a record count for every
+/// version.
+fn read_avro_data_block_prefix(
+    reader: &mut impl Read,
+    supported: &[LogBlockVersion],
+) -> Result<u32> {
+    Decoder::validate_log_block_version(&mut *reader, supported, "Avro data")?;
+    let mut record_count_buf = [0u8; 4];
+    reader.read_exact(&mut record_count_buf)?;
+    Ok(u32::from_be_bytes(record_count_buf))
+}
+
+/// Replace the contents of `body` with an Avro data block's next datum, which
+/// Hudi frames with a four-byte length.
+fn read_avro_datum(reader: &mut impl Read, body: &mut Vec<u8>) -> Result<()> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    read_frame(reader, len, body)
+}
+
+/// The writer schema an Avro data block's header carries.
+fn avro_data_block_writer_schema(header: &HashMap<BlockMetadataKey, String>) -> Result<&str> {
+    header
+        .get(&BlockMetadataKey::Schema)
+        .map(String::as_str)
+        .ok_or_else(|| CoreError::LogBlockError("Schema not found in block header".to_string()))
+}
+
+/// The records of an Avro data block as Avro values, each decoded at the writer
+/// schema the block's header carries.
+///
+/// `content` is the block's content from its content-length field on, when its
+/// format has one, as [`LogBlock::take_content_bytes`] returns it. For readers of
+/// Hudi's own records, such as the archived timeline's, that need each record as
+/// written rather than as Arrow columns. A block is read at
+/// [`ARCHIVE_AVRO_BLOCK_VERSIONS`], which includes the V1 of Hudi 0.10.1 and
+/// earlier.
+///
+/// [`LogBlock::take_content_bytes`]: crate::file_group::log_file::log_block::LogBlock::take_content_bytes
+pub(crate) fn decode_avro_data_block_values(
+    content: &[u8],
+    format_version: &LogFormatVersion,
+    header: &HashMap<BlockMetadataKey, String>,
+) -> Result<Vec<apache_avro::types::Value>> {
+    let mut reader = content;
+    let content_length = if format_version.has_content_length() {
+        let mut content_length_buf = [0u8; 8];
+        reader.read_exact(&mut content_length_buf)?;
+        u64::from_be_bytes(content_length_buf)
+    } else {
+        content.len() as u64
+    };
+    let mut reader = reader.take(content_length);
+    let record_count = read_avro_data_block_prefix(&mut reader, ARCHIVE_AVRO_BLOCK_VERSIONS)?;
+    let writer_schema_json =
+        resolve_null_namespace_references(avro_data_block_writer_schema(header)?);
+    let writer_schema = apache_avro::Schema::parse_str(&writer_schema_json).map_err(|e| {
+        CoreError::LogBlockError(format!("Invalid writer schema in block header: {e}"))
+    })?;
+
+    let mut values = Vec::new();
+    let mut body = Vec::new();
+    for _ in 0..record_count {
+        read_avro_datum(&mut reader, &mut body)?;
+        let mut datum = body.as_slice();
+        let value = apache_avro::from_avro_datum(&writer_schema, &mut datum, None)
+            .map_err(|e| CoreError::LogBlockError(format!("Failed to decode a log record: {e}")))?;
+        if !datum.is_empty() {
+            return Err(CoreError::LogBlockError(format!(
+                "Log record decoded partially: {} of {} bytes",
+                body.len() - datum.len(),
+                body.len()
+            )));
+        }
+        values.push(value);
+    }
+    check_content_ends(&mut reader)?;
+    Ok(values)
+}
+
 /// Check that a block's content has been read to its end, as nothing follows the
 /// records it declares.
 fn check_content_ends(reader: &mut impl Read) -> Result<()> {
@@ -717,22 +815,8 @@ impl Decoder {
         mut reader: impl Read,
         header: &HashMap<BlockMetadataKey, String>,
     ) -> Result<RecordBatches> {
-        // V2 and V3 Avro data blocks share one layout (version, record count,
-        // records): Hudi's HoodieAvroDataBlockVersion reports a record count for
-        // every version.
-        Decoder::validate_log_block_version(
-            &mut reader,
-            &[LogBlockVersion::V2, LogBlockVersion::V3],
-            "Avro data",
-        )?;
-
-        let writer_schema_json = header.get(&BlockMetadataKey::Schema).ok_or_else(|| {
-            CoreError::LogBlockError("Schema not found in block header".to_string())
-        })?;
-
-        let mut record_count_buf = [0u8; 4];
-        reader.read_exact(&mut record_count_buf)?;
-        let record_count = u32::from_be_bytes(record_count_buf);
+        let record_count = read_avro_data_block_prefix(&mut reader, DATA_LOG_AVRO_BLOCK_VERSIONS)?;
+        let writer_schema_json = avro_data_block_writer_schema(header)?;
 
         // The block says how many records it holds, so it is decoded in batches
         // of up to that many rather than `batch_size`: the decoder is rebuilt
@@ -744,14 +828,9 @@ impl Decoder {
         let mut batches =
             RecordBatches::new_with_capacity(record_count as usize / batch_rows + 1, 0);
 
-        // Each datum is framed by Hudi with a four-byte length, so the bodies
-        // are read here and handed over one at a time.
         let mut body = Vec::new();
         for _ in 0..record_count {
-            let mut len_buf = [0u8; 4];
-            reader.read_exact(&mut len_buf)?;
-            let len = u32::from_be_bytes(len_buf) as usize;
-            read_frame(&mut reader, len, &mut body)?;
+            read_avro_datum(&mut reader, &mut body)?;
             if let Some(batch) = decoder.decode(&body)? {
                 batches.push_data_batch(batch);
             }
@@ -2163,9 +2242,11 @@ mod tests {
         );
     }
 
-    /// The block version is the first four bytes of a block's content. An Avro
-    /// data block is understood at V2 and V3; any other version is refused rather
-    /// than decoded as if it were V3, which would misread every byte after it.
+    /// The block version is the first four bytes of a block's content. A data
+    /// log's Avro data block is understood at V2 and V3 (an archive file's also
+    /// at V1, see `ARCHIVE_AVRO_BLOCK_VERSIONS`); any other version is refused
+    /// rather than decoded as if it were V3, which would misread every byte after
+    /// it.
     #[test]
     fn test_decode_content_rejects_an_unsupported_block_version() {
         let mut buf = Vec::new();
