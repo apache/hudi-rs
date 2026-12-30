@@ -327,8 +327,9 @@ pub trait BaseFileReader: Send + Sync {
     /// footer fetches per file. `choose` receives the file schema and returns
     /// the options for the read.
     ///
-    /// `open_options` carries what the open itself needs: a known file size and
-    /// the row-position column. Those two are taken from `open_options`
+    /// `open_options` carries what the open itself needs: a known file size,
+    /// the row-position column, and the key predicate, which decides how an
+    /// HFile is fetched. The first two are taken from `open_options`
     /// whatever `choose` returns, since the file is already open by then. The
     /// default opens twice, which is what a caller would otherwise write by
     /// hand; a format that can keep the open across the two overrides it.

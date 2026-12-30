@@ -52,6 +52,7 @@ use crate::file_group::reader_v2::buffered_record::{
     BufferedRecord, BufferedRecords, DeleteRecord, OrderingValue,
 };
 use crate::file_group::reader_v2::merge_iterator::DEFAULT_BATCH_SIZE;
+use crate::file_group::reader_v2::metadata_merger::CustomMerger;
 // `CoreError` / `RecordPayload` are used only by the test-only compaction
 // primitive and the unit tests (production compaction lives on the spillable map).
 #[cfg(test)]
@@ -987,6 +988,21 @@ impl KeyBasedFileGroupRecordBuffer {
         }
     }
 
+    /// The schema a metadata table read converts each log batch to before it
+    /// merges: the data schema, which the base file is read at too. A log
+    /// block is decoded at the schema it was written with, and another
+    /// release's (Hudi 1.0.x has no `valueType` and fewer stats bound
+    /// branches) would meet the other record's types in the payload merge,
+    /// which builds one row from fields of both. `None` for other tables,
+    /// whose log batches are reconciled after the merge.
+    fn metadata_log_target(&self) -> Option<&SchemaRef> {
+        let handler = &self.reader_context.schema_handler;
+        match handler.custom_merger {
+            Some(CustomMerger::MetadataPayload) => handler.data_schema.as_ref(),
+            None => None,
+        }
+    }
+
     /// One log record into the merge map. `inc_is_partial` says whether the
     /// record's batch lacks columns of [`Self::log_partial_target`], which the
     /// caller decides once per batch rather than per record.
@@ -1725,6 +1741,12 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
                 total_rows,
             );
             for batch in record_batches.data_batches {
+                let batch = match self.metadata_log_target() {
+                    Some(target) => {
+                        crate::schema::batch_evolution::project_batch_to_schema(&batch, target)?
+                    }
+                    None => batch,
+                };
                 // Intern the decoded block batch into a single `Arc` here
                 // (the one mint point per block batch). Every BufferedRecord
                 // produced from it shares this `Arc`, so the map pins one source
