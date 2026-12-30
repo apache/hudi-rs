@@ -423,6 +423,21 @@ async fn test_key_filter_on_spark_written_tables() {
     }
 }
 
+/// Spark log-compacted the metadata table while the write that moved `b` to
+/// another partition was pending, so the compacted block of the record index has
+/// a later instant than the entry of the move, but older content.
+#[tokio::test]
+async fn test_key_filter_after_a_log_compaction_of_the_record_index() {
+    let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../test/data/metadata_log_compaction/cow.zip");
+    let path = hudi_test::extract_test_table(&zip).join("cow");
+    let table = Table::new(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(
+        slices_and_ids(&table, &filters(&[("id", "=", "b")])).await,
+        (1, vec!["b".to_string()])
+    );
+}
+
 /// Create the three-group table with a declared complex key generator at
 /// `version`, so a single-field key is stored as `id:<value>`.
 async fn complex_three_groups(dir: &std::path::Path, version: isize) {
