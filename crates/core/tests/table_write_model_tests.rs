@@ -16,12 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Model-based write testing: drive deterministic pseudo-random operation
-//! sequences against a table and an in-memory oracle, asserting after every
-//! operation that reads, partition filters, meta fields, and the timeline all
-//! agree with the model. Targets interaction seams (event-time × partial ×
-//! partition moves × replace verbs) that example-based tests cannot cover
-//! combinatorially.
+//! Model-based write tests: deterministic pseudo-random operations run on a table and on an
+//! in-memory oracle, and reads, meta fields and the timeline are checked after each operation.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -56,14 +52,8 @@ struct Row {
     v: i64,
 }
 
-/// In-memory oracle mirroring the intended single-writer semantics:
-/// - full upsert: event-time merge decides regardless of partition (ties:
-///   incoming wins); a winning row with a changed partition value MOVES
-///   (global-index update-partition-path, merge-before-move like Java).
-/// - partial upsert (COW): only `v` updates when the incoming row wins the
-///   event-time merge; `ts` keeps the OLD value (non-update column).
-/// - overwrite: table becomes the batch. dpo: touched partitions become the
-///   batch's rows for those partitions. delete_keys: rows vanish.
+/// In-memory oracle, by record key. On a full upsert event time decides before a partition move,
+/// and the incoming row wins a tie.
 type Oracle = BTreeMap<String, Row>;
 
 const CITIES: [&str; 3] = ["sf", "nyc", "la"];
@@ -314,10 +304,8 @@ async fn run_sequence(table_type: TableTypeValue, metadata: bool, seed: u64, ops
                     oracle.insert(id, Row { city, ts, v });
                 }
             }
-            // Partial upsert (COW; unsupported on MOR). Setting the ordering
-            // field merges by event time; setting only `v` merges by commit
-            // time and keeps the stored `ts`. Keys keep their current
-            // partition; missing keys insert as full rows.
+            // Partial upsert, COW only. Updating the ordering field too merges by event time;
+            // updating only `v` merges by commit time and keeps the stored `ts`.
             55..=64 if is_cow => {
                 let with_ordering = rng.below(2) == 0;
                 let mut rows = rand_rows(&mut rng, true);
@@ -396,10 +384,8 @@ async fn run_sequence(table_type: TableTypeValue, metadata: bool, seed: u64, ops
             // Dynamic partition overwrite.
             _ => {
                 let mut rows = rand_rows(&mut rng, true);
-                // dpo is insert-type (no global index): a key written to a new
-                // partition would duplicate its live copy elsewhere, which is
-                // Java-consistent but outside this oracle. Pin existing keys
-                // to their current partition.
+                // As in Java, this verb has no global index: a key written to another partition
+                // would duplicate its live copy. Keep existing keys in their partition.
                 for row in &mut rows {
                     if let Some(existing) = oracle.get(&row.0) {
                         row.1 = existing.city.clone();

@@ -77,9 +77,7 @@ async fn test_cow_upsert_packs_inserts_into_small_file_group() {
 
 #[tokio::test]
 async fn test_cow_upsert_preserves_multiple_file_groups() {
-    // Regression: with two file groups in one partition, an upsert touching
-    // keys in both must NOT collapse them into a single group (which would
-    // duplicate the untouched group's rows).
+    // Collapsing the two file groups into one would duplicate the rows of the other.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")

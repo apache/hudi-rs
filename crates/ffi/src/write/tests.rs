@@ -550,9 +550,8 @@ fn test_refused_commit_leaves_the_instant_inflight_for_recommit() {
     unsafe { hudi_ffi_free_table(table) };
 }
 
-/// A commit of an instant another call rolled back fails with the write
-/// conflict code saying the instant is no longer the caller's, and the next
-/// call that succeeds clears it.
+/// The conflict code says the instant is no longer the caller's, and the next call that
+/// succeeds clears it.
 #[test]
 fn test_commit_of_rolled_back_instant_reports_instant_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -582,10 +581,8 @@ fn test_commit_of_rolled_back_instant_reports_instant_lost() {
     unsafe { hudi_ffi_free_table(table) };
 }
 
-/// An engine's static INSERT OVERWRITE replaces only the partition it named
-/// at start, also when a new table handle recommits it after a restart; a
-/// partition delete names the partitions it deletes at start and commits no
-/// statuses. Rows read back exactly.
+/// An overwrite replaces only the partition named at start, also when a new table handle
+/// recommits it, and a partition delete commits no statuses.
 #[test]
 fn test_partition_paths_given_at_start_overwrite_and_delete_named_partitions() {
     let dir = tempfile::tempdir().unwrap();
@@ -658,9 +655,8 @@ fn test_start_refuses_partition_paths_that_do_not_fit() {
     unsafe { hudi_ffi_free_table(table) };
 }
 
-/// An engine's ROLLBACK: handles that marked and wrote, one closed and one
-/// freed without closing, are rolled back to nothing; a second rollback
-/// reports nothing pending.
+/// One handle is closed and one freed without closing; a second rollback finds nothing
+/// pending.
 #[test]
 fn test_rollback_after_freeing_open_handles() {
     let dir = tempfile::tempdir().unwrap();
@@ -883,9 +879,8 @@ fn test_closed_handle_refuses_every_call() {
     }
 }
 
-/// A write takes the array: the caller's struct is left released, its buffers
-/// are freed when the call fails too, and passing it again is refused rather
-/// than freed twice.
+/// The buffers are freed when the call fails too, and passing the released array again is
+/// refused rather than freed twice.
 #[test]
 fn test_write_takes_the_array_on_every_path() {
     let values = Int64Array::from(vec![1, 2]);
@@ -918,9 +913,7 @@ fn test_write_takes_the_array_on_every_path() {
     assert!(last_error().contains("array is null"));
 }
 
-/// A batch that fails to import (released schema, a schema whose field count
-/// differs from the array's, invalid UTF-8) is refused and released, and the
-/// handle still takes a valid batch.
+/// Covers a released schema, field counts that differ from the array's, and invalid UTF-8.
 #[test]
 fn test_invalid_batches_are_refused_and_leave_the_handle_usable() {
     let dir = tempfile::tempdir().unwrap();

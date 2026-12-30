@@ -16,9 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Writes against a table with a pending clustering plan, on the tables Spark
-//! wrote in `crates/test/data/pending_clustering`: the plan names the one file
-//! group of `p1`; `p2`'s group is not planned.
+//! Writes against a table with a pending clustering plan that names the one file group of `p1`.
+//! Spark wrote the tables; see `crates/test/data/pending_clustering/README.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -365,9 +364,8 @@ async fn values_of(path: &Path, id: &str) -> Vec<i64> {
     values
 }
 
-/// A key stored in the planned group and in another one: an update or delete
-/// by filter changes only the copies it matches, so it goes ahead when the
-/// planned copy does not match and is refused when it does.
+/// `a` is stored in the planned group and in another one: a write by filter is refused only when
+/// it matches the planned copy.
 #[tokio::test]
 async fn test_filter_write_to_a_key_with_one_planned_copy() {
     for mor in [false, true] {

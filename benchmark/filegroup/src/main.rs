@@ -17,12 +17,8 @@
  * under the License.
  */
 
-//! `fg-bench` — minimal file-group reader benchmark harness.
-//!
-//! Opens a Hudi table, discovers its latest file slice(s), drives a
-//! `HoodieFileGroupReader` per slice to completion, and records per-iteration
-//! wall/CPU/RSS plus the full `HoodieReadStats` (including the stage
-//! timings). Output is a single JSON document; see `benchmark/filegroup/README.md`.
+//! `fg-bench`: reads the latest file slices of a Hudi table and reports wall time, CPU, peak
+//! RSS and spill per iteration as JSON; see `benchmark/filegroup/README.md`.
 
 mod host;
 mod rusage;
@@ -137,9 +133,7 @@ struct Args {
     spill_dir: Option<String>,
 }
 
-/// A fresh spill directory for this run, under the system temp directory.
-///
-/// Named by pid so two concurrent runs cannot watch each other's spill.
+/// A fresh spill directory for this run, named by pid so concurrent runs do not share one.
 fn default_spill_dir() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("fg-bench-spill-{}", std::process::id()))
 }
@@ -159,37 +153,13 @@ struct ReadConfig {
     slice_concurrency: usize,
     /// Scan-wide memory budget, in bytes.
     scan_memory_budget: Option<u64>,
-    /// Where the merge map spills (`hoodie.memory.spillable.map.path`). Passed
-    /// to the reader, not only watched: the reader's own default is `/tmp`, so
-    /// without this the reader would spill somewhere the watcher is not
-    /// looking and every run would report no spill.
+    /// Where the merge map spills (`hoodie.memory.spillable.map.path`), the directory the
+    /// watcher samples.
     spill_dir: String,
 }
 
-/// A global allocator that refuses to exceed a byte ceiling.
-///
-/// `--max-rss-bytes` asserts *after* the fact: it reads peak RSS once the
-/// allocation has already happened, so it answers "how much did this read want"
-/// on a machine with memory to spare. It cannot answer "does this read survive
-/// on a small machine", because nothing ever told the process no.
-///
-/// This does. Past the ceiling, `alloc` returns null. Rust's runtime turns that
-/// into an abort, which is deliberately not graceful: an abort proves the
-/// ceiling is real. A read that wants to degrade instead has to stay under it by
-/// spilling, which is why this pairs with a low `--merge-max-size` rather than
-/// standing alone.
-///
-/// The ceiling is read from `FG_BENCH_ALLOC_CAP_BYTES`, so an ordinary run pays
-/// only the counter and is never refused.
-///
-/// The counter runs unconditionally, from the first allocation the process
-/// makes. Gating it on the cap being set does not work: the cap can only be
-/// installed once `main` runs, which is after the tokio runtime and the
-/// environment have already allocated. Those allocations would never be added,
-/// but their frees would still be subtracted, underflowing the counter to near
-/// `u64::MAX` — every later `live > cap` test then fails and a capped run aborts
-/// immediately whatever its real usage. Counting every allocation and every free
-/// keeps `ALLOC_LIVE` balanced, which is what makes the comparison meaningful.
+/// Returns null past `FG_BENCH_ALLOC_CAP_BYTES`, which aborts the process. `ALLOC_LIVE` counts
+/// from the first allocation, cap or not: a later start would underflow it on frees.
 struct CappedAllocator;
 
 static ALLOC_CAP: AtomicU64 = AtomicU64::new(0);
@@ -264,13 +234,7 @@ async fn run(args: &Args) -> Result<()> {
         args.iterations
     );
 
-    // Requested schema. When --columns is given we project to those columns;
-    // otherwise we request the FULL table schema (with meta fields). Always
-    // supplying a requested schema mirrors the production FFI path and ensures
-    // the reader's required/reader schema is set even for log-only slices
-    // (otherwise merge_and_collect has no schema source). Field types come from
-    // the table schema so they match exactly; the per-slice base footer
-    // supplies the data schema (mirrors the FG harness Projection path).
+    // Without `--columns`, project the full table schema, meta fields included.
     let table_data_schema: SchemaRef = table.get_schema_with_meta_fields().await.map(Arc::new)?;
     let requested_schema: Option<SchemaRef> = match &args.columns {
         Some(cols) => Some(build_requested_schema(&table, cols).await?),
@@ -344,11 +308,8 @@ async fn run(args: &Args) -> Result<()> {
             rows
         );
 
-        // The memory gate. `HoodieReadStats` carried the merge map's accounted
-        // peak, which the old drift detector compared against RSS; the public
-        // reader surface does not expose it, and widening that surface for a
-        // benchmark is the wrong trade. What the gate actually needs is simpler
-        // and stronger: measured RSS against the budget the caller declared.
+        // The gate compares measured RSS with the declared budget: the merge map's accounted peak
+        // is not on the public reader surface.
         let max_rss_bytes = ru_delta.max_rss_kb.saturating_mul(1024);
         let over_budget = args.max_rss_bytes.is_some_and(|cap| max_rss_bytes > cap);
         if over_budget {
@@ -363,11 +324,7 @@ async fn run(args: &Args) -> Result<()> {
         }
         over_budget_any |= over_budget;
 
-        // Spill is observed rather than reported: the disk tier writes under
-        // `hoodie.memory.spillable.map.path`, so a directory that grew during
-        // the iteration means the merge map spilled. Without this a passing run
-        // cannot distinguish "stayed under budget because it spilled correctly"
-        // from "stayed under because the data never got large".
+        // Tells a run that stayed under budget by spilling from one whose data never got large.
         let spill_peak_bytes = spill_watch.finish();
         let spilled = spill_peak_bytes > 0;
 
@@ -415,9 +372,7 @@ async fn run(args: &Args) -> Result<()> {
         None => println!("{json}"),
     }
     if over_budget_any {
-        // A non-zero exit is what makes this a gate rather than a report. The
-        // budget was declared by the caller; exceeding it is a failure even
-        // though every read returned correct rows.
+        // The non-zero exit makes this a gate, even though every read returned correct rows.
         return Err(hudi_core::error::CoreError::Unsupported(format!(
             "peak RSS exceeded --max-rss-bytes={} on at least one iteration",
             args.max_rss_bytes.unwrap_or(0)
@@ -427,20 +382,13 @@ async fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Watches a spill directory for its high-water mark while a read runs.
-///
-/// A before/after comparison cannot work here. RocksDB creates its directory,
-/// writes, compacts, and removes it when the reader closes -- which happens
-/// before the read call returns. Sampling at iteration boundaries therefore sees
-/// an empty directory both times and reports "never spilled" for a read that
-/// spilled a gigabyte. Only sampling *during* the read observes it.
+/// Samples a spill directory's size while a read runs. The reader removes what it spilled when
+/// it closes, so sampling only before and after the read would see nothing.
 struct SpillWatcher {
     stop: Arc<AtomicBool>,
     peak: Arc<AtomicU64>,
-    /// What the directory already held when sampling began, subtracted from the
-    /// peak so the reported number is this read's spill and not the directory's
-    /// prior contents. Zero for the default per-run directory; non-zero matters
-    /// when `--spill-dir` names somewhere shared.
+    /// Size when sampling began, subtracted from the peak. Non-zero only when `--spill-dir`
+    /// names a directory with prior contents.
     baseline: u64,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -466,9 +414,7 @@ impl SpillWatcher {
         }
     }
 
-    /// Stops sampling and returns the largest *growth* over the starting size,
-    /// in bytes. Saturating, because the directory can end smaller than it
-    /// began once RocksDB removes what it wrote.
+    /// Stops sampling and returns the peak growth over the starting size, in bytes.
     fn finish(mut self) -> u64 {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
@@ -480,20 +426,8 @@ impl SpillWatcher {
     }
 }
 
-/// Total bytes of files under `dir`, walked recursively, or 0 when unreadable.
-///
-/// Recursive because the disk tier is RocksDB, which writes into a subdirectory
-/// rather than into `dir` itself. A shallow scan reports zero while a gigabyte
-/// of spill sits one level down, which reads as "never spilled" -- the opposite
-/// of the truth.
-///
-/// Even so this only detects spill that is still on disk when it runs: RocksDB
-/// compacts as it goes, so a sample after the read can miss a spill the read
-/// certainly did. Treat a `true` as proof and a `false` as unproven, never as
-/// proof of absence.
-///
-/// Failure-tolerant by intent: an unreadable directory is an observation
-/// problem, not a benchmark failure.
+/// Total bytes of files under `dir`, or 0 when unreadable. Recursive, because RocksDB writes
+/// into a subdirectory.
 fn spill_dir_bytes(dir: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -508,16 +442,8 @@ fn spill_dir_bytes(dir: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// Read every discovered file slice to completion, returning total rows.
-///
-/// Built on the public `FileGroupReader` surface rather than assembling a
-/// reader from `reader_v2` internals, which are `pub(crate)`. Every knob this
-/// harness offers is a Hudi config key, so they survive the move: batch size,
-/// merge budget and record-position merge all travel in the options bag. What
-/// does not survive is `HoodieReadStats` -- stage timings and the spill flag are
-/// not on the public surface. Spill is instead observed from outside, by
-/// watching the spill directory, so the harness reports it without the reader
-/// having to expose it.
+/// Read every file slice to completion through the public `FileGroupReader`, and return the
+/// total rows.
 async fn read_all_slices(
     file_slices: &[FileSlice],
     hoodie_options: &HashMap<String, String>,
@@ -534,9 +460,7 @@ async fn read_all_slices(
     if let Some(n) = cfg.merge_max_size {
         options.push(("hoodie.memory.merge.max.size".to_string(), n.to_string()));
     }
-    // Point the reader at the directory the harness watches. Without this the
-    // reader spills to its `/tmp` default while the watcher looks elsewhere, and
-    // `spilled` reports the watched directory rather than the read.
+    // The reader's default spill directory is not the one the watcher samples.
     options.push((
         "hoodie.memory.spillable.map.path".to_string(),
         cfg.spill_dir.clone(),
@@ -560,11 +484,8 @@ async fn read_all_slices(
         ..Default::default()
     };
 
-    // The fan-out under test. `buffer_unordered(1)` is sequential with no
-    // coordination cost, which is what the single-slice baseline must stay.
-    // Derived by the library, not by the harness: the gate has to exercise the
-    // shipped decision, or it measures the benchmark instead of the product.
-    // One benchmark process is one engine partition, hence `partitions = 1`.
+    // `slices_in_flight` is the library's own decision, so the gate measures the shipped one.
+    // One benchmark process is one engine partition, hence `1`.
     let slice_log_bytes: Vec<Option<u64>> = file_slices
         .iter()
         .map(hudi_core::file_group::file_slice::FileSlice::log_size_bytes)
@@ -590,10 +511,7 @@ async fn read_all_slices(
             let streaming = cfg.streaming;
             async move {
                 if streaming {
-                    // The streaming path yields batches and drops each as it
-                    // goes, so the whole result is never resident. The eager
-                    // path below retains it. That difference is the point of
-                    // the comparison, so rows are counted without collecting.
+                    // Each batch is counted and dropped, so the whole result is never resident.
                     let mut stream = reader.read_file_slice_stream(slice, read_options).await?;
                     let mut rows = 0usize;
                     while let Some(batch) = stream.next().await {
@@ -686,14 +604,10 @@ struct IterationReport {
     max_rss_kb: u64,
     rows: usize,
     contended: bool,
-    /// True when `max_rss` greatly exceeds the merge-map
-    /// accounted retained bytes + headroom — i.e. the size accounting is not
-    /// tracking the resident set. False on a correctly-bounded read.
+    /// True when peak RSS exceeds `--max-rss-bytes`.
     accounting_drift: bool,
-    /// Whether the merge map spilled to disk during this iteration, observed by
-    /// watching the spill directory. `HoodieReadStats` carries this directly but
-    /// is not on the public reader surface, and a benchmark is not a reason to
-    /// widen it.
+    /// Whether the merge map spilled during this iteration, seen as growth of the spill
+    /// directory.
     spilled: bool,
     /// Largest total seen in the spill directory while the read ran.
     spill_peak_bytes: u64,

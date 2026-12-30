@@ -140,8 +140,7 @@ async fn assert_as_of_reads_local(table_type: TableTypeValue) {
 #[tokio::test]
 async fn test_unset_timezone_reads_instants_as_local_time() {
     // SAFETY: the only test in this binary, so nothing reads the environment concurrently.
-    // US Pacific time as a POSIX rule, which needs no tzdata: UTC-8 in December, so a bound
-    // read in the wrong zone lands hours away, with the 2026 daylight saving transitions.
+    // US Pacific time as a POSIX rule, which needs no tzdata: UTC-8 in December.
     unsafe { std::env::set_var("TZ", "PST8PDT,M3.2.0,M11.1.0") };
     assert_eq!(
         Local
@@ -156,9 +155,8 @@ async fn test_unset_timezone_reads_instants_as_local_time() {
     assert_as_of_reads_local(TableTypeValue::CopyOnWrite).await;
     assert_as_of_reads_local(TableTypeValue::MergeOnRead).await;
 
-    // Wall-clock times that a clock change skips or repeats still name one moment, as in
-    // Java: a skipped time is read with the offset before the gap, a repeated one as the
-    // earlier of its two moments. Failing to parse them would drop their commits.
+    // As in Java, a skipped time is read with the offset before the gap, and a repeated one as the
+    // earlier of its two moments.
     for (instant, utc) in [
         ("20260308023000000", "2026-03-08T10:30:00Z"),
         ("20261101013000000", "2026-11-01T08:30:00Z"),

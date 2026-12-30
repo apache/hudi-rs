@@ -139,10 +139,8 @@ async fn test_indexes_are_used_only_when_asked_for() {
     assert!(table.get_file_slices(&invalid).await.is_err());
 }
 
-/// A table opened before the update of `b1`, whose index was then dropped and
-/// built again with that update in it.
-/// The table of the fixture `name` opened as it was before the commits that
-/// followed `create index`, with all of its later files there, and opened now.
+/// The fixture `name` opened as it was before the commits that followed `create index`, with all
+/// of its later files there, and opened now.
 async fn before_and_after_the_rebuild(name: &str) -> (hudi_test::FreshTable, Table, Table) {
     let zip = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../test/data/secondary_index/{name}.zip"));
@@ -238,9 +236,8 @@ async fn test_a_record_index_being_built_again_is_not_used() {
     let key = filters(&[("id", "=", "b1")]);
     let b1 = vec!["b1".to_string()];
     assert_eq!(slices_and_ids(&table, &key).await, (1, b1.clone()));
-    // As left by dropping the record index and starting to build it again:
-    // each shard has only the empty log file of a build whose commit has not
-    // started.
+    // As left by dropping the record index and starting to build it again: each shard has only the
+    // empty log file of a build whose commit has not started.
     let build = "_00000000000000001.log";
     let index = path.join(".hoodie/metadata/record_index");
     for entry in std::fs::read_dir(&index).unwrap() {

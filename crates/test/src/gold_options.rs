@@ -16,43 +16,19 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! The read-option cases a fixture ships, and where each case's gold lives.
-//!
-//! A fixture's `gold_options/` directory holds one subdirectory per case — what
-//! Hudi returns for that case — plus `manifest.json` naming the cases and the
-//! read options that produced them.
-//!
-//! The manifest has a single author: the Spark generator
-//! (`data/quickstart_trips_table/mor/avro/gold_options.scala`), which derives
-//! each case from the fixture's own schema and `hoodie.properties` and then
-//! records what it selected. This module only reads it back. Nothing about a
-//! case is expressed twice, so the generator and the sweep cannot come to
-//! disagree about what a case means — which is the failure the incremental
-//! windows already have, spelled out once in `.gold.scala` and again in the
-//! Rust test with nothing tying them together.
-//!
-//! Which cases a fixture ships is therefore a property *of the fixture*, not a
-//! constant here: a table that declares no ordering field has no
-//! `drop_ordering` case, and one with no container columns has no
-//! `nested_only`. Callers must not assume a fixed set.
+//! Reads a fixture's `gold_options/`: one gold directory per read-option case, and the
+//! `manifest.json` that `gold_options.scala` writes. The set of cases differs per fixture.
 
 use std::path::Path;
 
 use serde::Deserialize;
 
-/// One read-option case: the read options that produced this case's gold.
-///
-/// Every field beyond `name` is optional and defaults to "not set", so a case
-/// carries only the options it is about. A case must set at least one — one
-/// setting nothing would be the full read under another name, asserting nothing
-/// new — which [`read_option_manifest`] enforces.
+/// One read-option case: the read options that produced its gold. A field left out is not set,
+/// and [`read_option_manifest`] rejects a case that sets none.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OptionCase {
     pub name: String,
-    /// Columns to select. Passed verbatim to `ReadOptions::with_projection`, so
-    /// the output's column order is expected to match element-for-element — the
-    /// `reordered` case exists precisely to assert that. `None` reads every
-    /// column.
+    /// Columns to select, in the order the output must have them. `None` reads every column.
     #[serde(default)]
     pub projection: Option<Vec<String>>,
     /// Read base files only, skipping log merge.
@@ -81,18 +57,13 @@ impl OptionCase {
 /// Every case one fixture ships.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OptionManifest {
-    /// The fixture this manifest belongs to, as the generator saw it. Checked
-    /// against the sibling table directory so a manifest copied into the wrong
-    /// fixture is caught rather than silently comparing the wrong gold.
+    /// The fixture the manifest was generated for. Checked against the sibling table directory,
+    /// so a manifest copied from another fixture is caught.
     pub fixture: String,
     pub cases: Vec<OptionCase>,
 }
 
-/// Whether `options_dir` holds a manifest at all.
-///
-/// A fixture predating the option sweep has no `gold_options/`; the sweep counts
-/// those rather than failing, the same way it counts fixtures with no
-/// `gold_data/`.
+/// Whether `options_dir` holds a manifest. Not every fixture ships one.
 pub fn has_option_manifest(options_dir: &str) -> bool {
     manifest_path(options_dir).is_file()
 }
@@ -110,18 +81,8 @@ pub fn case_gold_dir(options_dir: &str, case: &str) -> String {
         .to_string()
 }
 
-/// Read and validate a fixture's option manifest.
-///
-/// Validation is deliberately strict: a manifest is generated data, so anything
-/// malformed means the generator or the fixture is wrong, and the sweep must say
-/// so rather than quietly comparing fewer cases. An empty case list, an empty
-/// projection, a duplicate case name, or a case whose gold directory is missing
-/// are all rejected here — each would otherwise read as "this fixture is
-/// covered" while asserting nothing.
-///
-/// # Errors
-/// Returns `Err(message)` if the manifest is unreadable, is not valid JSON, names
-/// a different fixture than the directory it sits in, or fails any check above.
+/// Reads a fixture's option manifest. Returns `Err` for anything malformed, since a dropped case
+/// would make the fixture look covered while asserting nothing.
 pub fn read_option_manifest(options_dir: &str) -> Result<OptionManifest, String> {
     let path = manifest_path(options_dir);
     let text = std::fs::read_to_string(&path)
@@ -129,9 +90,7 @@ pub fn read_option_manifest(options_dir: &str) -> Result<OptionManifest, String>
     let manifest: OptionManifest = serde_json::from_str(&text)
         .map_err(|e| format!("parse manifest '{}': {e}", path.display()))?;
 
-    // `gold_options/` sits beside the table directory, which is named after the
-    // fixture. A manifest naming a different fixture was copied from elsewhere
-    // and would compare this table's output against another table's gold.
+    // A manifest of another fixture would compare this table's output with another table's gold.
     let sibling = Path::new(options_dir)
         .parent()
         .map(|root| root.join(&manifest.fixture));
@@ -169,9 +128,7 @@ pub fn read_option_manifest(options_dir: &str) -> Result<OptionManifest, String>
                 case.name
             ));
         }
-        // Both bounds or neither: a half-open window would silently pick up the
-        // reader's default for the missing end, which is not what the generator
-        // asked Hudi for.
+        // With one bound the reader defaults the other, which the gold was not made with.
         if case.is_incremental() && (case.start_timestamp.is_none() || case.end_timestamp.is_none())
         {
             return Err(format!(
@@ -204,13 +161,8 @@ pub fn read_option_manifest(options_dir: &str) -> Result<OptionManifest, String>
 mod tests {
     use super::*;
 
-    /// Lay out an extraction root the way a fixture zip unpacks — a table
-    /// directory named `fixture` beside a `gold_options/` holding
-    /// `manifest.json` and a directory per name in `case_dirs`.
-    ///
-    /// Case directories are created separately from the cases the manifest
-    /// names, so a test can express a manifest that references a directory which
-    /// is not there. Returns the `gold_options/` path.
+    /// Lays out an unpacked fixture and returns its `gold_options/` path. `case_dirs` is separate
+    /// from the manifest, so a test can name a case whose directory is missing.
     fn write_options_dir(
         root: &Path,
         fixture: &str,

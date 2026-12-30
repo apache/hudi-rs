@@ -17,9 +17,8 @@
  * under the License.
  */
 
-//! Instant times follow each table's `hoodie.table.timeline.timezone`. The test has a binary of
-//! its own because it fixes the process timezone through `TZ`, which every local-time instant
-//! minted in the process reads.
+//! Instant times follow each table's `hoodie.table.timeline.timezone`. A test binary of its own,
+//! because it sets the process timezone through `TZ`.
 
 use std::sync::Arc;
 

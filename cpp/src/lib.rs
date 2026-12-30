@@ -120,13 +120,8 @@ mod ffi {
     }
 }
 
-/// Converts a panic in `f` into the `Err` the bridge already reports.
-///
-/// cxx's shims are `extern "C"`, so a panic unwinding out of one aborts the
-/// process, and with it every query in a host that embeds this library.
-/// `AssertUnwindSafe` holds because the reader is read-only across calls;
-/// the only state a panic can leave mid-update is storage read counters,
-/// which nothing depends on for correctness.
+/// Converts a panic in `f` into the `Err` the bridge reports: a panic that unwinds out of a cxx
+/// shim aborts the host process. Unwind safe, as the reader is read-only across calls.
 fn guard<T>(entry_point: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
         Err(format!(
@@ -383,9 +378,8 @@ mod tests {
         new_file_group_reader_with_options(&base_uri, &options).unwrap()
     }
 
-    /// One partition of a MOR fixture with a base file and the log file that
-    /// updates it, built without going through `CxxVector`, which cannot hold
-    /// strings pushed from Rust.
+    /// One partition of a MOR fixture: a base file and the log files that update it. It avoids
+    /// `CxxVector`, which cannot hold strings pushed from Rust.
     fn mor_slice_with_logs() -> (String, HudiFileSlice) {
         let table_path = QuickstartTripsTable::V9Mor8I4UCommitTime.path_to_mor_avro();
         let partition = file_names(Path::new(&table_path))
@@ -449,10 +443,8 @@ mod tests {
         assert_eq!(err, "op panicked: non-string panic payload");
     }
 
-    /// An option without `=` is an error, and only the first `=` splits, so a
-    /// value may contain one. Asserted on the parser directly:
-    /// `CxxVector<CxxString>` cannot be filled from Rust, so the constructor
-    /// cannot be handed one.
+    /// Only the first `=` splits. Asserted on the parser, since a `CxxVector<CxxString>` for the
+    /// constructor cannot be filled from Rust.
     #[test]
     fn test_key_values_option_without_equals_is_error() {
         assert_eq!(

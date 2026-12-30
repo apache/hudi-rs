@@ -133,11 +133,8 @@ async fn latest_commit(base_uri: &str) -> String {
         .unwrap()
 }
 
-/// `INSERT INTO ... VALUES`, `INSERT INTO ... SELECT` from the table itself,
-/// and an insert of a key the table already holds, which adds a second row as
-/// an append does rather than replacing the first, read back through the
-/// provider that ran them (whose earlier scan cached the table's file slices),
-/// through a clone of it, and through a provider opened afterwards.
+/// Reads the rows back through the provider that ran the inserts and has cached file slices, a
+/// clone of it, and a new provider. An insert of an existing key adds a second row.
 async fn assert_insert_into_reads_back(table_type: TableTypeValue, partitioned: bool) {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().to_str().unwrap();
@@ -184,9 +181,8 @@ async fn insert_into_values_and_select_mor_unpartitioned() {
     assert_insert_into_reads_back(TableTypeValue::MergeOnRead, false).await;
 }
 
-/// `INSERT OVERWRITE` without a partition clause replaces the whole table, as
-/// Hudi Spark SQL does by default, so partitions absent from the input are
-/// emptied too.
+/// Without a partition clause the whole table is replaced, as Hudi Spark SQL does by default, so
+/// partitions absent from the input are emptied too.
 #[tokio::test]
 async fn insert_overwrite_replaces_every_partition() {
     let dir = tempfile::tempdir().unwrap();
@@ -360,9 +356,8 @@ async fn insert_rejects_a_mismatched_schema() {
     );
 }
 
-/// An insert of no rows, through SQL or a `DataFrame`, reports zero and
-/// commits nothing; an overwrite with no rows fails rather than leaving the
-/// table as it was.
+/// An append of no rows, through SQL or a `DataFrame`, reports zero; an overwrite with no rows
+/// fails.
 #[tokio::test]
 async fn insert_of_no_rows_commits_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -404,9 +399,8 @@ async fn insert_of_no_rows_commits_nothing() {
     assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
 }
 
-/// The insert plan writes every partition of its input when no optimizer
-/// merges them first, as across the FFI boundary, including after a consumer
-/// replaces its input with a repartitioned one.
+/// No optimizer merges the input partitions here, as across the FFI boundary. The second plan
+/// also has its input replaced by a repartitioned one.
 #[tokio::test]
 async fn insert_writes_every_input_partition_without_the_optimizer() {
     let dir = tempfile::tempdir().unwrap();
@@ -468,9 +462,8 @@ async fn insert_into_select_star_from_the_table_itself() {
     assert_eq!(newer.value(0), 2);
 }
 
-/// Separate providers for one table, inserting at the same time, write one
-/// after the other: neither write's eager rollback of pending instants
-/// removes the files of the other.
+/// The writes must run one after the other: each one eagerly rolls back pending instants, which
+/// would remove the files of a write still in progress.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_inserts_through_separate_providers_all_commit() {
     let dir = tempfile::tempdir().unwrap();
@@ -584,9 +577,8 @@ async fn explain_insert_names_the_write_verb() {
     assert_eq!(rows(&ctx).await, ["a|sf|1", "b|nyc|2"]);
 }
 
-/// A write reads the table configs as they are when it starts, not as the
-/// provider loaded them: a metadata partition another writer added after the
-/// provider opened, which this writer cannot maintain, refuses the write.
+/// A write reads the table configs when it starts, so it sees a metadata partition that was added
+/// after the provider opened and that this writer cannot maintain.
 #[tokio::test]
 async fn insert_reads_the_table_configs_another_writer_changed() {
     let dir = tempfile::tempdir().unwrap();
@@ -618,9 +610,8 @@ async fn insert_reads_the_table_configs_another_writer_changed() {
     assert_eq!(latest_commit(base_uri).await, before);
 }
 
-/// A write charges the input it holds to the session's memory pool as it
-/// accumulates: one batch fits the pool and commits, while many batches that
-/// each fit but together exceed it fail before anything is committed.
+/// Each input batch fits the session's memory pool, but the batches that the larger write
+/// accumulates do not.
 #[tokio::test]
 async fn insert_over_the_memory_limit_commits_nothing() {
     let dir = tempfile::tempdir().unwrap();

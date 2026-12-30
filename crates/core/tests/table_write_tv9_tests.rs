@@ -16,9 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Table version 9 (1.1.x/1.2 format) writer output: version keys,
-//! ordering-fields swap, MDT at v9, and V2 column/partition stats
-//! (primitive wrappers + `valueType`).
+//! What the writer stores for a table version 9 table: table properties, the metadata table at
+//! version 9, and V2 column and partition stats (typed wrappers and `valueType`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -260,9 +259,8 @@ fn typed_batch(rows: &[(&str, i128, &[u8], i128)]) -> RecordBatch {
     .unwrap()
 }
 
-/// Spark (AVRO record type) indexes decimal and binary columns on both index
-/// versions, except decimals that do not fit V1's decimal(30,15); the index
-/// definition lists the same columns.
+/// Spark with the AVRO record type indexes these columns on both index versions, except decimals
+/// that do not fit V1's decimal(30,15).
 #[tokio::test]
 async fn test_decimal_and_binary_columns_are_indexed_like_spark() {
     for version in [8, 9] {
@@ -506,9 +504,8 @@ async fn test_tv8_stats_remain_v1() {
     );
 }
 
-/// A table upgraded from version 8 keeps its V1 `column_stats` definition, and
-/// its stats stay V1 (Java `existingIndexVersionOrDefault`): V1 records, V1
-/// column eligibility, and the definition's version left as is.
+/// A table upgraded from version 8 keeps its V1 `column_stats` definition, and its stats stay V1,
+/// as in Java `HoodieTableMetadataUtil#existingIndexVersionOrDefault`.
 #[tokio::test]
 async fn test_tv9_stats_follow_v1_index_definition() {
     let dir = tempdir().unwrap();

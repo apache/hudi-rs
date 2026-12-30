@@ -697,9 +697,8 @@ fn rows_with_event_time(batches: &[RecordBatch]) -> Vec<(String, i64, i64)> {
     rows
 }
 
-/// A copy-on-write merge copies the stored rows of keys it does not touch as
-/// they are, duplicates included, and a partial update takes its unselected
-/// columns from the winning stored duplicate.
+/// Rows the upsert does not touch are copied as stored, duplicates included, and a partial
+/// update takes its unselected columns from the winning stored duplicate.
 #[tokio::test]
 async fn test_cow_merge_keeps_untouched_duplicates_and_partial_baseline() {
     let dir = tempdir().unwrap();
@@ -757,10 +756,8 @@ async fn test_cow_merge_keeps_untouched_duplicates_and_partial_baseline() {
     );
 }
 
-/// An event-time upsert rewrites a file of several row groups keeping the
-/// stored rows in place: a stored row that wins over its stored duplicate and
-/// the incoming row stays where it was, the losers drop out, and the incoming
-/// winners follow the stored rows in input order.
+/// A winning stored row keeps its position in the rewritten file, the losers drop out, and
+/// the incoming winners follow the stored rows in input order.
 #[tokio::test]
 async fn test_cow_event_time_upsert_keeps_a_winning_stored_row_in_place() {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -826,9 +823,8 @@ async fn test_cow_event_time_upsert_keeps_a_winning_stored_row_in_place() {
     );
 }
 
-/// On an event-time ordered table a partial update that sets the ordering
-/// field merges by it; one that does not wins as under commit-time ordering
-/// and keeps the stored ordering value.
+/// A partial update that leaves the ordering field out always wins and keeps the stored
+/// ordering value.
 #[tokio::test]
 async fn test_partial_upsert_orders_by_event_time_only_when_setting_it() {
     let dir = tempdir().unwrap();
@@ -873,9 +869,8 @@ async fn test_partial_upsert_orders_by_event_time_only_when_setting_it() {
     }
 }
 
-/// A partial update that leaves the ordering field out also dedupes its batch
-/// and moves partitions by commit time: the last duplicate wins, and a lower
-/// ordering value does not keep the row in its old partition.
+/// The last duplicate wins, and a lower ordering value does not keep the row in its old
+/// partition.
 #[tokio::test]
 async fn test_partial_upsert_without_ordering_field_dedupes_and_moves_by_commit_time() {
     let dir = tempdir().unwrap();
@@ -943,9 +938,8 @@ fn zoned_batch(rows: &[(&str, &str, &str, i64, i64)]) -> RecordBatch {
     .unwrap()
 }
 
-/// A partial upsert merges with the stored row before routing: the merged
-/// partition decides whether the row moves, and a moved row keeps the
-/// stored values of the columns it does not update.
+/// The merged row's partition decides whether the row moves, and a moved row keeps the stored
+/// values of the columns it does not update.
 #[tokio::test]
 async fn test_partial_upsert_routes_by_merged_partition() {
     for (update_columns, expected) in [
@@ -1034,9 +1028,7 @@ async fn test_partial_upsert_routes_by_merged_partition() {
 
 #[tokio::test]
 async fn test_partial_upsert_stale_event_time_keeps_lineage() {
-    // A partial update whose ordering value LOSES the event-time merge must
-    // not restamp the surviving old row: its commit lineage stays with the
-    // original commit, so incremental readers do not re-emit it.
+    // The surviving row keeps its commit time, so incremental readers do not emit it again.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("t")
@@ -1155,7 +1147,7 @@ async fn test_invalid_input_leaves_no_pending_instant() {
     );
 
     // COW update(): SET value type mismatch and all-meta SET are deterministic
-    // input errors — no pending instant either.
+    // input errors, with no pending instant either.
     let before = timeline_files();
     let wrong_type = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
@@ -1240,11 +1232,8 @@ async fn test_create_rejects_unsupported_version_without_persisting() {
 
 #[tokio::test]
 async fn test_commit_time_ordering_ignores_ordering_field() {
-    // A COMMIT_TIME_ORDERING table with an ordering field configured (the
-    // common 0.x OverwriteWithLatestAvroPayload upgrade shape) must let the
-    // newest write win, exactly as Java's CommitTimeRecordMerger does.
-    // Deriving event-time semantics from the ordering field alone silently
-    // dropped these updates.
+    // Merge mode, not the presence of an ordering field, decides the winner, as in Java's
+    // `CommitTimeRecordMerger`.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("t")
@@ -1253,9 +1242,8 @@ async fn test_commit_time_ordering_ignores_ordering_field() {
         .with_option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING")
         .with_option(
             "hoodie.record.merge.strategy.id",
-            // Java's COMMIT_TIME_ORDERING strategy id: leaving create()'s
-            // event-time id in place would be a self-contradictory table that
-            // Java itself rejects (inferMergingConfigsForPreV9Table).
+            // Java's COMMIT_TIME_ORDERING strategy id: Java rejects a merge mode and strategy id
+            // that disagree (`HoodieTableConfig#inferMergingConfigsForPreV9Table`).
             "ce9acb64-bde0-424c-9b91-f6ebba25356d",
         )
         .create()
@@ -1286,9 +1274,7 @@ async fn test_commit_time_ordering_ignores_ordering_field() {
 
 #[tokio::test]
 async fn test_commit_time_ordering_in_batch_dedup_takes_last() {
-    // In-batch dedupe must follow the merge mode too (Java routes it through
-    // the merge-mode-derived merger): under COMMIT_TIME_ORDERING the last
-    // occurrence wins even though its ordering value is lower.
+    // Deduplication within a batch follows the merge mode too, so the last occurrence wins.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("t")
@@ -1325,9 +1311,8 @@ async fn test_commit_time_ordering_in_batch_dedup_takes_last() {
 
 #[tokio::test]
 async fn test_commit_time_ordering_inferred_from_legacy_payload() {
-    // The shape this fix exists for: no explicit merge mode, a precombine
-    // field, and the 0.x default payload class — Java infers
-    // COMMIT_TIME_ORDERING, so the newest write must win.
+    // With no merge mode set, Java infers COMMIT_TIME_ORDERING from the 0.x default payload
+    // class even when a precombine field is configured.
     let dir = tempdir().unwrap();
     Table::create(dir.path().to_str().unwrap())
         .with_table_name("t")
@@ -1482,11 +1467,8 @@ fn ordered_flagged_rows(batches: &[RecordBatch]) -> Vec<(String, i64, i64, bool)
     rows
 }
 
-/// Copy-on-write event-time upserts into a group where most stored rows are
-/// untouched: each touched key resolves by ordering value (ties go to the
-/// incoming row), a winning delete marker removes the row, in-batch duplicates
-/// keep the highest ordering value, untouched rows pass through, and a partial
-/// update without the ordering field wins as under commit-time ordering.
+/// Ties on the ordering value go to the incoming row, and a partial update without the
+/// ordering field wins as under commit-time ordering.
 #[tokio::test]
 async fn test_cow_event_time_upsert_merges_only_touched_keys() {
     let dir = tempdir().unwrap();
@@ -1613,9 +1595,8 @@ async fn test_cow_upsert_natural_delete_applies_and_stale_upsert_skips_rewrite()
     );
 }
 
-/// File group reader version 1 returns rows marked deleted, so merge-on-read
-/// writes that persist what the reader merged refuse it before they touch the
-/// timeline. Keyed writes, which only append to the logs, still run.
+/// File group reader version 1 returns rows marked deleted, so writes that persist merged rows
+/// refuse it. Keyed writes only append to the logs and still run.
 #[tokio::test]
 async fn test_mor_writes_of_merged_rows_refuse_reader_version_one() {
     let dir = tempdir().unwrap();
@@ -2379,9 +2360,8 @@ async fn test_input_meta_columns_are_replaced() {
     }
 }
 
-/// An upsert whose input carries `_hoodie_record_key` and repeats a key keeps
-/// the last occurrence, and the keys derived for the rows it keeps locate them
-/// on the next upsert.
+/// The last occurrence wins, and the keys derived for the rows kept locate them on the next
+/// upsert.
 #[tokio::test]
 async fn test_upsert_dedupes_input_that_carries_record_keys() {
     let keyed = |rows: Vec<(&str, i64)>| {
@@ -2440,10 +2420,8 @@ async fn test_upsert_dedupes_input_that_carries_record_keys() {
     }
 }
 
-/// A merge-on-read upsert checks the partition value of only the rows its
-/// deduplication keeps: a Boolean value, which the key generator refuses, on
-/// a row a later duplicate replaces does not fail the write, and the winner's
-/// null value puts it in the default partition.
+/// The key generator refuses a Boolean partition value, and only the rows that deduplication
+/// keeps are checked.
 #[tokio::test]
 async fn test_mor_upsert_ignores_the_partition_value_of_a_replaced_duplicate() {
     let flagged = |rows: Vec<(&str, Option<bool>, i64)>| {
@@ -2581,9 +2559,8 @@ async fn test_upsert_rejects_batches_with_differing_schemas() {
     }
 }
 
-/// Rows written into a merge-on-read log file carry the file group id in
-/// `_hoodie_file_name`, as Java's append handle writes them; Spark SQL derives
-/// the record location from it.
+/// Log rows carry the file group id in `_hoodie_file_name`, as Java's `HoodieAppendHandle`
+/// writes them.
 #[tokio::test]
 async fn test_mor_log_rows_name_their_file_group() {
     let dir = tempdir().unwrap();
@@ -2682,9 +2659,8 @@ async fn test_cow_write_stats_count_per_file() {
     );
 }
 
-/// Prepare two valid COW file groups with the same file id in different
-/// partitions. The writer generates unique UUIDs, so adjust one base file
-/// and its commit metadata to represent a table produced by another writer.
+/// Two COW file groups with the same file id in different partitions, as another writer may
+/// produce: this writer's ids are unique, so one base file and its commit stat are rewritten.
 async fn cow_table_with_shared_file_id(dir: &std::path::Path) -> (Table, String) {
     use hudi_core::metadata::commit::HoodieCommitMetadata;
     use parquet::arrow::ArrowWriter;
@@ -3256,7 +3232,7 @@ async fn test_delete_by_record_key_equality_routes_keyed_path() {
     let deleted = table.delete("_hoodie_record_key = 'a'").await.unwrap();
     assert_eq!(deleted.num_deletes, 1);
     // Delete-all keeps an empty base slice under the same file group (commit, not
-    // replacecommit), so read may return empty batches — assert on row content.
+    // replacecommit), so read may return empty batches: assert on row content.
     assert_eq!(
         rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
         Vec::<(String, i64)>::new()
@@ -3390,7 +3366,7 @@ async fn test_mor_update_by_filter() {
 
 #[tokio::test]
 async fn test_partitioned_cow_filter_delete_by_record_key() {
-    // P0-5: empty partition_path from filter must still delete via key-only match.
+    // Empty partition_path from filter must still delete via key-only match.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3414,7 +3390,7 @@ async fn test_partitioned_cow_filter_delete_by_record_key() {
 
 #[tokio::test]
 async fn test_append_rejects_schema_mismatch() {
-    // P0-8: divergent append schema must error, not silently rewrite commit schema.
+    // Divergent append schema must error, not silently rewrite commit schema.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3461,7 +3437,7 @@ async fn test_default_create_uses_commit_time_merge_mode() {
 
 #[tokio::test]
 async fn test_auto_keys_unique_across_size_split_chunks() {
-    // P0-4: auto keys must not restart per size-split chunk within a commit.
+    // Auto keys must not restart per size-split chunk within a commit.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3494,11 +3470,8 @@ async fn test_auto_keys_unique_across_size_split_chunks() {
     assert_eq!(seen.len(), 4);
 }
 
-/// An append of several batches whose rows interleave partitions, split into
-/// files that straddle batch boundaries, stamps each row with its own key,
-/// partition, file and a sequence number unique in the commit, and the record
-/// index locates every key in the file group holding it. With auto keys, each
-/// row's key is its sequence number, as in Java.
+/// Files straddle batch boundaries here, and the record index must locate every key in the
+/// file holding it. An auto key is the row's sequence number, as in Java.
 #[tokio::test]
 async fn test_append_of_interleaved_batches_stamps_each_row_with_its_own_keys() {
     for auto_keys in [false, true] {
@@ -3671,7 +3644,7 @@ async fn test_auto_keys_unique_across_overwrite_batches() {
 
 #[tokio::test]
 async fn test_cow_delete_then_rli_lookup_misses_deleted_key() {
-    // P0-1: RLI deletes must not poison subsequent index lookups.
+    // RLI deletes must not poison subsequent index lookups.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3730,7 +3703,7 @@ async fn test_cow_delete_then_rli_lookup_misses_deleted_key() {
 
 #[tokio::test]
 async fn test_mor_delete_then_upsert_same_key_visible() {
-    // P0-7: delete orderingVal must not permanently shadow a later upsert.
+    // Delete orderingVal must not permanently shadow a later upsert.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3746,11 +3719,8 @@ async fn test_mor_delete_then_upsert_same_key_visible() {
         .await
         .unwrap();
     table.delete("id = 'a'").await.unwrap();
-    // The re-insert's ordering value must beat the deleted row's (20 > 10):
-    // under event-time ordering a late-arriving upsert loses to the base
-    // record even across a delete (the tombstone is consumed in the log
-    // buffer and the base wins the final merge — Java
-    // `BufferedRecordMergerFactory` semantics).
+    // The value must beat the base row's (20 > 10): the upsert replaces the delete in the log
+    // buffer, so a lower value would then lose to the base row.
     table
         .upsert([ordered_batch(vec![("a", 2, 20)])])
         .await
@@ -3873,10 +3843,8 @@ async fn test_mor_dynamic_partition_overwrite() {
 
 #[tokio::test]
 async fn test_cow_delete_emptying_one_group_writes_empty_base() {
-    // Regression: a delete that empties one file group while another affected
-    // group keeps rows must still write an empty base for the emptied group.
-    // Without it the old base stays the group's latest slice and the deleted
-    // row resurfaces on a fresh table open.
+    // Without an empty base file for the emptied group, its old base file stays the latest slice
+    // and the deleted row comes back on a fresh open.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -3932,9 +3900,7 @@ async fn test_cow_delete_emptying_one_group_writes_empty_base() {
     );
 }
 
-/// P1-2: an expression delete must rewrite ONLY the file groups holding
-/// matching rows — file groups in other partitions keep their base files
-/// byte-identical (no whole-table rewrite).
+/// File groups without a matching row get no new base file.
 #[tokio::test]
 async fn test_expression_delete_rewrites_only_affected_file_groups() {
     let dir = tempdir().unwrap();
@@ -3985,9 +3951,8 @@ async fn test_expression_delete_rewrites_only_affected_file_groups() {
     assert_eq!(total, 3);
 }
 
-/// Data-column filters on an MDT-stats-enabled table go through MDT
-/// column_stats pruning (no parquet footer reads) and must return exactly the
-/// matching rows — including from files whose ranges straddle the predicate.
+/// Checks the rows returned when column stats are in the metadata table, not that files were
+/// skipped.
 #[tokio::test]
 async fn test_read_filter_prunes_via_mdt_column_stats() {
     let dir = tempdir().unwrap();
@@ -4036,10 +4001,7 @@ async fn test_read_filter_prunes_via_mdt_column_stats() {
     assert!(rows.is_empty());
 }
 
-/// Merged files must carry their own name in `_hoodie_file_name`, and an
-/// UPDATE must re-stamp `_hoodie_commit_time` ONLY on the rows it changed —
-/// untouched rows keep their original commit lineage (incremental queries
-/// depend on it).
+/// Rows an update does not change keep their commit time, which incremental queries depend on.
 #[tokio::test]
 async fn test_merge_stamps_file_name_and_only_matched_commit_times() {
     let dir = tempdir().unwrap();
@@ -4235,7 +4197,7 @@ async fn test_mor_unsupported_verbs_error_clearly() {
         .count();
     assert_eq!(commits_before, commits_after, "zero-match must not commit");
 
-    // Dynamic partition overwrite requires a partitioned table — and the
+    // Dynamic partition overwrite requires a partitioned table, and the
     // error must not leave a pending instant behind.
     let err = table
         .dynamic_partition_overwrite([ordered_batch(vec![("z2", 10, 10)])])
@@ -4251,16 +4213,10 @@ async fn test_mor_unsupported_verbs_error_clearly() {
     );
 }
 
-/// Update-partition-path: upserting a key with a changed partition value must
-/// MOVE the row — visible in the new partition, gone from the old, with
-/// partition column and path in agreement. (Regression: the row used to stay
-/// physically in the old partition with new-partition values, unreachable
-/// from either partition filter.)
 #[tokio::test]
 async fn test_stale_partition_move_rejected_by_event_time() {
-    // Java merges BEFORE deciding a partition move: a cross-partition update
-    // with a lower ordering value loses and must not destroy the newer row
-    // (HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded).
+    // The merge runs before the move is decided, as in Java's
+    // `HoodieIndexUtils#mergeForPartitionUpdatesAndDeletionsIfNeeded`.
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
         let dir = tempdir().unwrap();
         let mut table = Table::create(dir.path().to_str().unwrap())
@@ -4571,10 +4527,8 @@ async fn test_hoodie_is_deleted_column_is_data_not_meta() {
     }
 }
 
-/// An upserted row with `_hoodie_is_deleted = true` is a delete when it wins
-/// the merge: the row disappears and the record index forgets the key. A
-/// flagged row for a new key writes nothing, a flagged partition move only
-/// deletes, and a stale flagged row loses to the stored row.
+/// A flagged row is a delete only when it wins the merge. For a new key it writes nothing, and
+/// with a changed partition it only deletes the stored row.
 #[tokio::test]
 async fn test_upsert_hoodie_is_deleted_removes_row_and_index_entry() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
@@ -5223,9 +5177,8 @@ async fn test_complex_key_generator_encodes_single_key_field() {
     }
 }
 
-/// Upserts locate stored rows by their encoded complex record key: a flagged
-/// row deletes, a stale flagged row loses, a flagged move only deletes, and a
-/// stale move keeps the stored row, with the same counts as a simple key.
+/// A complex key must match stored rows and count updates, inserts and deletes as a simple key
+/// does.
 #[tokio::test]
 async fn test_complex_key_upsert_matches_stored_rows() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
@@ -5298,9 +5251,8 @@ async fn test_complex_key_upsert_matches_stored_rows() {
     }
 }
 
-/// Below table version 9 a declared complex key generator with one record key
-/// field may have stored bare keys, so writes are refused (Java
-/// `validateAgainstTableProperties`) until the validation is turned off.
+/// Below table version 9 a table with this setup may hold bare keys, so writes are refused, as in
+/// Java's `BaseHoodieWriteClient#validateAgainstTableProperties`.
 #[tokio::test]
 async fn test_tv8_complex_key_generator_with_single_key_field_requires_opt_out() {
     let cases = [
@@ -5361,9 +5313,8 @@ async fn test_tv8_complex_key_generator_with_single_key_field_requires_opt_out()
     }
 }
 
-/// Java refuses to write a table version 8 table whose single record key and
-/// several partition fields make it a complex key generator table, so such a
-/// table is not created unless the validation is turned off.
+/// One record key with several partition fields implies the complex key generator, which Java
+/// refuses to write at table version 8 without the opt-out.
 #[tokio::test]
 async fn test_tv8_create_with_single_key_and_partition_fields_requires_opt_out() {
     let dir = tempdir().unwrap();
@@ -5533,10 +5484,8 @@ async fn test_empty_record_key_rejected() {
     );
 }
 
-/// The writer writes Parquet base files only, which a Lance table never lists,
-/// so every write verb is refused before it requests an instant, on COW and on
-/// MOR, and the table reads as it did. Reading the Lance fixtures needs the
-/// `lance` feature.
+/// A Lance table never lists Parquet base files, the only kind this writer produces, so its
+/// writes are refused before an instant is requested.
 #[cfg(feature = "lance")]
 #[tokio::test]
 async fn writes_to_a_lance_table_are_refused() {
@@ -5615,9 +5564,8 @@ fn hoodie_listing(base_path: &str) -> Vec<String> {
     listed
 }
 
-/// Spark writes its metadata table files with the `_hoodie_*` meta fields, and
-/// readers merge a metadata file slice to its base file's schema, so rs blocks
-/// appended to Spark's base files must carry those fields too.
+/// The fixture's metadata table files are Spark-written with `_hoodie_*` meta fields. A slice
+/// merges to its base file's schema, so appended blocks must carry those fields too.
 #[tokio::test]
 async fn upserts_into_spark_written_table_read_through_metadata_table() {
     let data_rows = |batches: Vec<RecordBatch>| -> RecordBatch {
@@ -5723,10 +5671,8 @@ fn base_file_footers(dir: &std::path::Path) -> Vec<(HashMap<String, String>, Vec
     footers
 }
 
-/// With the bloom filter enabled, every base file carries the footer Java's
-/// bloom index reads: the bloom filter at Java's default sizing holding every
-/// record key, its type code, and the record key range, which an empty file
-/// leaves out.
+/// The footer is what Java's bloom index reads, with the filter at Java's default sizing. An
+/// empty file has no record key range.
 #[tokio::test]
 async fn test_base_file_footer_carries_bloom_filter_and_key_range() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
@@ -5936,9 +5882,8 @@ async fn test_cow_upsert_and_delete_without_meta_fields() {
     }
 }
 
-/// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
-/// before an instant is requested: the merge would resolve to append-only and
-/// let an older row replace a newer one.
+/// Without meta fields the merge resolves to append-only, which would let an older row replace
+/// a newer one.
 #[tokio::test]
 async fn test_cow_upsert_without_meta_fields_refuses_event_time_ordering() {
     let path = hudi_test::SampleTable::V8SimplekeygenHivestyleNoMetafields.path_to_cow_fresh();
@@ -6017,9 +5962,8 @@ async fn test_create_refuses_ordering_fields_without_meta_fields() {
     assert!(!dir.path().join(".hoodie").exists());
 }
 
-/// A table without meta fields whose merge mode cannot be resolved, such as
-/// one naming a custom merger only by its strategy id, refuses upserts rather
-/// than merging them as last write wins.
+/// A custom merger named only by its strategy id leaves the merge mode unresolved, which must
+/// not run as last write wins.
 #[tokio::test]
 async fn test_cow_upsert_without_meta_fields_refuses_unresolved_merge_mode() {
     let dir = tempdir().unwrap();
@@ -6394,9 +6338,8 @@ async fn test_update_on_non_key_column_changes_only_matched_copies_of_the_key() 
     }
 }
 
-/// Archival must keep at least one commit and trigger at or above the count
-/// it trims to. Create refuses any other range before writing, and a write
-/// opened with one fails before it starts.
+/// Archival must keep at least one commit, and its trigger must not be below the count it trims
+/// to.
 #[tokio::test]
 async fn test_invalid_archival_keep_range_is_rejected() {
     for (min, max) in [("0", "2"), ("4", "3"), ("x", "30")] {
@@ -6527,10 +6470,8 @@ async fn test_commit_seqno_uses_java_form() {
     );
 }
 
-/// Merge-on-read reads that project away the columns the merge decides on.
-/// `FileGroupReaderVersion` 2 is the reader that narrows the base file read to
-/// the projection; it must still read the ordering field and delete markers
-/// to merge.
+/// Reader version 2 narrows the base file read to the projection, so it must add back the
+/// ordering field and delete markers to merge.
 fn projected_v2_options() -> ReadOptions {
     ReadOptions::new()
         .with_hudi_option("hoodie.read.file.group.reader.version", "2")
@@ -6549,10 +6490,8 @@ fn assert_projected_to_id_and_value(batches: &[RecordBatch]) {
     }
 }
 
-/// A projection without the ordering field or `_hoodie_is_deleted` still
-/// merges by event time and still drops deleted rows: a stale update loses,
-/// a newer one wins, a newer delete removes the row and a stale delete does
-/// not.
+/// The merge still uses the ordering field and `_hoodie_is_deleted` when the projection leaves
+/// them out.
 #[tokio::test]
 async fn test_merge_on_read_projection_without_ordering_or_delete_columns() {
     let dir = tempdir().unwrap();
@@ -6622,9 +6561,7 @@ fn ordered_op_batch(rows: Vec<(&str, i64, i64, &str)>) -> RecordBatch {
     .unwrap()
 }
 
-/// A custom delete marker (`hoodie.payload.delete.field` /
-/// `hoodie.payload.delete.marker`) still deletes when the projection leaves
-/// its field out.
+/// The custom delete marker still deletes when the projection leaves its field out.
 #[tokio::test]
 async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
     let dir = tempdir().unwrap();
@@ -6676,11 +6613,8 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
     assert_eq!(rows_by_id(&projected), expected);
 }
 
-/// A custom delete marker with only one of `hoodie.payload.delete.field` and
-/// `hoodie.payload.delete.marker` set is refused when the table is created,
-/// read or written, as Java refuses it, rather than ignored with the rows meant
-/// as deletes left visible. A table that already holds half of one still opens
-/// and can be inspected, as in Java.
+/// Ignoring half a marker would leave rows meant as deletes visible, so create, reads and writes
+/// refuse it, as Java does. A table that already holds one still opens.
 #[tokio::test]
 async fn test_half_configured_custom_delete_marker_is_refused() {
     let dir = tempdir().unwrap();
@@ -6782,9 +6716,8 @@ async fn test_half_configured_custom_delete_marker_is_refused() {
         vec![("a".to_string(), 10), ("b".to_string(), 2)]
     );
 
-    // Append dispatches a version 6 table to its own path before the checks
-    // every other write takes, so it must refuse half a marker there too,
-    // before writing any file or pending commit.
+    // Append sends a version 6 table down its own path before the checks other writes take, so
+    // that path is covered here.
     for (key, value) in [
         ("hoodie.payload.delete.field", "op"),
         ("hoodie.payload.delete.marker", "D"),
@@ -6895,10 +6828,8 @@ async fn create_nested_ordering_table(base_uri: &str, table_type: TableTypeValue
         .unwrap()
 }
 
-/// A merge-on-read snapshot orders a log record against the base row by a
-/// nested ordering field, on both readers. A delete block, which this writer
-/// gives the default ordering value, applies; version 1 finds that block's
-/// ordering column under the field's full dotted name.
+/// The delete block has the default ordering value, and reader version 1 finds its ordering
+/// column under the field's full dotted name.
 #[tokio::test]
 async fn test_merge_on_read_orders_by_nested_ordering_field() {
     let dir = tempdir().unwrap();
@@ -6947,9 +6878,8 @@ async fn test_merge_on_read_orders_by_nested_ordering_field() {
     }
 }
 
-/// An upsert orders by a nested ordering field like a top-level one: among
-/// duplicate keys in the incoming batch, and, on copy-on-write, against the
-/// stored row.
+/// The nested field orders duplicate keys within the batch and incoming rows against the stored
+/// row.
 #[tokio::test]
 async fn test_upsert_orders_by_nested_ordering_field() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
@@ -6979,9 +6909,8 @@ async fn test_upsert_orders_by_nested_ordering_field() {
     }
 }
 
-/// A partial upsert that updates the struct holding the ordering field sets
-/// that field, so it merges by event time; one that leaves the struct out
-/// merges by commit time and keeps the stored ordering value.
+/// Updating the struct sets the ordering field inside it. Leaving the struct out merges by
+/// commit time.
 #[tokio::test]
 async fn test_partial_upsert_orders_by_nested_ordering_field_when_setting_its_struct() {
     let dir = tempdir().unwrap();
@@ -7111,9 +7040,8 @@ async fn writes_to_a_metadata_only_bootstrap_skeleton_are_refused_before_fencing
     }
 }
 
-/// Filters joining two comparisons. Each used to parse as one comparison whose value
-/// swallowed the rest, so `id != a AND value > 3` compared `id` with `a AND value > 3` and
-/// matched every row.
+/// Filters joining two comparisons, which must not parse as one comparison whose value holds
+/// the rest.
 const COMPOUND_FILTERS: [&str; 5] = [
     "id != a AND value > 3",
     "id != a && value > 3",
@@ -7185,9 +7113,7 @@ async fn test_update_refuses_compound_filter_and_updates_nothing() {
     }
 }
 
-/// On a table that does not populate meta fields, a delete or update filtering on a
-/// `_hoodie_*` column is refused rather than matching every row, as no file has the
-/// column.
+/// No file has the `_hoodie_*` column, so the filter is refused rather than matching every row.
 #[tokio::test]
 async fn test_cow_filter_on_meta_field_refused_without_meta_fields() {
     let dir = tempdir().unwrap();

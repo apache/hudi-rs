@@ -69,9 +69,8 @@ async fn create_partitioned(dir: &Path) -> Table {
         .unwrap()
 }
 
-/// Fabricate a crashed write at `ts`: fencing files, timeline-server-based
-/// markers, a partial data file, and (optionally) a completed-but-orphaned MDT
-/// deltacommit with an instant-named MDT log file.
+/// Fabricates a crashed write at `ts`: fencing files, markers in the timeline-server-based format,
+/// a partial data file and, optionally, a completed MDT deltacommit with its log file.
 fn fabricate_crashed_write(dir: &Path, ts: &str, with_mdt_orphan: bool) -> String {
     let timeline = dir.join(".hoodie/timeline");
     std::fs::write(timeline.join(format!("{ts}.commit.requested")), b"").unwrap();
@@ -274,10 +273,8 @@ fn completed_rollbacks(timeline: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A data file the rollback cannot delete must fail the rollback: completing
-/// it removes the failed instant's fencing files, after which archival would
-/// make the surviving file read as committed. The rollback is retried by the
-/// next write once the delete succeeds.
+/// Completing the rollback would remove the failed instant's fencing files, and archival would
+/// then make the surviving file read as committed.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_rollback_fails_when_data_file_delete_fails() {
@@ -381,9 +378,8 @@ async fn test_rollback_fails_when_orphan_mdt_delete_fails() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 }
 
-/// A failed write whose completed MDT deltacommit a later MDT compaction
-/// folded in is not rolled back (Java `validateRollback`): the write stays
-/// pending, and reads stay correct after archival passes it.
+/// Java's `HoodieBackedTableMetadataWriter#validateRollback` refuses this rollback too. The write
+/// stays pending and its rows stay invisible.
 #[tokio::test]
 async fn test_rollback_refused_once_mdt_compaction_folded_the_write_in() {
     let dir = tempdir().unwrap();
@@ -446,9 +442,8 @@ async fn test_rollback_refused_once_mdt_compaction_folded_the_write_in() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 }
 
-/// An MDT partition the rollback cannot list may hold the failed instant's
-/// log blocks; completing the rollback would delete the orphan deltacommit
-/// and leave those blocks to read as valid.
+/// A partition that cannot be listed may hold the failed instant's log blocks, which would read
+/// as valid once the orphan deltacommit is gone.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_rollback_fails_when_mdt_partition_listing_fails() {
@@ -521,10 +516,8 @@ fn absolute(table: &Table, relative: &str) -> String {
     )
 }
 
-/// The plan follows Java's table-version-8 marker-based shape, which Spark
-/// re-executes when it finds the rollback pending: one request per marker,
-/// absolute paths in `filesToBeDeleted` (log files included), an empty
-/// `logBlocksToBeDeleted`, and the file id and failed instant filled in.
+/// Spark re-executes a pending plan, so it must have Java's table version 8 shape: one request
+/// per marker, absolute paths and an empty `logBlocksToBeDeleted`.
 #[tokio::test]
 async fn test_rollback_plan_matches_java_v8_marker_based_shape() {
     let dir = tempdir().unwrap();
@@ -615,9 +608,8 @@ async fn test_rollback_plan_matches_java_v8_marker_based_shape() {
     );
 }
 
-/// Fabricates the state a crash leaves after the rollback plan of a failed
-/// write is persisted: the failed write (unless `target_unfenced`) plus
-/// `{rollback_ts}.rollback.requested|inflight` carrying a v8 plan.
+/// Fabricates a crash after the rollback plan of a failed write was stored. `target_unfenced`
+/// removes the failed write's fencing files.
 fn fabricate_pending_rollback(
     table: &Table,
     dir: &Path,
@@ -712,9 +704,7 @@ async fn test_pending_rollback_deletes_java_plan_paths_with_special_characters()
     assert!(!partial.exists(), "the planned file must be deleted");
 }
 
-/// A rollback left pending by a crash is completed by the next write on its
-/// own instant, as Java resumes it, instead of a second rollback being
-/// minted while the first stays pending forever.
+/// The pending rollback completes on its own instant, as in Java, and no second one is planned.
 #[tokio::test]
 async fn test_pending_rollback_resumed_by_next_write() {
     let dir = tempdir().unwrap();
@@ -843,9 +833,8 @@ async fn test_inflight_rollback_without_readable_plan_is_skipped() {
     }
 }
 
-/// Java reverts a completed target to inflight before deleting its files,
-/// which this writer does not do; resuming such a rollback here would delete
-/// committed files under a commit that stays published.
+/// Resuming would delete committed files under a published commit: Java first reverts the target
+/// to inflight, which this writer does not do.
 #[tokio::test]
 async fn test_pending_rollback_of_completed_instant_is_refused() {
     let dir = tempdir().unwrap();
@@ -930,10 +919,8 @@ fn write_raw_properties(dir: &Path, props: &[&str]) {
     std::fs::write(hoodie.join("hoodie.properties"), props.join("\n") + "\n").unwrap();
 }
 
-/// Regression: opening a tv8 table with `SkipConfigValidation` and layout 1
-/// must still be refused before eager rollback runs, instead of falling into
-/// a layout-1 rollback completion that writes `{rb}_{rb}.rollback` (Java's
-/// layout-1 timeline has no completion timestamps and expects `{rb}.rollback`).
+/// `SkipConfigValidation` lets a version 8 table with layout 1 open. Its timeline has no
+/// completion times, so a rollback would complete under a name that layout does not use.
 #[tokio::test]
 async fn test_write_refuses_layout_1_table_before_rollback() {
     let dir = tempdir().unwrap();
@@ -984,10 +971,8 @@ async fn test_write_refuses_layout_1_table_before_rollback() {
     );
 }
 
-/// Regression: compaction runs through `reload_timeline_for_compaction`, so a
-/// tv8 MOR table opened with `SkipConfigValidation` and layout 1 with a pending
-/// hudi-rs compaction must be refused before `rollback_pending_compactions`
-/// touches the timeline.
+/// Compaction reloads the timeline through its own path, `reload_timeline_for_compaction`, which
+/// must refuse the table before it rolls back a pending compaction.
 #[tokio::test]
 async fn test_compaction_refuses_layout_1_table_before_rollback() {
     let dir = tempdir().unwrap();
@@ -1053,11 +1038,8 @@ async fn test_compaction_refuses_layout_1_table_before_rollback() {
     );
 }
 
-/// Regression: under `SkipConfigValidation`, `TimelineBuilder` defaults a tv8
-/// table without `hoodie.timeline.layout.version` to layout 2 (listing
-/// `.hoodie/timeline/`), whereas `is_layout_two` evaluates to `false` and
-/// treats the table as layout 1. Writes must fail with `ConfigError::NotFound`
-/// before eager rollback runs.
+/// Without the layout version `TimelineBuilder` assumes layout 2 at table version 8, while the
+/// writer's `is_layout_two` returns false, so writes must fail first.
 #[tokio::test]
 async fn test_write_refuses_missing_layout_version_before_rollback() {
     let dir = tempdir().unwrap();
@@ -1112,9 +1094,8 @@ async fn test_write_refuses_missing_layout_version_before_rollback() {
     );
 }
 
-/// Regression: under `SkipConfigValidation`, omitting `hoodie.table.version`
-/// on a non-append write verb (`upsert`) must return `ConfigError::NotFound`
-/// before rollback runs instead of panicking in `get_or_default`.
+/// `SkipConfigValidation` lets a table without `hoodie.table.version` open, so the write must
+/// return an error rather than panic.
 #[tokio::test]
 async fn test_write_refuses_missing_table_version_before_rollback() {
     let dir = tempdir().unwrap();

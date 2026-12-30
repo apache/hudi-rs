@@ -53,9 +53,8 @@ async fn test_variant_table_scan_preserves_values_and_extensions() {
     }
 }
 
-/// Every base file of `variant_shredded_cow` shreds `v`, which DataFusion's parquet
-/// source cannot cast to the table type; the scan must return the values the core
-/// reader rebuilds.
+/// Every base file here shreds `v`, which DataFusion's parquet source cannot cast to the table
+/// type.
 #[tokio::test]
 async fn test_shredded_variant_scan_matches_the_core_reader() {
     let root = variant_table_path("variant_shredded_cow");

@@ -62,10 +62,8 @@ async fn query_str_col(ctx: &SessionContext, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Verify records for partitioned tables (simple/complex keygen, by region).
-///
-/// After: 8 inserts, 2 updates, 2 deletes, INSERT OVERWRITE eu, 4 inserts,
-/// compaction (MOR) + clustering, 2 inserts → 12 surviving rows.
+/// Checks the 12 rows left in the region-partitioned tables after updates, deletes, an INSERT
+/// OVERWRITE of `eu`, compaction (MOR) and clustering.
 pub async fn verify_partitioned_records(ctx: &SessionContext) {
     let txn_ids = query_str_col(ctx, "SELECT txn_id FROM txns ORDER BY txn_id").await;
     assert_eq!(txn_ids, EXPECTED_PARTITIONED_TXN_IDS);
@@ -110,11 +108,8 @@ pub async fn verify_partitioned_records(ctx: &SessionContext) {
     assert_eq!(apac_ids, ["TXN-007", "TXN-008", "TXN-015", "TXN-016"]);
 }
 
-/// Verify records for non-partitioned tables.
-///
-/// After: 8 inserts, 2 updates, 2 deletes, 8 more inserts,
-/// compaction (MOR) + clustering → 14 surviving rows.
-/// (No INSERT OVERWRITE, so TXN-004/006/009/010 survive.)
+/// Checks the 14 rows left in the non-partitioned tables. They have no INSERT OVERWRITE, so
+/// TXN-004/006/009/010 remain.
 pub async fn verify_nonpart_records(ctx: &SessionContext) {
     let txn_ids = query_str_col(ctx, "SELECT txn_id FROM txns ORDER BY txn_id").await;
     assert_eq!(txn_ids, EXPECTED_NONPART_TXN_IDS);
@@ -179,12 +174,8 @@ pub async fn verify_v9_txns_table(table: &SampleTable, cow: bool, partitioned: b
     }
 }
 
-/// Verify v9 txns MOR tables in snapshot mode.
-///
-/// These fixtures currently have the same surviving rows in snapshot and
-/// read-optimized mode: compaction and clustering materialize the update/delete
-/// history into base files, and the post-clustering inserts are base-file
-/// records rather than log-only records.
+/// Checks the v9 txns MOR tables in snapshot mode. The rows equal the read-optimized ones,
+/// because compaction and clustering moved every logged change into base files.
 pub async fn verify_v9_txns_table_snapshot(table: &SampleTable, partitioned: bool) {
     let ctx = SessionContext::new();
     register_v9_table(&ctx, table, false, false).await;

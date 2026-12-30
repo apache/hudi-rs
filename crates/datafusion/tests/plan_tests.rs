@@ -37,9 +37,7 @@ use hudi_datafusion::{HudiDataSource, HudiTableFactory};
 use hudi_test::util::{explain_physical_plan, get_bool_column, get_i32_column, get_str_column};
 use hudi_test::{SampleTable, assert_arrow_field_names_eq};
 
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
 async fn create_test_session() -> SessionContext {
     let config = SessionConfig::new()
@@ -47,11 +45,8 @@ async fn create_test_session() -> SessionContext {
             "datafusion.sql_parser.enable_ident_normalization",
             &ScalarValue::from(false),
         )
-        // The plan assertions below check how the provider buckets file slices
-        // under `hoodie.read.input.partitions`. DataFusion may then split those
-        // groups further for parallelism once they pass
-        // `repartition_file_min_size` (1 MiB since DataFusion 55), which the
-        // fixtures do, so that pass is turned off to keep the groups visible.
+        // Stops DataFusion from splitting the scan's file groups further, so the plan shows the
+        // groups that `hoodie.read.input.partitions` asked for.
         .set(
             "datafusion.optimizer.repartition_file_scans",
             &ScalarValue::from(false),
@@ -158,12 +153,8 @@ async fn verify_plan(
         plan.contains("SortExec: TopK(fetch=10)"),
         "Plan should contain TopK sort"
     );
-    // The struct field access and the base columns are pushed into the Parquet
-    // source's projection rather than planned as a standalone scan; the
-    // optimizer computes the struct access under an extracted name inside the
-    // scan and an outer projection restores the user-facing alias. Reading the
-    // scan's own column list is what makes this catch a scan that stopped
-    // projecting.
+    // The struct field access and the base columns are pushed into the scan's projection, so a
+    // scan that stops projecting fails here.
     let projection = scan_projection(&plan);
     assert!(
         projection.contains("get_field(structField@") && projection.contains("id, name, isActive"),
@@ -192,20 +183,14 @@ fn scan_projection(plan: &str) -> &str {
     scan_attribute(plan, "projection=[", "], file_type=")
 }
 
-/// The predicate the scan evaluates per row, which it renders as `, predicate=`.
-///
-/// The scan also renders a `, pruning_predicate=` derived from that one, and a
-/// bare substring search cannot tell the two apart. Only the former says what
-/// actually reached the source.
+/// The predicate the scan evaluates per row, rendered as `, predicate=`. The scan also renders a
+/// `, pruning_predicate=` derived from it.
 fn scan_predicate(plan: &str) -> &str {
     scan_attribute(plan, ", predicate=", ", pruning_predicate=")
 }
 
-/// The text between the scan's `start` marker and the `end` marker that follows it, or the
-/// rest of the plan when `end` is absent.
-///
-/// The search starts at the `DataSourceExec` node because operators above it, such as a
-/// `FilterExec`, can render the same markers.
+/// The text from `start` to `end`, or to the end of the plan, within the `DataSourceExec` node.
+/// Operators above that node, such as a `FilterExec`, can render the same markers.
 fn scan_attribute<'a>(plan: &'a str, start: &str, end: &str) -> &'a str {
     let scan = plan
         .split("DataSourceExec:")
@@ -244,9 +229,7 @@ async fn verify_data_with_replacecommits(ctx: &SessionContext, sql: &str, table_
     );
 }
 
-// ============================================================================
 // V6 Table Tests
-// ============================================================================
 
 mod v6_tests {
     use super::*;
@@ -356,9 +339,7 @@ mod v6_tests {
     }
 }
 
-// ============================================================================
 // V8 Table Tests
-// ============================================================================
 
 mod v8_tests {
     use super::*;
@@ -689,9 +670,7 @@ mod dispatch_tests {
     }
 }
 
-// ============================================================================
 // Lance Table Tests
-// ============================================================================
 
 #[cfg(feature = "lance")]
 mod lance_tests {
@@ -765,10 +744,8 @@ mod lance_tests {
 
     #[tokio::test]
     async fn test_datafusion_lance_cow_count_star_projection_elimination() {
-        // Regression test: DataFusion forwards `Some(vec![])` as the
-        // projection for COUNT(*). lance-file rejects zero-column
-        // projections, so the Lance reader must emit zero-column
-        // batches with the row count derived from metadata.
+        // DataFusion passes an empty projection for COUNT(*), which lance-file rejects, so the
+        // reader emits zero-column batches with the row count from metadata.
         let test_table = V9LanceNonpartitioned;
         let ctx = register_table_direct(&test_table, empty_options())
             .await

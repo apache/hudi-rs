@@ -16,10 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Integration tests for the statistics module.
-//!
-//! These tests generate Parquet files with known data, then verify that
-//! the statistics extraction correctly reads min/max values.
+//! Tests of the statistics extracted from Parquet files that are written with known data.
 
 use std::fs::File;
 use std::sync::Arc;

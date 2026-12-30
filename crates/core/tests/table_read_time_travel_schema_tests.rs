@@ -156,9 +156,8 @@ async fn two_commits(
     (dir, table, instants.try_into().unwrap())
 }
 
-/// A version 6 table, whose commit metadata is JSON, with a row appended for
-/// each of `edits`, which change what the commits recorded. `properties` are
-/// added to the table's own.
+/// A version 6 table, whose commit metadata is JSON, with one appended row per entry of `edits`,
+/// which change what the commits recorded. `properties` are added to the table's own.
 async fn commits(properties: &str, edits: &[Edit<'_>]) -> (TempDir, Table, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();

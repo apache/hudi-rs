@@ -30,13 +30,7 @@ pub struct Rusage {
     pub max_rss_kb: u64,
 }
 
-/// `ru_maxrss` in kilobytes, whichever unit the platform reports it in.
-///
-/// Linux documents the field as kilobytes; the BSDs, macOS included, report
-/// **bytes**. Reading it as kilobytes on macOS overstates peak RSS by 1024x,
-/// which silently turns a 21 MB process into a 21 GB one in the report. The
-/// units are a platform property, not a runtime one, so this is a `cfg`, not a
-/// probe.
+/// `ru_maxrss` in kilobytes: Linux reports it in kilobytes, macOS in bytes.
 fn max_rss_kb(ru_maxrss: i64) -> u64 {
     let raw = ru_maxrss.max(0) as u64;
     #[cfg(target_os = "macos")]
@@ -70,10 +64,7 @@ impl Rusage {
         }
     }
 
-    /// Per-iteration deltas: CPU time is the difference vs the `before`
-    /// snapshot; `max_rss_kb` is the absolute peak observed at `self`
-    /// (`ru_maxrss` is monotonic, so the after-snapshot value is the
-    /// high-water mark reached by the end of the iteration).
+    /// CPU time since `before`, and the absolute peak RSS at `self`, as `ru_maxrss` never falls.
     pub fn delta(&self, before: &Rusage) -> RusageDelta {
         RusageDelta {
             user_ms: self.user_ms.saturating_sub(before.user_ms),

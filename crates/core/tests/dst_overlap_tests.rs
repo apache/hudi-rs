@@ -53,11 +53,8 @@ async fn set_tz(tz: &str) {
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 }
 
-/// A UTC-7 summer time that ends, back to UTC-8, 30 minutes from now, so the current local
-/// time is inside the repeated hour.
-///
-/// `None` when the rule cannot be written that way: `J` days cannot name February 29, and an end
-/// early on January 1 leaves the current time before the summer time that starts the year.
+/// A UTC-7 summer time that ends in 30 minutes, so now is in the repeated hour. `None` on
+/// February 29, which `J` days cannot name, and early on January 1, before summer time starts.
 fn overlap_tz() -> Option<String> {
     let end = Utc::now().naive_utc() - Duration::hours(7) + Duration::minutes(30);
     let leap = end.date().leap_year();
@@ -159,11 +156,8 @@ async fn test_writes_in_the_repeated_local_hour() {
     }
     assert!(broken.is_empty(), "{broken:#?}");
 
-    // The second pass of the repeated hour: local time goes back. A fixed offset a few
-    // seconds ahead of the next one stands in for the change, so the next write's local
-    // time sorts below the commits just written. Instants order by their time strings, so
-    // its instant must still sort after them, or reads miss it. Both offsets are east of
-    // the summer time the writes above used, so only these 5 seconds have to pass.
+    // The clock goes back 5 seconds, and the next instant must still sort after the last commits.
+    // Neither offset is west of the UTC-7 used above, or a mint would wait out the difference.
     set_tz("<-065955>6:59:55").await;
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_str().unwrap();

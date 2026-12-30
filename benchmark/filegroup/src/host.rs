@@ -17,11 +17,8 @@
  * under the License.
  */
 
-//! Minimal host-contention pre-flight (minimal version).
-//!
-//! Reads `/proc/loadavg` and `/proc/meminfo` to snapshot host pressure before
-//! each measured iteration. No waiting/rerun loop yet — this only records the
-//! snapshot and flags a run `contended` when `load1 / nproc > LOAD_THRESHOLD`.
+//! Snapshots host load and free memory from `/proc` before each iteration, to flag a contended
+//! run. It does not wait for a quiet host or rerun.
 
 /// Fraction of cores above which a run is flagged `contended`.
 pub const LOAD_THRESHOLD: f64 = 0.5;

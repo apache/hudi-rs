@@ -205,9 +205,7 @@ fn dropped_partition_column_mor_table() -> hudi_test::FreshTable {
     table_path
 }
 
-// ============================================================================
 // COW tests
-// ============================================================================
 
 fn v9_txns_cases() -> [(SampleTable, bool); 6] {
     [
@@ -259,9 +257,7 @@ async fn test_cow_partition_not_in_preserves_literal_whitespace() {
     );
 }
 
-// ============================================================================
 // MOR tests (read-optimized mode, after compaction + clustering)
-// ============================================================================
 
 #[tokio::test]
 async fn test_v9_txns_mor_read_optimized_tables() {
@@ -270,9 +266,7 @@ async fn test_v9_txns_mor_read_optimized_tables() {
     }
 }
 
-// ============================================================================
 // MOR tests (snapshot mode, after compaction + clustering)
-// ============================================================================
 
 #[tokio::test]
 async fn test_v9_txns_mor_snapshot_simple_nometa() {
@@ -401,9 +395,8 @@ async fn test_lance_mor_snapshot_query_matches_core_log_merged_read() {
         "snapshot read should merge the active Lance MOR data log"
     );
 
-    // The archived fixture has one active data log, for rider-A. The later
-    // SQL delete operations are not present as active data-log delete blocks,
-    // so the merge-specific assertion here is the rider-A fare update.
+    // The fixture has one active data log, for rider-A. The later deletes are not in it as delete
+    // blocks, so the merge shows only in the rider-A fare.
     assert_eq!(uuid_fares_for_rider(&actual_rows, "rider-A"), vec![0.0]);
     assert_eq!(
         uuid_fares_for_rider(&read_optimized_rows, "rider-A"),
@@ -573,9 +566,8 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     assert_eq!(ro_rows, expected);
 }
 
-/// Partition pruning keeps the default partition for `city = ''`, and that
-/// partition also holds the rows whose `city` is NULL, so the equality must
-/// still be evaluated per row.
+/// Pruning keeps the default partition for `city = ''`. That partition also holds the rows whose
+/// `city` is NULL, so the equality must still be evaluated per row.
 #[tokio::test]
 async fn test_cow_partition_equality_filter_excludes_null_rows_in_default_partition() {
     let dir = tempfile::tempdir().unwrap();

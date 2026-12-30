@@ -91,10 +91,8 @@ fn fixed_batch(rows: &[(&str, f32)], version: i64) -> RecordBatch {
     .unwrap()
 }
 
-/// `(id, first embedding value)` for every row, sorted by id.
-///
-/// Read with both file group readers: version 1 takes each file's schema as it
-/// is, so it combines the files only when they all name the list item alike.
+/// `(id, first embedding value)` for every row, sorted by id. Reads with both reader versions:
+/// version 1 combines files only when they all name the list item alike.
 async fn read_embeddings(table: &Table) -> Vec<(String, f32)> {
     let v1 = read_embeddings_with(table, "1").await;
     assert_eq!(v1, read_embeddings_with(table, "2").await);
@@ -949,9 +947,8 @@ async fn test_append_struct_valued_maps_at_every_depth() {
     }
 }
 
-/// An upsert into a Spark-written table whose `mapField` is `map<string, struct<...>>`,
-/// carrying a map with Arrow's default field names, stores that map for its key and leaves
-/// every other key's map as Spark wrote it.
+/// The upserted map has Arrow's default field names, which differ from those in the map column
+/// Spark wrote.
 #[tokio::test]
 async fn test_upsert_into_spark_written_map_column() {
     use arrow::array::{Int32Array, MapArray, StructArray, UInt32Array};

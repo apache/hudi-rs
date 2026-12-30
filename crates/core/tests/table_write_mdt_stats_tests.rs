@@ -270,11 +270,8 @@ async fn test_bootstrap_layout_unpartitioned_drops_partition_stats() {
 
 #[tokio::test]
 async fn test_partition_stats_meta_columns_span_all_commits() {
-    // partition_stats must aggregate the always-indexed meta columns across
-    // ALL surviving files. Writers pass the raw user schema (no _hoodie_*
-    // fields); if that schema decided which columns to fetch for survivors,
-    // the aggregate would collapse onto the newest commit's files and Spark
-    // pruning would skip partitions that still hold matching rows.
+    // The writer passes the user schema, which has no `_hoodie_*` fields. If it chose the columns
+    // to read back, the aggregate would cover only the newest commit's files.
     let dir = tempdir().unwrap();
     let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
     table.append([batch(vec![("aaa", "sf", 1)])]).await.unwrap();
@@ -295,11 +292,8 @@ async fn test_partition_stats_meta_columns_span_all_commits() {
 
 #[tokio::test]
 async fn test_truncated_stats_stay_indexed_as_non_tight_bounds() {
-    // Parquet truncates long min/max (64 bytes by default), so the bounds are
-    // UNKNOWN. Publishing a live record with null min/max would read as
-    // "column is all nulls" and make data skipping prune a file that matches;
-    // omitting the record instead leaves the file in the reader's
-    // not-indexed rescue set.
+    // Parquet truncates a long min or max (64 bytes by default), the min downward and the max
+    // upward, so both stay valid bounds.
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path().to_str().unwrap())
         .with_table_name("trips")
@@ -324,10 +318,8 @@ async fn test_truncated_stats_stay_indexed_as_non_tight_bounds() {
         .await
         .unwrap();
 
-    // Truncated bounds are still valid bounds (parquet truncates min down and
-    // max up), so the record IS published — never tight — and pruning stays
-    // correct. Suppressing it instead would half-index the file, and Spark's
-    // rescue set is per file, not per column.
+    // The record is published, not left out: Spark's rescue set for files without stats is per
+    // file, not per column.
     let stats = read_stats_records(&table, dir.path(), "column_stats").await;
     let blob: Vec<_> = stats
         .values()
@@ -600,9 +592,8 @@ async fn test_dynamic_partition_overwrite_defers_deletes_and_tightens_stats() {
     assert_eq!(nyc_value.min_value, long_stat(7));
 }
 
-/// Merging a survivor's decoded stats with a new file's footer stats must
-/// compare timestamps by value: on tv8 a tz-less timestamp decodes back from
-/// the MDT as a UTC timestamp while the footer yields a local one.
+/// On table version 8 a timestamp without a zone decodes from the metadata table as UTC, while the
+/// footer gives a local one, so the merge must compare by value.
 #[tokio::test]
 async fn test_partition_stats_local_timestamp_merge_keeps_min_le_max() {
     use arrow_array::TimestampMicrosecondArray;
@@ -857,9 +848,8 @@ async fn test_staged_view_schema_is_normalized_for_column_stats_index() {
     }));
 }
 
-/// Spark lays out column_stats as log-only MDT file groups (no HFile base).
-/// The partition_stats recompute must still read the survivors' stats from
-/// those logs, or the tight bound it writes drops every earlier file.
+/// Spark lays out column_stats as log-only metadata file groups, so the recompute must read the
+/// stats of earlier files from logs.
 #[tokio::test]
 async fn test_partition_stats_recompute_reads_log_only_column_stats_groups() {
     for version in [8, 9] {

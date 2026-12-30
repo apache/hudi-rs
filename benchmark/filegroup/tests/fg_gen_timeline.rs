@@ -17,14 +17,8 @@
  * under the License.
  */
 
-//! The generated table must carry a timeline that a `Table` read accepts.
-//!
-//! A log block is gated on its own instant having completed. `fg-gen` writes its
-//! log blocks at an instant one day after the base commit, so without a matching
-//! delta commit the blocks are readable through a standalone `FileGroupReader`
-//! -- which has no timeline and admits everything -- and silently dropped by
-//! `Table::read`. A generator that produces a table the two paths disagree about
-//! makes every merge-on-read measurement taken on it meaningless.
+//! `fg-gen` writes log blocks one day after the base commit. Without a matching delta commit
+//! `Table::read` drops them, while a standalone `FileGroupReader` admits them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

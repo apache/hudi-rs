@@ -87,9 +87,8 @@ pub struct DataFusionConfig {
     /// Memory pool limit (e.g., "16g", "512m"); unlimited if not set.
     /// Handled specially because it requires creating a memory pool at runtime.
     pub memory_limit: Option<String>,
-    /// Additional DataFusion session config key-value pairs.
-    /// Keys use DataFusion's dotted config namespace (e.g., "datafusion.execution.target_partitions").
-    /// Values are passed directly to `SessionConfig::set()`.
+    /// Additional DataFusion session settings by dotted key, such as
+    /// `datafusion.execution.target_partitions`.
     #[serde(default, flatten)]
     pub settings: BTreeMap<String, String>,
 }
