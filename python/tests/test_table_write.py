@@ -765,6 +765,220 @@ def pandas():
     return pytest.importorskip("pandas")
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_avro_field_names(tmp_path, table_type):
+    path = str(tmp_path / "episodes")
+    options = {"hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"}
+    table = HudiTable.create(
+        path,
+        table_type=table_type,
+        record_key="episode__id",
+        partition_by="part__name",
+        ordering_fields="meta.ts",
+        hudi_options=options,
+    )
+
+    def row(ts):
+        # The ordering field is the struct child, not the literal column "meta.ts".
+        return pa.table(
+            {
+                "episode.id": ["a"],
+                "part/name": ["p"],
+                "meta.ts": [-ts],
+                "meta": [{"ts": ts, "sensor.id": "left"}],
+            }
+        )
+
+    # A renamed key on a new table needs no commit schema.
+    assert table.delete_records(pa.table({"episode.id": ["a"]})).num_deletes == 0
+    table.append(row(1))
+    table = HudiTable(path, options=options)
+    table.upsert(row(2))
+    read = pa.Table.from_batches(HudiTable(path).read())
+    assert read.select(
+        ["episode__id", "part__name", "meta__ts", "meta"]
+    ).to_pylist() == [
+        {
+            "episode__id": "a",
+            "part__name": "p",
+            "meta__ts": -2,
+            "meta": {"ts": 2, "sensor__id": "left"},
+        }
+    ]
+
+    # Missing a supplied partition field would turn this into a global delete.
+    other = pa.table({"episode__id": ["a"], "part/name": ["other"]})
+    assert table.delete_records(other).num_deletes == 0
+    assert table.delete_records(row(2)).num_deletes == 1
+
+
+def test_sanitize_avro_field_names_is_opt_in(tmp_path):
+    path = str(tmp_path / "t")
+    table = HudiTable.create(path, record_key="id")
+    data = pa.table({"id": ["a"], "observation.state": [3]})
+    with pytest.raises(HudiCoreError, match="not a legal Avro name"):
+        table.append(data)
+
+    table = HudiTable(
+        path,
+        options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+            "hoodie.streamer.source.sanitize.invalid.char.mask": "_",
+        },
+    )
+    table.append(data)
+    assert pa.Table.from_batches(table.read())["observation_state"].to_pylist() == [3]
+
+
+def test_sanitize_options_belong_to_the_writer(tmp_path):
+    path = tmp_path / "events"
+    enabled = "hoodie.streamer.source.sanitize.invalid.schema.field.names"
+    mask = "hoodie.streamer.source.sanitize.invalid.char.mask"
+    writer = HudiTable.create(
+        str(path), record_key="id", hudi_options={enabled: "true", mask: "_"}
+    )
+    data = pa.table({"id": ["a"], "sensor.id": [1]})
+    writer.append(data)
+    assert "sensor_id" in writer.get_schema().names
+    props = (path / ".hoodie" / "hoodie.properties").read_text()
+    assert enabled not in props and mask not in props
+    reopened = HudiTable(str(path), options={enabled: "false"})
+    assert "sensor_id" in reopened.get_schema().names
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_records_ignores_unrelated_expression(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"), record_key="id", partition_by="part", table_type=table_type
+    )
+    table.append(pa.table({"id": ["a"], "part": ["p"]}))
+    keys = pa.table({"id": ["a"], "count(1)": [1]})
+    assert table.delete_records(keys).num_deletes == 1
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_records_rejects_unrecognized_partition_name(tmp_path, table_type):
+    path = str(tmp_path / "t")
+    HudiTable.create(
+        path, record_key="id", partition_by="part__name", table_type=table_type
+    )
+    enabled = {"hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"}
+    table = HudiTable(path, options=enabled)
+    early_handle = HudiTable(path, options=enabled)
+    # The wrong mask "_" would turn the partition name into a real data column.
+    table.append(
+        pa.table(
+            {"id": ["a"], "part/name": ["p"], "part_name": ["x"], "sensor.id": [1]}
+        )
+    )
+    other = pa.table({"id": ["a"], "part/name": ["other"]})
+    assert table.delete_records(other).num_deletes == 0
+
+    mask = "hoodie.streamer.source.sanitize.invalid.char.mask"
+    for options in [{}, {**enabled, mask: "_"}, {**enabled, mask: "-"}]:
+        with pytest.raises(HudiCoreError, match="part/name"):
+            HudiTable(path, options=options).delete_records(other)
+
+    # A recognized data column can still accompany a key-only delete.
+    known = pa.table({"id": ["a"], "sensor.id": [1]})
+    assert early_handle.delete_records(known).num_deletes == 1
+
+
+def test_sanitize_rejects_renamed_ordering_field(tmp_path):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        record_key="id",
+        ordering_fields="meta.ts",
+        hudi_options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
+        },
+    )
+    with pytest.raises(HudiCoreError, match="ordering field 'meta.ts'"):
+        table.upsert(pa.table({"id": ["a"], "meta.ts": [5]}))
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+@pytest.mark.parametrize("ordering_field", ["meta.ts", "meta__ts"])
+def test_sanitize_ordering_field_across_batches(tmp_path, table_type, ordering_field):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields=ordering_field,
+        hudi_options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
+        },
+    )
+    rows = pa.record_batch({"id": ["a", "a"], "meta.ts": [5, 1]})
+    empty = rows.slice(0, 0).rename_columns(["id", "meta__ts"])
+    if ordering_field == "meta.ts":
+        with pytest.raises(
+            HudiCoreError, match=r"ordering field 'meta\.ts' is missing"
+        ):
+            table.upsert([empty, rows])
+        return
+    table.upsert([empty, rows])
+    assert pa.Table.from_batches(table.read())["meta__ts"].to_pylist() == [5]
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_upsert_read_batches_with_commit_time(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields="_hoodie_commit_time",
+        hudi_options={
+            "hoodie.record.merge.mode": "COMMIT_TIME_ORDERING",
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+        },
+    )
+    table.append(pa.table({"id": ["a"], "value": [1]}))
+    batches = table.read()
+    assert "_hoodie_commit_time" in batches[0].schema.names
+    table.upsert(batches)
+    assert pa.Table.from_batches(table.read())["value"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_allows_absent_ordering_field_with_commit_time(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        table_type=table_type,
+        record_key="id",
+        ordering_fields="ts",
+        hudi_options={
+            "hoodie.record.merge.mode": "COMMIT_TIME_ORDERING",
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true",
+        },
+    )
+    table.append(pa.table({"id": ["a"], "value": [1]}))
+    table.upsert(pa.table({"id": ["a"], "value": [2]}))
+    assert pa.Table.from_batches(table.read())["value"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_sanitize_update_map_values(tmp_path, table_type):
+    table = HudiTable.create(
+        str(tmp_path / "t"),
+        record_key="id",
+        ordering_fields="ts",
+        table_type=table_type,
+        hudi_options={
+            "hoodie.streamer.source.sanitize.invalid.schema.field.names": "true"
+        },
+    )
+
+    def readings(value):
+        dtype = pa.map_(pa.string(), pa.struct([("reading.value", pa.int64())]))
+        return pa.array([[("sensor.1", {"reading.value": value})]], type=dtype)
+
+    table.append(pa.table({"id": ["a"], "ts": [1], "sensor.map": readings(2)}))
+    table.update("id = 'a'", pa.table({"sensor.map": readings(3)}))
+    data = pa.Table.from_batches(table.read())
+    assert data["sensor__map"].to_pylist() == [[("sensor.1", {"reading__value": 3})]]
+
+
 def test_nested_view_large_and_dictionary_columns_are_cast(tmp_path):
     table = HudiTable.create(str(tmp_path / "t"), record_key="id")
     addr = pa.field(

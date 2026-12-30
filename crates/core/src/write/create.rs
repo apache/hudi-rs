@@ -255,7 +255,8 @@ impl TableCreateBuilder {
     /// [`Self::with_record_index_enabled`], read the way Java's `Boolean.parseBoolean` is.
     /// The write option `hoodie.hfile.compression.algorithm` is not stored: it
     /// applies to the metadata table's initial files and to writes through the
-    /// returned handle.
+    /// returned handle. The two `hoodie.streamer.source.sanitize.*` field name
+    /// options likewise apply only to the returned handle.
     pub fn with_option(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
         let key = key.as_ref();
         let value = value.into();
@@ -309,8 +310,8 @@ impl TableCreateBuilder {
                 "'{key}' is set by a dedicated table builder method and cannot be passed to with_option"
             )));
         }
-        // Every option is stored as a table property, and writes refuse these
-        // settings, so a table created with them could never be written.
+        // Writes refuse these concurrency settings, so a table created with
+        // them could never be written.
         crate::write::lock::ensure_supported_concurrency_options(&self.options)?;
         let table_name = self.table_name.ok_or_else(|| {
             CoreError::Write("Table name is required to create a Hudi table".to_string())
@@ -463,6 +464,9 @@ impl TableCreateBuilder {
         let metadata_hfile_compression = self
             .options
             .remove(crate::write::metadata::HFILE_COMPRESSION_ALGORITHM);
+        // Spark writers may use different sanitization settings on the same table.
+        let sanitize_options = [super::sanitize::ENABLED, super::sanitize::MASK]
+            .map(|key| self.options.remove_entry(key));
         let metadata_hfile_codec = if self.metadata_table_enabled {
             crate::write::metadata::metadata_hfile_codec(metadata_hfile_compression.as_deref())?
         } else {
@@ -723,6 +727,7 @@ impl TableCreateBuilder {
         }
 
         let mut options = self.storage_options;
+        options.extend(sanitize_options.into_iter().flatten());
         if let Some(value) = metadata_hfile_compression {
             options.insert(
                 crate::write::metadata::HFILE_COMPRESSION_ALGORITHM.to_string(),

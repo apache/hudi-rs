@@ -135,6 +135,14 @@ pub(crate) fn delete_keys_for_batch(
             "deleting by records requires hoodie.table.recordkey.fields".to_string(),
         ));
     }
+    let input_fields = batch.schema_ref().fields();
+    let renamed = super::sanitize::mask(hudi_configs)
+        .map(|mask| {
+            let schema = super::sanitize::schema(batch.schema_ref(), mask)?;
+            super::cast_batch_to(batch, &schema)
+        })
+        .transpose()?;
+    let batch = renamed.as_ref().unwrap_or(batch);
     let partition_path = PartitionPathFormat::from_configs(hudi_configs);
     let (present, absent): (Vec<&String>, Vec<&String>) = partition_path
         .fields()
@@ -147,6 +155,25 @@ pub(crate) fn delete_keys_for_batch(
         )));
     }
     let record_keys = encode_record_keys(hudi_configs, &record_key_fields, batch)?;
+    // A handle without the writer's mask can miss a partition column and
+    // widen the delete to all partitions. Other query columns are irrelevant.
+    if !absent.is_empty() && !record_keys.is_empty() {
+        for (input, field) in input_fields.iter().zip(batch.schema_ref().fields()) {
+            if record_key_fields.contains(field.name()) {
+                continue;
+            }
+            if let Some(partition) = absent
+                .iter()
+                .find(|p| super::sanitize::could_sanitize_to(input.name(), p))
+            {
+                return Err(CoreError::Schema(format!(
+                    "delete column '{}' could name missing partition field '{partition}' with a different mask. \
+                     Use the stored column names or the same sanitization options as the write",
+                    input.name()
+                )));
+            }
+        }
+    }
     if present.is_empty() {
         return Ok(record_keys
             .into_iter()
