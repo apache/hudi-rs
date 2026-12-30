@@ -446,6 +446,10 @@ impl Table {
             log::warn!("{reason}; listing storage for this plan");
             return Ok(None);
         }
+        if let Some(reason) = self.metadata_table_gap(&mdt).await? {
+            log::warn!("{reason}; listing storage for this plan");
+            return Ok(None);
+        }
         let valid_instants = self.valid_instant_timestamps(&mdt).await?;
         let MetadataPartitionListings {
             files: files_listing,
@@ -769,6 +773,14 @@ impl Table {
             .reload_completed_commits_from((!rolled_back).then_some(listed))
             .await?;
         self.reopen_metadata_table_if_behind();
+        if self.is_metadata_table_enabled()
+            && let Ok(mdt) = self.get_or_init_metadata_table().await
+            && let Some(reason) = self.metadata_table_gap(mdt).await?
+        {
+            return Err(CoreError::Write(format!(
+                "{reason}; rebuild the metadata table before writing"
+            )));
+        }
         Ok(())
     }
 
@@ -2157,6 +2169,7 @@ impl Table {
         let read_optimized = base_file_only && self.is_mor();
         let located = if let KeyLookup::UseIndex { secondary } = key_lookup
             && !read_optimized
+            && metadata.is_some()
         {
             let valid_instants = metadata
                 .as_ref()
@@ -3951,6 +3964,10 @@ impl Table {
         // that means no statistics for the snapshot rather than a failure.
         let mdt = self.metadata_table_now().await?;
         if let Some(reason) = self.metadata_table_past_snapshot(&mdt).await? {
+            log::warn!("{reason}; no column statistics for this snapshot");
+            return Ok(None);
+        }
+        if let Some(reason) = self.metadata_table_gap(&mdt).await? {
             log::warn!("{reason}; no column statistics for this snapshot");
             return Ok(None);
         }

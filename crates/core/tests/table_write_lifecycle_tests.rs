@@ -1247,8 +1247,9 @@ async fn test_record_index_lookup_across_shards_blocks_and_tombstones() {
     assert_eq!(value("never-written"), Some(3));
 }
 
-/// A read with `hoodie.metadata.enable=false` lists storage, so it returns rows
-/// that a stale metadata table leaves out. Writes keep using the metadata table.
+/// A read with `hoodie.metadata.enable=false` lists storage. Here the metadata
+/// table also lost the second commit, so a read through it lists storage too.
+/// Writes keep using the metadata table.
 #[tokio::test]
 async fn test_read_with_metadata_table_disabled() {
     fn copy_dir(from: &Path, to: &Path) {
@@ -1305,13 +1306,10 @@ async fn test_read_with_metadata_table_disabled() {
     let on = ReadOptions::new();
     let off = ReadOptions::new().with_hudi_option(disabled.0, disabled.1);
 
-    // The first read caches the stale listing on the table.
-    let table = Table::new(path).await.unwrap();
-    assert_eq!(
-        rows_by_id(&table.read(&on).await.unwrap()),
-        rows(&[("a", 1)])
-    );
     let all = rows(&[("a", 1), ("b", 2)]);
+    // The metadata table lost the second commit, so the read falls back to storage.
+    let table = Table::new(path).await.unwrap();
+    assert_eq!(rows_by_id(&table.read(&on).await.unwrap()), all);
     assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
     assert_eq!(streamed(&table, &off).await, all);
     assert_eq!(table.get_file_slices(&off).await.unwrap().len(), 2);
@@ -1353,10 +1351,7 @@ async fn test_read_with_metadata_table_disabled() {
     let table = Table::new_with_options(path, [(disabled.0, "true")])
         .await
         .unwrap();
-    assert_eq!(
-        rows_by_id(&table.read(&on).await.unwrap()),
-        rows(&[("a", 1)])
-    );
+    assert_eq!(rows_by_id(&table.read(&on).await.unwrap()), all);
     assert_eq!(rows_by_id(&table.read(&off).await.unwrap()), all);
 
     // Set on the table, a read can still override it.
@@ -1377,10 +1372,7 @@ async fn test_read_with_metadata_table_disabled() {
             .is_none()
     );
     let enabled = ReadOptions::new().with_hudi_option(disabled.0, "true");
-    assert_eq!(
-        rows_by_id(&table.read(&enabled).await.unwrap()),
-        rows(&[("a", 1)])
-    );
+    assert_eq!(rows_by_id(&table.read(&enabled).await.unwrap()), all);
 }
 
 /// A write on a table opened with `hoodie.metadata.enable=false` still updates

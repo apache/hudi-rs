@@ -56,6 +56,7 @@ use crate::config::table::HudiTableConfig::{
 use crate::error::CoreError;
 use crate::file_group::reader_v2::reader_context::CONFIG_MERGE_TYPE;
 use crate::metadata::METADATA_TABLE_PARTITION_FIELD;
+use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::rollback::{RestoreMetadata, RollbackMetadata, RollbackPlan};
 use crate::storage::file_metadata::FileMetadata;
 use crate::storage::util::join_url_segments;
@@ -940,6 +941,83 @@ impl Table {
             return Ok(None);
         };
         self.archived_past_snapshot(earliest).await
+    }
+
+    /// Why the metadata table `mdt` is missing a completed data commit, or
+    /// `None` when every active data commit it should hold has a delta commit
+    /// or its files are still listed in the metadata table's `files`
+    /// partition.
+    ///
+    /// A completed data commit without a metadata delta commit is not proof
+    /// on its own: a metadata table built after the table's first commits, or
+    /// one whose own commits were archived, has the same gap and is healthy.
+    /// So a candidate only counts when a file the commit wrote has no entry in
+    /// the `files` partition.
+    pub(crate) async fn metadata_table_gap(&self, mdt: &Table) -> Result<Option<String>> {
+        if !self.is_metadata_table_enabled() {
+            return Ok(None);
+        }
+        let mdt_commits: HashSet<&str> = mdt
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| instant.action == Action::DeltaCommit)
+            .map(|instant| instant.requested_time.as_str())
+            .collect();
+        let earliest_mdt = mdt.timeline.earliest_active_instant.as_deref();
+        let candidates: Vec<&Instant> = self
+            .timeline
+            .completed_commits
+            .iter()
+            .filter(|instant| {
+                matches!(
+                    instant.action,
+                    Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+                )
+            })
+            .filter(|instant| !instant.requested_time.starts_with(SOLO_COMMIT_TIMESTAMP))
+            .filter(|instant| !mdt_commits.contains(instant.requested_time.as_str()))
+            .filter(|instant| {
+                earliest_mdt.is_none_or(|earliest| instant.requested_time.as_str() >= earliest)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let partition_schema = mdt.get_partition_schema().await?;
+        let pruner = PartitionPruner::new(&[], &partition_schema, mdt.hudi_configs.as_ref())?;
+        let valid = self.latest_valid_instant_timestamps(mdt).await?;
+        let files = mdt.fetch_files_partition_records(&pruner, &valid).await?;
+        for instant in candidates {
+            let metadata = self.timeline.get_instant_metadata(instant).await?;
+            let Ok(commit) = HoodieCommitMetadata::from_json_map(&metadata) else {
+                continue;
+            };
+            for (partition, stat) in commit.iter_write_stats() {
+                let names: Vec<&str> = match stat.base_file.as_deref().filter(|s| !s.is_empty()) {
+                    Some(base_file) => vec![base_file],
+                    None => stat
+                        .log_files
+                        .as_deref()
+                        .map(|logs| logs.iter().map(String::as_str).collect())
+                        .unwrap_or_default(),
+                };
+                for name in names {
+                    let listed = files
+                        .get(partition)
+                        .is_some_and(|record| record.files.contains_key(name));
+                    if !listed {
+                        return Ok(Some(format!(
+                            "The metadata table is missing the changes of data commit {}: \
+                             its file {name} is not in the metadata table's files partition",
+                            instant.requested_time
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Why an index partition of `mdt` that was compacted after this handle's
