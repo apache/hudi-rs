@@ -684,7 +684,11 @@ impl MergePlan {
                     )?;
                     let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
                     let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
-                    for winner in winning_rows(&candidates, &fields)? {
+                    let keys = matched_old
+                        .iter()
+                        .map(|&i| old_keys.value(i as usize))
+                        .chain(incoming_keys.iter().flatten());
+                    for winner in winning_rows_by_key(&candidates, keys, &fields)? {
                         match matched_old.get(winner as usize) {
                             Some(&index) => keep_old[index as usize] = true,
                             None => kept_incoming.push(winner - matched_old.len() as u32),
@@ -730,13 +734,17 @@ impl MergePlan {
                     // key's stored row, which for a repeated key is its winner.
                     if ctx.event_time && old_by_key.len() < matched_old.len() {
                         let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
-                        old_by_key = winning_rows(&take_batch(&old, &matched_old)?, &fields)?
-                            .into_iter()
-                            .map(|row| {
-                                let index = matched_old[row as usize];
-                                (old_keys.value(index as usize).to_string(), index)
-                            })
-                            .collect();
+                        old_by_key = winning_rows_by_key(
+                            &take_batch(&old, &matched_old)?,
+                            matched_old.iter().map(|&i| old_keys.value(i as usize)),
+                            &fields,
+                        )?
+                        .into_iter()
+                        .map(|row| {
+                            let index = matched_old[row as usize];
+                            (old_keys.value(index as usize).to_string(), index)
+                        })
+                        .collect();
                     }
                     let kept_old = keep_old.iter().filter(|keep| **keep).count();
                     let selected: Vec<u32> = (0..old.num_rows() as u32)
