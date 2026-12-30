@@ -61,7 +61,7 @@ use crate::file_group::reader_v2::buffered_record::RecordPayload;
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::file_group::reader_v2::record_merger::{
-    BufferedRecordMergerFactory, should_keep_newer_record,
+    BufferedRecordMergerFactory, is_commit_time_ordering_delete, should_keep_newer_record,
 };
 use crate::file_group::reader_v2::update_processor::{UpdateStats, create_update_processor};
 use arrow_array::{
@@ -1893,6 +1893,12 @@ impl HoodieFileGroupRecordBuffer for KeyBasedFileGroupRecordBuffer {
         // file or required schema). Spilled entries are not materialized here to
         // avoid an unbounded reload.
         self.base.records.in_memory()
+    }
+
+    fn deletes_by_ordering(&self, key: &str) -> Result<bool> {
+        let record = self.base.records.get(key)?;
+        Ok(record
+            .is_some_and(|record| record.is_delete() && !is_commit_time_ordering_delete(&record)))
     }
 
     #[cfg(test)]

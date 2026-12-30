@@ -25,6 +25,7 @@ use crate::file_group::reader_v2::record_context::RecordContext;
 use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct MorFileLocation {
     pub(super) file_id: String,
     pub(super) partition_path: String,
@@ -32,6 +33,8 @@ pub(super) struct MorFileLocation {
     /// appended logs before any base file existed).
     pub(super) base_file_path: Option<String>,
     pub(super) base_instant: String,
+    /// [`RecordLocation::is_deleted`] of the key located here.
+    pub(super) is_deleted: bool,
 }
 
 /// Locations by record key, for callers whose keys are unique per batch.
@@ -57,6 +60,7 @@ async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
             partition_path: slice.partition_path.clone(),
             base_file_path: slice.base_file_relative_path()?,
             base_instant: slice.base_instant_time().to_string(),
+            is_deleted: false,
         };
         slices_by_file_id
             .entry(slice.partition_path.clone())
@@ -90,8 +94,11 @@ async fn mor_key_locations(
     Ok(tagged
         .into_iter()
         .filter_map(|(key, location)| {
-            let location = location?;
-            let location = mor_location(&location.partition_path, &location.file_id, &slices)?;
+            let tagged = location?;
+            let mut location = mor_location(&tagged.partition_path, &tagged.file_id, &slices)?;
+            if tagged.is_deleted {
+                Arc::make_mut(&mut location).is_deleted = true;
+            }
             Some((key, location))
         })
         .collect())
@@ -233,10 +240,14 @@ async fn mor_upsert_rows(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(index as u32);
+                // A deleted key has no stored row to update or delete.
                 if !delete_markers[index] {
-                    updates += 1;
-                }
-                if delete_markers[index] {
+                    if location.is_deleted {
+                        inserts += 1;
+                    } else {
+                        updates += 1;
+                    }
+                } else if !location.is_deleted {
                     in_place_deletes
                         .entry(location.file_id.clone())
                         .or_default()

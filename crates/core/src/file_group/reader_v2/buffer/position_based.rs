@@ -3306,6 +3306,7 @@ mod tests {
     fn test_empty_position_bitmap_falls_back_to_key_based() {
         let mut buffer = build_buffer();
         assert_eq!(buffer.get_buffer_type(), BufferType::PositionBasedMerge);
+        assert!(buffer.deletes_by_ordering("k0").is_err());
 
         let mut block = delete_block_with_positions(&["k0"], &[], BASE_INSTANT);
         buffer
