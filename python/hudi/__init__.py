@@ -43,6 +43,7 @@ Resources:
 from hudi._config import HudiPlanConfig, HudiReadConfig, HudiTableConfig
 from hudi._dataset import HudiDataset
 from hudi._internal import (
+    READABLE_TABLE_VERSIONS,
     HudiAppendHandle,
     HudiClusteringResult,
     HudiCompactionResult,
@@ -67,11 +68,14 @@ from hudi._internal import (
     HudiWriteConflictError,
     HudiWriteResult,
     HudiWriteStatus,
+    is_table_version_readable,
+    read_table_version,
 )
 from hudi._internal import __version__ as __version__
 from hudi.table.builder import HudiTableBuilder
 
 __all__ = [
+    "READABLE_TABLE_VERSIONS",
     "HudiAppendHandle",
     "HudiClusteringResult",
     "HudiCompactionResult",
@@ -101,4 +105,6 @@ __all__ = [
     "HudiWriteConflictError",
     "HudiWriteResult",
     "HudiWriteStatus",
+    "is_table_version_readable",
+    "read_table_version",
 ]

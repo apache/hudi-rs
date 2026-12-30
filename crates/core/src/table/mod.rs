@@ -37,12 +37,15 @@ pub mod partition;
 pub(crate) mod validation;
 
 pub use crate::config::read_options::{QueryType, ReadOptions};
+pub use crate::config::table::READABLE_TABLE_VERSIONS;
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{
     AppendOptions, ClusteringResult, CompactionResult, Savepoint, UpsertOptions, WriteResult,
 };
+pub use builder::read_table_version;
 pub use history::HistoryEntry;
+pub use validation::is_table_version_readable;
 
 use crate::Result;
 use crate::config::ConfigParser;
