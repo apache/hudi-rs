@@ -93,7 +93,7 @@ print(sorted(snapshot.column("doc_id").to_pylist()))  # ['doc1', 'doc2', 'doc4']
 | Read to Arrow, pandas or Polars; select columns; filter; stream batches | [Read](read.md) | `read`, `read_stream`, `HudiReadOptions` |
 | Read the table as it was at a point in time | [Time travel](time-travel.md) | `with_as_of_timestamp` |
 | Read only what changed since a commit, checkpoint a consumer | [Incremental reads](incremental-reads.md) | `HudiQueryType.Incremental` |
-| Compact a merge-on-read table, keep the timeline short | [Maintenance](maintenance.md) | `compact`, `await_compaction` |
+| Compact a merge-on-read table, keep the timeline short, pin a commit | [Maintenance](maintenance.md) | `compact`, `await_compaction`, `create_savepoint` |
 | Write from several threads or processes | [Concurrency](concurrency.md) | |
 | Use S3, GCS, Azure or local paths; pass credentials | [Storage and credentials](storage-and-credentials.md) | `storage_options`, `HudiTableBuilder` |
 | Query with DuckDB, Polars, pandas, DataFusion SQL, Ray, Daft | [Integrations](integrations.md) | |
