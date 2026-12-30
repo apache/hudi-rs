@@ -21,7 +21,7 @@
 # https://cwiki.apache.org/confluence/display/INFRA/Git+-+.asf.yaml+features
 
 github:
-  description: "The native Rust implementation for Apache Hudi, with C++ & Python API bindings."
+  description: "Reads and writes Apache Hudi tables from Python and Rust without a JVM: upserts, deletes, time travel and incremental reads, readable by Spark, and by DuckDB through Arrow."
   homepage: https://hudi.apache.org/
   labels:
     - apache
@@ -29,6 +29,11 @@ github:
     - hudi
     - rust
     - python
+    - lakehouse
+    - upsert
+    - pyarrow
+    - duckdb
+    - datafusion
   features:
     wiki: false
     issues: true
