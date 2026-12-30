@@ -191,13 +191,12 @@ fn set_drop_partition_columns(table_path: &Path) {
     fs::write(props_path, format!("{}\n", lines.join("\n"))).unwrap();
 }
 
-fn dropped_partition_column_mor_table() -> PathBuf {
-    let table_path =
-        PathBuf::from(SampleTable::V6SimplekeygenNonhivestyle.path_to_mor_parquet_fresh());
-    set_drop_partition_columns(&table_path);
+fn dropped_partition_column_mor_table() -> hudi_test::FreshTable {
+    let table_path = SampleTable::V6SimplekeygenNonhivestyle.path_to_mor_parquet_fresh();
+    set_drop_partition_columns(table_path.as_path());
 
     let mut parquet_files = Vec::new();
-    collect_parquet_files(&table_path, &mut parquet_files);
+    collect_parquet_files(table_path.as_path(), &mut parquet_files);
     assert!(!parquet_files.is_empty());
     for parquet_file in parquet_files {
         rewrite_parquet_without_column(&parquet_file, "byteField");
@@ -322,7 +321,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V8Trips8I3U1D.url_to_mor_avro();
     let projection = ["rider", "fare"];
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_batches = table
         .read(&ReadOptions::new().with_projection(projection))
         .await
@@ -367,7 +366,7 @@ async fn test_mor_snapshot_query_matches_core_log_merged_read() {
 async fn test_lance_mor_snapshot_query_matches_core_log_merged_read() {
     let base_url = QuickstartTripsTable::V9TripsLance.url_to_mor_avro();
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_batches = table
         .read(&ReadOptions::new().with_projection(["uuid", "rider", "fare"]))
         .await
@@ -417,7 +416,7 @@ async fn test_partitioned_parquet_mor_snapshot_query_matches_core_after_partitio
     let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_mor_parquet();
     let projection = ["id", "name", "isActive"];
 
-    let table = Table::new(base_url.path()).await.unwrap();
+    let table = Table::new(base_url.as_str()).await.unwrap();
     let expected_all_batches = table
         .read(&ReadOptions::new().with_projection(projection))
         .await
@@ -497,7 +496,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     let table_path = dropped_partition_column_mor_table();
     let ctx = SessionContext::new();
     let hudi = HudiDataSource::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [
             (InputPartitions.as_ref(), "2"),
             (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -545,7 +544,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     // no `byteField`; the filter is answered by partition pruning alone.
     let ro_ctx = SessionContext::new();
     let ro = HudiDataSource::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [
             (UseReadOptimizedMode.as_ref(), "true"),
             (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -556,7 +555,7 @@ async fn test_hudi_scan_exec_strips_filters_on_dropped_partition_columns() {
     ro_ctx.register_table("sample", Arc::new(ro)).unwrap();
     let ro_rows = id_name_active_rows(&ro_ctx.sql(sql).await.unwrap().collect().await.unwrap());
     let expected = Table::new_with_options(
-        table_path.to_str().unwrap(),
+        table_path.as_str(),
         [(HudiInternalConfig::SkipConfigValidation.as_ref(), "true")],
     )
     .await

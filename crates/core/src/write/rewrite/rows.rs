@@ -541,7 +541,7 @@ pub(super) async fn resolve_partial_moves(
     table: &Table,
     incoming: &RecordBatch,
     tagged_keys: &[HoodieKey],
-    moved: &HashMap<FileGroupKey, Vec<String>>,
+    moved: &HashMap<FileGroupKey, Vec<HoodieKey>>,
     slices: &HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice>,
     rejected: &HashSet<String>,
     update_columns: &[String],
@@ -549,7 +549,7 @@ pub(super) async fn resolve_partial_moves(
     let wanted: HashSet<&str> = moved
         .values()
         .flatten()
-        .map(String::as_str)
+        .map(|key| key.record_key.as_str())
         .filter(|key| !rejected.contains(*key))
         .collect();
     let mut route_keys = tagged_keys.to_vec();
