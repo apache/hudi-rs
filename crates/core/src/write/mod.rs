@@ -1639,32 +1639,34 @@ pub(crate) async fn complete_updated_write(
             }
             return Err(error);
         }
-        // A runner this one overtook may have stored a log of the instant in a
-        // file group this one never wrote, after this one's claim rolled its
-        // earlier logs back; the delta commit below would hand it to readers.
-        // Under the lock, so no refused runner's cleanup runs meanwhile.
-        if table.is_metadata_table_enabled() {
-            let named: std::collections::HashSet<String> = mdt_stats
-                .values()
-                .flatten()
-                .filter_map(|stat| stat.path.clone())
-                .collect();
-            if let Err(error) = crate::write::rollback::remove_unnamed_metadata_logs(
-                storage.as_ref(),
-                instant,
-                &named,
-            )
-            .await
-            {
-                // As on a refusal: what this attempt wrote goes, and the
-                // stopped heartbeat lets the next run roll the instant back
-                // from its markers at once.
-                table.stop_holding(instant).await;
-                for path in written_paths {
-                    let _ = storage.delete_file(path).await;
-                }
-                return Err(error);
+        // A runner this one overtook may have stored a file of the instant
+        // after this one's claim rolled its earlier ones back; the commits
+        // below would hand it to readers. Under the lock, so no refused
+        // runner's cleanup runs meanwhile.
+        let removed = async {
+            if table.is_metadata_table_enabled() {
+                let named: std::collections::HashSet<String> = mdt_stats
+                    .values()
+                    .flatten()
+                    .filter_map(|stat| stat.path.clone())
+                    .collect();
+                rollback::remove_unnamed_metadata_logs(storage.as_ref(), instant, &named).await?;
             }
+            if is_clustering {
+                rollback::remove_unnamed_base_files(storage.as_ref(), instant, written_paths)
+                    .await?;
+            }
+            Ok::<_, CoreError>(())
+        };
+        if let Err(error) = removed.await {
+            // As on a refusal: what this attempt wrote goes, and the
+            // stopped heartbeat lets the next run roll the instant back
+            // from its markers at once.
+            table.stop_holding(instant).await;
+            for path in written_paths {
+                let _ = storage.delete_file(path).await;
+            }
+            return Err(error);
         }
     }
     let timezone = metadata::timeline_timezone(&table.hudi_configs);

@@ -761,21 +761,29 @@ async fn test_run_clustering_refused_after_a_takeover_removes_its_uncommitted_lo
     assert_eq!(without_files(&snapshot(&table).await), before);
 }
 
-/// A completing runner that cannot remove a stray log of its instant fails
+/// A completing runner that cannot remove a stray file of its instant fails
 /// as a refusal does: the data files it wrote go and its heartbeat stops,
 /// so the next run rolls the instant back at once.
 #[tokio::test]
-async fn test_run_clustering_failing_to_remove_a_stray_log_removes_what_it_wrote() {
+async fn test_run_clustering_failing_to_remove_a_stray_file_removes_what_it_wrote() {
+    for data_file in [false, true] {
+        fails_to_remove_a_stray_file(data_file).await;
+    }
+}
+
+async fn fails_to_remove_a_stray_file(data_file: bool) {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let (_table, instant) = scheduled_clustering(dir.path()).await;
-    let stray = dir.path().join(format!(
-        ".hoodie/metadata/column_stats/.col-stats-0000-0_{instant}.log.2_1-0-1"
-    ));
+    let stray = dir.path().join(if data_file {
+        format!("city=sf/stray_{instant}.parquet")
+    } else {
+        format!(".hoodie/metadata/column_stats/.col-stats-0000-0_{instant}.log.2_1-0-1")
+    });
     let store = crate::storage::fault::BeforeRequestStore::before_put(
         Arc::new(crate::storage::fault::DeleteFails(
             Arc::new(object_store::local::LocalFileSystem::new()),
-            |path| path.ends_with(".log.2_1-0-1"),
+            |path| path.ends_with(".log.2_1-0-1") || path.contains("/stray_"),
         )),
         {
             let instant = instant.clone();
@@ -788,7 +796,7 @@ async fn test_run_clustering_failing_to_remove_a_stray_log_removes_what_it_wrote
         Box::pin({
             let stray = stray.clone();
             async move {
-                std::fs::write(&stray, b"stale runner's column stats").unwrap();
+                std::fs::write(&stray, b"stale runner's").unwrap();
             }
         }),
     );
@@ -799,7 +807,10 @@ async fn test_run_clustering_failing_to_remove_a_stray_log_removes_what_it_wrote
         .unwrap();
     running.run_clustering(&instant).await.unwrap_err();
     assert!(!store.is_armed());
-    assert!(data_files_of(dir.path(), &instant).is_empty());
+    assert_eq!(
+        data_files_of(dir.path(), &instant).len(),
+        usize::from(data_file)
+    );
     assert!(
         !dir.path()
             .join(crate::write::heartbeat::heartbeat_path(&instant))
@@ -1377,8 +1388,13 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
     let before = without_files(&snapshot(&table).await);
     let instant = table.schedule_clustering().await.unwrap().unwrap();
     let heartbeats = Arc::new(std::sync::Mutex::new(None));
-    let store = BeforeRequestStore::before_put(
+    let data_puts = BeforeRequestStore::before_put(
         Arc::new(object_store::local::LocalFileSystem::new()),
+        |location| location.as_ref().ends_with(".parquet"),
+        Box::pin(async {}),
+    );
+    let store = BeforeRequestStore::before_put(
+        data_puts.clone(),
         {
             let markers = format!("/.temp/{instant}/MARKERS");
             move |location| {
@@ -1417,6 +1433,7 @@ async fn test_run_clustering_overtaken_before_its_markers_keeps_the_others_marke
     let error = stalled.run_clustering(&instant).await.unwrap_err();
     assert!(!store.is_armed());
     assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+    assert!(data_puts.is_armed(), "the overtaken runner put a data file");
 
     let mut table = Table::new(&uri).await.unwrap();
     table.run_clustering(&instant).await.unwrap();
@@ -1498,4 +1515,85 @@ async fn test_run_clustering_overtaken_by_a_clone_leaves_the_clones_heartbeat() 
             "{lost:?}"
         );
     }
+}
+
+/// A put of an overtaken runner lands after the takeover rolled that runner
+/// back and before the winner completes, and the runner is dropped before it
+/// removes the file: the winner removes it, as a reader that lists storage
+/// would otherwise return its rows twice.
+#[tokio::test]
+async fn test_run_clustering_removes_a_dropped_runners_file_before_it_completes() {
+    use crate::storage::fault::BeforeRequestStore;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let options = [("hoodie.metadata.enable", "false")];
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &options).await;
+    let before = without_files(&snapshot(&table).await);
+    let instant = table.schedule_clustering().await.unwrap().unwrap();
+    let is_data_file =
+        |location: &object_store::path::Path| location.as_ref().ends_with(".parquet");
+    let local = || Arc::new(object_store::local::LocalFileSystem::new());
+    let heartbeats = Arc::new(std::sync::Mutex::new(None));
+    let winner = Arc::new(std::sync::Mutex::new(None));
+    let (writing_tx, writing_rx) = tokio::sync::oneshot::channel::<()>();
+    let (write_tx, write_rx) = tokio::sync::oneshot::channel::<()>();
+    let (removing_tx, removing_rx) = tokio::sync::oneshot::channel::<()>();
+    let removing = BeforeRequestStore::before_delete(
+        local(),
+        is_data_file,
+        Box::pin(async move {
+            removing_tx.send(()).unwrap();
+            futures::future::pending::<()>().await
+        }),
+    );
+    let gated = BeforeRequestStore::before_put(
+        local(),
+        is_data_file,
+        Box::pin(async move {
+            writing_tx.send(()).unwrap();
+            write_rx.await.unwrap();
+        }),
+    );
+    let store = BeforeRequestStore::before_put(
+        removing,
+        is_data_file,
+        Box::pin({
+            let (instant, heartbeats, uri, winner) = (
+                instant.clone(),
+                heartbeats.clone(),
+                uri.clone(),
+                winner.clone(),
+            );
+            async move {
+                let stalled: Arc<crate::write::heartbeat::HeartbeatClient> =
+                    heartbeats.lock().unwrap().clone().unwrap();
+                stalled.expire_for_test(&instant);
+                std::fs::remove_file(
+                    Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant)),
+                )
+                .unwrap();
+                *winner.lock().unwrap() = Some(tokio::spawn(async move {
+                    open_over(&uri, gated).await.run_clustering(&instant).await
+                }));
+                writing_rx.await.unwrap();
+            }
+        }),
+    );
+    let mut stalled = open_over(&uri, store).await;
+    *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
+    let run = tokio::spawn({
+        let instant = instant.clone();
+        async move { stalled.run_clustering(&instant).await }
+    });
+    removing_rx.await.unwrap();
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    assert_eq!(data_files_of(dir.path(), &instant).len(), 1);
+
+    write_tx.send(()).unwrap();
+    let winner = winner.lock().unwrap().take().unwrap();
+    winner.await.unwrap().unwrap();
+    assert_eq!(data_files_of(dir.path(), &instant).len(), 2);
+    let table = Table::new(&uri).await.unwrap();
+    assert_eq!(without_files(&snapshot(&table).await), before);
 }

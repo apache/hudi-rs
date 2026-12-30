@@ -214,7 +214,12 @@ expired one over at the same instant. Claims, reverts and completions run
 under the table lock and read the heartbeat there, a revert again right before
 it deletes files. The lock spans one process: a runner that stalls past its
 expiry between that read and what follows can still delete, or complete over,
-what a runner in another process stored. A writer killed without cleanup
+what a runner in another process stored. A clustering removes, before it
+completes, any base file of its instant it does not commit, and fails if it
+cannot; a runner reads its heartbeat before each file it puts. A put already
+under way when a runner is overtaken and then killed can still land after the
+instant completed: with the metadata table off, readers then return its rows
+twice until the file is deleted by hand. A writer killed without cleanup
 leaves a heartbeat that blocks other writers until it expires. Writers that
 keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
 by, and still roll back, the writers that do.

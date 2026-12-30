@@ -1116,6 +1116,35 @@ pub(crate) async fn remove_unnamed_metadata_logs(
     Ok(())
 }
 
+/// Delete the base files of clustering `instant` its commit does not name,
+/// `named` holding those it does, from the partitions it writes (Java
+/// `HoodieTable#reconcileAgainstMarkers`). They are listed rather than read
+/// from the markers, since a put of an overtaken runner can land after the
+/// takeover deleted that runner's markers.
+pub(crate) async fn remove_unnamed_base_files(
+    storage: &Storage,
+    instant: &str,
+    named: &[String],
+) -> Result<()> {
+    let named: HashSet<&str> = named.iter().map(String::as_str).collect();
+    let partitions: HashSet<&str> = named
+        .iter()
+        .map(|path| path.rsplit_once('/').map_or("", |(partition, _)| partition))
+        .collect();
+    let suffix = format!("_{instant}.parquet");
+    for partition in partitions {
+        let subdir = (!partition.is_empty()).then_some(partition);
+        for file in storage.list_files(subdir).await? {
+            let path = crate::write::keygen::relative_data_path(partition, &file.name);
+            if file.name.ends_with(&suffix) && !named.contains(path.as_str()) {
+                log::warn!("removing data file {path}, which {instant} does not commit");
+                storage.delete_file(&path).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delete what a failed data instant wrote to the MDT: its instant-named log
 /// files in every MDT partition, then its MDT timeline files. The log files
 /// are written while the MDT instant is fenced, and a write can fail with

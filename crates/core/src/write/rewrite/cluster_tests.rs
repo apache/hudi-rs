@@ -974,7 +974,7 @@ async fn test_run_clustering_overtaken_at_its_record_index_log_keeps_the_winners
 /// heartbeat stay.
 #[tokio::test]
 async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrote() {
-    use crate::storage::fault::{BeforeRequestStore, FaultyPutStore, PutFault};
+    use crate::storage::fault::BeforeRequestStore;
     use crate::write::heartbeat::{HeartbeatClient, heartbeat_path};
     use crate::write::rollback::{claim_pending_clustering, revert_clustering_to_requested};
 
@@ -989,23 +989,10 @@ async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrot
             move |location: &object_store::path::Path| location.as_ref().ends_with(&suffix)
         };
 
-        // The second of the runner's two groups, rewritten one at a time.
-        let puts = std::sync::atomic::AtomicUsize::new(0);
-        let failing = FaultyPutStore::new_for_any_put(
-            Arc::new(object_store::local::LocalFileSystem::new()),
-            PutFault::NotLanded,
-            {
-                let data_file = data_file.clone();
-                move |location| {
-                    data_file(location)
-                        && puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
-                }
-            },
-        );
         let heartbeats = Arc::new(std::sync::Mutex::new(None::<Arc<HeartbeatClient>>));
         let other = Arc::new(std::sync::Mutex::new(None));
         let store = BeforeRequestStore::before_put(
-            failing.clone(),
+            Arc::new(object_store::local::LocalFileSystem::new()),
             data_file,
             Box::pin({
                 let (instant, heartbeats, uri, other) = (
@@ -1041,7 +1028,7 @@ async fn test_run_clustering_overtaken_before_a_group_fails_removes_what_it_wrot
             .unwrap();
         *heartbeats.lock().unwrap() = Some(stalled.heartbeats.clone());
         let error = stalled.run_clustering(&instant).await.unwrap_err();
-        assert!(!store.is_armed() && !failing.is_armed());
+        assert!(!store.is_armed());
 
         let (runner, files) = other.lock().unwrap().take().unwrap();
         assert_eq!(files.len(), if completes { 2 } else { 0 });

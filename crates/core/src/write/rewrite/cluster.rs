@@ -481,7 +481,8 @@ struct WrittenFile {
 /// What every group's rewrite reads and writes with.
 #[derive(Clone)]
 struct RewriteCtx {
-    storage: std::sync::Arc<crate::storage::Storage>,
+    table: Table,
+    instant: String,
     reader: std::sync::Arc<crate::file_group::reader::FileGroupReader>,
     props: parquet::file::properties::WriterProperties,
     bloom: Option<crate::bloom::BloomFilterConfig>,
@@ -524,7 +525,8 @@ async fn execute_clustering(
         .create_file_group_reader_with_options(Some(&options), std::iter::empty::<(&str, String)>())
         .await?;
     let ctx = RewriteCtx {
-        storage: storage.clone(),
+        table: table.clone(),
+        instant: instant.to_string(),
         reader: std::sync::Arc::new(reader),
         props: crate::write::file::parquet_writer_props(&table.hudi_configs),
         bloom: crate::write::file::base_file_bloom_filter_config(&table.hudi_configs),
@@ -846,7 +848,11 @@ fn rewrite_group_task(
             .await?;
             let size = encoded.bytes.len() as i64;
             let ranges = encoded.column_ranges.clone();
-            ctx.storage
+            // A runner another one overtook adds no file: that runner has
+            // rolled back what this one's markers name already.
+            ctx.table.ensure_holds(&ctx.instant)?;
+            let storage = &ctx.table.file_system_view.storage;
+            storage
                 .put_file(
                     &relative_data_path(&group.partition, &file.name),
                     encoded.bytes,
