@@ -1550,9 +1550,11 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
     use crate::storage::fault::BeforeRequestStore;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
+    // Commit counts would keep the compaction and the delete after it.
     let keep = [
         ("hoodie.keep.min.commits", "1"),
         ("hoodie.keep.max.commits", "1"),
+        ("hoodie.compact.inline.trigger.strategy", "TIME_ELAPSED"),
     ];
     // File listing comes from storage, so the delete lists the partition it
     // looks its keys up in.
@@ -1589,15 +1591,27 @@ async fn test_compaction_during_a_delete_lookup_keeps_the_row_deleted() {
         store.clone(),
         storage.hudi_configs.clone(),
     );
-    writer
+    let delete = writer
         .delete_keys([crate::index::HoodieKey {
             record_key: "a".to_string(),
             partition_path: "city=sf".to_string(),
         }])
         .await
+        .unwrap()
+        .requested_time
         .unwrap();
     assert!(!store.is_armed(), "the compaction did not run");
     writer.append([batch(&[("c", "ny", 3, 30)])]).await.unwrap();
+    let archived = !std::fs::read_dir(dir.path().join(".hoodie/timeline"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{delete}_"))
+        });
+    assert!(archived, "the delete must have been archived");
 
     let mut ids = Vec::new();
     for batch in Table::new(&uri)

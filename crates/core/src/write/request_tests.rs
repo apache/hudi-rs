@@ -1524,6 +1524,7 @@ async fn archival_requests(
             ".hoodie/timeline",
             ".hoodie/timeline/history",
             None,
+            None,
             1,
             archived,
         )
