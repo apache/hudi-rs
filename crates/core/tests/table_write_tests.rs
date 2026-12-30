@@ -7568,32 +7568,7 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
 #[tokio::test]
 #[serial_test::serial]
 async fn test_upsert_warns_on_non_global_index_type() {
-    use std::sync::{Mutex, OnceLock};
-
-    struct WarnCollector(Mutex<Vec<String>>);
-    impl log::Log for WarnCollector {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Warn
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if record.level() == log::Level::Warn {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(record.args().to_string());
-            }
-        }
-        fn flush(&self) {}
-    }
-
-    static COLLECTOR: OnceLock<&'static WarnCollector> = OnceLock::new();
-    let collector = *COLLECTOR.get_or_init(|| {
-        let leaked: &'static WarnCollector =
-            Box::leak(Box::new(WarnCollector(Mutex::new(Vec::new()))));
-        let _ = log::set_logger(leaked);
-        log::set_max_level(log::LevelFilter::Warn);
-        leaked
-    });
+    let collector = warn_collector();
 
     let dir = tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -7609,7 +7584,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .await
         .unwrap();
 
-    collector.0.lock().unwrap().clear();
+    collector.clear();
     let mut simple = Table::new_with_options(uri, [("hoodie.index.type", "SIMPLE")])
         .await
         .unwrap();
@@ -7617,7 +7592,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .upsert([partitioned_batch(vec![("id1", "la", 2)])])
         .await
         .unwrap();
-    let warnings = collector.0.lock().unwrap().clone();
+    let warnings = collector.snapshot();
     assert!(
         warnings
             .iter()
@@ -7629,7 +7604,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         vec![("id1".to_string(), 2)]
     );
 
-    collector.0.lock().unwrap().clear();
+    collector.clear();
     let mut global = Table::new_with_options(uri, [("hoodie.index.type", "GLOBAL_SIMPLE")])
         .await
         .unwrap();
@@ -7637,7 +7612,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .upsert([partitioned_batch(vec![("id1", "nyc", 3)])])
         .await
         .unwrap();
-    let global_warnings = collector.0.lock().unwrap().clone();
+    let global_warnings = collector.snapshot();
     assert!(
         !global_warnings
             .iter()
