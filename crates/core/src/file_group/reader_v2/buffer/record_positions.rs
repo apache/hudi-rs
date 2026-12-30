@@ -17,25 +17,8 @@
  * under the License.
  */
 
-//! Decoding of the `RECORD_POSITIONS` log-block header for position-based merge.
-//!
-//! A log block that was written with record positions carries two headers:
-//!
-//! - `RECORD_POSITIONS` (key 5): a Base64-encoded, portable-serialized
-//!   `Roaring64NavigableMap` bitmap holding the positions (row indices in the
-//!   base file) of the records in the block. This mirrors Java
-//!   `LogReaderUtils.encodePositions` / `decodeRecordPositionsHeader`, which use
-//!   `Roaring64NavigableMap.serializePortable` (the CRoaring "portable" 64-bit
-//!   format) after `runOptimize()`.
-//! - `BASE_FILE_INSTANT_TIME_OF_RECORD_POSITIONS` (key 8): the commit/instant
-//!   time of the base file those positions were computed against. Positions are
-//!   only valid when this matches the base file being merged.
-//!
-//! The Rust [`roaring`] crate's [`RoaringTreemap`] (de)serialization is
-//! documented as compatible with the official C/C++, Java, and Go
-//! implementations, so it decodes Java's `serializePortable` output directly.
-//! The base64 alphabet is the standard (non-URL) alphabet, matching Java's
-//! `java.util.Base64` used by Hudi's `Base64CodecUtil`.
+//! Decoding of the `RECORD_POSITIONS` log block header, and access to the row-position
+//! column of a base batch, for position-based merge.
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use base64::Engine;
@@ -45,21 +28,12 @@ use roaring::RoaringTreemap;
 use crate::Result;
 use crate::error::CoreError;
 
-/// Name of the internal, synthetic column carrying each base-file row's TRUE
-/// physical position, used only for position-based merge. Mirrors Java
-/// `PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME`. It is
-/// appended to the base-file read (via a parquet virtual `RowNumber` column),
-/// consumed by the position buffer to match base rows to log records, and
-/// stripped before the merged output — it never appears in the reader's output.
+/// Internal column with each base row's position in the file; it never reaches the output.
+/// Mirrors Java's `PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME`.
 pub const ROW_INDEX_TEMPORARY_COLUMN_NAME: &str = "_tmp_metadata_row_index";
 
-/// Decode the Base64 + portable-Roaring64 `RECORD_POSITIONS` header value into
-/// its record positions, in ascending order (the bitmap iteration order).
-///
-/// # Errors
-///
-/// Returns [`CoreError::LogBlockError`] if the value is not valid Base64 or not
-/// a valid portable Roaring64 bitmap.
+/// Decodes a `RECORD_POSITIONS` header (Base64 of a portable Roaring64 bitmap) into
+/// ascending positions. Malformed input is a [`CoreError::LogBlockError`].
 pub fn decode_record_positions(encoded: &str) -> Result<Vec<u64>> {
     let bytes = STANDARD.decode(encoded.trim()).map_err(|e| {
         CoreError::LogBlockError(format!("RECORD_POSITIONS header is not valid base64: {e}"))
@@ -72,10 +46,8 @@ pub fn decode_record_positions(encoded: &str) -> Result<Vec<u64>> {
     Ok(bitmap.iter().collect())
 }
 
-/// Borrow the base batch's synthetic row-index column
-/// ([`ROW_INDEX_TEMPORARY_COLUMN_NAME`]) as an `Int64Array`. Each value is the
-/// row's TRUE physical position in the base file. Returns an error if the column
-/// is absent (position-based merge requires it on the base read) or not `Int64`.
+/// Returns the row-position column of a base batch, or an error when it is absent or not
+/// `Int64`.
 pub(super) fn base_row_position_array(batch: &RecordBatch) -> Result<&Int64Array> {
     let col = batch
         .column_by_name(ROW_INDEX_TEMPORARY_COLUMN_NAME)
@@ -132,11 +104,7 @@ mod tests {
         assert_eq!(decoded, vec![1, 5, 50, 100]);
     }
 
-    /// Java calls `runOptimize()` before serializing, so a block covering a
-    /// contiguous run of base-file rows (the common case) is written with a RUN
-    /// container. Build that exact payload — a run-optimized 32-bit bitmap wrapped
-    /// in the portable 64-bit envelope (one bucket, high key 0) — and assert the
-    /// decoder handles RUN containers.
+    /// Java calls `runOptimize()` before it writes, so a contiguous range is a RUN container.
     #[test]
     fn decodes_run_container_from_contiguous_range() {
         let range: Vec<u64> = (0..5000).collect();
@@ -182,10 +150,7 @@ mod position_column_tests {
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
-    /// Position merge needs the parquet virtual row-number column on the base
-    /// read. Its absence is an error naming the column, not a silent fall back
-    /// to key merge — the buffer has already keyed its records by position, so
-    /// carrying on would match them against nothing.
+    /// Falling back to key merge is not possible here: the records are keyed by position.
     #[test]
     fn test_base_row_position_array_missing_column_is_an_error() {
         let batch = RecordBatch::try_new(
@@ -201,9 +166,7 @@ mod position_column_tests {
         );
     }
 
-    /// A row-index column of the wrong width is refused rather than reinterpreted
-    /// — positions are file offsets and an i32 would silently truncate a large
-    /// base file.
+    /// A narrower type could not hold every row position of a large base file.
     #[test]
     fn test_base_row_position_array_wrong_type_is_an_error() {
         let batch = RecordBatch::try_new(

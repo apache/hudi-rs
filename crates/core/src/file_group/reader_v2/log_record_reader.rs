@@ -17,28 +17,8 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.log.BaseHoodieLogRecordReader`.
-//!
-//! The 2-pass log scanning engine that reads log blocks, filters them through
-//! 5 gates, resolves compaction, and dispatches to the record buffer.
-//!
-//! ## 3-pass algorithm (matching Java's `scanInternal`):
-//!
-//! **Pass 1 — Forward scan with 5 gates:**
-//! - Gate 1: Corrupt → skip
-//! - Gate 2: Future (instant > latestInstantTime) → skip
-//! - Gate 3: Completed/inflight → skip uncommitted/inflight data/delete blocks (table version < 8;
-//!   applied only when the completion sets are supplied)
-//! - Gate 4: Instant range filter → skip
-//! - Rollback command → remove target instant
-//! - Data/Delete → add to `instant_to_blocks_map`
-//!
-//! **Pass 2 — Reverse iteration with compaction resolution:**
-//! Iterate instants newest→oldest, `Collections.reverse(logBlocks)` then `addLast`.
-//! Result: deque has latest-first at head, earliest-last at tail.
-//!
-//! **Pass 3 — `processQueuedBlocksForInstant`:**
-//! Drain deque via `pollLast` (tail-first) = oldest instant processed first.
+//! The log scan: which log blocks of a file slice are read, and in which order they are merged.
+//! Mirrors Java's `org.apache.hudi.common.table.log.BaseHoodieLogRecordReader`.
 
 use crate::Result;
 use crate::file_group::log_file::log_block::{BlockMetadataKey, BlockType, LogBlock};
@@ -53,21 +33,12 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 
-/// Log files of one slice walked at once. Each walk holds at most one fetch
-/// window while it runs, so this bounds the walk's transient memory to this
-/// many windows; content kept past the walk is bounded by one shared budget.
+/// Log files of one slice walked at once. Each walk holds at most one fetch window while it runs.
 const LOG_FILE_WALK_CONCURRENCY: usize = 4;
 
-/// [`LOG_FILE_WALK_CONCURRENCY`] for a slice of the metadata table's `files`
-/// partition. Its logs hold one commit's file listing each, so they are a few
-/// KB, and metadata compaction keeps them few (10 by default), so a plan
-/// waiting on them reads them all at once. Every other slice keeps the default
-/// bound: a record index log, for one, can hold a whole load's keys.
+/// [`LOG_FILE_WALK_CONCURRENCY`] for a slice of the metadata table's `files` partition, whose
+/// logs are few and small.
 const FILES_PARTITION_LOG_FILE_WALK_CONCURRENCY: usize = 16;
-
-// =========================================================================
-// Pass 1 result
-// =========================================================================
 
 /// Output of Pass 1 (forward scan with 5 gates).
 #[derive(Debug)]
@@ -99,24 +70,8 @@ impl<'a> CompletionGate<'a> {
         }
     }
 
-    /// Whether a data/delete block at `instant_time` is admitted (committed and not inflight).
-    ///
-    /// Mirrors `TimelineView::is_committed` (completed-set membership OR older than the archived
-    /// boundary) plus the explicit inflight exclusion, matching Java's scanInternalV1 filter.
-    ///
-    /// # No-positive-information fallback
-    ///
-    /// When the gate carries NO positive completion information — an empty
-    /// `completed_instants` set AND no `archived_boundary` — it cannot establish
-    /// committedness for any instant, so it admits everything (a no-op) rather
-    /// than excluding all blocks. Java always builds the gate from a non-empty
-    /// active timeline (`filterCompletedInstants()`), so an empty set here means
-    /// the inputs were not populated by the caller — a caller that supplied the
-    /// struct but left the sets empty. Excluding on that basis would silently drop EVERY log delta
-    /// — including committed ones — and return base-file-only data (the
-    /// C-INFLIGHT silent-wrong: a committed later delta wrongly dropped). Deferring
-    /// to the other gates preserves the pre-gate behavior for a mis-wired gate; a
-    /// correctly-populated gate is unaffected because its completed set is non-empty.
+    /// Whether a data or delete block at `instant_time` is committed and not inflight.
+    /// An unpopulated gate admits every block, so that missing inputs drop no committed one.
     fn admits(&self, instant_time: &str) -> bool {
         if self.is_unpopulated() {
             return true;
@@ -128,35 +83,15 @@ impl<'a> CompletionGate<'a> {
         is_committed && !self.inflight_instants.contains(instant_time)
     }
 
-    /// Whether the gate carries NO positive completion information — an empty
-    /// `completed_instants` set AND no `archived_boundary`. Such a gate cannot establish
-    /// committedness for any instant, so [`admits`](Self::admits) degrades to admit-all.
-    ///
-    /// When the gate was supplied deliberately (the caller passes `Some` whenever it has a
-    /// timeline to build it from), being unpopulated is a mis-wire signal, not a genuine empty
-    /// timeline: Java always builds the gate from a non-empty active timeline
-    /// (`filterCompletedInstants()`), and a readable table always has >= 1 completed instant.
-    /// `forward_scan_pass1` warns once when this holds so a gate whose inputs were dropped
-    /// before reaching the scan is diagnosable rather than a silent no-op.
+    /// True when the gate has neither a completed instant nor an archived boundary, so it cannot
+    /// tell whether any instant is committed.
     fn is_unpopulated(&self) -> bool {
         self.completed_instants.is_empty() && self.archived_boundary.is_none()
     }
 }
 
-/// Run Pass 1: forward scan with 5 gates.
-///
-/// Processes a flat list of blocks (from all log files, in file-read order)
-/// and classifies them into `instant_to_blocks_map` + `ordered_instants_list`.
-///
-/// ## 5 Gates (per-block):
-/// 1. Corrupt → skip
-/// 2. Future (instant > latest_instant_time) → skip
-/// 3. Completed/inflight → skip data/delete blocks whose instant is uncommitted or inflight.
-///    Applied only when `completion_gate` is `Some` — callers pass it for
-///    table version < 8 and leave it `None` for v8+ (and when no timeline is available), which
-///    preserves the prior behavior of admitting such blocks.
-/// 4. Instant range → skip if not in range
-/// 5. Rollback command → remove target instant from maps
+/// Run Pass 1: put the blocks of all log files, given in log order, through the 5 gates.
+/// `completion_gate` is `None` from table version 8 on, and when the caller has no timeline.
 pub fn forward_scan_pass1(
     all_blocks: Vec<LogBlock>,
     latest_instant_time: &str,
@@ -178,10 +113,7 @@ pub fn forward_scan_pass1(
         instant_range.is_some(),
     );
 
-    // The completion gate was supplied but carries no positive completion info — the caller
-    // passed the struct with empty sets. Rather than silently degrade to admit-all (Gate 3
-    // becomes a no-op, so a straddling uncommitted delta could be merged), warn so the mis-wire
-    // is diagnosable. Behavior is unchanged (still fail-open); this only makes it visible.
+    // An unpopulated gate admits every block, so warn that its inputs were lost on the way here.
     if completion_gate.is_some_and(CompletionGate::is_unpopulated) {
         log::warn!(
             "[Pass1] completion gate supplied but unpopulated (empty completed set, no archived \
@@ -217,13 +149,8 @@ pub fn forward_scan_pass1(
             continue;
         }
 
-        // Gate 3: Completed/inflight check (Java scanInternalV1, tableVersion < 8).
-        // Applied only when the caller supplies the timeline sets (None for v8+ or
-        // when no timeline is available). A data/delete block whose instant is not
-        // committed, or is inflight, is skipped -- without this an uncommitted
-        // "straddling" instant (time < latest completed, no in-log rollback block)
-        // is wrongly merged. Command (rollback) blocks are never
-        // gated here so they can still remove their target instant below.
+        // Gate 3: Uncommitted or inflight blocks → skip. Command blocks pass, so that a rollback
+        // can still remove its target below.
         if block.block_type != BlockType::Command
             && let Some(gate) = completion_gate
             && !gate.admits(&instant_time)
@@ -303,16 +230,10 @@ pub fn forward_scan_pass1(
     })
 }
 
-// =========================================================================
-// Pass 2 result
-// =========================================================================
-
 /// Output of Pass 2 (reverse iteration with compaction resolution).
 #[derive(Debug)]
 pub struct Pass2Result {
-    /// The final ordered deque of blocks to be processed.
-    /// Latest instant at head (front), earliest at tail (back).
-    /// Drain via `pop_back` for oldest-first processing.
+    /// Blocks to merge, newest instant first. Drain with `pop_back` for oldest-first processing.
     pub current_instant_log_blocks: VecDeque<LogBlock>,
     /// Dedup guard — instants whose blocks are enqueued.
     /// Recorded for parity with Java's scan result; nothing reads it back here.
@@ -328,25 +249,8 @@ pub struct Pass2Result {
     pub valid_block_instants: Vec<String>,
 }
 
-/// Run Pass 2: reverse iteration with compaction resolution.
-///
-/// Iterates `ordered_instants_list` from newest→oldest, applying:
-/// - `Collections.reverse(logBlocks)` then `addLast` (Rust: `reverse()` + `push_back`)
-/// - Compaction: if block has `COMPACTED_BLOCK_TIMES` header, register mapping
-/// - Deduplication: `instant_times_included` prevents double-enqueue
-///
-/// ## Invariants:
-///
-/// **Invariant 1**: `instant_times_included` and `valid_block_instants` contain
-/// exactly the same instant strings (Set vs List).
-///
-/// **Invariant 2**: Every instant in `instant_times_included`/`valid_block_instants`
-/// has its blocks in `current_instant_log_blocks`, and vice versa.
-///
-/// **Invariant 3**: Each instant appears in `instant_times_included` at most once (dedup).
-///
-/// **Invariant 4**: `current_instant_log_blocks` is ordered latest-first (reverse chronological).
-/// Drain via `pop_back` produces oldest-first processing order.
+/// Run Pass 2: queue the blocks newest instant first and each instant once, with a log-compacted
+/// instant in place of the instants it was made from.
 pub fn reverse_scan_pass2(pass1: &mut Pass1Result) -> Pass2Result {
     log::debug!(
         "[Pass2] reverse_scan: {} instants to process (newest→oldest)",
@@ -430,29 +334,7 @@ pub fn reverse_scan_pass2(pass1: &mut Pass1Result) -> Pass2Result {
     }
 }
 
-// =========================================================================
-// BaseHoodieLogRecordReader
-// =========================================================================
-
-/// The base log record reader implementing the 3-pass scanning algorithm.
-///
-/// Mirrors Java's `BaseHoodieLogRecordReader<T>` (abstract base class).
-///
-/// ## Java hierarchy:
-/// ```text
-/// BaseHoodieLogRecordReader<T>  (abstract — this struct)
-///   └─ HoodieMergedLogRecordReader<T>  (concrete — wraps this via composition)
-/// ```
-///
-/// ## Fields matching Java:
-/// - `reader_context` ↔ `readerContext`
-/// - `storage` ↔ `storage`
-/// - `log_file_paths` ↔ `logFiles`
-/// - `latest_instant_time` ↔ `latestInstantTime`
-/// - `instant_range` ↔ `instantRange`
-/// - `force_full_scan` ↔ `forceFullScan`
-/// - `record_buffer` ↔ `recordBuffer`
-/// - `allow_inflight_instants` ↔ `allowInflightInstants`
+/// State and statistics of one log scan. Mirrors Java's abstract `BaseHoodieLogRecordReader<T>`.
 pub struct BaseHoodieLogRecordReader {
     pub reader_context: Arc<ReaderContext>,
     pub storage: Arc<Storage>,
@@ -464,18 +346,14 @@ pub struct BaseHoodieLogRecordReader {
     /// When true, scanning happens eagerly in the constructor.
     pub force_full_scan: bool,
     pub record_buffer: Box<dyn HoodieFileGroupRecordBuffer>,
-    /// Carried for parity. Nothing reads it, so it is inert — the completion gate
-    /// below is what actually decides whether an inflight instant is admitted,
-    /// and `ReaderParameters` never sets this true.
+    /// Nothing reads it. The completion gate below decides on inflight instants.
     #[expect(
         dead_code,
         reason = "Java's `allowInflightInstants` escape hatch for the completed/inflight check; `ReaderParameters` never sets it to true"
     )]
     pub allow_inflight_instants: bool,
-    /// Inputs for the Gate-3 completed/inflight check. `Some` only for
-    /// table version < 8 (v1 timeline layout); `None` for v8+ and when no timeline is available,
-    /// in which case Gate 3 is a no-op. Populated by `Table` from the active timeline
-    /// (completed + pending instant sets + the first active instant).
+    /// Inputs of Gate 3, set only below table version 8 and when the caller has a timeline.
+    /// `None` makes the gate a no-op.
     pub completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 
     // ── Stats / state (mirrors Java's AtomicLong counters + progress) ──
@@ -507,31 +385,12 @@ pub(crate) async fn walk_log_headers(
     storage: Arc<crate::storage::Storage>,
     paths: Vec<String>,
 ) -> Result<Vec<Vec<LogBlock>>> {
-    // Content the walk already fetched may be kept across the whole scan, up to
-    // `LOG_FILE_WALK_CONCURRENCY` windows: whole blocks that fit in the window,
-    // and the start of a block that runs past it (its prefix), so Pass 3 reads
-    // only the rest. Kept bytes cost no second request, but they are memory
-    // that Pass 3's budget does not bound, so every walk reserves from this one
-    // budget. With a single window for the scan, only the first of a slice's
-    // large log files could keep its prefix.
+    // One budget for all walks, since the budget of Pass 3 does not cover what they keep.
     let window_size = crate::storage::reader::stream_window_size(&hudi_configs)?;
     let resident_budget = Arc::new(ResidentBudget::new(
         window_size.saturating_mul(LOG_FILE_WALK_CONCURRENCY as u64),
     ));
-    // Walk headers only, out of a bounded fetch window. Passes 1 and 2
-    // read nothing but a block's header, so the gates below decide what is
-    // admitted before any content is fetched or decoded, and Pass 3 reads
-    // each admitted block's own content. A block the gates discard
-    // therefore costs no bytes and cannot fail the read by being
-    // undecodable. No instant range is applied here: the gates decide,
-    // rather than filtering twice with different rules.
-    //
-    // The files are walked concurrently, up to `concurrency` at a time, so
-    // a slice's log GETs overlap instead of queueing; `buffered` returns
-    // the walks in file order whatever order they finish in, so the gates
-    // see the blocks in log order. Each walk holds one fetch window while
-    // it runs, so the transient memory is up to that many windows; what
-    // is kept past the walk stays within the one shared budget.
+    // Headers only: the gates decide what is admitted before its content is fetched or decoded.
     let files_partition = crate::util::path::is_metadata_table_path(storage.base_url.path())
         && paths.iter().all(|path| path.starts_with("files/"));
     let concurrency = if files_partition {
@@ -548,18 +407,14 @@ pub(crate) async fn walk_log_headers(
             let blocks = reader
                 .read_all_blocks_metadata_only_within(&resident_budget)
                 .await?;
-            // A file inside one fetch window costs a single request whose
-            // blocking read can complete before this task is ever
-            // suspended, and Pass 3 then decodes resident bytes with no
-            // I/O at all, so nothing in the scan is guaranteed to reach
-            // the scheduler. On a single-worker runtime that starves every
-            // task sharing it for the whole scan; one explicit yield per
-            // file keeps the walk cooperative whatever the I/O timing.
+            // The walk of a small file may never suspend, so yield once per file to keep the scan
+            // cooperative on a single-worker runtime.
             tokio::task::yield_now().await;
             Ok::<_, crate::error::CoreError>(blocks)
         }
     });
     futures::stream::iter(walks)
+        // In file order: a rollback removes only the blocks seen before it.
         .buffered(concurrency)
         .try_collect()
         .await
@@ -616,12 +471,8 @@ pub(crate) fn select_log_blocks(
 }
 
 impl BaseHoodieLogRecordReader {
-    /// Mirrors Java's `scanInternal(Option<KeySpec> keySpecOpt, boolean skipProcessingBlocks)`.
-    ///
-    /// # Arguments
-    /// - `skip_processing_blocks` — when `true`, Pass 3 (block processing) is skipped.
-    ///   Java's `HoodieMergedLogRecordReader.scan(true)` uses this to collect block
-    ///   metadata without actually merging records.
+    /// Run the scan. Mirrors Java's `scanInternal(Option<KeySpec>, boolean)`.
+    /// With `skip_processing_blocks`, Pass 3 is skipped and no record is merged.
     pub async fn scan_internal(&mut self, skip_processing_blocks: bool) -> Result<()> {
         // Reset state (mirrors Java: currentInstantLogBlocks = new ArrayDeque<>(), progress = 0.0f, ...)
         self.valid_block_instants.clear();
@@ -648,9 +499,7 @@ impl BaseHoodieLogRecordReader {
         self.total_log_files = walked.len() as u64;
         let all_blocks = walked.into_iter().flatten().collect();
 
-        // Pass 1: Forward scan with 5 gates. The completed/inflight gate (Gate 3)
-        // is applied when the caller supplied the timeline sets — a `Table` read of a
-        // table below version 8. A v8+ read, or a caller with no timeline, leaves it a no-op.
+        // Passes 1 and 2. Without `completion_gate_inputs`, Gate 3 is a no-op.
         let completion_gate = self
             .completion_gate_inputs
             .as_deref()
@@ -679,11 +528,8 @@ impl BaseHoodieLogRecordReader {
         // Mirrors Java: if (!currentInstantLogBlocks.isEmpty() && !skipProcessingBlocks) { ... }
         if !pass2.current_instant_log_blocks.is_empty() && !skip_processing_blocks {
             log::debug!("Merging the final data blocks");
-            // Oldest first, matching the pop_back the deque was built for. Taking
-            // the order up front is what lets the content be fetched a window at a
-            // time: the fetch happens in async code and the merge under it is
-            // synchronous, because the record buffer's `process_data_block` is a
-            // sync trait method and cannot await.
+            // Oldest first. The order is taken up front so that content can be fetched a window at
+            // a time, between the synchronous merges.
             let mut ordered: Vec<LogBlock> =
                 Vec::with_capacity(pass2.current_instant_log_blocks.len());
             while let Some(block) = pass2.current_instant_log_blocks.pop_back() {
@@ -703,10 +549,8 @@ impl BaseHoodieLogRecordReader {
         Ok(())
     }
 
+    /// Whether point lookups are enabled, which a full scan rules out.
     /// Mirrors Java's `shouldLookupRecords()`.
-    ///
-    /// Point-wise record lookups are only enabled when scanner is NOT in
-    /// full-scan mode.
     #[expect(
         dead_code,
         reason = "Java's `shouldLookupRecords`, which tells the log reader to enable point lookups; this reader has no point-lookup path yet"
@@ -780,18 +624,8 @@ impl BaseHoodieLogRecordReader {
         &self.valid_block_instants
     }
 
-    /// Fetch and merge the admitted blocks, one window at a time.
-    ///
-    /// Peak content residency is one window rather than the slice's whole
-    /// admitted content: a window's bytes are dropped before the next window is
-    /// fetched. Fetching everything up front would hand back the bound the
-    /// header walk was added to buy — on a slice with a gigabyte of admitted log
-    /// content, every byte of it would be resident before the first record was
-    /// merged. The budget is `hoodie.memory.dfs.buffer.max.size`, the same knob
-    /// that bounds how much of a log file the header walk holds.
-    ///
-    /// The fetch is the only await here, and the record buffer is borrowed only
-    /// inside the synchronous merge below it, so nothing is held across it.
+    /// Fetch and merge the admitted blocks one window at a time, which bounds the content held.
+    /// The window size is `hoodie.memory.dfs.buffer.max.size`.
     async fn fetch_and_merge_windows(
         &mut self,
         hudi_configs: &crate::config::HudiConfigs,
@@ -814,9 +648,8 @@ impl BaseHoodieLogRecordReader {
                 self.log_block_fetch_us,
                 Self::fetch_window(ordered, &window, &mut fetched).await
             )?;
-            // Merge everything up to and including this window's last block, so
-            // blocks with nothing to fetch (command, corrupt, already-decoded)
-            // keep their place in the oldest-first order.
+            // Merge through this window's last block, so that a block with nothing to fetch keeps
+            // its place in the order.
             let through = *window
                 .last()
                 .expect("plan_content_windows never emits an empty window");
@@ -838,25 +671,8 @@ impl BaseHoodieLogRecordReader {
         Ok(())
     }
 
-    /// Group the admitted blocks' content reads into windows, in consumption order.
-    ///
-    /// A window is a run of *consecutive* blocks that share a file and whose
-    /// content fits the budget. Consecutiveness is what makes a window safe to
-    /// fetch and merge before the next one is fetched: Pass 3 merges oldest-first
-    /// and a later block overwrites an earlier one for the same key, so a plan
-    /// that reordered blocks would change the merged result. Grouping by file
-    /// first is enough for a bulk prefetch, whose result is keyed by index and
-    /// consumed in the caller's order, but it cannot be interleaved with merging
-    /// for exactly that reason.
-    ///
-    /// Windows never span files, because a `LogBlockFetcher` reads one file. A
-    /// window stops before it would exceed `budget`; a block bigger than the
-    /// budget still goes out alone rather than being split, since its content
-    /// has to be whole to decode.
-    ///
-    /// Blocks that carry no content, or nothing deferred, are left out: they
-    /// have nothing to fetch. They are still merged in order — see
-    /// [`Self::fetch_and_merge_windows`], which walks the gaps between windows.
+    /// Group the content reads into windows: blocks of one file, in merge order, within `budget`.
+    /// A window is merged before the next is fetched, so reordering here changes the result.
     fn plan_content_windows(blocks: &[LogBlock], budget: u64) -> Vec<Vec<usize>> {
         use crate::file_group::log_file::log_block::DeferredContent;
 
@@ -917,14 +733,8 @@ impl BaseHoodieLogRecordReader {
         windows
     }
 
-    /// Issue one batched read for `window` and record the bytes against each index.
-    /// A block alone in its window is read by itself instead, after any start the
-    /// walk kept of it.
-    ///
-    /// `get_ranges` coalesces ranges that sit close together, so a run of
-    /// adjacent blocks costs one round trip instead of one each; reading them one
-    /// at a time is the same bytes and many more round trips, which is what
-    /// dominates on object storage.
+    /// Read the content of one window's blocks into `out`, keyed by block index.
+    /// A block alone in its window is read only past the start that the walk kept of it.
     async fn fetch_window(
         blocks: &mut [LogBlock],
         batch: &[usize],
@@ -978,24 +788,14 @@ impl BaseHoodieLogRecordReader {
         Ok(())
     }
 
-    /// Which bytes a queued block decodes from, given what the prefetch
-    /// returned for it. `None` means it needs none: it already holds content.
-    ///
-    /// The prefetch admits exactly the block types Pass 3 decodes, so a block
-    /// holding neither fetched bytes nor content of its own never recorded where
-    /// to read it from. That is refused rather than passed on as a silently
-    /// empty block. Answering it here, instead of having the block fetch its own
-    /// bytes, is what keeps Pass 3 free of I/O and therefore synchronous.
+    /// The bytes a queued block decodes from, or `None` when it already holds decoded content.
+    /// A block with neither is an error, because passing it on would drop its records silently.
     fn queued_block_content(
         block: &mut LogBlock,
         fetched: Option<bytes::Bytes>,
     ) -> Result<Option<bytes::Bytes>> {
-        // Its own bytes first, and always taken rather than borrowed, so the walk's
-        // window allocation is released as each block is decoded instead of being
-        // held to the end of the merge. Checked ahead of `fetched` so the release
-        // happens even if a prefetch ever supplied this block as well: the planner
-        // skips resident blocks, so that cannot happen today, but the ordering
-        // makes it harmless rather than a leak if that ever drifts.
+        // Taken, not borrowed, and checked before `fetched`, so that the walk's bytes are released
+        // as each block is decoded.
         if let Some(bytes) = block.resident_content.take() {
             return Ok(Some(bytes));
         }
@@ -1011,12 +811,7 @@ impl BaseHoodieLogRecordReader {
         }
     }
 
-    /// The decoder Pass 3 inflates a window's blocks with.
-    ///
-    /// The same settings the sweep would have decoded with, so an inflated block
-    /// is identical to one that was read eagerly. Built once per scan rather than
-    /// per window: it carries the row filter and reader schema, neither of which
-    /// varies by block.
+    /// The decoder for Pass 3, built once per scan because nothing it carries varies by block.
     fn block_decoder(&self) -> crate::file_group::log_file::content::Decoder {
         crate::file_group::log_file::content::Decoder::new(Arc::new(
             crate::config::HudiConfigs::new(self.reader_context.table_config.clone()),
@@ -1024,33 +819,18 @@ impl BaseHoodieLogRecordReader {
         // The merge buffer takes Arrow and nothing else, so an HFile block's
         // records are decoded rather than handed over as key-value pairs.
         .with_hfile_as_records(true)
-        // The same predicate the base file read seeks with. No gate, unlike the row
-        // filter below: the merge is per key, so a log record whose key nobody asked
-        // for cannot change what the requested keys merge to, and dropping it before
-        // the Avro decode is the whole saving.
+        // No gate, unlike the row filter below: the merge is per key, so a record of another key
+        // cannot change the result.
         .with_key_predicate(self.reader_context.key_predicate.clone())
-        // The log gate is `mor_pk_safe`. A log block only exists when the slice
-        // HAS log files, so the base read's "does this merge?" disjunct is
-        // false here by construction and its condition reduces to exactly this;
-        // naming it directly says what the log path requires.
-        //
-        // One case is not yet excluded: under position-based merge, Java's
-        // `SparkFileFormatInternalRowReaderContext` pushes NO filters into log
-        // files, because the RECORD_POSITIONS bitmap pairs positions to block
-        // records by index and a decode that drops records misaligns the
-        // pairing. Here that combination fails loudly instead (the position
-        // buffer's count-mismatch check): a PK-safe filter that removes
-        // records from a parquet log block errors a position-based read
-        // rather than corrupting it.
+        // A log block exists only on a slice that merges, so `mor_pk_safe` alone decides whether
+        // the filter may run before the merge.
         .with_row_filter(if self.reader_context.mor_pk_safe {
             self.reader_context.row_filter_builder.clone()
         } else {
             None
         })
-        // What a parquet block is checked against before that filter is pushed
-        // into it. Without a table schema the filter is withheld from parquet
-        // blocks, as the base file read withholds it when the repair cannot be
-        // ruled out.
+        // Each parquet block is checked against this schema before the row filter is pushed into
+        // it. Without a table schema the filter is withheld.
         .with_repair_table_schema(self.reader_context.schema_handler.table_schema.clone())
         .with_reader_schema(
             self.reader_context
@@ -1061,9 +841,8 @@ impl BaseHoodieLogRecordReader {
         .with_projection(self.log_projection())
     }
 
-    /// The columns a full Avro log block is decoded to when there is no reader
-    /// schema: the merge schema, plus the fields that can mark a record deleted,
-    /// which a log record may carry outside it. `None` decodes every column.
+    /// The columns a full Avro block is decoded to without a reader schema: the merge schema and
+    /// the fields that can mark a record deleted. `None` decodes every column.
     fn log_projection(&self) -> Option<Arc<Vec<String>>> {
         let required = self
             .reader_context
@@ -1091,16 +870,8 @@ impl BaseHoodieLogRecordReader {
         Some(Arc::new(columns))
     }
 
-    /// Merge `range` of the queued blocks, oldest first.
-    ///
-    /// Mirrors Java's `processQueuedBlocksForInstant` over one window's worth of
-    /// the deque. `fetched` holds the bytes for the blocks in this window only,
-    /// keyed by their position in `ordered`; each is removed as it is decoded so
-    /// the window's memory is released across the merge rather than at the end.
-    ///
-    /// Synchronous, and must stay so: the record buffer's `process_data_block` is
-    /// a sync trait method, which is why the fetch happens in
-    /// [`Self::fetch_and_merge_windows`] above rather than here.
+    /// Merge `range` of the queued blocks, oldest first, decoding from `fetched` by block index.
+    /// Mirrors Java's `processQueuedBlocksForInstant`.
     fn merge_blocks(
         &mut self,
         ordered: &mut [LogBlock],
@@ -1118,9 +889,7 @@ impl BaseHoodieLogRecordReader {
                 block.block_type,
             );
 
-            // Every block type releases what the walk held for it, even the ones
-            // with nothing to decode: a command or corrupt block that kept its
-            // bytes would hold them until the whole deque dropped.
+            // A block with nothing to decode also releases what the walk held for it.
             if !matches!(
                 block.block_type,
                 BlockType::AvroData
@@ -1187,10 +956,6 @@ impl BaseHoodieLogRecordReader {
     }
 }
 
-// =========================================================================
-// Tests
-// =========================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,9 +984,7 @@ mod tests {
         block
     }
 
-    /// A batch stops before it would exceed the budget. Without this the prefetch
-    /// reads a whole slice's admitted content at once, which hands back the peak
-    /// memory the header walk was added to bound.
+    /// Without the bound the prefetch would read a slice's whole admitted content at once.
     #[test]
     fn test_plan_content_windows_stops_at_the_byte_budget() {
         let blocks = vec![
@@ -1241,9 +1004,7 @@ mod tests {
         );
     }
 
-    /// A block bigger than the whole budget still goes out, alone. Content has to
-    /// be whole to decode, so splitting it is not an option and skipping it would
-    /// lose data.
+    /// Content has to be whole to decode, so an oversized block is neither split nor skipped.
     #[test]
     fn test_plan_content_windows_sends_an_oversized_block_alone() {
         let blocks = vec![
@@ -1258,15 +1019,8 @@ mod tests {
         );
     }
 
-    /// Windows never span files: a fetcher reads one file, so mixing them would
-    /// read the wrong bytes for every range after the first.
-    ///
-    /// A file change therefore closes the window even when the budget is nowhere
-    /// near spent, and the two `a.log` blocks do **not** regroup across the
-    /// `b.log` block between them. Regrouping them would be free bytes-wise and
-    /// wrong: the window is merged before the next one is fetched, so a plan that
-    /// pulled block 2 forward would merge it before block 1 and let an older
-    /// write win. See `test_plan_content_windows_follow_consumption_order`.
+    /// A fetcher reads one file. The two `a.log` blocks must not regroup across the `b.log` block,
+    /// because that would merge them out of order.
     #[test]
     fn test_plan_content_windows_never_span_files() {
         let blocks = vec![
@@ -1282,14 +1036,8 @@ mod tests {
         );
     }
 
-    /// Windows must be emitted in the order Pass 3 merges them.
-    ///
-    /// Pass 3 merges oldest-first, and with COMMIT_TIME_ORDERING a later block
-    /// overwrites an earlier one for the same key. Because each window is fetched
-    /// and merged before the next is fetched, a planner that grouped by file
-    /// first — correct for a bulk prefetch, whose result is keyed by index —
-    /// would merge a slice's interleaved log files out of order and let the wrong
-    /// record win.
+    /// Each window is merged before the next is fetched, so grouping by file first would let an
+    /// older record win.
     #[test]
     fn test_plan_content_windows_follow_consumption_order() {
         // Instant-major order across two log files: A, B, A, B.
@@ -1326,10 +1074,7 @@ mod tests {
         );
     }
 
-    /// A queued block with nothing prefetched and no content of its own is
-    /// refused. Pass 3 does no I/O, so a block that recorded nowhere to read
-    /// from cannot be recovered there — passing it on would drop its records
-    /// silently, which is exactly what a reader must never do.
+    /// Passing such a block on would drop its records silently.
     #[test]
     fn test_a_queued_block_with_neither_bytes_nor_content_is_refused() {
         use crate::file_group::record_batches::RecordBatches;
@@ -1360,10 +1105,7 @@ mod tests {
         );
     }
 
-    /// The prefetch must return bytes for every admitted block, keyed by that
-    /// block's own position. Pass 3 no longer fetches anything for itself, so a
-    /// block the prefetch misses is refused rather than read some other way —
-    /// this is what pins the keying that refusal rests on.
+    /// Pass 3 does no I/O, so it refuses a block that the prefetch misses or keys wrongly.
     #[tokio::test]
     async fn test_prefetch_returns_content_for_every_admitted_block() {
         use crate::config::HudiConfigs;
@@ -1394,10 +1136,8 @@ mod tests {
         )
         .await
         .unwrap();
-        // A zero residency budget forces every block to defer, which is the only
-        // regime in which the prefetch has anything to do. With a budget the walk
-        // keeps both blocks' bytes, `plan_content_windows` returns nothing, and
-        // this test would pass without ever calling `fetch_window`.
+        // A zero residency budget defers every block. Otherwise the walk would keep the bytes and
+        // `fetch_window` would never run.
         let mut blocks = reader.read_all_blocks_metadata_only(&mut 0).await.unwrap();
         let admitted = blocks
             .iter()
@@ -1442,9 +1182,7 @@ mod tests {
         }
     }
 
-    /// A block whose start the walk kept is fetched alone and only past that
-    /// start, and comes back whole. Grouped with a neighbour, the batched read
-    /// would fetch its whole range again.
+    /// Grouped with a neighbour, the batched read would fetch the kept start again.
     #[tokio::test]
     async fn test_prefetch_reads_only_what_the_walk_did_not_keep() {
         use crate::config::HudiConfigs;
@@ -1613,15 +1351,8 @@ mod tests {
         block.instant_time().unwrap().to_string()
     }
 
-    // =====================================================================
-    // Pass 1: 4-Gate Filtering Tests
-    // =====================================================================
+    // ── Pass 1: the gates ────────────────────────────────────────────────
 
-    /// Gate 1: Corrupt blocks are skipped.
-    ///
-    /// Given: 1 corrupt block + 1 data block
-    /// When:  forward_scan_pass1()
-    /// Then:  total_corrupt_blocks=1, only data block in map
     #[test]
     fn test_pass1_gate1_corrupt_block_skipped() {
         let blocks = vec![make_corrupt_block(), make_data_block("20250101")];
@@ -1633,11 +1364,6 @@ mod tests {
         assert_eq!(result.instant_to_blocks_map.len(), 1);
     }
 
-    /// Gate 2: Future blocks (instant > latestInstantTime) are skipped.
-    ///
-    /// Given: latest_instant_time="20250103", block at "20250105"
-    /// When:  forward_scan_pass1()
-    /// Then:  future block not in map
     #[test]
     fn test_pass1_gate2_future_block_skipped() {
         let blocks = vec![
@@ -1651,11 +1377,6 @@ mod tests {
         assert!(!result.instant_to_blocks_map.contains_key("20250105"));
     }
 
-    /// Gate 4: Instant range filter skips out-of-range blocks.
-    ///
-    /// Given: instant_range up to "20250102000000000", block at "20250103000000000"
-    /// When:  forward_scan_pass1()
-    /// Then:  out-of-range block skipped
     #[test]
     fn test_pass1_gate4_instant_range_filter() {
         let blocks = vec![
@@ -1669,20 +1390,8 @@ mod tests {
         assert_eq!(result.ordered_instants_list, vec!["20250101000000000"]);
     }
 
-    /// An UNCOMMITTED "straddling" instant -- one whose
-    /// time is BELOW the latest completed instant (the high-watermark) and which has NO in-log
-    /// rollback command block (a pending/failed write, or a concurrent writer's inflight commit) --
-    /// must be EXCLUDED (not merged) once the completed/inflight sets are supplied.
-    ///
-    /// Conceptual timeline:
-    ///   completed:               20250101, 20250103  (latest completed = 20250103 = high-watermark)
-    ///   uncommitted (inflight):  20250102            <- straddles between the two completed ones
-    ///
-    /// The JVM reader (BaseHoodieLogRecordReader.scanInternalV1, tableVersion < 8) skips 20250102
-    /// because it is not in filterCompletedInstants() (and is in filterInflights()). With Gate 3
-    /// wired, hudi-rs matches: Gate 2 admits it (20250102 <= 20250103), but Gate 3 rejects it
-    /// (uncommitted + inflight), and -- unlike test_pass1_rollback_removes_instant -- there is no
-    /// rollback command block targeting it.
+    /// `20250102` sorts below the latest completed instant, so Gate 2 admits it, and no rollback
+    /// block targets it. Only Gate 3 can exclude it.
     #[test]
     fn test_pass1_gate3_excludes_uncommitted_straddling_instant_c_inflight_delta() {
         let blocks = vec![
@@ -1715,11 +1424,8 @@ mod tests {
         );
     }
 
-    /// Without the completion gate -- a v8+ read, or a caller with no timeline (the cxx bridge)
-    /// -- Gate 3 is a no-op, so the straddling instant is still admitted, proving the gate is
-    /// purely additive and that such callers see unchanged behavior. On v8+ that is safe for a
-    /// separate reason: per-delta-commit log files are dropped at the completion-time file-slice
-    /// level, so the same block never reaches Pass 1.
+    /// The case of table version 8 and later, where the file slice already leaves out the log
+    /// files of uncommitted instants.
     #[test]
     fn test_pass1_gate3_absent_gate_admits_straddling_instant() {
         let blocks = vec![
@@ -1737,12 +1443,8 @@ mod tests {
         );
     }
 
-    /// Where the gate is supplied it applies to incremental reads too, not just snapshots, so it
-    /// has to COMPOSE with Gate 4's window rather than widen it. Two claims are pinned here: a
-    /// pending instant inside the incremental window is still excluded (Gate 3 applies even though
-    /// a range is set), and a committed instant outside the window stays excluded (Gate 3 admitting
-    /// it cannot override Gate 4). Together they show the gate only ever subtracts, so arming it
-    /// on a read never costs rows that read should have seen.
+    /// The gate applies to incremental reads as well. It only excludes, so it never adds a block
+    /// that the window left out.
     #[test]
     fn test_pass1_gate3_and_the_incremental_window_only_ever_subtract() {
         let blocks = vec![
@@ -1775,9 +1477,7 @@ mod tests {
         );
     }
 
-    /// Gate 3 treats an instant older than the archived boundary as committed (archival only removes
-    /// completed instants), so an old archived data block is admitted while a genuinely inflight one
-    /// is still excluded.
+    /// Archival removes only completed instants, so one below the boundary counts as committed.
     #[test]
     fn test_pass1_gate3_archived_boundary_is_committed() {
         let blocks = vec![
@@ -1802,11 +1502,6 @@ mod tests {
         );
     }
 
-    /// Focused `admits()` audit: given a
-    /// correctly-populated completed set, a committed instant below the
-    /// high-watermark is admitted while a separate uncommitted straddling instant
-    /// is excluded. This is the unit-level counterpart of the Pass-1 integration
-    /// test and pins the winner-selection logic directly.
     #[test]
     fn test_completion_gate_admits_committed_excludes_uncommitted_straddling() {
         let gate_inputs = CompletionGateInputs {
@@ -1836,10 +1531,7 @@ mod tests {
         );
     }
 
-    /// An empty completed set with no archived boundary
-    /// carries no positive completion information, so the gate is a no-op and
-    /// admits every instant — it must NOT exclude everything (which would drop all
-    /// committed deltas and silently return base-only data).
+    /// Excluding everything would drop every committed log block and return base rows only.
     #[test]
     fn test_completion_gate_empty_completed_set_admits_all() {
         let gate_inputs = CompletionGateInputs::default();
@@ -1849,9 +1541,8 @@ mod tests {
             "an empty/None gate must be a no-op (admit-all), not exclude-all"
         );
 
-        // An empty completed set is still a no-op even if an (inconsistent)
-        // inflight set is present, because there is no committed reference to gate
-        // against; excluding would risk dropping committed deltas.
+        // An inflight set does not change that: without a committed reference, excluding could
+        // drop committed blocks.
         let with_inflight = CompletionGateInputs {
             completed_instants: HashSet::new(),
             inflight_instants: ["20250102".to_string()].into_iter().collect(),
@@ -1923,11 +1614,6 @@ mod tests {
         );
     }
 
-    /// Rollback command removes target instant from maps atomically.
-    ///
-    /// Given: B1(i=20250101), B2(i=20250102), R1(rollback target=20250102)
-    /// When:  forward_scan_pass1()
-    /// Then:  instant 20250102 removed, only 20250101 remains, total_rollbacks=1
     #[test]
     fn test_pass1_rollback_removes_instant() {
         let blocks = vec![
@@ -1943,11 +1629,6 @@ mod tests {
         assert!(!result.instant_to_blocks_map.contains_key("20250102"));
     }
 
-    /// orderedInstantsList has no duplicates even when same instant appears in multiple blocks.
-    ///
-    /// Given: Two blocks with same instant time
-    /// When:  forward_scan_pass1()
-    /// Then:  orderedInstantsList has one entry, map has 2 blocks
     #[test]
     fn test_pass1_ordered_instants_no_duplicates() {
         let blocks = vec![
@@ -1961,11 +1642,6 @@ mod tests {
         assert_eq!(result.instant_to_blocks_map["20250101"].len(), 2);
     }
 
-    /// orderedInstantsList and instantToBlocksMap key sets match.
-    ///
-    /// Given: Blocks from 3 instants
-    /// When:  forward_scan_pass1()
-    /// Then:  Both have exactly the same set of instant strings
     #[test]
     fn test_pass1_list_and_map_key_parity() {
         let blocks = vec![
@@ -1981,16 +1657,8 @@ mod tests {
         assert_eq!(list_set, map_set);
     }
 
-    // =====================================================================
-    // Pass 2: Reverse Iteration & Deque Building
-    // =====================================================================
+    // ── Pass 2: the reverse scan and the deque ───────────────────────────
 
-    /// Invariant 1: instant_times_included and valid_block_instants contain
-    /// exactly the same instant strings.
-    ///
-    /// Given: 3 instants [t1, t2, t3], no compaction
-    /// When:  reverse_scan_pass2()
-    /// Then:  instant_times_included == valid_block_instants (as sets)
     #[test]
     fn test_pass2_invariant1_included_equals_valid() {
         let blocks = vec![
@@ -2006,11 +1674,6 @@ mod tests {
         assert_eq!(included, valid, "Invariant 1: included == valid");
     }
 
-    /// Invariant 2: Every instant in included/valid has blocks in deque, and vice versa.
-    ///
-    /// Given: 3 instants with data blocks
-    /// When:  reverse_scan_pass2()
-    /// Then:  All blocks in deque belong to instants in valid_block_instants
     #[test]
     fn test_pass2_invariant2_blocks_match_instants() {
         let blocks = vec![
@@ -2043,12 +1706,7 @@ mod tests {
         }
     }
 
-    /// Invariant 3: Compaction deduplication prevents double-enqueue.
-    ///
-    /// Given: orderedInstants=[i1, i2, M1], M1.CompactedBlockTimes="i1,i2"
-    /// When:  reverse_scan_pass2()
-    /// Then:  M1's blocks used once, i1 and i2 blocks skipped.
-    ///        valid_block_instants contains only M1 (+ potentially i4 etc.)
+    /// Only `i3`, the compacted form of `i1` and `i2`, is queued.
     #[test]
     fn test_pass2_invariant3_compaction_dedup() {
         let blocks = vec![
@@ -2070,12 +1728,6 @@ mod tests {
         assert_eq!(get_instant(block), "i3");
     }
 
-    /// Invariant 4: Deque is ordered latest-first. pollLast produces oldest-first.
-    ///
-    /// Given: orderedInstantsList = [t1, t2, t3]
-    /// When:  reverse_scan_pass2()
-    /// Then:  Deque front=t3, back=t1.
-    ///        pop_back order: t1 → t2 → t3 (oldest first)
     #[test]
     fn test_pass2_invariant4_deque_ordering() {
         let blocks = vec![
@@ -2107,12 +1759,7 @@ mod tests {
         assert!(pass2.current_instant_log_blocks.is_empty());
     }
 
-    /// Multi-block instant: within-instant order preserved after double reversal.
-    ///
-    /// Given: t1→[A], t2→[B,C] (B seen before C in forward scan)
-    /// When:  reverse_scan_pass2(), then drain via pop_back
-    /// Then:  pop_back order: A(t1) → B(t2) → C(t2)
-    ///        (original file-read order restored within each instant)
+    /// Blocks are reversed within an instant too, so `pop_back` restores their order in the file.
     #[test]
     fn test_pass2_multi_block_instant_order() {
         // t1: 1 block, t2: 2 blocks (B seen first, then C)
@@ -2142,13 +1789,7 @@ mod tests {
         assert_eq!(b3.block_type, BlockType::Delete); // C was second
     }
 
-    /// Concrete rollback + multi-block trace:
-    ///
-    /// Given: log files with B1(i=20250101), B2(i=20250102), B3(i=20250102),
-    ///        B4(i=20250103), R1(rollback target=20250102)
-    /// When:  Pass 1 then Pass 2
-    /// Then:  After Pass 1: orderedInstantsList=[20250101, 20250103]
-    ///        After Pass 2: pop_back order = B1(20250101), B4(20250103)
+    /// One rollback of an instant that has two blocks, followed through both passes.
     #[test]
     fn test_concrete_trace_from_docs() {
         let blocks = vec![
@@ -2176,11 +1817,7 @@ mod tests {
         assert!(pass2.current_instant_log_blocks.is_empty());
     }
 
-    /// 5-block example across three instants.
-    ///
-    /// Given: t1→[A,B], t2→[C], t3→[D,E]
-    /// When:  Pass 2 reverse + pop_back drain
-    /// Then:  pop_back order: A, B, C, D, E (oldest→newest, within-instant order preserved)
+    /// Three instants with two, one and two blocks.
     #[test]
     fn test_five_block_example_from_docs() {
         // Simulate: t1→[A,B], t2→[C], t3→[D,E]
@@ -2223,15 +1860,7 @@ mod tests {
         assert_eq!(e.block_type, BlockType::Delete); // E
     }
 
-    // =====================================================================
-    // Commit-Time Ordering: Full chain from log file order → deque →
-    // processNextDataRecord → running map → correct final state
-    //
-    // The double-reversal (reverse iteration of instants + addLast
-    // in the deque + pollLast to consume) produces oldest-first
-    // processing. The last writer to records.put(key, ...) is
-    // always the newest deltaCommitTime.
-    // =====================================================================
+    // ── Commit-time ordering, from log file order to the merged records ──
 
     use crate::config::table::HudiTableConfig;
     use crate::file_group::reader_v2::buffer::key_based::KeyBasedFileGroupRecordBuffer;
@@ -2311,20 +1940,6 @@ mod tests {
         )
     }
 
-    /// Commit-time ordering: oldest instant processed first, newest last.
-    ///
-    /// Given: 3 instants (t1, t2, t3) each writing key "K" with different values
-    ///        t1 writes K=(counter=1, ts=10)  ← oldest
-    ///        t2 writes K=(counter=2, ts=20)
-    ///        t3 writes K=(counter=3, ts=30)  ← newest
-    /// When:  forward_scan_pass1 → reverse_scan_pass2 → process via pop_back
-    /// Then:  pop_back order: t1 → t2 → t3 (oldest first)
-    ///        After processing: records["K"] = (counter=3, ts=30) (newest wins)
-    ///
-    /// This validates the full chain:
-    ///   deltaMerge(t1_record, null)        → records["K"] = t1_record
-    ///   deltaMerge(t2_record, t1_record)   → records["K"] = t2_record
-    ///   deltaMerge(t3_record, t2_record)   → records["K"] = t3_record (newest wins)
     #[test]
     fn test_commit_time_ordering_newest_instant_wins() {
         let blocks = vec![
@@ -2380,18 +1995,7 @@ mod tests {
         assert_eq!(timestamps.value(0), 30); // t3's timestamp
     }
 
-    /// Multi-block instant: within-instant blocks processed in file-read order.
-    ///
-    /// Given: t1→[blockA(K=v1), blockB(K=v2)], t2→[blockC(K=v3)]
-    ///        blockA written before blockB in the same log file
-    /// When:  Full pass1 → pass2 → process via pop_back
-    /// Then:  Within t1: blockA processed first, then blockB (file-read order)
-    ///        Then t2: blockC processed last
-    ///        Final: records["K"] = v3 (t2, newest instant)
-    ///
-    /// The Collections.reverse + addLast + pollLast pattern is
-    /// effectively a double-reversal that restores original file-read order within
-    /// each instant.
+    /// `t1` writes the key twice, in two blocks that have to merge in file order.
     #[test]
     fn test_commit_time_within_instant_file_read_order() {
         let blocks = vec![
@@ -2440,15 +2044,6 @@ mod tests {
         assert_eq!(counters.value(0), 3); // t2's value wins
     }
 
-    /// Delta merge chain: t1_record → t2_record → t3_record for same key.
-    ///
-    /// Given: COMMIT_TIME_ORDERING, 3 instants writing key "K"
-    /// When:  Process oldest → newest
-    /// Then:  deltaMerge called 3 times:
-    ///        1. deltaMerge(t1_record, null)        → records["K"] = t1_record
-    ///        2. deltaMerge(t2_record, t1_record)   → records["K"] = t2_record
-    ///        3. deltaMerge(t3_record, t2_record)   → records["K"] = t3_record
-    ///        total_log_records = 3
     #[test]
     fn test_delta_merge_chain_three_instants() {
         let mut buffer = make_test_buffer();
@@ -2481,11 +2076,6 @@ mod tests {
         assert_eq!(counters.value(0), 3);
     }
 
-    /// Multiple keys across instants: each key gets newest-instant value.
-    ///
-    /// Given: t1 writes {A=1, B=1}, t2 writes {A=2, C=1}, t3 writes {B=3}
-    /// When:  Process oldest → newest
-    /// Then:  records = {A: t2_value(2), B: t3_value(3), C: t2_value(1)}
     #[test]
     fn test_commit_time_multiple_keys_across_instants() {
         let blocks = vec![
@@ -2531,11 +2121,6 @@ mod tests {
         assert_eq!(kv[2], ("C".to_string(), 1)); // only in t2
     }
 
-    /// Full chain with base file merge: log overwrites base for matching keys.
-    ///
-    /// Given: Base=[K=base_val(0)], t1 writes K=1, t2 writes K=2
-    /// When:  Process logs (oldest→newest), then merge with base
-    /// Then:  Output: K=2 (newest log instant wins over both base and t1)
     #[test]
     fn test_commit_time_full_chain_with_base_merge() {
         let blocks = vec![
@@ -2567,20 +2152,8 @@ mod tests {
         assert_eq!(counters.value(0), 2);
     }
 
-    /// C-INFLIGHT-DELTA, value-level end-to-end: proves hudi-rs does NOT drop a COMMITTED
-    /// straddling delta once it is actually fed the correct completed/inflight sets and the
-    /// committed log block. This is the faithful standalone reproduction of the
-    /// `TestMORSnapshotExcludesUncommitted#snapshotExcludesStraddlingUncommittedDelta` scenario,
-    /// isolated to hudi-rs (no gluten, no sweep):
-    ///
-    ///   base file (t0, committed):        id=1, age=1000
-    ///   log block t1 (INFLIGHT, straddling below the watermark): id=2, age=9999
-    ///   log block t2 (COMMITTED, latest): id=1, age=1500
-    ///   gate: completed={t0, t2}, inflight={t1}
-    ///
-    /// Correct snapshot semantics: {(1, 1500)} -- t2's committed delta overrides the base for
-    /// id=1, and id=2 (from the inflight t1 delta) is excluded. This pins Gate 3 to excluding
-    /// only the inflight delta, never the committed one straddling it.
+    /// The inflight delta sorts below the latest completed instant. It is excluded, and the
+    /// committed delta after it still overrides the base.
     #[test]
     fn test_c_inflight_committed_straddling_delta_applied_value_level() {
         // File-read order: t1 (older) then t2 (newer).
@@ -2642,17 +2215,8 @@ mod tests {
         );
     }
 
-    /// REGRESSION: a block from an instant that never completed is admitted when
-    /// no completion gate is supplied, and skipped when one is.
-    ///
-    /// This is the "straddling" case: writer A opens an instant at T1 and is
-    /// still inflight when writer B commits T2 > T1. `latest_instant_time` is
-    /// T2, so A's blocks pass the future gate and the instant-range gate, and
-    /// nothing else looks at whether A ever committed. The log file itself was
-    /// admitted at listing time on its own (committed) instant, so the
-    /// file-level check does not see these blocks either.
-    ///
-    /// The pair is the point: same blocks, same bounds, gate absent vs present.
+    /// The same blocks with and without the gate. `T1_inflight` sorts below `latest_instant_time`,
+    /// so no other gate excludes it.
     #[test]
     fn test_pass1_admits_an_uncommitted_instant_without_the_completion_gate() {
         let blocks = vec![make_data_block("T1_inflight"), make_data_block("T2_done")];
@@ -2684,9 +2248,8 @@ mod tests {
         );
     }
 
-    /// A reader whose context carries `row_filter` under `mor_pk_safe`, for
-    /// asserting what `block_decoder` installs. The gate lives here rather than
-    /// in `Decoder`, so it is tested here.
+    /// A reader whose context carries `row_filter` under `mor_pk_safe`, to see what
+    /// `block_decoder` installs.
     fn reader_with(
         mor_pk_safe: bool,
         row_filter: Option<crate::storage::RowFilterBuilder>,
@@ -2729,10 +2292,8 @@ mod tests {
         }
     }
 
-    /// A v8 table on `AWSDmsAvroPayload` marks deletes with `Op = 'D'`, a marker
-    /// the delete context synthesizes from the payload class. The narrowed decode
-    /// keeps `Op` even when the base file's schema, and so the merge schema,
-    /// lacks it, or a log delete would decode without its marker.
+    /// The delete context derives `Op` from the payload class. Neither the base file schema nor
+    /// the merge schema has that column here.
     #[test]
     fn log_projection_keeps_the_delete_marker_the_delete_context_resolves() {
         use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
@@ -2790,12 +2351,8 @@ mod tests {
         );
     }
 
-    /// Log files walked concurrently are gated in file order whatever order
-    /// their walks finish in. The first file holds a data block whose content
-    /// is not decodable; the second holds the rollback of its instant. The
-    /// first file's reads are delayed so the second walk finishes first. The
-    /// rollback must still apply to the first file's block, which is then never
-    /// decoded; applied out of order, the scan would decode it and fail.
+    /// The first file's block cannot be decoded, and its reads are delayed so that the walk of the
+    /// second file, which holds the rollback, finishes first.
     #[tokio::test]
     async fn concurrent_walks_apply_a_later_files_rollback_in_order() {
         use crate::file_group::log_file::writer::write_log_block;
@@ -2869,9 +2426,8 @@ mod tests {
         Arc::new(|_, _| None)
     }
 
-    /// The decoder checks each parquet block against the table schema before
-    /// pushing the filter. The required schema is not a substitute: with no table
-    /// schema the decoder gets nothing, and so withholds the filter.
+    /// The required schema is no substitute for the table schema: without a table schema the row
+    /// filter is withheld.
     #[test]
     fn log_block_decoder_checks_parquet_blocks_against_the_table_schema() {
         let schema = |name: &str| {

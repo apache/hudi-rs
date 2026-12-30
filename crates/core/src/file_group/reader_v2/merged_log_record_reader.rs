@@ -17,18 +17,8 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.log.HoodieMergedLogRecordReader`.
-//!
-//! Thin wrapper around [`BaseHoodieLogRecordReader`] that adds:
-//! - Builder pattern (matching Java's `HoodieMergedLogRecordReader.Builder<T>`)
-//! - Timing of the scan operation
-//! - `performScan()` invoked from constructor when `forceFullScan=true`
-//!
-//! ## Java hierarchy:
-//! ```text
-//! BaseHoodieLogRecordReader<T>  (abstract scan engine)
-//!   └─ HoodieMergedLogRecordReader<T>  (this class — adds timing + builder)
-//! ```
+//! The merged log scan: builds a [`BaseHoodieLogRecordReader`], runs it and times it.
+//! Mirrors Java's `org.apache.hudi.common.table.log.HoodieMergedLogRecordReader`.
 
 use crate::Result;
 use crate::error::CoreError;
@@ -73,29 +63,7 @@ pub struct ScanStats {
     pub merge_map_peak_in_memory_bytes: u64,
 }
 
-/// Merged log record reader with timing and builder pattern.
-///
-/// Mirrors Java's `HoodieMergedLogRecordReader<T>`.
-///
-/// ## Usage (matching Java):
-///
-/// The type is not reachable outside the crate (its module is `pub(crate)`), so this sketch
-/// cannot run as a doctest.
-///
-/// ```text
-/// let reader = HoodieMergedLogRecordReader::new_builder()
-///     .with_reader_context(reader_context)
-///     .with_storage(storage)
-///     .with_log_files(log_file_paths)
-///     .with_latest_instant_time(latest_time)
-///     .with_instant_range(Some(range))
-///     .with_record_buffer(buffer)
-///     .with_allow_inflight_instants(false)
-///     .build()
-///     .await?;
-///
-/// let (buffer, valid_instants, stats) = reader.into_parts();
-/// ```
+/// A log scan that fills a record buffer. Mirrors Java's `HoodieMergedLogRecordReader<T>`.
 pub struct HoodieMergedLogRecordReader {
     pub(crate) base: BaseHoodieLogRecordReader,
     num_merged_records_in_log: u64,
@@ -115,22 +83,12 @@ impl std::fmt::Debug for HoodieMergedLogRecordReader {
 }
 
 impl HoodieMergedLogRecordReader {
-    /// Create a new builder.
-    ///
-    /// Mirrors Java's `HoodieMergedLogRecordReader.newBuilder()`.
+    /// Create a new builder. Mirrors Java's `HoodieMergedLogRecordReader.newBuilder()`.
     pub fn new_builder() -> Builder {
         Builder::default()
     }
 
-    /// Scan delta-log files processing blocks.
-    ///
-    /// Mirrors Java's `scan()`:
-    /// ```java
-    /// public final void scan() { scan(false); }
-    /// ```
-    ///
-    /// Java-parity entry point. `scan_log_files` drives the reader through
-    /// `build()`, which scans eagerly, so nothing calls this directly.
+    /// Scan with a reader built with `force_full_scan` off. Mirrors Java's `scan()`.
     #[expect(
         dead_code,
         reason = "Java's lazy `scan()` for a reader built with `force_full_scan(false)`; `build()` scans eagerly and nothing builds a lazy reader yet"
@@ -139,15 +97,7 @@ impl HoodieMergedLogRecordReader {
         self.scan_with_skip(false).await
     }
 
-    /// Scan with control over block processing.
-    ///
-    /// Mirrors Java's `scan(boolean skipProcessingBlocks)`:
-    /// ```java
-    /// public final void scan(boolean skipProcessingBlocks) {
-    ///     if (forceFullScan) { return; } // already scanned in constructor
-    ///     scanInternal(Option.empty(), skipProcessingBlocks);
-    /// }
-    /// ```
+    /// Scan, or do nothing when `build()` has already scanned. Mirrors Java's `scan(boolean)`.
     pub async fn scan_with_skip(&mut self, skip_processing_blocks: bool) -> Result<()> {
         if self.base.force_full_scan {
             // When full-scan is enforced, scanning is invoked upfront (during initialization)
@@ -156,20 +106,11 @@ impl HoodieMergedLogRecordReader {
         self.base.scan_internal(skip_processing_blocks).await
     }
 
-    /// Mirrors Java's `performScan()`:
-    /// ```java
-    /// private void performScan() {
-    ///     timer.startTimer();
-    ///     Option<KeySpec> keySpecOpt = createKeySpec(readerContext.getKeyFilterOpt());
-    ///     scanInternal(keySpecOpt, false);
-    ///     this.totalTimeTakenToReadAndMergeBlocks = timer.endTimer();
-    ///     this.numMergedRecordsInLog = recordBuffer.size();
-    /// }
-    /// ```
+    /// The timed full scan that `build()` runs. Mirrors Java's `performScan()`.
     async fn perform_scan(&mut self) -> Result<()> {
         let start = std::time::Instant::now();
 
-        // KeySpec filtering not yet implemented in Rust; pass skip=false
+        // No key set is passed: the decoder filters HFile blocks by key (`with_key_predicate`).
         self.base.scan_internal(false).await?;
 
         self.total_time_taken_to_read_and_merge_blocks_us = start.elapsed().as_micros() as u64;
@@ -240,18 +181,8 @@ impl HoodieMergedLogRecordReader {
     }
 }
 
-/// Builder for `HoodieMergedLogRecordReader`.
-///
-/// Mirrors Java's `HoodieMergedLogRecordReader.Builder<T> extends BaseHoodieLogRecordReader.Builder<T>`.
-///
-/// ## Required fields:
-/// - `reader_context`
-/// - `storage`
-/// - `record_buffer`
-///
-/// ## Builder flow:
-/// `build()` constructs the reader and calls `perform_scan()` when
-/// `force_full_scan=true` (the default, matching Java).
+/// Builder for [`HoodieMergedLogRecordReader`]. `reader_context`, `storage` and
+/// `record_buffer` are required.
 pub struct Builder {
     reader_context: Option<Arc<ReaderContext>>,
     storage: Option<Arc<Storage>>,
@@ -350,13 +281,8 @@ impl Builder {
         self
     }
 
-    /// Build and optionally perform scan.
-    ///
-    /// Mirrors Java's `build()` which calls the constructor, and the
-    /// constructor calls `performScan()` when `forceFullScan=true`.
-    ///
-    /// If no range was explicitly set, use the context's exact log selection
-    /// when available and its ordinary bounds otherwise.
+    /// Build the reader, and scan at once unless `force_full_scan` is off.
+    /// Without an explicit range, use the context's exact log selection, or else its bounds.
     pub async fn build(self) -> Result<HoodieMergedLogRecordReader> {
         let reader_context = self
             .reader_context
@@ -479,10 +405,8 @@ mod tests {
         Storage::new_with_base_url(parse_uri(dir.path().to_str().unwrap()).unwrap()).unwrap()
     }
 
-    /// Overwrite the payload of every data block, leaving the magic, lengths,
-    /// header and footer intact — well-formed on the outside, undecodable on the
-    /// inside, which is what a block from a rolled-back instant can look like.
-    /// Returns the instant time the blocks carry.
+    /// Overwrite the payload of every data block and leave its framing intact, as a block of a
+    /// rolled-back instant can be. Returns the instant time the blocks carry.
     async fn make_payloads_undecodable(dir: &tempfile::TempDir, file_name: &str) -> String {
         let configs = Arc::new(crate::config::HudiConfigs::new(
             std::collections::HashMap::<String, String>::new(),
@@ -543,9 +467,7 @@ mod tests {
             .await
     }
 
-    /// The undecodable payload is genuinely fatal when a gate admits its instant.
-    /// Pairs with the test below: without this one, that test could pass because
-    /// the bytes still decode rather than because the gate ran first.
+    /// Pairs with the test below, which could otherwise pass because the bytes still decode.
     #[tokio::test]
     async fn test_undecodable_block_fails_the_read_when_admitted() {
         let (dir, file_name) = fixture_copy();
@@ -560,9 +482,7 @@ mod tests {
         );
     }
 
-    /// A block that cannot be decoded, inside an instant the gates discard, does
-    /// not fail the read: Pass 1 walks headers, so a block that is never admitted
-    /// is never fetched or decoded.
+    /// Pass 1 reads headers only, so a block that is never admitted is never decoded.
     #[tokio::test]
     async fn test_undecodable_block_in_a_discarded_instant_does_not_fail_the_read() {
         let (dir, file_name) = fixture_copy();
@@ -581,11 +501,6 @@ mod tests {
         );
     }
 
-    /// Java: TestHoodieMergedLogRecordReader — builder validation
-    ///
-    /// Given: Builder without record_buffer
-    /// When:  build()
-    /// Then:  Error returned
     #[tokio::test]
     async fn test_builder_requires_record_buffer() {
         let ctx = make_test_reader_context();
@@ -606,9 +521,6 @@ mod tests {
         );
     }
 
-    /// Given: Builder without reader_context
-    /// When:  build()
-    /// Then:  Error returned
     #[tokio::test]
     async fn test_builder_requires_reader_context() {
         let storage = Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap();
@@ -629,9 +541,6 @@ mod tests {
         );
     }
 
-    /// Given: Builder with empty log files (no scan needed)
-    /// When:  build() with force_full_scan=true
-    /// Then:  Reader created successfully, num_merged_records=0
     #[tokio::test]
     async fn test_perform_scan_empty_log_files() {
         let ctx = make_test_reader_context();
@@ -653,9 +562,6 @@ mod tests {
         assert_eq!(reader.get_total_log_blocks(), 0);
     }
 
-    /// Given: Builder with force_full_scan=false
-    /// When:  build()
-    /// Then:  Reader created without scanning (lazy mode)
     #[tokio::test]
     async fn test_builder_lazy_mode() {
         let ctx = make_test_reader_context();

@@ -58,6 +58,8 @@ When reviewing updated PRs:
 - [ ] All CI checks pass
 - [ ] Tests cover the changed functionality
 - [ ] Public APIs have documentation
+- [ ] Comments outside published API docs are at most two lines; longer reasoning is in the design
+      doc
 - [ ] Error handling uses Result, not panic
 - [ ] No `.unwrap()` in non-test code
 - [ ] Breaking changes are documented
@@ -84,6 +86,8 @@ When reviewing updated PRs:
 - 🟠 Missing error context (bare `.map_err()` without message)
 - 🟠 Unnecessary `.clone()`, taking ownership when borrow suffices
 - 🟠 Missing doc comments on public items
+- 🟡 A comment longer than two lines outside published API docs. Move the reasoning to the design
+  doc
 - 🟡 Imperative loops replaceable with iterator chains
 - 🟡 Nested `match` on `Result` replaceable with `and_then` or `?`
 

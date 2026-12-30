@@ -17,29 +17,16 @@
  * under the License.
  */
 
+//! Conversion of engine records (`RecordBatch`) to [`BufferedRecord`].
 //! Mirrors `org.apache.hudi.common.table.read.BufferedRecordConverter<T>`.
-//!
-//! Converts engine-specific records (`RecordBatch` in Rust / `T` in Java)
-//! into [`BufferedRecord`] according to different [`IteratorMode`]s.
 
 use crate::Result;
 use crate::file_group::reader_v2::buffered_record::BufferedRecord;
 use arrow_array::RecordBatch;
 
-/// Converter from engine records to [`BufferedRecord`].
-///
-/// Mirrors Java's `BufferedRecordConverter<T>` functional interface.
-///
-/// Implementations differ by [`super::iterator_mode::IteratorMode`]:
-/// - `EngineRecord`: wraps the record directly (reuses a `BufferedRecord` envelope).
-/// - `RecordKey`: extracts only the record key.
-/// - `HoodieRecord`: full extraction with ordering value.
+/// Converter from engine records to [`BufferedRecord`]. Nothing implements it yet.
 pub trait BufferedRecordConverter: Send + Sync + std::fmt::Debug {
-    /// Convert an engine record into a [`BufferedRecord`].
-    ///
     /// Mirrors Java's `BufferedRecord<T> convert(T record)`.
-    /// The engine holds this as an `Option` and never sets it: the conversion it
-    /// would do is done by the output converter instead.
     #[expect(
         dead_code,
         reason = "Java's `BufferedRecordConverter.convert`; the engine installs no converter yet, and the output converter does this conversion"

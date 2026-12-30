@@ -19,24 +19,11 @@
 
 #![allow(unused_macros, unused_imports)]
 
-//! Stage-timing profiling primitives for the file-group reader (perf harness).
-//!
-//! A single canonical write path for the per-stage wall-time counters, so the
-//! `let s = Instant::now(); …; self.x [+]= s.elapsed()…` shape isn't copy-pasted
-//! at every timing site. Inlining (rather than an RAII/`Drop` guard) is
-//! deliberate: a guard holding `&mut self.field` for the scope would double-borrow
-//! `self` against bodies that also need `&mut self` (e.g.
-//! `process_queued_blocks_for_instant`); a macro releases the body's borrow before
-//! the field write.
+//! Macros that time a stage of the read. A drop guard would keep a borrow of `self` across a body
+//! that needs `&mut self`.
 
-/// Record wall-us of `$body` once into the u64 place `$dst`.
-///
-/// Microseconds, not milliseconds: a metadata-table read completes in about 1.3ms
-/// in release, where every millisecond-granular stage rounds to zero and the
-/// counters say nothing about where the time went.
-///
-/// Where the body is a single fallible expression, keep `?` OUTSIDE the macro so
-/// the elapsed time is still attributed on the error path.
+/// Set `$dst` to the wall time of `$body` in microseconds. Keep `?` outside the macro, so that
+/// the time is recorded on the error path too.
 macro_rules! profile_once {
     ($dst:expr, $body:expr) => {{
         let __start = std::time::Instant::now();
@@ -47,11 +34,7 @@ macro_rules! profile_once {
     }};
 }
 
-/// Add wall-us of `$body` to the u64 place `$dst`.
-///
-/// The accumulating form, for a stage entered once per block or per window rather
-/// than once per read. `profile_once!` assigns, so using it in a loop would report
-/// only the last iteration.
+/// Add the wall time of `$body` to `$dst`, for a stage that a read enters more than once.
 macro_rules! profile_add {
     ($dst:expr, $body:expr) => {{
         let __start = std::time::Instant::now();

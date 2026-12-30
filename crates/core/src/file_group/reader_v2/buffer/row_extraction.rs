@@ -17,14 +17,8 @@
  * under the License.
  */
 
-//! Utility functions to bridge Arrow columnar data with per-record operations.
-//!
-//! Record-level operations (key extraction, ordering value extraction, batch-to-record
-//! conversion) live in [`RecordContext`](crate::file_group::reader_v2::record_context::RecordContext).
-//!
-//! This module holds Arrow batch-level utilities that don't need RecordContext:
-//! - `records_to_batch` — reassemble BufferedRecords into a RecordBatch
-//! - `reconcile_batch_to_schema` — handle Avro/Parquet schema differences
+//! Arrow batch utilities of the merge that need no `RecordContext`: turning records back into
+//! a batch, and reconciling a batch to a target schema.
 
 use crate::Result;
 use crate::error::CoreError;
@@ -35,25 +29,11 @@ use arrow_schema::{DataType, SchemaRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Reassemble a collection of BufferedRecords back into a single RecordBatch
-/// via the Arrow `interleave` kernel (the drain path).
-///
-/// Each surviving (non-delete) record addresses one row of a source batch
-/// (`BatchRef`) or holds its own single-row batch (`Owned`). Rather than
-/// slicing every row to a 1-row batch and concatenating (which for binary
-/// payloads would pay an IPC decode per row), this groups the
-/// records by distinct source batch, reconciles each distinct batch to the
-/// target `schema` ONCE, and emits the output with a single
-/// [`arrow::compute::interleave_record_batch`] call over `(slot, row)` indices.
-/// Delete records contribute no output row.
-///
-/// Schema consistency: `interleave` requires all input batches share
-/// a schema. Distinct source batches are reconciled to `schema` up front, so the
-/// interleave inputs are uniform.
+/// Gather the surviving records into one batch of `schema` with a single interleave. Each
+/// distinct source batch is reconciled to `schema` once, and deletes add no row.
 pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Result<RecordBatch> {
-    // Distinct source batches (reconciled to `schema`) and the per-record index
-    // into them. `BatchRef`s sharing one `Arc` map to a single reconciled slot
-    // (grouped by `Arc::as_ptr`); each `Owned` record becomes its own slot.
+    // Source batches reconciled to `schema`, and a `(slot, row)` index per record. `BatchRef`s
+    // that share an `Arc` share a slot.
     let mut sources: Vec<RecordBatch> = Vec::new();
     let mut slot_of_ptr: HashMap<*const RecordBatch, usize> = HashMap::new();
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(records.len());
@@ -125,9 +105,7 @@ pub fn records_to_batch(records: Vec<BufferedRecord>, schema: SchemaRef) -> Resu
     Ok(batch)
 }
 
-/// Reconcile a source batch to the target schema if they differ (Avro vs Parquet
-/// child field names — see [`reconcile_batch_to_schema`]); otherwise return it
-/// unchanged.
+/// Reconcile a source batch to the target schema, or return it unchanged if they are equal.
 fn reconcile_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if &batch.schema() == schema {
         Ok(batch.clone())
@@ -136,28 +114,8 @@ fn reconcile_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<Record
     }
 }
 
-/// Reconcile a RecordBatch to a target schema: name metadata, allowlisted
-/// promotions, and the logical timestamp repair.
-///
-/// Schema evolution runs upstream for most batches, so a batch reaching the
-/// merge has the target's columns. The main job of this function is field-NAME
-/// metadata reconciliation between Avro-derived schemas (from log files) and
-/// Parquet-derived schemas (from base files). For example:
-/// - List child field: arrow-avro uses "item", Parquet uses "element"
-/// - Map entries field: arrow-avro uses "entries", Parquet uses "key_value"
-///
-/// Such differences change the [`DataType`](arrow_schema::DataType) *tag* (which
-/// embeds child field names) but not the underlying buffers, so they are expressed
-/// by rebuilding the column's `ArrayData` under the target `DataType` — the child
-/// `ArrayData` is carried over unchanged.
-///
-/// A parquet log block reaches the merge in its file schema, so the rebuild also
-/// applies the logical timestamp repair the base file path applies (see
-/// [`rebuild_array_data_to_type`]).
-///
-/// Anything beyond that — a missing column, or a genuine type mismatch that the
-/// ArrayData rebuild rejects — is an upstream evolution bug and is surfaced as a
-/// loud error rather than silently papered over.
+/// Reconcile a batch to a target schema: nested field names and metadata, allowlisted
+/// promotions and the logical timestamp repair. Any other difference is an error.
 pub(crate) fn reconcile_batch_to_schema(
     batch: &RecordBatch,
     target_schema: &SchemaRef,
@@ -182,22 +140,15 @@ pub(crate) fn reconcile_batch_to_schema(
             if crate::schema::variant::contains_variant(target_field) {
                 return crate::schema::batch_evolution::evolve_array(source_col, target_field);
             }
-            // A base file written before a column was promoted holds the narrow
-            // type, and the target is the table's current one. That is a real
-            // value conversion, not a naming difference, so cast it the way the
-            // evolution path does rather than reinterpreting the buffer.
+            // The batch was written before the column was promoted, so convert the values.
             if crate::schema::batch_evolution::is_promotion(
                 source_col.data_type(),
                 target_field.data_type(),
             ) {
                 return crate::schema::batch_evolution::evolve_array(source_col, target_field);
             }
-            // ONLY name-metadata reconciliation (arrow-avro "item"/"entries" vs
-            // parquet "element"/"key_value" child field names, plus avro.name/
-            // avro.namespace metadata on nested fields): rebuild ArrayData under
-            // the target DataType *recursively*, since these differences live in
-            // CHILD field definitions (e.g. a Map's entries struct). A real
-            // layout mismatch is an upstream bug → error.
+            // Only a nested name or metadata difference, or the timestamp repair, may be left.
+            // Any other layout mismatch is an error.
             let rebuilt =
                 rebuild_array_data_to_type(source_col.to_data(), target_field.data_type())
                     .map_err(|e| {
@@ -216,22 +167,8 @@ pub(crate) fn reconcile_batch_to_schema(
         .map_err(|e| CoreError::ReadFileSliceError(format!("reconcile rebuild: {e}")))
 }
 
-/// Recursively rebuild `data` under `target_type`, replacing field names and
-/// metadata at every nesting level (name-metadata reconciliation only — the
-/// physical layout must already match; any layout mismatch fails loudly in
-/// `build()`).
-///
-/// Why recursion: a single-level `into_builder().data_type(t).build()` only
-/// rewrites the top-level `ArrayData`'s `DataType` tag, then validates that each
-/// child `ArrayData`'s own `DataType` equals the target's expected child type.
-/// For Avro-vs-Parquet differences buried in CHILD fields (a Map's entries
-/// struct renamed "entries"→"key_value", or an entries field carrying
-/// `avro.name`/`avro.namespace` metadata) the child `ArrayData` still reports its
-/// own metadata-laden type, so validation rejects it. Descending into
-/// `child_data` and rewriting each level's `DataType` resolves this.
-///
-/// A leaf's type is never rewritten, except for the logical timestamp repair.
-/// See the refusal below.
+/// Rebuild `data` under `target_type`, rewriting nested field names and metadata at every
+/// level. A leaf keeps its type, except for the logical timestamp repair.
 fn rebuild_array_data_to_type(
     data: arrow::array::ArrayData,
     target_type: &DataType,
@@ -247,23 +184,8 @@ fn rebuild_array_data_to_type(
     };
 
     if target_child_types.is_empty() {
-        // A leaf carries no field name and no metadata — both live on the
-        // parent's `Field`s, which the parent level rewrites. So a leaf whose
-        // type differs from the target differs in the values themselves, and
-        // must be cast, not re-tagged.
-        //
-        // Re-tagging it cannot be left to `build()` to reject: `ArrayData`
-        // validation only rejects a buffer that is too SMALL for its type, so
-        // widening fails loudly but NARROWING passes and silently reinterprets.
-        // An i64 buffer tagged i32 reads the low word of each value —
-        // 5000000000 comes back as 705032704. Refuse instead, and let
-        // `reconcile_batch_to_schema`'s promotion arm do the conversion.
-        //
-        // The exception is Java's logical-type repair: a plain long read as a
-        // timezone-less timestamp, or millis values a writer labelled tz-aware
-        // micros. Java relabels the file schema (`SchemaRepair`) for parquet log
-        // blocks as it does for base files, and keeps the i64. Re-tagging does the
-        // same and agrees with `project_batch_to_schema` on a base file.
+        // A leaf that differs must be converted, not re-tagged: `build()` accepts a buffer that
+        // is too large, so a narrowed type would read wrong values without an error.
         if crate::schema::batch_evolution::needs_logical_type_repair(data.data_type(), target_type)
         {
             return data.into_builder().data_type(target_type.clone()).build();
@@ -282,9 +204,7 @@ fn rebuild_array_data_to_type(
     // `ArrayData` builder does not expose a mutable child accessor).
     let children = data.child_data().to_vec();
 
-    // Reconcile, not evolution: child counts must match exactly. A mismatch
-    // means an upstream evolution bug — fail loudly rather than silently
-    // truncating via `zip`.
+    // `zip` would drop children silently if the counts differed.
     if children.len() != target_child_types.len() {
         return Err(arrow_schema::ArrowError::InvalidArgumentError(format!(
             "reconcile child-count mismatch for {target_type}: source had {} children but target expects {}",
@@ -313,18 +233,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
-    /// Repro for the MOR read failure on arrays with NULL elements
-    /// (TestMORFileSliceLayoutsExtendedTypes "2. NULL elements in containers"):
-    ///
-    /// The merge target schema is derived from the table's Avro schema, where
-    /// array items are the nullable union `["null","int"]`. An Avro→Arrow
-    /// converter that forces list elements non-nullable
-    /// (`List(non-null Int32, field: 'array')`) would leave a log record holding
-    /// `[1, NULL, 3]` unable to reconcile to the target, and
-    /// `concat_batches` would fail with "It is not possible to concatenate arrays
-    /// of different data types (List(Int32), List(non-null Int32, field:
-    /// 'array'))". The arrow-avro-based derivation keeps elements nullable,
-    /// and the merge must preserve the NULL element.
+    /// List elements are nullable in the target, so a NULL element of a log record survives.
     #[test]
     fn test_records_to_batch_preserves_null_list_elements() {
         use arrow_array::{Array, Int32Array, ListArray};
@@ -437,15 +346,8 @@ mod tests {
         );
     }
 
-    /// Repro for the nested-map reconcile regression: a Map column decoded
-    /// by arrow-avro carries (a) the entries field named "entries" and (b)
-    /// avro.name/avro.namespace metadata on the entries struct field, while the
-    /// parquet-derived target uses "key_value" and no metadata. Both are genuine
-    /// name-metadata differences, but they live in CHILD field definitions, so a
-    /// single-level `ArrayData::into_builder().data_type(..).build()` rejects them
-    /// with "Child type mismatch ... Expected Struct(..) but child data had
-    /// Struct(.., metadata: {..})". The recursive rebuild must reconcile them and
-    /// the data must round-trip.
+    /// The name and metadata differences are in child fields, where a rebuild of the top level
+    /// alone would be rejected.
     #[test]
     fn test_reconcile_map_entries_name_metadata_recurses() {
         use arrow_array::{Array, Int32Array, MapArray, StructArray};
@@ -470,10 +372,7 @@ mod tests {
             ],
             None,
         );
-        // Build the entries StructArray so its OWN data_type carries the avro
-        // metadata — this mirrors arrow-avro, where the child ArrayData of the
-        // MapArray reports `Struct(.., metadata: {avro.name..})`. We achieve this
-        // by giving the struct fields metadata.
+        // The entries struct carries Avro metadata on its fields, as the Avro decoder produces it.
         let mut key_md = HashMap::new();
         key_md.insert("avro.name".to_string(), "nullable_map_field".to_string());
         key_md.insert(
@@ -626,9 +525,7 @@ mod tests {
         assert_eq!(result.num_rows(), 0);
     }
 
-    /// Drain: interleave over BatchRefs that point at NON-contiguous rows of a
-    /// shared source batch produces exactly those rows in the order given (not
-    /// the source order) — proving the (slot,row) index path, not a naive slice.
+    /// Rows come out in record order, not in source batch order.
     #[test]
     fn test_records_to_batch_interleaves_shared_batch_rows() {
         let src = Arc::new(make_test_batch(5)); // key_0..key_4 / values 0..4
@@ -690,18 +587,8 @@ mod tests {
         assert_eq!(out.schema(), schema);
     }
 
-    /// Regression test: reconciling a wide column down to a narrow target must fail,
-    /// not truncate.
-    ///
-    /// If the leaf arm of `rebuild_array_data_to_type` re-tagged any leaf's
-    /// `DataType`, `ArrayData` validation would not object — it only rejects a
-    /// buffer too SMALL for its type — so an i64 buffer tagged i32 would pass
-    /// and each value would come back as its low word. A caller that resolved a
-    /// stale target schema (a base file written before the column was widened)
-    /// would then read 5000000000 as 705032704 with no error at all.
-    ///
-    /// Narrowing is not a promotion and never should have reached this path;
-    /// the point of the test is that when it does, it is loud.
+    /// Narrowing is refused. Re-tagging an i64 buffer as i32 would pass Arrow's validation and
+    /// return the low word of each value.
     #[test]
     fn test_reconcile_refuses_to_narrow_a_leaf_instead_of_truncating() {
         use arrow_array::{Int32Array, Int64Array};
@@ -784,10 +671,8 @@ mod tests {
         DataType::Timestamp(unit, tz.map(Into::into))
     }
 
-    /// A parquet log block reaches the drain in its file schema. Each pairing Java
-    /// repairs (`SchemaRepair.needsLogicalTypeRepair`) must be relabelled with the
-    /// stored i64 kept, matching what the base file path produces for the same
-    /// file schema, rather than failing reconcile.
+    /// A parquet log block reaches the drain in its file schema, so the repair of Java's
+    /// `SchemaRepair#needsLogicalTypeRepair` applies here as it does to a base file.
     #[test]
     fn test_records_to_batch_applies_logical_timestamp_repair() {
         use arrow_schema::TimeUnit::{Microsecond, Millisecond};
@@ -880,10 +765,7 @@ mod tests {
         assert_eq!(got, STORED_MS);
     }
 
-    /// Pairings outside Java's repair are still refused rather than re-tagged: the
-    /// timezone-less micros -> millis pair is a real unit conversion in Java, the
-    /// reverse direction is not a mislabel, and a plain long is only relabelled as
-    /// a local timestamp.
+    /// Only the pairs in Java's `SchemaRepair#needsLogicalTypeRepair` are re-tagged.
     #[test]
     fn test_reconcile_does_not_repair_other_timestamp_pairs() {
         use arrow_schema::TimeUnit::{Microsecond, Millisecond, Nanosecond};

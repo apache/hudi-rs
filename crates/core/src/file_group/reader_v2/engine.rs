@@ -17,10 +17,7 @@
  * under the License.
  */
 
-//! The merge-on-read file group reader.
-//!
-//! Mirrors Java's `org.apache.hudi.common.table.read.HoodieFileGroupReader`.
-//! Reached from `file_group::reader::FileGroupReader` through [`super::adapter`].
+//! The merge-on-read file group reader, after Java's `HoodieFileGroupReader`.
 
 use crate::Result;
 use crate::config::table::BaseFileFormatValue;
@@ -55,22 +52,8 @@ use parquet::file::metadata::ParquetMetaData;
 use std::str::FromStr;
 use std::sync::Arc;
 
-/// The top-level file group reader orchestrator.
-///
-/// Mirrors Java's `org.apache.hudi.common.table.read.HoodieFileGroupReader<T>`.
-///
-/// This is the main entry point for reading a file group. It:
-/// 1. Accepts an `InputSplit` describing what to read (base file + log files)
-/// 2. Creates the [`FileGroupReaderSchemaHandler`] from `data_schema` + `requested_schema`
-/// 3. Creates base file iterators via storage
-/// 4. Delegates log scanning + buffer creation to `FileGroupRecordBufferLoader`
-/// 5. Merges base file records with log records via the buffer
-/// 6. Projects output back to `requested_schema` via `OutputConverter`
-///
-/// ## Construction
-///
-/// Construct with [`HoodieFileGroupReader::new()`]; `FileGroupReader` does so
-/// through `adapter`. `HoodieFileGroupReader::builder()` exists for tests only.
+/// Reads one file group: base file, log scan, merge, then projection to the requested schema.
+/// Mirrors Java's `HoodieFileGroupReader`. Single-use.
 pub struct HoodieFileGroupReader {
     // ── Context (mirrors Java's HoodieReaderContext<T>) ────────────────
     /// Reader context carrying merge mode, instant range, and config maps.
@@ -95,10 +78,7 @@ pub struct HoodieFileGroupReader {
     iterator_mode: IteratorMode,
 
     // ── Schema (mirrors Java's readerContext.getSchemaHandler()) ───────
-    /// Schema handler created in the constructor from `data_schema` +
-    /// `requested_schema`, exactly like Java lines 119-121.
-    /// Owns the `required_schema` used for base file projection and the
-    /// `output_converter` used for final projection.
+    /// Holds the `required_schema` the base read projects to, and makes the output converter.
     schema_handler: FileGroupReaderSchemaHandler,
 
     // ── Strategy ───────────────────────────────────────────────────────
@@ -106,98 +86,46 @@ pub struct HoodieFileGroupReader {
     record_buffer_loader: DefaultFileGroupRecordBufferLoader,
 
     // ── Mutable state (populated during read) ──────────────────────────
-    // NOTE: the record buffer and base-file batches are not stored on the
-    // reader — they are local to `init_record_iterators` and owned by the
-    // returned `FileGroupMergeStream` for the rest of the read.
-    /// Optional converter for projecting/transforming output records.
-    /// Mirrors Java's `Option<UnaryOperator<T>> outputConverter`.
+    /// Projects merged records to the requested schema; taken when the stream is built.
     output_converter: Option<Box<dyn OutputConverter>>,
 
     /// Read statistics accumulator.
     read_stats: HoodieReadStats,
 
-    /// Stage-timing sink shared with the [`FileGroupMergeStream`] returned by
-    /// [`Self::open`]. The streaming iterator
-    /// owns the buffer once `open()` returns, so the merge-phase timings
-    /// (final_merge_us, output_build_us) and the update-processor
-    /// insert/update/delete counts are accumulated through this handle during
-    /// iteration and drained back into [`Self::read_stats`] by [`Self::read`]
-    /// after the stream is exhausted. Wrapped in `Arc<Mutex<…>>` because the FFI
-    /// path requires the iterator to be `Send` (it is boxed into an
-    /// `FFI_ArrowArrayStream`); the lock is taken once per emitted chunk, so the
-    /// cost is negligible against the per-chunk merge work. The FFI path never
-    /// reads these stats back — only `read()`-based callers do.
+    /// Merge timings and counts the stream collects; [`Self::read`] copies them to `read_stats`.
     stream_stats: StreamStatsHandle,
 
     /// Valid block instants from log scanning.
     valid_block_instants: Vec<String>,
 
-    /// Columns of the merge schema left unread from the base file because
-    /// neither the merge nor the output needs them, and filled with a stand-in
-    /// (see [`stand_in_columns`]). Set after the log scan, before a merging
-    /// read opens the base file.
+    /// Merge columns left unread from the base file: null, or an empty string from
+    /// [`stand_in_columns`] where the column cannot be null. Set after the log scan.
     skip_base_columns: Vec<String>,
 
-    /// The base file's footer, fetched alongside the log scan when a merging
-    /// read defers opening its parquet base file until the scan is done, with
-    /// the file's size. Taken by the open; `None` there means the open fetches
-    /// it.
+    /// Footer fetched alongside the log scan; when `None`, the open fetches it.
     prefetched_base_footer: Option<BaseFooter>,
-    /// Rows per base batch. `MERGE_CHUNK_ROWS` unless the log scan settled on
-    /// the vectorized position-based merge, whose per-batch work is a filter
-    /// and a gather rather than a lookup per row, so the base is read in the
-    /// caller's batch size (`hoodie.read.stream.batch_size`) as a base-only
-    /// read would be, though never below `MERGE_CHUNK_ROWS`.
+    /// Rows per base batch: `MERGE_CHUNK_ROWS`, or the caller's batch size for a skip-merge read
+    /// with log files, or the larger of the two for the vectorized merge by position.
     base_batch_rows: usize,
 
-    /// Converter for engine records to [`BufferedRecord`].
+    /// Converter for engine records to `BufferedRecord`.
     /// Mirrors Java's `BufferedRecordConverter<T> bufferedRecordConverter`.
     buffered_record_converter: Option<Box<dyn BufferedRecordConverter>>,
-    // NOTE: the optional parquet `RowFilter` builder lives on
-    // `reader_context`, not this struct, so the same builder is
-    // visible to (a) the base parquet read here, and (b) the parquet log
-    // block decoder in `file_group::log_file::content::Decoder`. The gate
-    // (CoW || mor_pk_safe) lives at the use sites; this file's gate is at
-    // `base_file_source` below.
 }
 
-/// A parquet base file's footer and the file's size, fetched before it is
-/// opened, with the first row group's output columns when they were fetched
-/// too (see [`HoodieFileGroupReader::base_footer_prefetch`]).
+/// A parquet base file's footer and size, with the first row group's chunks if fetched too.
 type BaseFooter = (
     Arc<ParquetMetaData>,
     u64,
     Option<crate::file_group::base_file::parquet::SeededRowGroup>,
 );
 
-/// Rows per base batch handed to the merge, and therefore per merged chunk.
-///
-/// Load-bearing rather than cosmetic: merging a chunk is synchronous work on the
-/// task that polls the stream, and its cost is linear in the chunk's rows. On
-/// this machine, one merge of a 1024-row chunk against a 50k-key log map takes
-/// 0.4-1.1 ms, and 5.7-6.1 ms once the merge map has spilled to disk; at 8192
-/// rows those become 2.8 ms and ~40 ms. So the chunk size is what bounds how long
-/// a single poll occupies its executor, and it is set here rather than inherited.
-///
-/// 1024 is what `parquet` already defaults to, so this pins today's behaviour
-/// instead of changing it. Pinned because the bound is silent if it moves: a
-/// larger default upstream would multiply the blocking above with nothing
-/// failing. Measured by `spilled_merge_blocking_duration` (ignored; run with
-/// `--release --ignored --nocapture`).
-///
-/// The vectorized position-based merge is the exception: it merges a base
-/// batch with a filter and a gather, not a lookup per row, so a read that
-/// settles on it uses the caller's batch size instead (`base_batch_rows`).
+/// Rows per base batch, and so per merged chunk. It bounds how long one poll of the stream runs,
+/// since merging a chunk is synchronous; measure with a spilled merge map before raising it.
 const MERGE_CHUNK_ROWS: usize = 1024;
 
-/// Base-file read options carrying an optional pushdown predicate, and the
-/// row-position column when the merge is by position.
-///
-/// The three base reads below differ only in projection, so both are attached in
-/// one place — a read that silently lost the filter would return extra rows
-/// rather than fail, which is the hard kind of bug to notice, and one that lost
-/// the row-position column would fail in the buffer with the column named but
-/// not the read that dropped it.
+/// Read options with the reader's batch size, what is pushed down and, for a merge by position,
+/// the row-position column.
 fn base_read_options(
     row_filter: Option<RowFilterBuilder>,
     row_group_selector: Option<RowGroupSelector>,
@@ -221,12 +149,7 @@ fn base_read_options(
     options
 }
 
-/// A base file as the merge consumes it: batches, plus the schema they carry.
-///
-/// The schema travels with the stream because a `Stream` has no `schema()` the
-/// way a `RecordBatchReader` does, and the merge needs it before the first
-/// batch arrives — to derive the merge schema, and to describe a base file that
-/// yields no batches at all.
+/// A base file's batches with their schema, which the merge needs before the first batch.
 struct BaseSource {
     schema: SchemaRef,
     batches: crate::file_group::reader_v2::merge_iterator::BaseBatchStream,
@@ -243,9 +166,7 @@ impl BaseSource {
     }
 }
 
-/// Whether a merge column can be left unread from the base file: a nullable
-/// column is filled with nulls, a non-nullable string column with empty
-/// strings. Either stands in only for a column nothing downstream reads.
+/// Whether an unread merge column can be filled: nulls if nullable, empty strings if a string.
 fn can_stand_in(field: &arrow_schema::Field) -> bool {
     field.is_nullable()
         || matches!(
@@ -254,9 +175,7 @@ fn can_stand_in(field: &arrow_schema::Field) -> bool {
         )
 }
 
-/// `batch` in `schema`, with each `skipped` column replaced by its stand-in:
-/// nulls when the field is nullable, empty strings when it is a non-nullable
-/// string.
+/// `batch` in `schema`, with empty strings in each `skipped` column that cannot be null.
 fn stand_in_columns(
     batch: &arrow_array::RecordBatch,
     schema: &SchemaRef,
@@ -289,11 +208,7 @@ fn stand_in_columns(
         .map_err(|e| CoreError::ReadFileSliceError(format!("base column stand-in failed: {e}")))
 }
 
-/// `schema` without the internal row-position column.
-///
-/// The column belongs to the base read and the position buffer; it is not the
-/// table's, so it must not reach a caller. Every schema derived from a base
-/// source's own schema goes through here.
+/// `schema` without the internal row-position column, which must never reach a caller.
 fn without_row_index(schema: SchemaRef) -> SchemaRef {
     if schema
         .column_with_name(ROW_INDEX_TEMPORARY_COLUMN_NAME)
@@ -316,27 +231,8 @@ impl HoodieFileGroupReader {
         self.schema_handler.variant_projection.is_some()
     }
 
-    /// Create a new file group reader.
-    ///
-    /// Mirrors Java's `HoodieFileGroupReader(readerContext, storage, tablePath,
-    /// latestCommitTime, dataSchema, requestedSchema, ...)` constructor.
-    ///
-    /// The constructor:
-    /// 1. Creates a [`FileGroupReaderSchemaHandler`] from `data_schema` +
-    ///    `requested_schema` (Java lines 119-121)
-    /// 2. Calls `prepare_required_schema()` to compute the `required_schema`
-    ///    (Java: automatic in `FileGroupReaderSchemaHandler` constructor, line 105)
-    /// 3. Obtains the `output_converter` from the schema handler (Java line 122)
-    ///
-    /// # Arguments
-    /// * `reader_context` — Engine context with merge mode, ordering fields, table config.
-    /// * `storage` — Storage layer for reading base files and log files.
-    /// * `input_split` — Describes what to read (base file path, log file paths, partition).
-    /// * `reader_parameters` — Reader flags (use_record_position, emit_delete, etc.).
-    /// * `data_schema` — Full table schema (what columns exist in the files).
-    ///   Maps to Java's `dataSchema` / `tableSchema` parameter.
-    /// * `requested_schema` — Column projection requested by the caller.
-    ///   Maps to Java's `requestedSchema` parameter. `None` means all columns.
+    /// Create a reader and compute its required schema. `data_schema` is the full table schema;
+    /// a `requested_schema` of `None` means all columns.
     pub fn new(
         reader_context: Arc<ReaderContext>,
         storage: Arc<Storage>,
@@ -359,14 +255,7 @@ impl HoodieFileGroupReader {
             log::debug!("  log_file[{i}]: {lf}");
         }
 
-        // Mirrors Java lines 119-121:
-        // readerContext.setSchemaHandler(
-        //     new FileGroupReaderSchemaHandler(readerContext, dataSchema, requestedSchema, ...));
-        //
-        // When schemas are explicitly provided (direct construction / tests), create
-        // a new handler. When they are not provided (FFI path via builder), use the
-        // handler already on reader_context — which was populated by the FFI bridge
-        // from the Avro JSON schemas passed through the Substrait proto.
+        // Schemas passed in replace the handler on `reader_context`; otherwise that one is used.
         let mut schema_handler = if data_schema.is_some() || requested_schema.is_some() {
             let mut handler = FileGroupReaderSchemaHandler::new();
             let projection = &reader_context.schema_handler.variant_projection;
@@ -396,22 +285,14 @@ impl HoodieFileGroupReader {
             reader_context.schema_handler.clone()
         };
 
-        // `_hoodie_commit_time` matters only to a read whose window starts
-        // somewhere (an incremental read): its caller narrows rows by the column
-        // after the merge. The resolver always sets a range, and a snapshot
-        // read's (an end bound at most) excludes nothing the slice holds, so
-        // reading the column for it decodes a string per row for nothing.
+        // Only a range bounded below needs `_hoodie_commit_time`: the caller narrows rows by it
+        // after the merge.
         let has_instant_range = reader_context
             .instant_range
             .as_ref()
             .is_some_and(crate::timeline::selector::InstantRange::is_bounded_below);
 
-        // Mirrors Java FileGroupReaderSchemaHandler constructor line 105:
-        // this.requiredSchema = prepareRequiredSchema(this.deleteContext);
-        //
-        // Uses record_key_fields() (all key fields) instead of record_key_field()
-        // (single) to support composite record keys in virtual-key mode.
-        // Mirrors Java's getMandatoryFieldsForMerging() lines 250-258.
+        // All record key fields, so that a composite virtual key is read in full.
         let needs_merge = input_split.has_log_files() && !reader_context.skips_merge();
         schema_handler.prepare_required_schema(
             needs_merge,
@@ -422,13 +303,7 @@ impl HoodieFileGroupReader {
             &reader_context.merge_mode,
         )?;
 
-        // Schema-on-read (InternalSchema) evolution is not supported in hudi-rs.
-        // Java loads an InternalSchema from the `.schema` folder and
-        // applies column renames / type changes through InternalSchema versioning
-        // when `hoodie.schema.on.read.enable=true`. hudi-rs only implements
-        // schema-on-write backward-compatible evolution, so silently honoring the
-        // flag would risk misreading evolved data. Reject it loudly at the same
-        // table-config chokepoint as the bootstrap gate below.
+        // Schema-on-read evolution is not implemented, so a table that enables it is refused.
         if reader_context
             .table_config
             .get("hoodie.schema.on.read.enable")
@@ -445,13 +320,8 @@ impl HoodieFileGroupReader {
             )));
         }
 
-        // Bootstrap merge reordering is not yet supported in hudi-rs.
-        // Java's prepareRequiredSchema() (lines 280-288) partitions fields into
-        // meta and data columns and reorders them for bootstrap tables. Until
-        // that is implemented, reject bootstrap merge at construction time.
+        // Java reorders meta and data columns for a bootstrap merge, which is not implemented.
         if reader_context.needs_bootstrap_merge {
-            // Reachable via table state (bootstrap base files), so this is a
-            // loud error rather than a panic.
             return Err(CoreError::Unsupported(format!(
                 "Bootstrap merge is not yet supported in hudi-rs. \
                  Table at '{}' has bootstrap base files that require \
@@ -460,31 +330,9 @@ impl HoodieFileGroupReader {
             )));
         }
 
-        // Composite virtual keys ARE supported. With `hoodie.populate.meta.fields=false`
-        // and a multi-field recordkey, `RecordContext::record_key_array` reconstructs the
-        // full `field:val,field:val` merge key per row (mirroring Java
-        // `KeyGenerator.constructRecordKey`) on BOTH the base and log sides, so records
-        // sharing the first field but differing on a later one do not collide. See
-        // `RecordContext::build_composite_record_key_array`.
-
-        // Multi-field (composite) precombine/ordering keys ARE supported.
-        // `RecordContext::new` splits a comma-separated `hoodie.table.precombine.field`
-        // / `hoodie.table.ordering.fields` into `ordering_field_names`, and
-        // `get_ordering_values` builds one `OrderingValue::Composite` per row from
-        // the per-field scalars (compared lexicographically field-by-field, mirroring
-        // Java `OrderingValues`). A field absent from a batch, an unsupported field
-        // type, or a null component falls back to natural order — matching the scalar
-        // path — so there is no silent first-field-only degradation.
-
-        // Mirrors Java line 122:
-        // this.outputConverter = readerContext.getSchemaHandler().getOutputConverter();
         let output_converter = schema_handler.get_output_converter();
 
-        // Propagate the prepared schema_handler back onto a new reader_context
-        // so downstream consumers (record buffer, log scanner) see the canonical
-        // schema_handler with its stored DeleteContext. Mirrors Java's
-        // `readerContext.setSchemaHandler(...)` — in Java the reader context is
-        // mutable; in Rust we create a new Arc with the updated handler.
+        // The reader context is shared, so the prepared schema handler goes onto a new copy of it.
         let reader_context = {
             let mut updated = (*reader_context).clone();
             if needs_merge && let Some(schema) = &schema_handler.table_schema {
@@ -513,32 +361,22 @@ impl HoodieFileGroupReader {
         })
     }
 
-    /// Java-parity surface reached only by tests, including the harness, which drives
-    /// the engine the way an FFI caller would; `FileGroupReader` goes through `adapter`.
-    /// Create a builder for configuring the reader.
+    /// Builder for the tests, which drive the engine without `adapter`.
     #[cfg(test)]
     pub fn builder() -> HoodieFileGroupReaderBuilder {
         HoodieFileGroupReaderBuilder::default()
     }
 
-    // =========================================================================
-    // Main read API (mirrors Java's getClosableIterator / getBufferedRecordIterator)
-    // =========================================================================
+    // Main read API
 
     /// The reader for this slice's base file format.
-    ///
-    /// Built per call rather than held: the format comes from the reader
-    /// context, and constructing one is cheap next to reading a file.
     fn base_file_reader(&self) -> Result<std::sync::Arc<dyn BaseFileReader>> {
-        // An unset format means the caller did not say; parquet is the default
-        // base file format, and is what every non-metadata table uses here.
+        // An unset format means the caller did not say; parquet is the default.
         let format = if self.reader_context.base_file_format.is_empty() {
             BaseFileFormatValue::Parquet
         } else {
             BaseFileFormatValue::from_str(&self.reader_context.base_file_format)?
         };
-        // The shared factory refuses HFile, which is what keeps the legacy
-        // reader from serving it; this reader has its own.
         if matches!(format, BaseFileFormatValue::HFile) {
             return Ok(std::sync::Arc::new(HFileBaseFileReader::new(
                 self.storage.clone(),
@@ -550,9 +388,7 @@ impl HoodieFileGroupReader {
         Ok(create_base_file_reader(&self.storage, &format)?)
     }
 
-    /// The parquet base-file reader, carrying the page selector when the read
-    /// has one. It needs no gate here: the reader honours it only beside a
-    /// row-group selector, so a gate that withdraws that withdraws this too.
+    /// The parquet base-file reader, with the page selector when the read has one.
     fn parquet_base_file_reader(&self) -> ParquetBaseFileReader {
         let reader = ParquetBaseFileReader::new(self.storage.clone());
         match &self.reader_context.page_selector {
@@ -561,21 +397,8 @@ impl HoodieFileGroupReader {
         }
     }
 
-    /// Stream the merged output.
-    ///
-    /// [`Self::read`] returns the whole file group as one batch, so peak memory
-    /// tracks the base file. This reads the base file one bounded batch at a
-    /// time instead (`MERGE_CHUNK_ROWS` rows, or the caller's batch size under
-    /// the vectorized position-based merge), merging and emitting a chunk per
-    /// batch.
-    ///
-    /// Demand-driven: nothing is merged until the consumer asks for it, so the
-    /// memory this adds over the merge map is one chunk. The previous shape ran
-    /// the merge on a blocking thread behind a depth-1 channel to get the same
-    /// bound; a `Stream` has it by construction.
-    ///
-    /// Single-use: takes the output converter and, for MOR, moves the record
-    /// buffer into the returned stream. Reading again needs a new reader.
+    /// Stream the merged output, one chunk per base batch, merging only when polled.
+    /// Single-use: the output converter and the record buffer move into the stream.
     pub(crate) async fn open_stream(
         &mut self,
     ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
@@ -595,13 +418,7 @@ impl HoodieFileGroupReader {
         Ok(self.init_record_iterators(base).await?.into_stream())
     }
 
-    /// Read the file group and return the merged output as a single
-    /// `RecordBatch`.
-    ///
-    /// Same merge as [`Self::open_stream`], collected into one batch. Both
-    /// entry points merge the base a batch at a time and therefore return
-    /// the same row sequence; this one just concatenates the chunks.
-    /// Single-use, like [`Self::open_stream`].
+    /// The merged output as one batch, with the same rows as [`Self::open_stream`]. Single-use.
     pub async fn read(&mut self) -> Result<RecordBatch> {
         if self.reader_context.skips_merge() && self.input_split.has_log_files() {
             let schema = self
@@ -615,9 +432,7 @@ impl HoodieFileGroupReader {
                 .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
             return Ok(arrow::compute::concat_batches(&schema, &batches)?);
         }
-        // Stage timing (perf harness): only the open, same as `open_stream` —
-        // the decode happens lazily while `collect_into_one_batch` drives the
-        // stream, so it lands in the merge loop rather than in `base_read_us`.
+        // Times only the open: the decode runs while the stream is driven.
         let base = if self.input_split.has_log_files() {
             None
         } else {
@@ -631,10 +446,7 @@ impl HoodieFileGroupReader {
             .await?
             .collect_into_one_batch()
             .await?;
-        // The merge accumulated the merge-phase timings + insert/update/delete
-        // counts into the shared `stream_stats` while `collect_into_one_batch`
-        // drove it to exhaustion. Drain them back into `self.read_stats` so
-        // `read_stats()`-based callers (fg-bench, tests, reader_v1) observe them.
+        // The stream is exhausted, so its merge statistics are complete.
         self.drain_stream_stats();
         Ok(batch)
     }
@@ -702,10 +514,8 @@ impl HoodieFileGroupReader {
         self.read_stats.num_deletes = s.num_deletes;
     }
 
-    /// Fetch the base file's footer, for a merging read that opens its parquet
-    /// base file only after the log scan. `None` when there is nothing to fetch.
-    /// A failed fetch yields `None` and the open fetches the footer itself,
-    /// reporting whatever goes wrong there.
+    /// Fetch the base file's footer while the logs are scanned; `None` when there is nothing to
+    /// fetch. A failed fetch also yields `None`, and the open then reports the error.
     fn base_footer_prefetch(
         &self,
     ) -> Option<futures::future::BoxFuture<'static, Option<BaseFooter>>> {
@@ -720,15 +530,8 @@ impl HoodieFileGroupReader {
         // footer, off the critical path like the footer itself.
         let reader = self.parquet_base_file_reader();
         let size = self.input_split.base_file_size;
-        // The first row group's chunks of the columns the read will decode are
-        // fetched as soon as the footer locates them, alongside the log scan
-        // rather than after it. A merge by position decodes the caller's
-        // columns whatever the scan decides about merge-only ones; a merge by
-        // key also reads the merge columns (the record key, the ordering
-        // field), which are fetched with them so the read stays one request. Only when the read pushes nothing down:
-        // a pruned row group is never read, and under a row filter the output
-        // columns of a row group are fetched only if some row passes it, so a
-        // seed could fetch bytes the read never uses.
+        // Seed the first row group's columns only when nothing is pushed down: pruning or a row
+        // filter could leave the seeded bytes unused.
         let seed_columns: Vec<String> = if self.base_read_pushdown_is_safe()
             && (self.reader_context.row_group_selector.is_some()
                 || self.reader_context.row_filter_builder.is_some())
@@ -760,9 +563,7 @@ impl HoodieFileGroupReader {
             };
             Some((footer, size, seed))
         };
-        // Spawned now on a multi-thread runtime: joined with the log scan on
-        // one task, it would only progress while the scan waits, and the
-        // scan's decode would hold back the chunk fetch the footer enables.
+        // Spawned where possible: joined on one task, the scan's decoding would hold it up.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 let task = crate::util::concurrency::AbortOnDrop(handle.spawn(prefetch));
@@ -783,22 +584,8 @@ impl HoodieFileGroupReader {
             .unwrap_or(MERGE_CHUNK_ROWS)
     }
 
-    /// Initialize record iterators: read base file + scan/merge log files,
-    /// hand state to a [`FileGroupMergeStream`].
-    ///
-    /// Mirrors Java's `HoodieFileGroupReader.initRecordIterators()`. The
-    /// fast path (no log files = CoW / empty) returns an `Eager` iterator
-    /// over the base file source; the MOR path returns a `Buffered`
-    /// iterator that drives `buffer.has_next() / buffer.next()` in chunks.
-    ///
-    /// ```text
-    /// initRecordIterators()
-    ///   └─ recordBufferLoader.getRecordBuffer(...)
-    ///        → FileGroupMergeStream::new_buffered(...)
-    /// ```
-    /// Whether the base file is opened after the log scan rather than alongside it:
-    /// a merging read with a known merge schema, so the scan can say which
-    /// base columns the merge doesn't need.
+    /// Whether the base file is opened after the log scan, so that the scan can say which base
+    /// columns the merge does not need.
     fn defers_base_open(&self) -> bool {
         self.input_split.has_log_files()
             && self.input_split.base_file_path.is_some()
@@ -837,9 +624,7 @@ impl HoodieFileGroupReader {
                 batches: base_source,
             } = base;
 
-            // The schema travels with the source, so it is known without
-            // forcing a row-group decode. A log-only file group's source is
-            // empty and carries the required schema.
+            // The schema travels with the source, so no row group is decoded to learn it.
             let merge_schema: SchemaRef = if let Some(rs) = &self.schema_handler.required_schema {
                 rs.clone()
             } else {
@@ -847,10 +632,6 @@ impl HoodieFileGroupReader {
             };
 
             let output_schema = post_projection_schema.unwrap_or(merge_schema);
-            // Stage timing (perf harness): the Eager iterator accumulates
-            // per-chunk output_build_us (concat is gone — each base batch flows
-            // through the converter as its own chunk) into `stream_stats`, which
-            // `read()` drains back into `self.read_stats`.
             return Ok(FileGroupMergeStream::new_eager(
                 base_source,
                 output_schema,
@@ -866,10 +647,8 @@ impl HoodieFileGroupReader {
             self.input_split.log_file_paths.len(),
             self.reader_context.latest_commit_time,
         );
-        // A base file read with no merge schema is opened alongside the scan,
-        // and one opened after the scan fetches its footer alongside it, so
-        // neither open is one more round trip after the scan's.
-        // Callers open the base up front only for a slice without log files.
+        // Without a merge schema the base file is opened alongside the scan; otherwise only its
+        // footer is fetched alongside it.
         debug_assert!(base.is_none());
         let opens_with_scan = !self.defers_base_open();
         let (footer, prefetched) = if opens_with_scan {
@@ -912,10 +691,8 @@ impl HoodieFileGroupReader {
         let mut record_buffer = load_result.record_buffer;
         self.valid_block_instants = load_result.valid_block_instants;
 
-        // A deferred base file is opened now that the scan says which base
-        // columns the merge can do without. A column is left unread only when
-        // the output doesn't carry it either and no filter is evaluated on the
-        // way, since a filter may read any merge column.
+        // Skip a base column only if neither the merge nor the output needs it and no filter is
+        // pushed, since a filter may read any merge column.
         let base = match opened {
             Some(base) => base,
             None => {
@@ -959,13 +736,7 @@ impl HoodieFileGroupReader {
             self.skip_base_columns,
         );
 
-        // Anything this read expects that is quietly not done, said once, before
-        // the rows come back looking unremarkable. Reported here rather than on
-        // entry for two reasons: the scan has finished, so a position merge that
-        // gave up partway through is visible (the buffer flips its own type when
-        // it falls back, and nothing else records it); and every entry point goes
-        // through here, so the streaming read is covered too — reporting from
-        // `read()` alone left the streaming entry point silent.
+        // Reported after the scan, which can turn a merge by position into a merge by key.
         crate::file_group::reader_v2::gaps::report_for_read(
             &self.reader_context,
             &self.reader_parameters,
@@ -989,16 +760,10 @@ impl HoodieFileGroupReader {
         let merge_schema: SchemaRef = if let Some(rs) = &self.schema_handler.required_schema {
             rs.clone()
         } else if self.input_split.base_file_path.is_some() {
-            // The base source's schema is the parquet schema after projection,
-            // plus the row-position column when merging by position — which is
-            // the reader's own and never an output column.
+            // The row-position column is the reader's own and never an output column.
             without_row_index(base_source_schema.clone())
         } else {
-            // Log-only file group: peek at any non-delete log record's batch
-            // (HashMap order is non-deterministic, so we must search all
-            // entries — the first record could be a delete).
-            // Find the first non-delete record's schema (`get_record()` returns
-            // `None` for a delete tombstone).
+            // Log-only file group: take the schema of any record that is not a delete.
             let mut schema = None;
             for r in record_buffer.get_log_records().values() {
                 if let Some(batch) = r.get_record() {
@@ -1013,22 +778,10 @@ impl HoodieFileGroupReader {
 
         let output_schema = post_projection_schema.unwrap_or_else(|| merge_schema.clone());
 
-        // Step 5: return the streaming iterator, which owns both the buffer and
-        // the base source from here on; the reader's role ends. The source is
-        // the iterator's rather than the buffer's because only its holder can
-        // say when the base is exhausted, and because the base file is the one
-        // part of the merge that has to be read rather than computed.
+        // The stream owns the buffer and the base source from here on.
         log::debug!("[HoodieFileGroupReader] returning Buffered iterator");
 
-        // Step 6: Hand the buffer to a Buffered streaming iterator. The
-        // iterator owns the buffer and drives `has_next/next` per chunk; it
-        // accumulates final_merge_us + output_build_us and the update-processor
-        // insert/update/delete counts into the shared `stream_stats`, which
-        // `read()` drains back into `self.read_stats` after the stream is
-        // exhausted (mirrors Java, where StandardUpdateProcessor increments
-        // HoodieReadStats during iteration). merge_map_peak_entries was already
-        // recorded during the log scan; the iterator reads it off the buffer up
-        // front (the buffer is moved into the iterator here).
+        // Final once the logs are scanned, so it is recorded before the first chunk.
         self.stream_stats
             .lock()
             .expect("stream_stats mutex poisoned")
@@ -1044,72 +797,14 @@ impl HoodieFileGroupReader {
         ))
     }
 
-    /// Is it safe to push the predicate into the BASE read of this split?
-    ///
-    /// Safe exactly when no log merge can change the predicate's outcome. Two
-    /// ways that holds:
-    ///   - the split carries no log files, so nothing merges and the base rows
-    ///     are final; or
-    ///   - the predicate references only record-key columns, which are immutable
-    ///     across upserts, so the outcome survives the merge (`mor_pk_safe`).
-    ///
-    /// Mirrors Java's `SparkFileFormatInternalRowReaderContext
-    /// .getSchemaAndFiltersForRead`, which branches on `getHasLogFiles()` and
-    /// never on the table type: `allFilters` when there are no log files,
-    /// `morFilters` when there are. The table type does not appear here either —
-    /// a CoW slice has no log files, so it takes the first branch on its own.
-    ///
-    /// # Why the split and not `ReaderContext`
-    ///
-    /// [`ReaderContext::has_log_files`] is a different fact with a different
-    /// source: it is set by whoever built the context, whereas
-    /// [`InputSplit::log_file_paths`] is the split's own file list. Nothing
-    /// derives one from the other, so gating on the context flag would rest a
-    /// safety decision on a caller-supplied boolean. If it were ever false for a
-    /// slice that does have logs, a non-PK predicate would reach the base read
-    /// and drop rows the merge would have updated — silently, because a filter
-    /// above the reader can only remove rows, never restore them.
-    ///
-    /// Using the split also keeps this in lock-step with
-    /// [`Self::use_record_position`], which reads the same
-    /// `input_split.has_log_files()`. The gate and the merge therefore cannot
-    /// disagree about a split.
-    ///
-    /// # Why there is no bootstrap term, unlike Java
-    ///
-    /// Java has a third branch — `!getHasLogFiles && hasRowIndexField` selects
-    /// `bootstrapSafeFilters` — because a bootstrap read pairs skeleton and data
-    /// files by row position, and filters that physically drop records misalign
-    /// that pairing. `has_bootstrap_base_file` reaches `ReaderContext` here and
-    /// is consulted nowhere, so a bootstrap slice with
-    /// `needs_bootstrap_merge == false` does arrive at this gate. It is still
-    /// safe, for two independent reasons:
-    ///
-    /// 1. The positional mechanism here is the virtual `RowNumber` column, which
-    ///    carries each row's TRUE physical position and stays correct under
-    ///    row-group selection and `RowFilter` pushdown. Dropping rows cannot
-    ///    shift it, which is exactly the failure Java's tier avoids by not
-    ///    pushing.
-    /// 2. The row-index column is requested only from
-    ///    [`Self::use_record_position`], which returns false when the split has
-    ///    no log files — so on the branch this gate widens, there is no
-    ///    positional pairing to misalign at all.
-    ///
-    /// Anyone adding a bootstrap term should re-check both: lifting the
-    /// `needs_bootstrap_merge` rejection in `new()` without revisiting this gate
-    /// is how the Java hazard would arrive here.
+    /// Whether a predicate may be pushed into the base read: only when no log merge can change its
+    /// outcome. Reads the split's own log files, never the flag on [`ReaderContext`].
     fn base_read_pushdown_is_safe(&self) -> bool {
         !self.input_split.has_log_files() || self.reader_context.mor_pk_safe
     }
 
-    /// Whether this read should merge base + log records by base-file row
-    /// position (rather than by record key). Mirrors Java
-    /// `HoodieFileGroupReader`'s `setShouldMergeUseRecordPosition`:
-    /// `useRecordPosition && !skipMerge && hasLogFiles && parquetBaseFile`.
-    ///
-    /// When true, the base file is read with a synthetic row-index column (see
-    /// [`ROW_INDEX_TEMPORARY_COLUMN_NAME`]) so the position buffer can match
-    /// base rows to log records by position.
+    /// Whether base and log records are merged by base-file row position. Must agree with the
+    /// loader's choice of buffer, or the buffer finds no row-position column.
     fn use_record_position(&self) -> bool {
         if !self.reader_parameters.use_record_position || self.reader_parameters.emit_delete {
             return false;
@@ -1117,39 +812,21 @@ impl HoodieFileGroupReader {
         if !self.input_split.has_log_files() || self.input_split.base_file_path.is_none() {
             return false;
         }
-        // Position merge needs the base file's commit time to validate log-block
-        // position headers. Without it the loader falls back to key-based, so the
-        // base read must not attach the row-index column either (keep the two
-        // decisions in lock-step).
+        // Without the base file's commit time, the positions in a log block cannot be checked.
         if self.input_split.base_file_commit_time.is_none() {
             return false;
         }
         if self.reader_context.skips_merge() {
             return false;
         }
-        // hudi-rs only reads parquet base files; guard defensively when the
-        // format is explicitly set to something else. Shared with the loader's
-        // buffer-selection gate so the row-index attachment and the buffer
-        // choice cannot diverge.
+        // Only the parquet reader can produce the row-position column.
         crate::file_group::reader_v2::buffer::loader::base_file_is_parquet(
             &self.reader_context.base_file_format,
         )
     }
 
-    /// Open the base file as a stream of batches, with the schema they carry.
-    ///
-    /// One shape for every caller: the base file is read asynchronously, one
-    /// bounded batch at a time, and the whole file is never resident. A caller
-    /// that needs it as a single batch collapses it afterwards (`read()` does,
-    /// via `collect_into_one_batch`) — that is a choice about chunking, not
-    /// about what is safe to call from where.
-    ///
-    /// Returns an empty stream when the input split has no base file (log-only
-    /// file group), and when the instant range excludes this base file: the
-    /// range is a per-file decision, so it is settled here rather than by
-    /// reading the file and discarding its rows.
-    ///
-    /// Mirrors Java's `HoodieFileGroupReader.makeBaseFileIterator()`.
+    /// Open the base file as a stream of batches. The stream is empty when there is no base file
+    /// or when the instant range excludes it.
     async fn base_file_source(&mut self) -> Result<BaseSource> {
         let prefetched = self.prefetched_base_footer.take();
         self.open_base_source(prefetched).await
@@ -1159,10 +836,7 @@ impl HoodieFileGroupReader {
     /// taken, so the open can run while the log scan holds the read stats.
     async fn open_base_source(&self, prefetched: Option<BaseFooter>) -> Result<BaseSource> {
         let Some(path) = self.input_split.base_file_path.clone() else {
-            // Log-only file group — empty base. Use the required_schema
-            // as the reported schema when available; otherwise an empty
-            // schema (the buffer's reader_schema fallback handles schema
-            // selection downstream).
+            // No base file: report the required schema when there is one.
             let schema = self
                 .schema_handler
                 .required_schema
@@ -1178,21 +852,8 @@ impl HoodieFileGroupReader {
             );
         }
 
-        // gate parquet RowFilter pushdown on whether this read MERGES.
-        //   No log files on this split: always safe (nothing merges). A CoW
-        //        slice reaches the gate this way.
-        //   Log files present: safe ONLY when every column referenced by the
-        //        filter is a primary key (PKs are immutable across upserts, so
-        //        the predicate outcome doesn't change post-merge —
-        //        `reader_context.mor_pk_safe`, mirroring Java's
-        //        `filterIsSafeForPrimaryKey`).
-        //   Otherwise: drop the filter; the post-merge filter (Velox/Spark above
-        //        the FG reader) evaluates the predicate after base+log merge.
-        // ONE gate, bound once and shared by both mechanisms. Bound to a local
-        // rather than called twice so the sharing is structural: an edit that
-        // changes the condition for one can no longer leave the other behind,
-        // and pruning is the one that must not be left behind — it drops rows
-        // before the merge can see them.
+        // One verdict for both the row filter and the row-group selector, so that an edit cannot
+        // change it for only one of them.
         let pushdown_is_safe = self.base_read_pushdown_is_safe();
         let mut row_filter = if pushdown_is_safe {
             self.reader_context.row_filter_builder.clone()
@@ -1209,12 +870,7 @@ impl HoodieFileGroupReader {
         let mut row_group_selector = if pushdown_is_safe {
             self.reader_context.row_group_selector.clone()
         } else {
-            // Record the suppression. The gate and the selector are each correct
-            // alone; what does not compose is the observability.
-            // `row_group_selector_calls` exists to separate "ran and found
-            // nothing" from "never installed", and a selector the gate refuses
-            // is a third state that also reads zero calls. Counting it here
-            // keeps that counter answerable.
+            // Counted, so that a refused selector can be told from one that was never installed.
             if self.reader_context.row_group_selector.is_some() {
                 self.storage.read_volume().record_selector_suppressed();
                 log::debug!(
@@ -1225,26 +881,15 @@ impl HoodieFileGroupReader {
             None
         };
 
-        // The key predicate needs no such gate. It narrows *which blocks are read*
-        // and the reader filters the records it brings back, so it cannot change the
-        // merge's outcome the way a non-primary-key row filter can — and a format
-        // that cannot seek ignores it and returns every row.
+        // Needs no gate: a merge is per key, so leaving out other keys cannot change its result.
         let key_predicate = self.reader_context.key_predicate.clone();
 
-        // Position-based merge: ask the base read for a synthetic row-index
-        // column carrying each row's TRUE physical base-file position (a parquet
-        // virtual RowNumber column — correct even under RowFilter pushdown). It
-        // is kept on the base source so the position buffer can match base rows
-        // to log records, then dropped by the buffer when it reconciles each
-        // batch to the merge schema. The column is NOT added to
-        // `required_schema`/`merge_schema` — only to the base source's physical
-        // schema (`base_read_schema` = required + row-index).
+        // The row-position column goes into the base source's schema only, never into the
+        // required schema; the position buffer drops it.
         let use_position = self.use_record_position();
 
-        // No projection schema → fall back to the unprojected helper (rare; FFI
-        // always supplies a required_schema). It reads the file as one batch,
-        // because its schema is only known once the file has been read, so the
-        // instant-range decision below cannot be made before reading it.
+        // Without a projection the file is read whole, and the schema and instant range are
+        // settled afterwards.
         let Some(required_schema) = self.schema_handler.required_schema.clone() else {
             let mut options = base_read_options(
                 row_filter.clone(),
@@ -1287,16 +932,12 @@ impl HoodieFileGroupReader {
             required_schema.clone()
         };
 
-        // The instant range excludes whole base files, and the decision needs
-        // only the file's commit instant, so it is made before opening rather
-        // than by reading every row and dropping them.
+        // Decided from the file's commit instant alone, before the file is opened.
         if !self.base_file_in_range()? {
             return Ok(BaseSource::empty(base_read_schema));
         }
 
-        // Everything below the footer decides is chosen inside the open, so the
-        // footer that answers the file's schema also serves the stream: one
-        // footer fetch per base file rather than two.
+        // `choose` runs inside the open, so one footer fetch serves the schema and the stream.
         let table_side = self
             .schema_handler
             .table_schema
@@ -1319,26 +960,10 @@ impl HoodieFileGroupReader {
         let choose =
             move |schemas: &crate::file_group::base_file::reader::FooterSchemas|
                   -> crate::storage::error::Result<BaseFileReadOptions> {
-                // The footer's parquet schema, as `read_schema` gives it: the
-                // timestamp-repair check below was written against that, not
-                // against an embedded Arrow schema.
+                // The file's own schema, without the Arrow schema a writer may have embedded.
                 let file_schema = &schemas.file;
-                // Schema-evolution intersection (Java parity:
-                // HoodieParquetFileFormatHelper.buildImplicitSchemaChangeInfo):
-                //   1. diff footer schema vs required by name;
-                //   2. ask parquet only for the INTERSECTION (in the file's own types);
-                //   3. project to required per batch: null-fill added columns, cast
-                //      promotions (float→double string-mediated so it is value-exact).
-                // Step 3 is applied PER ROW-GROUP, so every base batch the merge
-                // interleaves is already in `required_schema`.
-                //
-                // Intersection by *case-insensitive* name (Java/Spark resolve field
-                // names case-insensitively). Project under the FILE's actual name+type
-                // so the parquet reader finds the column; `project_batch_to_schema`
-                // (also case-insensitive) then evolves each batch to
-                // `required_schema`. A required column absent from the footer is
-                // skipped here and null-filled downstream; an ambiguous footer
-                // case-collision errors loudly.
+                // Read the required columns that the file has, under the file's names and types;
+                // `project_batch_to_schema` then evolves each batch to the required schema.
                 let mut present: Vec<arrow_schema::FieldRef> =
                     Vec::with_capacity(required_schema.fields().len());
                 for rf in required_schema.fields() {
@@ -1360,25 +985,8 @@ impl HoodieFileGroupReader {
                     present.len()
                 );
 
-                // Parquet evaluates a pushed predicate against the file's PHYSICAL
-                // values, before `project_batch_to_schema` runs. Sound only while a
-                // physical value means what its physical type says, which the
-                // apache/hudi#18132 repair breaks: the file labels a tz-aware column
-                // micros while the stored i64 is MILLIS, so a millis-semantics literal
-                // reads those rows as 1970 and the filter drops rows that match. The
-                // post-scan filter cannot restore them.
-                //
-                // `repair_risk_columns` was decided ONCE per scan from the table
-                // schema and the predicate's own referenced columns, and is empty
-                // unless the predicate touches a tz-aware millis column — so the
-                // common scan never reaches the footer comparison and never loses
-                // pushdown.
-                //
-                // The table side is `table_schema`, NOT `required_schema`: a filter
-                // column absent from the projection is still decoded and still
-                // misread, because a `RowFilter` builder derives its own
-                // `ProjectionMask` from the parquet schema rather than from the
-                // intersection.
+                // A pushed predicate sees physical values, wrong where the file labels millis as
+                // micros. Checked against the table schema: a filter column may be unprojected.
                 let repair_conflict = if pushdown_is_safe && !repair_risk_columns.is_empty() {
                     crate::schema::batch_evolution::reinterpreted_columns(
                         file_schema,
@@ -1390,10 +998,7 @@ impl HoodieFileGroupReader {
                     Vec::new()
                 };
 
-                // ONE verdict, both consumers, withdrawn in one block: an edit to the
-                // condition cannot leave the row-group selector behind, and pruning
-                // is the one that must not be left behind — it drops rows before
-                // anything downstream can see them.
+                // Withdraw both together: either one would drop rows that match.
                 if !repair_conflict.is_empty() {
                     // Counted for every withdrawal; `row_group_selector_suppressed`
                     // can only speak for a selector the caller actually installed.
@@ -1410,12 +1015,6 @@ impl HoodieFileGroupReader {
                     row_group_selector = None;
                 }
 
-                // The gated RowFilter and row-group selector are both threaded
-                // through the intersection read. Only the SELECTOR skips IO: a
-                // RowFilter decides per row once the predicate columns are decoded.
-                // The filter builder resolves predicate columns by name and returns
-                // None when any referenced column is absent — safe even for
-                // evolved/added cols.
                 Ok(
                     base_read_options(row_filter, row_group_selector, key_predicate, use_position)
                         .with_batch_size(batch_rows)
@@ -1433,9 +1032,7 @@ impl HoodieFileGroupReader {
             open_options = open_options.with_known_file_size(size);
         }
         let opened = match prefetched {
-            // Only a parquet base file is prefetched, and its reader takes the
-            // footer directly. The prefetch learned the size if the split did
-            // not carry it, so the open needs no lookup of its own either.
+            // Only a parquet base file is prefetched, and the prefetch has learned its size.
             Some((footer, size, seed)) => {
                 self.parquet_base_file_reader()
                     .read_stream_with_footer(
@@ -1529,41 +1126,19 @@ impl HoodieFileGroupReader {
         })
     }
 
-    /// Whether this slice's base file is inside the read's instant range.
-    ///
-    /// A Hudi base file belongs to exactly one commit instant — encoded in its
-    /// file name (`<fileId>_<writeToken>_<commit>.<ext>`) and surfaced as
-    /// [`InputSplit::base_file_commit_time`]. So every row in the file shares
-    /// that one instant, and the range test is a single per-file decision: keep
-    /// the whole file or drop it.
-    ///
-    /// This mirrors the Java reader. `HoodieFileGroupReader` only applies
-    /// `applyInstantRangeFilter` when `getInstantRange().isPresent()` (empty on a
-    /// plain snapshot); inflight / rolled-back *base files* are otherwise excluded
-    /// at the file-slice level by `HoodieTableFileSystemView`, never by a per-row
-    /// `_hoodie_commit_time` test. The range here (set by the gluten adapter for a
-    /// native snapshot read: instants <= latest completed) exists to exclude base
-    /// files from inflight / rolled-back commits; log-block exclusion is handled
-    /// separately in the log path via `valid_block_instants`, not here.
-    ///
-    /// Masking rows by the per-row `_hoodie_commit_time` *column* would be a
-    /// fragile proxy: **virtual-key** tables
-    /// (`hoodie.populate.meta.fields=false`) persist a NULL `_hoodie_commit_time`,
-    /// so every base row would be masked out and the read would silently return
-    /// 0 rows even though the file's own instant is in range.
+    /// Whether the base file's commit instant is inside the read's range. Decided for the whole
+    /// file, since a virtual-key table stores no commit time per row.
     fn base_file_in_range(&self) -> Result<bool> {
         let Some(instant_range) = &self.reader_context.instant_range else {
             return Ok(true);
         };
 
-        // Skip filtering for metadata table (mirrors Java line 356).
+        // Not for the metadata table, as in `HoodieReaderContext#applyInstantRangeFilter`.
         if crate::util::path::is_metadata_table_path(&self.reader_context.table_path) {
             return Ok(true);
         }
 
-        // Production: the FFI sets `base_file_commit_time`. Fall back to parsing it
-        // from the base file name when unset (robustness / tests) so the per-file
-        // decision still works.
+        // Fall back to the commit time in the file name when the split does not carry it.
         let file_commit_time = self.input_split.base_file_commit_time.clone().or_else(|| {
             self.input_split
                 .base_file_path
@@ -1586,14 +1161,7 @@ impl HoodieFileGroupReader {
         Ok(keep)
     }
 
-    // NOTE: the FileGroupMergeStream owns the OutputConverter and applies
-    // it per emitted chunk in its `Iterator::next()`. The reader's
-    // `output_converter` field only lives up to
-    // `open()`, which takes ownership and hands it to the iterator.
-
-    /// Best-effort parse of a base file's commit instant from its path
-    /// (`…/<fileId>_<writeToken>_<commit>.<ext>`). Fallback for when
-    /// [`InputSplit::base_file_commit_time`] is unset (the FFI normally sets it).
+    /// The commit instant in a base file's name, `<fileId>_<writeToken>_<commit>.<ext>`.
     fn base_commit_time_from_path(path: &str) -> Option<String> {
         let file_name = path.rsplit('/').next().unwrap_or(path);
         file_name
@@ -1602,26 +1170,15 @@ impl HoodieFileGroupReader {
             .map(|bf| bf.commit_time)
     }
 
-    /// Whether a base file's rows fall within `instant_range`, decided by the
-    /// file's single commit instant.
-    ///
-    /// `None` (log-only slice, or an unparseable base-file name) → keep, matching
-    /// the Java reader's default of not row-filtering a base read when it cannot
-    /// be bounded.
+    /// Whether a base file committed at `base_file_commit_time` is in range. An unknown commit
+    /// time keeps the file.
     fn base_file_in_instant_range(
         base_file_commit_time: Option<&str>,
         instant_range: &crate::timeline::selector::InstantRange,
         timezone: &str,
     ) -> Result<bool> {
         match base_file_commit_time {
-            // An unparseable commit instant (e.g. the short '001'-style instants some Hudi
-            // write-path unit tests use) can't be datetime-bounded against the range. Fall
-            // back to LEXICOGRAPHIC comparison, exactly matching the JVM reader -- which
-            // compares instant strings (InstantComparison) and never parses. Hudi instants
-            // are fixed-format numeric strings, so lexicographic order equals chronological
-            // order; keeping the file unconditionally instead would admit rows Java excludes
-            // (duplicates in incremental reads). Production commit instants always parse, so
-            // this fallback is inert there.
+            // An instant that does not parse is compared as a string, as Java always does.
             Some(commit_time) => match instant_range.is_in_range(commit_time, timezone) {
                 Ok(in_range) => Ok(in_range),
                 Err(e) => {
@@ -1638,9 +1195,7 @@ impl HoodieFileGroupReader {
         }
     }
 
-    // =========================================================================
-    // Setters (mirrors Java's mutable field assignments)
-    // =========================================================================
+    // Setters
 
     /// Set the output converter.
     /// Mirrors Java: `this.outputConverter = readerContext.getSchemaHandler().getOutputConverter()`.
@@ -1662,30 +1217,10 @@ impl HoodieFileGroupReader {
         self.buffered_record_converter = Some(converter);
     }
 
-    // =========================================================================
     // Accessors
-    // =========================================================================
 
-    /// Returns the read statistics collected during the read.
-    /// Java-parity accessors; the adapter reads the stats it needs off the returned
-    /// value.
-    /// The stats this read accumulated.
-    ///
-    /// Complete after [`Self::read`], which folds the merge-phase counters back
-    /// in once the merge is exhausted. **After [`Self::open_stream`] the
-    /// merge-phase counters read zero** - `final_merge_us`, `output_build_us`,
-    /// `merge_map_peak_entries` and the insert/update/delete counts accumulate
-    /// into the shared `stream_stats` handle as the stream is consumed, and
-    /// nothing folds them back, because the caller owns the stream and the
-    /// reader cannot know when it ended. The scan-phase counters (log blocks,
-    /// log records, corrupt blocks, rollbacks, base read) are populated on both
-    /// paths.
-    ///
-    /// Worth stating because the gap is silent and reads as data: a streaming
-    /// read of a fixture with five deletes reports `num_deletes: 0` while
-    /// returning exactly the same rows as the eager read that reports five. No
-    /// production caller reads these - only the test harness and the benchmark
-    /// do - but that is precisely where a zero would be believed.
+    /// The statistics this read collected. After [`Self::open_stream`] the merge statistics stay
+    /// zero: only [`Self::read`] copies them back from the stream.
     pub fn read_stats(&self) -> &HoodieReadStats {
         &self.read_stats
     }
@@ -1701,18 +1236,9 @@ impl HoodieFileGroupReader {
     }
 }
 
-// =========================================================================
 // Builder
-// =========================================================================
 
-/// Builder for `HoodieFileGroupReader`.
-///
-/// Reached only from the test harness today — `FileGroupReader` constructs the
-/// engine directly through [`adapter`](super::adapter). Kept because the
-/// harness is what drives the engine the way an FFI caller would, so it is the
-/// only exercise of this construction path.
-///
-/// Mirrors Java's `HoodieFileGroupReader.Builder<T>`.
+/// Builder for `HoodieFileGroupReader`, used only by the test harness.
 #[derive(Default)]
 pub struct HoodieFileGroupReaderBuilder {
     reader_context: Option<Arc<ReaderContext>>,
@@ -1721,9 +1247,7 @@ pub struct HoodieFileGroupReaderBuilder {
     reader_parameters: ReaderParameters,
     data_schema: Option<SchemaRef>,
     requested_schema: Option<SchemaRef>,
-    /// Set by `with_row_filter_builder`; copied onto a cloned reader_context
-    /// at build time so the same builder is visible to base parquet reads
-    /// (this file) and parquet log block decodes (`log_file::content`).
+    /// Set by `with_row_filter_builder`; copied onto the reader context in `build()`.
     row_filter_builder: Option<RowFilterBuilder>,
     /// Set by `with_row_group_selector`; copied onto a cloned reader_context in
     /// `build()`, exactly like `row_filter_builder`.
@@ -1786,57 +1310,28 @@ impl HoodieFileGroupReaderBuilder {
         self
     }
 
-    /// install a parquet `RowFilter` builder.
-    ///
-    /// Whether the builder is actually used at scan time is gated by
-    /// `base_read_pushdown_is_safe()`:
-    /// - CoW table → always pushed
-    /// - MOR table → pushed only if `mor_pk_safe` is true (see
-    ///   [`Self::with_mor_pk_safe`])
-    ///
-    /// The builder is also visible to the parquet log block decoder via the
-    /// same `reader_context` channel.
-    ///
-    /// Pair this with [`Self::with_repair_risk_columns`], or the repair guard is
-    /// off and a base file mislabelling a predicate column over-drops rows.
+    /// Install a parquet `RowFilter` builder, gated by `base_read_pushdown_is_safe`.
+    /// Pair it with [`Self::with_repair_risk_columns`], or a mislabelled file drops matching rows.
     pub fn with_row_filter_builder(mut self, b: RowFilterBuilder) -> Self {
         self.row_filter_builder = Some(b);
         self
     }
 
-    /// Install a row-group selector, pruning base reads from footer statistics.
-    ///
-    /// Routed onto `reader_context` exactly like
-    /// [`Self::with_row_filter_builder`], and gated at scan time by the same
-    /// `base_read_pushdown_is_safe()`. Setting one without the other is
-    /// supported: they are independent mechanisms over the same predicate, and
-    /// only this one avoids IO.
+    /// Install a row-group selector, gated like [`Self::with_row_filter_builder`].
     pub fn with_row_group_selector(mut self, selector: RowGroupSelector) -> Self {
         self.row_group_selector = Some(selector);
         self
     }
 
-    /// mark the pushed predicate as safe for MOR (i.e. it
-    /// references only primary-key columns). When true, the row filter
-    /// pushes into both base parquet files and parquet log blocks on MOR
-    /// tables. When false (default), the filter pushes only on CoW.
-    ///
-    /// Compute via [`crate::file_group::predicate::PushedFilter::references_only_primary_keys`]
-    /// (lives in the cpp crate via FFI) and pass the result here.
+    /// Mark the pushed predicate as reading only record key columns, so that it may be pushed into
+    /// a read that merges.
     pub fn with_mor_pk_safe(mut self, mor_pk_safe: bool) -> Self {
         self.mor_pk_safe = Some(mor_pk_safe);
         self
     }
 
-    /// Arm the value-reinterpreting repair guard with the predicate columns the
-    /// apache/hudi#18132 logical-type repair could make a pushed filter misread.
-    ///
-    /// Required alongside [`Self::with_row_filter_builder`] whenever the table may
-    /// hold legacy base files labelling a tz-aware column micros while the stored
-    /// i64 is millis. Left unset the guard is OFF and such a file over-drops rows —
-    /// this is not a perf knob. Compute via
-    /// [`crate::schema::batch_evolution::repair_risk_columns`]; the empty vec is the
-    /// explicit "no column is at risk".
+    /// Set the predicate columns a file may mislabel, from `batch_evolution::repair_risk_columns`.
+    /// Left unset, the check is off and such a file drops matching rows.
     pub fn with_repair_risk_columns(mut self, columns: Vec<String>) -> Self {
         self.repair_risk_columns = Some(columns);
         self
@@ -1853,10 +1348,7 @@ impl HoodieFileGroupReaderBuilder {
             .input_split
             .ok_or_else(|| CoreError::ReadFileSliceError("input_split is required".into()))?;
 
-        // If the caller set a row_filter_builder or mor_pk_safe via the
-        // builder API, copy them onto the reader_context. Clone-and-replace
-        // mirrors the same pattern HoodieFileGroupReader::new() uses to
-        // update the schema_handler on its reader_context.
+        // The caller's values go onto a copy of the shared reader context.
         let reader_context = if self.row_filter_builder.is_some()
             || self.row_group_selector.is_some()
             || self.mor_pk_safe.is_some()
@@ -1904,18 +1396,14 @@ mod tests {
 
     use crate::timeline::selector::InstantRange;
 
-    // the base-file instant-range decision is per-file (keyed on
-    // `base_file_commit_time`), NOT per-row on the `_hoodie_commit_time` column —
-    // so a virtual-key table (NULL commit-time column) is never wrongly dropped.
+    // The instant is the file's own, so a null `_hoodie_commit_time` column does not matter.
     #[test]
     fn base_file_in_instant_range_uses_file_commit_not_row_column() {
         // Range = up_to(latest) = (-INF, latest]  (the gluten snapshot cap).
         let latest = "20260710235017614";
         let range = InstantRange::up_to(latest, "UTC");
 
-        // Valid base file at the latest completed commit → kept (inclusive end).
-        // (Its rows' `_hoodie_commit_time` column is irrelevant here — could be NULL
-        // for a virtual-key table; the decision is the file's own instant.)
+        // At the inclusive end of the range: kept.
         assert!(
             HoodieFileGroupReader::base_file_in_instant_range(Some(latest), &range, "UTC").unwrap(),
             "base file at the latest completed instant must be kept"
@@ -1939,11 +1427,7 @@ mod tests {
         );
     }
 
-    // An unparseable base-file commit instant (e.g. the short '001'-style instants some Hudi
-    // write-path unit tests use) must not fail the read — it falls back to LEXICOGRAPHIC
-    // comparison, matching the JVM reader's InstantComparison (string compare, never parses).
-    // The fallback must both KEEP in-range instants and EXCLUDE out-of-range ones; an
-    // unconditional keep would admit rows Java excludes (dups in incremental reads).
+    // Short instants such as '001' do not parse, so they are compared as strings.
     #[test]
     fn base_file_in_instant_range_unparseable_commit_uses_lexicographic() {
         // "001" <= end lexicographically -> kept (same outcome Java's string compare gives).
@@ -1997,9 +1481,7 @@ mod tests {
         writer.close().unwrap();
     }
 
-    /// As [`write_parquet_file`], but capping the row-group size so the file has
-    /// several of them. A base file with one row group cannot tell a reader that
-    /// keeps every group from one that keeps the first.
+    /// As [`write_parquet_file`], with several row groups, so that a read can keep some of them.
     fn write_parquet_file_in_row_groups(
         dir: &std::path::Path,
         name: &str,
@@ -2068,15 +1550,8 @@ mod tests {
         }
     }
 
-    /// Base file written at s1 {meta..., id:int, price:float}; required schema at
-    /// s2 {id:long, price:double, tag:string?}: missing column null-filled, int
-    /// widened, float→double value-exact. Mirrors Java's HoodieParquetFileFormatHelper.
-    ///
-    /// Runs against BOTH base-file source modes —
-    /// Runs against the base source as the merge sees it and against its
-    /// collapsed single-batch form — the shape `read()` merges — to prove the
-    /// evolution is applied per row group and does not depend on how the base is
-    /// chunked. The two outputs must be byte-identical.
+    /// A file with older types evolves to the required schema: a missing column becomes null, an
+    /// int widens, and a float becomes the exact double.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_base_file_source_schema_on_write_evolution() {
         use arrow_array::{Float32Array, Int32Array};
@@ -2129,10 +1604,6 @@ mod tests {
             assert!(out.column(3).is_null(0), "added column null-filled");
         };
 
-        // The evolution is applied per row group, so draining the source and
-        // concatenating must give the same rows as reading it whole would - the
-        // property `read()` relies on now that it collects the merged chunks
-        // rather than collapsing the base first.
         let dir = tmp.path().to_path_buf();
         let mut reader =
             test_file_group_reader_for_base_file(&dir, base_name, required.clone()).await;
@@ -2140,14 +1611,8 @@ mod tests {
         assert_evolved(&streamed);
     }
 
-    /// A base source feeding a position-based merge carries the row-position
-    /// column, and one feeding a key-based merge does not.
-    ///
-    /// This is the join between the base read and the position buffer: the
-    /// buffer looks the column up by name and errors when it is absent, so a
-    /// read whose base source omits it cannot merge by position at all. Asserted
-    /// on both the eager and streaming sources, which open the parquet file
-    /// through different calls and could disagree.
+    /// The position buffer finds the row-position column by name, so the base source must carry it
+    /// for a merge by position, and only then.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_base_file_source_carries_row_positions_for_position_merge() {
         use arrow_array::{Int32Array, Int64Array};
@@ -2215,11 +1680,7 @@ mod tests {
     #[tokio::test]
     async fn test_make_base_file_batches_case_insensitive_column_match() {
         use arrow_array::Int32Array;
-        // Base file written with `ID` (uppercase); required schema asks for
-        // `id`. A case-sensitive intersection drops `ID` from the parquet
-        // projection, so the column is never read and `project_batch_to_schema`
-        // null-fills `id` — silently discarding the real values. The whole base
-        // read path must match names case-insensitively (gold/Spark behavior).
+        // A case-sensitive match would null-fill `id` and lose the values stored under `ID`.
         let tmp = tempfile::tempdir().unwrap();
         let file_schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new("_hoodie_record_key", arrow_schema::DataType::Utf8, true),
@@ -2258,17 +1719,7 @@ mod tests {
         );
     }
 
-    // ════════════════════════════════════════════════════════════════════
-    // builder routes `with_row_filter_builder` and
-    // `with_mor_pk_safe` onto the shared `reader_context` so both the base
-    // parquet read site (this file's `base_file_source`) and the
-    // parquet log block decoder (`file_group::log_file::content::Decoder`)
-    // see the same gating decision.
-    //
-    // Pure builder-state tests — they exercise the builder plumbing without
-    // actually executing a read. End-to-end integration is covered by the
-    // FFI-level tests + the lake-loader functional benchmark.
-    // ════════════════════════════════════════════════════════════════════
+    // The builder puts the pushdown settings on the shared reader context.
 
     fn dummy_reader_context(table_type: &str) -> Arc<ReaderContext> {
         let mut ctx = ReaderContext::empty();
@@ -2283,10 +1734,7 @@ mod tests {
         InputSplit::new(None, None, vec![], "p1".to_string())
     }
 
-    /// A split that merges: one base file and one log file. The gate reduces to
-    /// `mor_pk_safe` only on a split like this — with no log files it is open
-    /// whatever `mor_pk_safe` says, so a PK-safety assertion made on a bare
-    /// split would pass without testing anything.
+    /// A split that merges. Without log files the gate is open whatever `mor_pk_safe` says.
     fn merging_input_split() -> InputSplit {
         InputSplit::new(
             Some("base.parquet".to_string()),
@@ -2354,9 +1802,7 @@ mod tests {
         );
     }
 
-    /// A MOR slice with no log files does not merge, so the predicate is safe to
-    /// push whatever `mor_pk_safe` says. Parameterized over both values so the
-    /// "does it merge" rule is shown to be independent of PK safety.
+    /// Without log files nothing merges, so the gate is open whatever `mor_pk_safe` says.
     #[test]
     fn base_only_mor_slice_allows_pushdown_regardless_of_pk_safety() {
         for mor_pk_safe in [false, true] {
@@ -2382,9 +1828,7 @@ mod tests {
         }
     }
 
-    /// The split rule must not weaken the real MOR case: with log files present
-    /// the merge can supersede or delete a base row, so a non-PK-safe predicate
-    /// still may not be pushed.
+    /// With log files a merge can replace or delete a base row, so the gate stays closed.
     #[test]
     fn mor_slice_with_log_files_still_blocks_pushdown_when_not_pk_safe() {
         let storage = Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap();
@@ -2428,10 +1872,7 @@ mod tests {
         );
     }
 
-    /// Three rows, one per row group. A selector keeping only the first must
-    /// leave the read with that row group's row and no other -- and the volume
-    /// counters must show that the other two were never scanned, which is the
-    /// difference between pruning and filtering.
+    /// The counters show that the other row groups were never read, not read and then filtered.
     #[tokio::test]
     async fn a_selector_prunes_row_groups_when_the_read_does_not_merge() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2454,11 +1895,7 @@ mod tests {
         );
     }
 
-    /// The same selector on a slice that merges, with a predicate that is not
-    /// primary-key-safe. Pruning would drop base rows before the merge could
-    /// update them into a match, so the gate refuses it -- and counts the
-    /// refusal, because a suppressed selector otherwise reads as "no caller ever
-    /// installed one": both are zero calls.
+    /// The refusal is counted, since zero selector calls alone would look like no selector.
     #[tokio::test]
     async fn a_selector_the_gate_refuses_is_counted_not_silently_dropped() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2490,9 +1927,7 @@ mod tests {
         assert_eq!(volume.row_groups_read.load(Relaxed), 3);
     }
 
-    /// The same merging slice with a primary-key-safe predicate: the gate opens,
-    /// so the selector runs. Pairs with the case above -- same file, same
-    /// selector, opposite outcome from `mor_pk_safe` alone.
+    /// Same file and selector as above; only `mor_pk_safe` differs.
     #[tokio::test]
     async fn a_pk_safe_predicate_lets_the_selector_run_on_a_merging_slice() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2515,9 +1950,7 @@ mod tests {
         assert_eq!(volume.row_group_selector_suppressed.load(Relaxed), 0);
     }
 
-    /// A selector with no opinion reads the whole file -- but the call is still
-    /// counted, which is what separates "ran and found nothing" from "never
-    /// installed".
+    /// A selector that returns `None` keeps every row group, and its call is still counted.
     #[tokio::test]
     async fn a_selector_that_declines_reads_every_row_group_and_still_counts() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2571,11 +2004,7 @@ mod tests {
         reader.reader_context = Arc::new(context);
     }
 
-    // Bootstrap base files are rejected loudly at reader construction.
-    // `needs_bootstrap_merge = true` (set when the table has bootstrap base files
-    // requiring meta/data column reordering) must surface as CoreError::Unsupported
-    // from HoodieFileGroupReader::new, not a silent wrong-data read or a panic.
-    // The gate lives just after prepare_required_schema (this file, ~line 264).
+    // Must be an error, not a wrong read or a panic.
     #[tokio::test]
     async fn test_bootstrap_merge_rejected_at_construction() {
         let storage = Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap();
@@ -2625,13 +2054,7 @@ mod tests {
         );
     }
 
-    // Schema-on-read (InternalSchema) is rejected loudly at reader
-    // construction. `hoodie.schema.on.read.enable=true` in table_config must
-    // surface as CoreError::Unsupported rather than being silently ignored
-    // (silent-wrong-data risk: InternalSchema evolution would be misread).
-    // The gate lives just after prepare_required_schema (this file, ~line 264),
-    // alongside the bootstrap gate. The FgReaderCase harness has no table_config
-    // injection field, so this is asserted as a unit test at the gate's layer.
+    // Ignoring the flag would misread a table that was evolved through InternalSchema.
     #[tokio::test]
     async fn test_schema_on_read_rejected_at_construction() {
         let storage = Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap();
@@ -2684,10 +2107,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_composite_virtual_keys_accepted_at_construction() {
-        // Composite virtual keys (virtual keys + a multi-field record key)
-        // are supported — `RecordContext::record_key_array` reconstructs the full
-        // `field:val,field:val` merge key per row on both sides, so construction
-        // must succeed rather than erroring `CoreError::Unsupported`.
+        // Meta fields off and a record key of several fields: construction must accept it.
         let storage = Storage::new_with_base_url(parse_uri("file:///tmp").unwrap()).unwrap();
 
         let mut reader_context = ReaderContext::empty();
@@ -2747,10 +2167,7 @@ mod tests {
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
         reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
-        // Multi-field (comma-separated) precombine is supported: RecordContext splits
-        // it into ordering_field_names and get_ordering_values builds a composite
-        // ordering value per row — no silent first-field-only degradation, so
-        // construction must accept it.
+        // Several ordering fields, comma-separated.
         reader_context.table_config.insert(
             "hoodie.table.precombine.field".to_string(),
             "ts,seq".to_string(),
@@ -2811,29 +2228,10 @@ mod tests {
         );
     }
 
-    /// A merged chunk is bounded, and the bound is the reader's, not the base
-    /// file's layout.
-    ///
-    /// Merging a chunk is synchronous work on the task that polls the stream and
-    /// its cost is linear in the chunk's rows, so an unbounded chunk is an
-    /// unbounded poll. The fixture puts 5000 rows in a single row group: if the
-    /// chunk followed the file's layout, one chunk would carry all 5000 and one
-    /// poll would do five times the work `MERGE_CHUNK_ROWS` allows for.
-    ///
-    /// The direct assertion on the option is deliberate. The bound currently
-    /// agrees with what `parquet` defaults to, so no output-level test can tell
-    /// the pin from the default — but a caller that passed a larger batch size
-    /// through here (making `hoodie.read.stream.batch_size` effective on the
-    /// merge path, say) would multiply every poll's cost, and this is what says
-    /// so out loud. The vectorized position-based merge, whose cost per batch is
-    /// a filter and a gather, is the one exception, and the open makes it
-    /// (`base_batch_rows`), not these options.
+    /// All rows are in one row group, so only the reader's own batch size can split them.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_a_merged_chunk_is_bounded_by_the_readers_own_batch_size() {
-        // Every argument combination must carry the pin: the position-merge
-        // read (row-index column attached) and the filtered read bound their
-        // polls by the same argument as the plain one, so a refactor that
-        // branched the builder per arm must not lose it on any branch.
+        // Every combination must carry the bound, since each one feeds the same stream.
         for use_position in [false, true] {
             for filter in [None, Some(make_row_filter_builder())] {
                 assert_eq!(
@@ -2884,10 +2282,8 @@ mod tests {
         );
     }
 
-    /// Build a reader over a base file plus one real log file, so the read
-    /// takes the Buffered (merge) path rather than the Eager one. The reader
-    /// schema is the single `_hoodie_record_key` column, which is enough to
-    /// decode the shipped log fixtures and extract keys on both sides.
+    /// A reader over a base file plus one real log file, so that the read merges. The one-column
+    /// schema is enough to decode the log fixture and extract keys.
     async fn test_file_group_reader_for_merged_slice(
         dir: &std::path::Path,
         base_name: &str,
@@ -2912,10 +2308,7 @@ mod tests {
         reader_context.latest_commit_time =
             crate::file_group::reader_v2::MAX_INSTANT_TIME.to_string();
         reader_context.merge_mode = "COMMIT_TIME_ORDERING".to_string();
-        // Set on purpose: the knob sizes base-file-only slices and slices under
-        // the vectorized position-based merge, and has NO effect on a key-based
-        // merge. The chunk assertions in the test below are what hold that,
-        // rather than a one-off measurement.
+        // Set to show that the option has no effect on a merge by key.
         reader_context.hoodie_reader_config.insert(
             crate::config::read::HudiReadConfig::StreamBatchSize
                 .as_ref()
@@ -2954,21 +2347,8 @@ mod tests {
         reader
     }
 
-    /// The chunk bound on the path it exists for: a slice WITH log files.
-    ///
-    /// `test_a_merged_chunk_is_bounded_by_the_readers_own_batch_size` above
-    /// drives the Eager (base-only) arm, so it pins the option and the base
-    /// read but never the Buffered state machine. This one merges a 5000-row
-    /// single-row-group base against a real delete-block log file, so every
-    /// chunk it observes came out of `merge_base_batch`: a state machine that
-    /// coalesced source batches, or a base read that lost the bound only on
-    /// the merge route, fails here and nowhere else.
-    ///
-    /// The fixture's delete keys are trips UUIDs and the base keys are
-    /// synthetic, so nothing matches: every base row survives, the drain has
-    /// nothing to emit, and the chunk cadence is exactly what the machine
-    /// produced. `hoodie.read.stream.batch_size=8192` is set in the reader
-    /// config on purpose — the knob must have no effect on a key-based merge.
+    /// The log's delete keys match no base key, so every base row survives and each chunk
+    /// comes from `merge_base_batch`.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_the_chunk_bound_holds_on_a_slice_with_log_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3039,16 +2419,7 @@ mod tests {
         );
     }
 
-    /// Every row group of the base file reaches the output, on both entry
-    /// points.
-    ///
-    /// `read()` collapses the base to one batch before merging, and a collapse
-    /// that kept only the first row group would return fewer rows and raise
-    /// nothing — the exact shape of silent data loss this path must not have.
-    /// No other test can see it: every base file elsewhere in the suite fits in
-    /// a single row group, so keeping one group and keeping all of them look
-    /// identical. The stream side asserts more than one chunk, which is what
-    /// proves the fixture really has several groups.
+    /// Losing all but the first row group would raise no error, so the base file here has several.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_every_base_row_group_reaches_the_output() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3100,10 +2471,7 @@ mod tests {
         assert_eq!(got, ids, "the streamed read must return every row too");
     }
 
-    /// The streaming path must return exactly what the single-batch one does.
-    /// It merges the base file a row group at a time instead of whole, which is
-    /// a memory and chunking difference, not a data one — so any divergence in
-    /// the rows is a bug rather than a tradeoff.
+    /// `read` and `open_stream` differ only in chunking, so they must return the same rows.
     #[tokio::test(flavor = "multi_thread")]
     async fn streaming_and_eager_reads_agree() {
         use futures::StreamExt;
@@ -3143,10 +2511,7 @@ mod tests {
             "the stream yielded nothing; it should emit at least one batch"
         );
 
-        // Row content, not just a count. Counting alone passes for a stream that
-        // returns the right number of wrong rows, which is the failure a merge
-        // rewrite actually produces. Sorted, because the two entry points chunk
-        // the base differently and Hudi promises no row order.
+        // Row contents, since a count alone passes for wrong rows. Sorted: order is not promised.
         let render = |batches: &[RecordBatch]| -> Vec<String> {
             let mut out: Vec<String> = batches
                 .iter()
@@ -3176,11 +2541,8 @@ mod tests {
 
     // ── pushdown vs. the apache/hudi#18132 logical-type repair ────────────────
 
-    /// A `ts > threshold` row filter that normalises the column to NANOSECONDS
-    /// from its own DECLARED unit — the shape an engine's timestamp comparison
-    /// takes when it reconciles a literal against the column type parquet reports.
-    /// Counts its own invocations, so a test can assert the filter was never even
-    /// built rather than inferring it from rows.
+    /// `column > threshold`, scaled to nanoseconds by the unit the column declares, as an engine
+    /// compares timestamps. Counts how often the filter is built.
     fn nanos_gt_filter_builder(
         column: &'static str,
         threshold_nanos: i64,
@@ -3202,9 +2564,7 @@ mod tests {
                         "predicate column '{column}' missing from the predicate batch"
                     ))
                 })?;
-                // Scale the raw i64 to nanos using the unit the column DECLARES.
-                // That declaration is precisely what a mislabelled file gets wrong,
-                // so the scaling inherits the lie.
+                // A mislabelled file declares the wrong unit, so the scaling is wrong as well.
                 let (values, per_unit): (Vec<i64>, i64) = match col.data_type() {
                     arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, _) => {
                         let a = col.as_primitive::<TimestampMicrosecondType>();
@@ -3273,10 +2633,8 @@ mod tests {
         ]))
     }
 
-    /// Write a two-row base file whose `ts` column is DECLARED with `declared_unit`
-    /// while its values are always the millisecond counts above. When
-    /// `declared_unit` is micros this is the apache/hudi#18132 shape: the label is
-    /// a lie and the repair has to reinterpret it on read.
+    /// Two rows of millisecond values under a `ts` column declared as `declared_unit`. Micros is
+    /// the mislabelled shape that the logical-type repair fixes on read.
     fn write_straddling_base_file(
         dir: &std::path::Path,
         name: &str,
@@ -3307,10 +2665,8 @@ mod tests {
         write_parquet_file(dir, name, &batch);
     }
 
-    /// THE REGRESSION. The file declares `ts` as tz-aware micros while the stored
-    /// i64s are MILLIS, so a nanos-normalised predicate reads them as 1970 and
-    /// `ts > 2020-01-01` matches nothing. The post-scan filter cannot restore the
-    /// rows the scan already dropped.
+    /// The predicate would read the millis as 1970 and match nothing, and no later filter can
+    /// bring the rows back.
     #[tokio::test]
     async fn base_read_declines_pushdown_when_the_file_needs_a_reinterpreting_repair() {
         use std::sync::atomic::AtomicUsize;
@@ -3370,9 +2726,7 @@ mod tests {
         );
     }
 
-    /// The other half of the rule. Same values and predicate, but the file declares
-    /// the unit it actually uses, so no repair applies and pushdown must survive —
-    /// otherwise the guard is a blanket regression on every well-formed table.
+    /// The check looks at the file's own schema, so a well-formed table keeps its pushdown.
     #[tokio::test]
     async fn base_read_keeps_pushdown_when_the_file_is_honestly_labelled() {
         use std::sync::atomic::AtomicUsize;
@@ -3410,10 +2764,7 @@ mod tests {
         );
     }
 
-    /// The narrowing. A file mislabels `ts`, but the predicate reads `other`, so
-    /// nothing the predicate touches is misread and pushdown must be kept. Without
-    /// the per-column scoping this file would lose pushdown for a predicate the
-    /// repair cannot affect.
+    /// `ts` is mislabelled, but the predicate reads only `other`.
     #[tokio::test]
     async fn base_read_keeps_pushdown_for_a_predicate_on_an_unaffected_column() {
         use std::sync::atomic::AtomicUsize;
@@ -3469,9 +2820,7 @@ mod tests {
         assert_eq!(out.num_rows(), 1);
     }
 
-    /// The unarmed gate. Same mislabelled file and same predicate column, but gate 1
-    /// reported nothing at risk — the case of every table Spark wrote with micros.
-    /// The per-file check must not run at all, so pushdown survives.
+    /// With no column reported at risk, the per-file check must not run.
     #[tokio::test]
     async fn base_read_keeps_pushdown_when_no_predicate_column_is_at_risk() {
         use std::sync::atomic::AtomicUsize;
@@ -3503,11 +2852,8 @@ mod tests {
         );
     }
 
-    /// The table side of gate 2 is the TABLE schema, not the projection. A pushed
-    /// predicate reads its columns whether or not they were projected, because the
-    /// `RowFilter` builder derives its own `ProjectionMask` from the parquet schema.
-    /// Here `ts` is mislabelled and absent from `required_schema`; reading the
-    /// projection instead of the table schema would find nothing and push anyway.
+    /// `ts` is filtered on but not projected. The check must use the table schema, since the row
+    /// filter reads its columns whether or not they are projected.
     #[tokio::test]
     async fn base_read_declines_pushdown_for_an_unprojected_predicate_column() {
         use std::sync::atomic::AtomicUsize;
@@ -3548,11 +2894,7 @@ mod tests {
         assert_eq!(out.num_rows(), 2);
     }
 
-    /// A withdrawal takes the row-group selector with it, and is counted on both
-    /// counters: `row_group_selector_suppressed` so the existing "installed but
-    /// never passed down" question stays answerable, and
-    /// `pushdown_suppressed_by_repair` so its cause is separable from a
-    /// merge-gate refusal.
+    /// Both counters move: one for a refused selector, one for the repair as the cause.
     #[tokio::test]
     async fn repair_suppression_counts_the_row_group_selector() {
         use std::sync::atomic::AtomicUsize;
@@ -3594,9 +2936,7 @@ mod tests {
         );
     }
 
-    /// The row-filter-only case, which `row_group_selector_suppressed` structurally
-    /// cannot see: no selector was ever installed, so that counter stays zero while
-    /// pushdown was still withdrawn.
+    /// With no selector installed, only `pushdown_suppressed_by_repair` can report the withdrawal.
     #[tokio::test]
     async fn repair_suppression_is_counted_without_a_row_group_selector() {
         use std::sync::atomic::AtomicUsize;
@@ -3692,9 +3032,8 @@ mod tests {
         );
     }
 
-    /// The base of a slice that settles on the vectorized position-based merge
-    /// is read in the caller's batch size, and a key-based merge keeps the
-    /// `MERGE_CHUNK_ROWS` bound, with the same rows either way.
+    /// Of the reads that merge, only the vectorized merge by position uses the caller's batch
+    /// size. The rows are the same.
     #[tokio::test]
     async fn the_position_merge_reads_the_base_in_the_callers_batch_size() {
         use crate::file_group::base_file::parquet::ParquetBaseFileReader;
@@ -3784,10 +3123,8 @@ mod tests {
         }
     }
 
-    /// A merging read adds `_hoodie_commit_time` to what it reads only when its
-    /// range starts somewhere, as an incremental read's does. A snapshot's
-    /// range, an end bound at most, leaves the column out when the output does
-    /// not ask for it.
+    /// The column is needed only to narrow rows to a window that has a start, as an incremental
+    /// read does after the merge.
     #[tokio::test]
     async fn commit_time_is_read_only_for_a_range_bounded_below() {
         use crate::file_group::base_file::parquet::ParquetBaseFileReader;

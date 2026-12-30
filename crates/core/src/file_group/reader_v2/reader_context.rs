@@ -17,13 +17,7 @@
  * under the License.
  */
 
-//! Mirrors Java's `HoodieReaderContext<T>` — the engine-agnostic reader context
-//! that flows through the entire file group reader call stack.
-//!
-//! In Java, `HoodieReaderContext<T>` is an engine-specific object (Spark, Flink)
-//! that carries merge mode, instant range, schema handler, etc. In Rust, we work
-//! directly with Arrow `RecordBatch`es, so this is a plain data struct carrying
-//! the structured configuration that the reader stack needs.
+//! The settings the whole file group reader stack shares, after Java's `HoodieReaderContext`.
 
 use super::record_context::RecordContext;
 use super::schema_handler::FileGroupReaderSchemaHandler;
@@ -33,66 +27,26 @@ use crate::timeline::selector::InstantRange;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Owned inputs for the Gate-3 completed/inflight check in the log scan.
-///
-/// Mirrors the SET check Java's `BaseHoodieLogRecordReader.scanInternalV1` performs for
-/// `tableVersion < 8`: a data/delete block is skipped when its instant is in
-/// `filterInflights()` OR not in `filterCompletedInstants()` (with archived instants treated as
-/// committed). Held by the reader so it can be built once from the active timeline and borrowed for
-/// each scan.
-///
-/// The gate is only meaningful for tables with a v1 timeline layout (table version < 8). For v8+
-/// tables the per-delta-commit log files are already excluded at the completion-time file-slice
-/// level, so callers leave this `None` (see `forward_scan_pass1`), preserving prior behavior.
-///
-/// Lives here rather than with the scan that consumes it: [`ReaderContext`] holds it as a field, so
-/// defining it alongside the scanner would make the context and the scanner import each other.
+/// Timeline instants that tell committed log blocks from uncommitted ones, for tables below
+/// version 8. Built once from the timeline and borrowed by each scan.
 #[derive(Debug, Clone, Default)]
 pub struct CompletionGateInputs {
     /// Active completed-commit instant times (Java `filterCompletedInstants()`).
     pub completed_instants: HashSet<String>,
-    /// Active inflight/requested instant times (Java `filterInflights()`).
-    ///
-    /// Carried for parity with Java's two-set check; it cannot change an outcome for the
-    /// producer in this crate. `Table` subtracts the completed set when building this one, and
-    /// the archived boundary is the minimum over *all* active instants including these — so an
-    /// instant listed here fails the committed test already, and the `!inflight` term never
-    /// decides anything. A different producer, supplying sets that overlap, would need it.
+    /// Active inflight and requested instant times (Java `filterInflights()`).
     pub inflight_instants: HashSet<String>,
-    /// First active-timeline instant. An instant strictly before it is archived; archival only
-    /// removes completed instants, so an archived instant is committed. `None` disables the
-    /// archived fallback (every candidate must then be in `completed_instants`).
+    /// First active instant; any earlier one is archived, hence committed. `None` turns this off.
     pub archived_boundary: Option<String>,
 }
 
-/// Config key selecting how a slice's base and log records are combined.
-/// `skip_merge` reads them unmerged. Hudi's own spelling is looked up by name
-/// rather than modelled as a [`HudiReadConfig`](crate::config::read::HudiReadConfig).
+/// Config key for how base and log records are combined; `skip_merge` reads them unmerged.
 pub const CONFIG_MERGE_TYPE: &str = "hoodie.datasource.merge.type";
 
 pub(crate) fn skips_merge(merge_type: Option<&str>) -> bool {
     merge_type.is_some_and(|value| value.eq_ignore_ascii_case("skip_merge"))
 }
 
-/// Reader context that flows through the file group reader call stack.
-///
-/// Mirrors Java's `HoodieReaderContext<T>`, carrying structured reader
-/// configuration instead of raw config key-value maps.
-///
-/// ## Java counterpart
-///
-/// | Java field / method                        | Rust field                              |
-/// |--------------------------------------------|-----------------------------------------|
-/// | `readerContext.getTablePath()`              | `table_path`                            |
-/// | `readerContext.getLatestCommitTime()`       | `latest_commit_time`                    |
-/// | `readerContext.getMergeMode()`              | `merge_mode`                            |
-/// | `readerContext.getInstantRange()`           | `instant_range`                         |
-/// | `readerContext.getRecordContext().format()`  | `base_file_format`                      |
-/// | `readerContext.getHasLogFiles()`            | `has_log_files`                         |
-/// | `readerContext.getRecordContext()`          | `record_context`                        |
-/// | `readerContext.getSchemaHandler()`          | `schema_handler`                        |
-/// | `metaClient.getTableConfig()` (config map)  | `table_config`                          |
-/// | `props` (hoodie reader config overrides)    | `hoodie_reader_config`                  |
+/// Reader settings shared by the whole file group read. Mirrors Java's `HoodieReaderContext`.
 #[derive(Clone)]
 pub struct ReaderContext {
     pub table_path: String,
@@ -110,131 +64,36 @@ pub struct ReaderContext {
     /// Exact selection for log blocks. Base files keep their separate bounds
     /// because a compacted file can contain records from earlier instants.
     pub log_instant_range: Option<InstantRange>,
-    /// The engine-specific record context for record-level operations.
-    ///
-    /// Mirrors Java's `HoodieReaderContext.recordContext` field.
-    /// In Java this is a persistent mutable field set at construction and
-    /// shared across all consumers. In Rust it is set once and shared via
-    /// `Arc<ReaderContext>`.
-    ///
-    /// Constructed from `table_config` + `partition_path`, mirroring Java's
-    /// `RecordContext(tableConfig, typeConverter)`.
+    /// Extracts record keys and ordering values; rebuild it after changing `table_config`.
     pub record_context: RecordContext,
-    /// Schema management for the read pipeline.
-    ///
-    /// Mirrors Java's `HoodieReaderContext.schemaHandler` field
-    /// (`FileGroupReaderSchemaHandler<T>`).
+    /// The table, data, requested and required schemas of the read.
     pub schema_handler: FileGroupReaderSchemaHandler,
     pub table_config: HashMap<String, String>,
-    /// Per-read overrides. Populated by
-    /// [`resolve_reader_context`](crate::file_group::reader_v2::resolver::resolve_reader_context)
-    /// from the `hoodie.read.*` keys plus the individually-named ones its
-    /// `READER_CONFIG_KEYS` lists — anything a consumer looks up here must
-    /// appear in one of those two, or it reads as unset.
+    /// Per-read overrides. A key looked up here must be `hoodie.read.*` or be listed in the
+    /// resolver's `READER_CONFIG_KEYS`, or it reads as unset.
     pub hoodie_reader_config: HashMap<String, String>,
-    /// Optional parquet `RowFilter` builder for predicate pushdown into base
-    /// parquet files and parquet-format log blocks; `None` when no predicate was
-    /// pushed.
-    ///
-    /// Whether it actually gets installed is gated by whether the read merges:
-    /// `HoodieFileGroupReader::base_read_pushdown_is_safe` for the base file
-    /// (no log files on the split, or [`Self::mor_pk_safe`]), and
-    /// [`Self::mor_pk_safe`] alone for a parquet log block, which by definition
-    /// only exists on a slice that does merge.
-    ///
-    /// [`resolve_reader_context`](crate::file_group::reader_v2::resolver::resolve_reader_context)
-    /// leaves it `None`; a slice read sets it from the caller's filters
-    /// (`file_group::pushdown`), and the caller still applies those filters
-    /// after the merge.
+    /// Builds the parquet row filter for base files and parquet log blocks; `None` when nothing is
+    /// pushed. The caller still filters the merged rows.
     pub row_filter_builder: Option<RowFilterBuilder>,
-    /// Optional row-group selector for pruning base parquet reads from footer
-    /// statistics; `None` when no caller supplied one.
-    ///
-    /// Gated by the same "does this read merge?" condition as
-    /// [`Self::row_filter_builder`], and for a stronger reason: pruning drops
-    /// base rows before the log merge runs, so on a merging read it could remove
-    /// a row the merge would have updated into a match. The row filter at least
-    /// sees every row.
+    /// Prunes base row groups by footer statistics; gated like [`Self::row_filter_builder`].
     pub row_group_selector: Option<RowGroupSelector>,
-    /// Optional page selector for pruning the pages of the row groups the
-    /// row-group selector keeps, from the page index; `None` when no caller
-    /// supplied one.
-    ///
-    /// The base reader honours it only beside [`Self::row_group_selector`], so
-    /// it needs no gate of its own: withdrawing the row-group selector
-    /// withdraws this with it.
+    /// Prunes pages by the page index; used only beside [`Self::row_group_selector`].
     pub page_selector: Option<PageSelector>,
-    /// Record keys or key prefixes the read is interested in, pushed into the base
-    /// file reader so a key-ordered format seeks instead of scanning.
-    ///
-    /// Beside `row_filter_builder` because it is the same kind of thing — a caller's
-    /// predicate travelling to the reader — and the two are attached to the read
-    /// options in one place for the same reason: a read that silently lost one
-    /// returns the right rows more slowly, which is the hard kind of regression to
-    /// notice.
-    ///
-    /// Only a format that can seek by key honours it; the others return every row,
-    /// which is the fallback Java takes when a reader reports no key-predicate
-    /// support. Set by callers above the reader, such as the metadata table's, and
-    /// `None` for an ordinary table read.
+    /// Record keys or key prefixes to read. Only a format that can seek by key uses it; the others
+    /// return every row.
     pub key_predicate: Option<crate::file_group::base_file::reader::KeyPredicate>,
-    /// True when [`Self::row_filter_builder`] references only primary-key
-    /// columns and is therefore safe to push into MERGE_ON_READ base + log
-    /// readers. Mirrors Java's `morFilters` filter set, which is computed via
-    /// `filterIsSafeForPrimaryKey` and applied to both base parquet files and
-    /// parquet log blocks via the same `readerContext.getFileRecordIterator`
-    /// entry point.
-    ///
-    /// On COPY_ON_WRITE tables this flag is irrelevant — all filters push
-    /// because no merge happens. On MERGE_ON_READ, only filters with this
-    /// flag true are pushed; filters touching non-PK columns wait for
-    /// post-merge evaluation (handled by the caller — Velox/Spark — above
-    /// the FG reader).
+    /// Whether [`Self::row_filter_builder`] reads only record key columns, which a merge cannot
+    /// change, so that it may be pushed into a read that merges.
     pub mor_pk_safe: bool,
-    /// Predicate columns the TABLE schema declares tz-aware millis, i.e. the only
-    /// columns the apache/hudi#18132 logical-type repair can reinterpret on read.
-    ///
-    /// Parquet evaluates a pushed predicate against a file's PHYSICAL values,
-    /// before `project_batch_to_schema` runs. That is sound only while a physical
-    /// value means what its physical type says, which the repair breaks: a legacy
-    /// file labels the column micros while the stored i64 is millis, so a
-    /// millis-semantics literal reads those rows as 1970 and the scan drops rows
-    /// that match. A post-scan filter cannot restore them.
-    ///
-    /// Computed once per scan by whoever supplies [`Self::row_filter_builder`], from
-    /// that predicate's referenced columns and the table schema, via
-    /// [`crate::schema::batch_evolution::repair_risk_columns`]; routed here by
-    /// [`HoodieFileGroupReaderBuilder::with_repair_risk_columns`](crate::file_group::reader_v2::HoodieFileGroupReaderBuilder::with_repair_risk_columns).
-    /// **Empty on every table whose predicate touches no tz-aware millis column,
-    /// which is the common case**; the base read then skips the per-file footer
-    /// comparison entirely and keeps all pushdown.
-    ///
-    /// Non-empty only arms the check. Whether a given file actually mislabels one
-    /// of these columns is decided per file against its footer schema, in
-    /// `HoodieFileGroupReader::make_base_file_source`.
-    ///
-    /// Empty is also the default, so a caller that pushes a filter without setting
-    /// this gets no guard. That is deliberate — the reader cannot derive a
-    /// predicate's columns from an opaque [`RowFilterBuilder`] — and it is why
-    /// `with_repair_risk_columns` is documented as required alongside
-    /// `with_row_filter_builder` rather than as a tuning knob.
+    /// Predicate columns the table declares as tz-aware millis, which a file may label as micros.
+    /// Empty turns the per-file check off: set it for any filter that does not check file types.
     pub repair_risk_columns: Vec<String>,
-    /// Gate-3 completed/inflight inputs (completed/inflight/archived sets).
-    /// Carried here mirroring [`Self::instant_range`]. `Some` only when the caller holds a
-    /// timeline *and* the table version is below 8 — see
-    /// [`crate::table::Table::completion_gate_inputs`]. `None` otherwise: for v8+, where the
-    /// whole log file is dropped at slice-build time, and for a caller handed bare paths with
-    /// no timeline (the cxx bridge). Either way Gate 3 becomes a no-op. Consumed by the log
-    /// scan builder in `buffer::loader::scan_log_files`.
-    ///
-    /// Not scoped to snapshot reads, though: the gate only ever EXCLUDES blocks whose instant
-    /// is pending, so it holds for incremental reads too and cannot admit a block another gate
-    /// rejected.
+    /// Inputs that exclude uncommitted log blocks, for tables below version 8. `None` turns the
+    /// gate off: from version 8 on, or when the caller has no timeline.
     pub completion_gate_inputs: Option<Arc<CompletionGateInputs>>,
 }
 
-// Manual Debug — RowFilterBuilder is a closure (Arc<dyn Fn ...>), not Debug.
-// We elide it the same way `ParquetReadOptions` does in `storage::mod`.
+// Manual Debug: the closures have none, so each prints as a placeholder.
 impl std::fmt::Debug for ReaderContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReaderContext")
@@ -301,13 +160,7 @@ impl ReaderContext {
                 .is_ok_and(|marker| marker.is_none_or(|(name, _)| !uses_column(&name)))
     }
 
-    /// Get the record context for record-level operations.
-    ///
-    /// Mirrors Java's `HoodieReaderContext.getRecordContext()`.
-    ///
-    /// In Java, `RecordContext<T>` is a persistent field on the reader context,
-    /// shared across all consumers. In Rust, it is stored as a field and
-    /// returned by reference.
+    /// The record context, as Java's `HoodieReaderContext#getRecordContext`.
     pub fn get_record_context(&self) -> &RecordContext {
         &self.record_context
     }
@@ -318,30 +171,13 @@ impl ReaderContext {
         &self.record_context.record_key_field
     }
 
-    /// Return ALL record key field names for schema computation.
-    ///
-    /// Mirrors Java's `getMandatoryFieldsForMerging()` (lines 250-258):
-    /// ```java
-    /// if (cfg.populateMetaFields()) {
-    ///     requiredFields.add(HoodieRecord.RECORD_KEY_METADATA_FIELD);
-    /// } else {
-    ///     requiredFields.addAll(Arrays.asList(cfg.getRecordKeyFields().get()));
-    /// }
-    /// ```
-    ///
-    /// When `populateMetaFields` is true, returns `["_hoodie_record_key"]`.
-    /// When false (virtual keys), returns ALL configured record key fields
-    /// (supports composite keys like `["pk1", "pk2"]`).
-    ///
-    /// This differs from `record_key_field()` which returns only the first
-    /// field (used for per-record key extraction in the buffer).
+    /// All record key fields a merge reads: `_hoodie_record_key`, or every configured key field
+    /// when meta fields are off.
     pub fn record_key_fields(&self) -> Vec<String> {
         Self::record_key_fields_from(&self.table_config)
     }
 
-    /// Static version of [`Self::record_key_fields`]. Used at FFI entry when
-    /// a `ReaderContext` doesn't yet exist (we need PK fields to decide
-    /// `mor_pk_safe` before constructing the context).
+    /// [`Self::record_key_fields`] from a table config, for a caller without a context.
     pub fn record_key_fields_from(table_config: &HashMap<String, String>) -> Vec<String> {
         // Delegate to the canonical parse on RecordContext so the two types can never
         // disagree on the key-field list.
@@ -374,17 +210,12 @@ impl ReaderContext {
             })
     }
 
-    /// Rebuild the stored `record_context` from the current `table_config`
-    /// and the given `partition_path`.
-    ///
-    /// Use this after mutating `table_config` to keep `record_context` in sync.
+    /// Rebuild `record_context` after a change to `table_config` or the partition.
     pub fn rebuild_record_context(&mut self, partition_path: String) {
         self.record_context = RecordContext::new(&self.table_config, partition_path);
     }
 
-    /// Create an empty reader context, for callers that fill the fields in
-    /// themselves and for tests.
-    /// Builds a context field-by-field for the test harness and for tests.
+    /// An empty context that tests fill in.
     #[cfg(test)]
     pub fn empty() -> Self {
         Self {
@@ -465,24 +296,14 @@ mod tests {
     }
 }
 
-/// How the reader picks a winner among versions of the same record key.
-///
-/// The resolver works in this type and converts to the string form
-/// [`ReaderContext::merge_mode`] carries, which matches the merge modes the
-/// Hudi Java reader names.
+/// How the reader picks a winner among versions of one record key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MergeMode {
     /// Latest commit wins.
-    ///
-    /// Selected by a table stating `COMMIT_TIME_ORDERING`, and inferred for a
-    /// pre-v8 table that names `OverwriteWithLatestAvroPayload` or names nothing
-    /// and has no ordering field — see `resolver::resolve_merge_mode`.
     CommitTimeOrdering,
     /// Highest ordering-field value wins.
     EventTimeOrdering,
-    /// The table's payload class decides, and this crate implements a merger for
-    /// it. A CUSTOM table whose payload has no merger here never reaches this
-    /// variant; the resolver refuses it instead.
+    /// The table's payload class decides, through a merger this crate implements.
     Custom,
 }
 

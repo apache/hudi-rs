@@ -17,19 +17,8 @@
  * under the License.
  */
 
-//! Hudi metadata payload merge semantics for the CUSTOM record merge mode.
-//!
-//! The metadata table states `hoodie.record.merge.mode=CUSTOM` and names
-//! `HoodieMetadataPayload` as its payload class. Its merge rule is the payload's
-//! `preCombine`, which dispatches on the record's `type` column: three of the six
-//! partition types take the newer record whole, one folds a map, and two share a
-//! rule that combines statistics.
-//!
-//! Selection is on the payload class, not on the merge strategy id. From table
-//! version 8 on, every payload-based custom table carries the same all-zeros
-//! strategy id, so the id says only that the payload decides; it cannot say which
-//! payload. Before version 8 the id does not count when there is a payload class:
-//! Hudi 0.15 writes the event-time id beside the metadata payload.
+//! The merge rule of the metadata table: Java's `HoodieMetadataPayload.preCombine`, which
+//! depends on the record's `type` column.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -80,10 +69,8 @@ const COUNTER_FIELDS: [&str; 4] = [
 const FILE_SIZE_FIELD: &str = "size";
 const FILE_IS_DELETED_FIELD: &str = "isDeleted";
 
-/// A custom merge mode this crate knows how to serve.
-///
-/// CUSTOM is refused unless it resolves to one of these, so a table naming some
-/// other payload keeps erroring rather than being merged by the wrong rule.
+/// A merger that this crate has for a table whose merge mode is `CUSTOM`.
+/// A table that resolves to none of these is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomMerger {
     /// `org.apache.hudi.metadata.HoodieMetadataPayload`.
@@ -92,34 +79,17 @@ pub enum CustomMerger {
 
 impl CustomMerger {
     /// Columns this merger reads, which a projection must not remove.
-    ///
-    /// The required schema keeps a merge's own inputs even when the caller did
-    /// not ask for them, and a custom merger's inputs are known only to the
-    /// merger. Declaring them here rather than listing them at the one call site
-    /// means a merger added later cannot be forgotten there.
     pub(crate) fn required_field_names(&self) -> &'static [&'static str] {
         match self {
-            // Both are structural for every metadata partition: `key` identifies
-            // the record, `type` selects the rule `record_type` dispatches on.
-            //
-            // `key` is also the metadata table's configured record key, so the
-            // record-key path already keeps it -- but that protection comes from
-            // config naming it, not from the merger. Naming it here makes the
-            // merger's inputs independent of that config being right. Appending a
-            // name the list already holds is free: the caller only adds fields
-            // missing from the base schema, and deduplicates.
+            // `record_type` dispatches on `type`. `key` is listed so that keeping it does not
+            // depend on the config naming it as the record key.
             Self::MetadataPayload => &[KEY_COLUMN, TYPE_COLUMN],
         }
     }
 }
 
-/// Which custom merger a table's config selects, if any.
-///
-/// The payload class is the discriminator. From table version 8 on, the strategy
-/// id is consulted to confirm it defers to the payload: an id naming a merger of
-/// its own is not something this crate implements, so it resolves to `None` and
-/// CUSTOM stays refused. Before version 8 the payload class wins over the id, as
-/// in `infer_merge_mode`.
+/// The custom merger that a table's payload class selects, if any.
+/// From table version 8 on, a strategy id that names a merger of its own selects none.
 pub fn resolve_custom_merger(table_config: &HashMap<String, String>) -> Option<CustomMerger> {
     let lookup = |keys: &[&str]| -> String {
         keys.iter()
@@ -147,9 +117,7 @@ pub fn resolve_custom_merger(table_config: &HashMap<String, String>) -> Option<C
     }
 }
 
-/// Hudi's metadata payload merge, as a [`BufferedRecordMerger`].
-///
-/// Mirrors `HoodieMetadataPayload.preCombine` and the per-type
+/// The metadata payload merge. Mirrors Java's `HoodieMetadataPayload.preCombine` and
 /// `MetadataPartitionType.combineMetadataPayloads`.
 #[derive(Debug)]
 pub struct MetadataPayloadMerger;
@@ -212,9 +180,7 @@ impl BufferedRecordMerger for MetadataPayloadMerger {
                     ordering_value: newer_record.ordering_value.clone(),
                 })
             }
-            // Bloom filters, record index and secondary index all take the newer
-            // record: the first is documented as additive, the other two inherit
-            // `combineMetadataPayloads`'s default.
+            // Bloom filters, record index and secondary index take the newer record.
             _ => Ok(newer_record.clone()),
         }
     }
@@ -248,10 +214,8 @@ struct FileInfo {
     is_deleted: bool,
 }
 
-/// Fold the newer record's `filesystemMetadata` into the older record's, and
-/// return the newer row with only that column replaced.
-///
-/// Mirrors `MetadataPartitionType.combineFileSystemMetadata`.
+/// The newer row, with its `filesystemMetadata` folded into the older record's.
+/// Mirrors Java's `HoodieTableMetadataUtil.combineFileSystemMetadata`.
 fn fold_filesystem_metadata(older: &RecordBatch, newer: &RecordBatch) -> Result<RecordBatch> {
     let Some((column_idx, _)) = newer
         .schema()
@@ -424,11 +388,8 @@ fn build_file_map(data_type: &DataType, entries: &BTreeMap<String, FileInfo>) ->
     Ok(Arc::new(map))
 }
 
-/// Fold the newer record's `ColumnStatsMetadata` into the older record's, and
-/// return the newer row with only that column replaced.
-///
-/// Mirrors `HoodieTableMetadataUtil.mergeColumnStatsRecords`. Column stats and
-/// partition stats share this rule.
+/// The newer row, with its `ColumnStatsMetadata` folded into the older record's, for column and
+/// partition stats. Mirrors Java's `HoodieTableMetadataUtil.mergeColumnStatsRecords`.
 fn fold_column_stats(older: &RecordBatch, newer: &RecordBatch) -> Result<RecordBatch> {
     let Some((column_idx, _)) = newer
         .schema()
@@ -448,9 +409,8 @@ fn fold_column_stats(older: &RecordBatch, newer: &RecordBatch) -> Result<RecordB
         return Ok(newer.clone());
     };
 
-    // Two short-circuits from Java, in its order: a tombstone on either side
-    // overwrites, and a tight-bound newer record supersedes the older outright
-    // rather than widening to cover it.
+    // In Java's order: a tombstone on either side, then a tight-bound newer record. Both take the
+    // newer record as it is.
     if flag(&newer_stats, FILE_IS_DELETED_FIELD) || flag(&older_stats, FILE_IS_DELETED_FIELD) {
         return Ok(newer.clone());
     }
@@ -534,11 +494,8 @@ fn sum_counter(older: &StructArray, newer: &StructArray, name: &str) -> Result<A
     Ok(Arc::new(Int64Array::from(vec![summed])))
 }
 
-/// Choose the lower `minValue` or the higher `maxValue` across the two records.
-///
-/// The bound is an Avro union of typed wrappers, so the comparison happens
-/// inside one branch: a null branch loses to a value, and two different branches
-/// are a type change this crate does not reconcile.
+/// Choose the lower `minValue` or the higher `maxValue`. A null bound loses to a value, and two
+/// bounds of different types are refused.
 fn pick_bound(
     older: &StructArray,
     newer: &StructArray,
@@ -558,9 +515,7 @@ fn pick_bound(
     let older_value = wrapped_value(older_union, name)?;
     let newer_value = wrapped_value(newer_union, name)?;
 
-    // Both bounds are already single-row arrays, so the winner is returned whole
-    // rather than rebuilt, which keeps the union's branch layout exactly as the
-    // writer produced it.
+    // The winner is returned whole, so the union keeps the branch layout the writer gave it.
     match (older_value, newer_value) {
         (None, _) => Ok(newer_bound.clone()),
         (_, None) => Ok(older_bound.clone()),
@@ -705,9 +660,7 @@ mod tests {
             .collect()
     }
 
-    /// A file present on both sides keeps the larger size. The metadata table
-    /// writes a growing file's size as it grows, so the newer entry is not always
-    /// the larger one and `max` is not the same rule as "take the newer".
+    /// The newer entry is not always the larger one, so this is not the same as taking the newer.
     #[test]
     fn a_file_on_both_sides_keeps_the_larger_size() {
         assert_eq!(
@@ -948,9 +901,7 @@ mod tests {
         (render(MIN_VALUE_FIELD), render(MAX_VALUE_FIELD), counters)
     }
 
-    /// The bounds widen to cover both records and the four counters are summed.
-    /// The newer record is not simply taken, which is what separates this from
-    /// commit-time ordering.
+    /// Unlike commit-time ordering, which would take the newer record whole.
     #[test]
     fn stats_bounds_widen_and_counters_sum() {
         let older = stats_record(
@@ -1032,9 +983,7 @@ mod tests {
         );
     }
 
-    /// A tight-bound newer record supersedes the older outright: no widening and
-    /// no summing. This is the rule the metadata table's partition statistics
-    /// actually take, since every record it writes is tight-bound.
+    /// No widening and no summing.
     #[test]
     fn a_tight_bound_newer_record_supersedes() {
         let older = stats_record(
@@ -1100,9 +1049,7 @@ mod tests {
         }
     }
 
-    /// A bound whose union branch differs between the two records is a type
-    /// change this crate does not reconcile, and must error rather than pick one
-    /// side and report a bound of the wrong type.
+    /// Picking one side would report a bound of the wrong type.
     #[test]
     fn a_bound_that_changes_type_is_refused() {
         let older = stats_record(
@@ -1153,9 +1100,8 @@ mod tests {
             ]),
             None
         );
-        // From version 8 on, an id naming a merger of its own is not deferring to
-        // the payload, under either of its keys. Before version 8, or with no
-        // version stated, the payload class wins: Hudi 0.15 writes this very pair.
+        // From version 8 on the id decides. Below it, or with no version, the payload class wins,
+        // because Hudi 0.15 writes this very pair.
         for strategy_key in RECORD_MERGE_STRATEGY_ID_KEYS {
             for (version, expected) in [
                 (Some("9"), None),

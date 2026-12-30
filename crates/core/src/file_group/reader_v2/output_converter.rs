@@ -17,12 +17,8 @@
  * under the License.
  */
 
-//! Mirrors Java's `Option<UnaryOperator<T>> outputConverter` field
-//! on `HoodieFileGroupReader`.
-//!
-//! The output converter applies a final transformation (typically schema
-//! projection) to each record returned by the reader. In Java it is
-//! obtained from `readerContext.getSchemaHandler().getOutputConverter()`.
+//! Projects merged chunks to the caller's schema, as `outputConverter` does in Java's
+//! `HoodieFileGroupReader`.
 
 use crate::Result;
 use crate::error::CoreError;
@@ -31,39 +27,17 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StructArray}
 use arrow_schema::{DataType, Field, SchemaRef};
 use std::sync::Arc;
 
-/// A converter that transforms output records (e.g., schema projection).
-///
-/// Mirrors Java's `UnaryOperator<T>` used as `outputConverter` in
-/// `HoodieFileGroupReader`. Obtained from `FileGroupReaderSchemaHandler`.
+/// A final transformation of each output batch, such as a projection.
 pub trait OutputConverter: Send + Sync + std::fmt::Debug {
     /// Apply the conversion to a record batch.
     fn apply(&self, batch: RecordBatch) -> Result<RecordBatch>;
 
-    /// Schema produced by [`apply`]. Used by the streaming FG reader
-    /// to report the post-projection schema on its
-    /// `RecordBatchReader::schema()` before any chunk is materialised.
+    /// The schema that [`Self::apply`] produces, known before the first chunk.
     fn target_schema(&self) -> SchemaRef;
 }
 
-/// Projects a `RecordBatch` from `required_schema` down to `requested_schema`.
-///
-/// Mirrors Java's `readerContext.getRecordContext().projectRecord(requiredSchema, requestedSchema)`.
-/// Selects only the columns present in the target schema, in the order they
-/// appear, **including narrowing nested struct fields** when the target's
-/// struct has fewer (or reordered) subfields than the source's.
-///
-/// Without nested narrowing, downstream consumers that expect a pruned struct
-/// (e.g. Velox's `RowVector` ctor type check at `ComplexVector.h:62`) reject
-/// the record because the child's type doesn't match the declared parent
-/// schema.
-///
-/// Currently handles:
-///   - top-level reorder / drop / passthrough (as before)
-///   - nested struct narrowing: `fare<amount,currency>` → `fare<currency>`
-///   - nested struct reorder: `fare<amount,currency>` → `fare<currency,amount>`
-///
-/// Does NOT yet handle narrowing of struct elements inside `Array` or `Map`.
-/// If the test set ever exercises that path, expand `narrow_array_to_field`.
+/// Projects a batch from the required schema to the requested one, by name, structs included.
+/// A struct inside a list or a map is not narrowed, and a mismatch there is an error.
 #[derive(Debug)]
 pub struct ProjectionConverter {
     target_schema: SchemaRef,
@@ -77,14 +51,8 @@ impl ProjectionConverter {
     }
 }
 
-/// Narrow a single source array to match `target_field`'s type.
-///
-/// - Identical types → cheap clone of the Arc.
-/// - Both `Struct` → recursively narrow each requested subfield by name.
-///   Subfield order follows `target_field`'s order (so reordering also works).
-/// - Anything else → `Err`.  Arrow's `RecordBatch::try_new` would catch a
-///   primitive mismatch later, but raising here gives a column-name-aware
-///   error message.
+/// Narrow `source` to the type of `target_field`, matching struct subfields by name.
+/// Any other difference in type is an error that names the column.
 fn narrow_array_to_field(
     source: &ArrayRef,
     source_field: &Field,
@@ -179,14 +147,7 @@ impl OutputConverter for ProjectionConverter {
             narrowed_columns.push(narrow_array_to_field(src_col, src_field, tgt)?);
         }
 
-        // Preserve the source batch's row count explicitly. Without this,
-        // `RecordBatch::try_new` with zero columns fails Arrow's invariant
-        // ("must either specify a row count or at least one column"). That
-        // is reachable when Spark prunes the requested data schema to zero
-        // fields — e.g. a query that selects only partition columns. The
-        // standard Hive/Hudi scan path expects partition columns to be
-        // injected at a higher layer (split metadata), so the data-side
-        // batch can legitimately be empty.
+        // A projection to no columns still has rows, and Arrow has to be told how many.
         let row_count = batch.num_rows();
         RecordBatch::try_new_with_options(
             self.target_schema.clone(),
@@ -296,13 +257,6 @@ mod tests {
         (field, Arc::new(struct_arr))
     }
 
-    /// top-level struct narrowing.
-    ///
-    /// Given: a RecordBatch whose `fare` column is `struct<amount, currency>`.
-    /// When:  target_schema requests `fare<currency>` only.
-    /// Then:  output's `fare` is a StructArray with a single `currency` child,
-    ///        sharing the original `currency` underlying array (zero-copy
-    ///        leaf), and the parent struct null buffer is preserved.
     #[test]
     fn test_output_converter_narrows_nested_struct() {
         let (fare_field, fare_arr) = make_fare_struct(&[(1.5, "USD"), (2.5, "EUR")]);
@@ -397,10 +351,6 @@ mod tests {
         assert_eq!(amt.value(0), 9.99);
     }
 
-    /// Empty target schema (zero columns) preserves the source row count.
-    /// Reachable when Spark prunes the requested data schema to nothing —
-    /// e.g. a query that only references partition columns. Without
-    /// `with_row_count`, Arrow rejects an empty-column RecordBatch.
     #[test]
     fn test_output_converter_empty_target_preserves_row_count() {
         let source_schema = Arc::new(Schema::new(vec![

@@ -17,16 +17,8 @@
  * under the License.
  */
 
-//! E2E tests for `HoodieFileGroupReader`, driven by the declarative harness
-//! in `harness.rs` (imported as `fg_harness`).
-//!
-//! Supported read matrix under test: table v9, MOR snapshot,
-//! COMMIT_TIME_ORDERING, schema-on-write backward-compatible evolution,
-//! parquet base + avro log blocks. Each case validates the FULL output
-//! dataset; unsupported configurations assert loud errors (ErrContains).
-//!
-//! Adding coverage = adding an `fg_case_test!` entry. Fixture provenance:
-//! `crates/test/data/` (each zip's generator test + layout).
+//! End-to-end tests for `HoodieFileGroupReader`, driven by the declarative harness in
+//! `harness.rs`. Every case checks the full output; `crates/test/data/` describes the fixtures.
 
 use super::harness as fg_harness;
 use crate::config::table::HudiTableConfig;
@@ -135,28 +127,11 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// peak-memory HARD cap, end-to-end through HoodieFileGroupReader.
-//
-// These two cases prove the cap fires through the REAL read path — the config
-// STRING `hoodie.memory.merge.max.peak.size` flows via
-// `ReaderContext.hoodie_reader_config` → `SpillConfig::from_config` →
-// `HoodieFileGroupRecordBuffer`'s `SpillableRecordMap` → `enforce_peak_cap` —
-// NOT by constructing a `SpillConfig`/calling `enforce_peak_cap` directly
-// (the unit-level path is covered in `memory_limit_tests.rs`).
-// =============================================================================
-
-/// Config key for the hard peak-memory cap (`SpillableRecordMap`'s
-/// `CONFIG_MAX_PEAK_MEMORY`). Spelled here as the literal an operator/gluten
-/// forwards, so the case exercises the string→config parse just like production.
+/// The hard cap on merge memory, spelled as an operator sets it.
 const MERGE_MAX_PEAK_SIZE_KEY: &str = "hoodie.memory.merge.max.peak.size";
 
-// Fixture shared by the two cap cases: a base parquet + two log files (a DELETE
-// block for ids 0-2, then an avro update block for ids 4-6). The DELETE block
-// leaves `RecordPayload::Delete` tombstones resident in the merge map; unlike a
-// `BatchRef` log record (which the cap path can always spill to disk), a delete
-// tombstone has no source batch to evict, so it is exactly the IRREDUCIBLE
-// footprint the hard cap must fail loud on rather than spill away.
+// The first log file deletes ids 0-2. A delete has no source batch to evict, so spilling cannot
+// free it.
 const CAP_FIXTURE_BASE: &str =
     "960a29a0-0f78-401d-85b1-1cbc44b34121-0_0-846-1597_20260409002001492.parquet";
 const CAP_FIXTURE_LOGS: &[&str] = &[
@@ -164,13 +139,7 @@ const CAP_FIXTURE_LOGS: &[&str] = &[
     ".960a29a0-0f78-401d-85b1-1cbc44b34121-0_20260409002003963.log.1_0-890-1691",
 ];
 
-// Peak cap forwarded LOW (100 bytes — below the tracked footprint of the delete
-// tombstones the DELETE block leaves resident, each `key.len() + 64` overhead
-// bytes). The tombstones cannot be spilled to relieve the cap, so the read fails
-// LOUD with `CoreError::MemoryLimitExceeded`. The asserted substring is the
-// config key itself, which appears ONLY in that error message — proving the loud
-// failure is the cap's, reached through the config string, not a direct
-// `enforce_peak_cap` call.
+// 100 bytes is less than the resident deletes take.
 fg_case_test!(
     harness_v9_mor_peak_cap_fires_loud,
     FgReaderCase {
@@ -185,11 +154,6 @@ fg_case_test!(
     }
 );
 
-// Companion no-op case: the SAME fixture with the peak cap UNSET (default) reads
-// correctly and raises no error — proving the cap is opt-in and its default is a
-// pure no-op that preserves the pre-existing read behavior. (Byte-identical
-// expectation to `harness_v9_mor_nonpart_multi_log`, isolated here to document
-// the contrast with the loud case above.)
 fg_case_test!(
     harness_v9_mor_peak_cap_unset_is_noop,
     FgReaderCase {
@@ -232,9 +196,7 @@ fg_case_test!(
     }
 );
 
-// The same slice as `v9_mor_nonpart_multi_log` read with a projection, which
-// narrows the Avro data block's decode to the merge columns. The merged rows
-// match the full read's.
+// The projection narrows the decode of the Avro data block to the merge columns.
 fn requested_name() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]))
 }
@@ -261,9 +223,8 @@ fg_case_test!(
     }
 );
 
-// An event-time table read with a projection that leaves out the ordering field:
-// the narrowed Avro decode still carries `ts`, so `a`'s stale update and `c`'s
-// stale delete lose to the base rows while `b`'s update and `d`'s delete apply.
+// The projection leaves out the ordering field, which the merge still needs: `a`'s update and
+// `c`'s delete are stale and lose to the base rows.
 fn requested_uuid_rider() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("uuid", DataType::Utf8, true),
@@ -296,9 +257,7 @@ fg_case_test!(
     }
 );
 
-// Non-partitioned, 2 heterogeneous log files: log 1 is a DELETE block
-// (ids 0-2), log 2 an avro data block (updates ids 4-6 to D2/E2/F2).
-// After merge: 4 rows — 7 base - 3 deleted, ids 4-6 updated, id=3 untouched.
+// Log 1 is a delete block for ids 0-2, log 2 an Avro data block that updates ids 4-6.
 fg_case_test!(
     harness_v9_mor_nonpart_multi_log,
     FgReaderCase {
@@ -320,11 +279,7 @@ fg_case_test!(
                 &["6", "F2", "65.0"],
             ],
         },
-        // Stats derived from the fixture semantics (mirrors Java's
-        // StandardUpdateProcessor): log 1 deletes ids 0-2 (3 deletes), log 2
-        // updates ids 4-6 via base+log merge (3 updates), id=3 is an untouched
-        // base record (emitted directly, NOT counted). No log-only new key, so
-        // no inserts.
+        // id=3 exists only in the base file, so it is not counted.
         expect_stats: Some(|s| {
             if s.num_deletes != 3 {
                 return Err(format!("expected num_deletes=3, got {}", s.num_deletes));
@@ -340,16 +295,6 @@ fg_case_test!(
         ..Default::default()
     }
 );
-
-// =============================================================================
-// MOR File Slice Layout Tests (harness cases)
-//
-// These cases read the 4 MOR v9 tables created by Hudi Spark's
-// TestMORFileSliceLayouts and validate the HoodieFileGroupReader output
-// against the gold data (SELECT * result saved as parquet).
-//
-// All tables: v9, MOR, COMMIT_TIME_ORDERING, non-partitioned, 1 file group.
-// =============================================================================
 
 // Log compaction layout: 1 file group, NO base file, 5 log files including a
 // compacted log block. Validated against gold (Spark SELECT * snapshot).
@@ -428,10 +373,6 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Harness cases: column projection through explicit-args and builder paths
-// =============================================================================
-
 fn requested_id_name() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, true),
@@ -439,10 +380,7 @@ fn requested_id_name() -> SchemaRef {
     ]))
 }
 
-// Projection through the explicit-args path: data schema derived from the
-// base parquet footer, requested schema passed to the constructor. Schema
-// handler must add mandatory merge fields internally, read base pruned, and
-// project the output back to exactly [id, name].
+// The data schema comes from the base file's footer.
 fg_case_test!(
     harness_projection_via_schema_handler,
     FgReaderCase {
@@ -462,11 +400,7 @@ fg_case_test!(
     }
 );
 
-// Projection through the FFI/builder path: schemas live on
-// `ReaderContext.schema_handler`, reader built via `.builder()` with NO
-// explicit schemas. Guards the regression where a builder-constructed reader
-// with an empty schema handler left required_schema = None (base read
-// unpruned, no output projection).
+// The schemas are on `ReaderContext.schema_handler`, and the reader gets no explicit ones.
 fg_case_test!(
     harness_projection_via_builder,
     FgReaderCase {
@@ -535,16 +469,6 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Component tests: validate schema_handler.required_schema has the right columns
-// =============================================================================
-
-/// Component: Verify `required_schema` includes only the expected columns.
-///
-/// Constructs a `FileGroupReaderSchemaHandler` mimicking the FFI flow, calls
-/// `prepare_required_schema`, and verifies the computed `required_schema`
-/// contains the requested columns PLUS mandatory merge fields, but NOT the
-/// full parquet schema.
 #[test]
 fn test_component_required_schema_is_pruned_not_full() {
     let table_schema: SchemaRef = Arc::new(Schema::new(vec![
@@ -644,10 +568,6 @@ fn test_component_required_schema_is_pruned_not_full() {
     );
 }
 
-/// Component: COW path — required_schema equals requested_schema.
-///
-/// For COW (no log files), `generate_required_schema` should return the
-/// requested schema as-is. No mandatory fields are added.
 #[test]
 fn test_component_cow_required_equals_requested() {
     let table_schema: SchemaRef = Arc::new(Schema::new(vec![
@@ -690,11 +610,6 @@ fn test_component_cow_required_equals_requested() {
     );
 }
 
-/// Component: When schemas are on ReaderContext, the builder should use them.
-///
-/// This is the component-level equivalent of the E2E builder tests.
-/// Constructs ReaderContext with a pre-populated schema_handler and verifies
-/// that `HoodieFileGroupReader::new()` with `data_schema=None` picks it up.
 #[tokio::test]
 async fn test_component_builder_uses_reader_context_schema_handler() -> Result<()> {
     let table_path = QuickstartTripsTable::V9Mor8I4UCommitTime.path_to_mor_avro();
@@ -769,30 +684,11 @@ async fn test_component_builder_uses_reader_context_schema_handler() -> Result<(
     Ok(())
 }
 
-// =============================================================================
-// NULL elements inside containers (table_null_containers fixture)
-//
-// Mirrors the Gluten/FFI read path of TestMORFileSliceLayoutsExtendedTypes
-// "2. NULL elements in containers and empty containers": the data/requested
-// schemas are derived from the table's Avro schema JSON (as passed over FFI),
-// the base parquet holds arrays without NULL elements, and the log file holds
-// an UPDATE whose array carries a NULL element ([1, NULL, 3]).
-//
-// The Avro schema declares array items as the nullable union ["null","int"],
-// so the merged read must preserve the NULL element.
-// =============================================================================
-
-/// Table Avro schema of the `table_null_containers` fixture (verbatim from the
-/// base parquet footer's `parquet.avro.schema`, which is what the Gluten side
-/// passes over FFI as `data_schema_json` / `requested_schema_json`).
+/// Table Avro schema of the `table_null_containers` fixture, verbatim from the
+/// `parquet.avro.schema` entry of the base file's footer.
 const NULL_CONTAINERS_AVRO_JSON: &str = r#"{"type":"record","name":"h2_record","namespace":"hoodie.h2","fields":[{"name":"_hoodie_commit_time","type":["null","string"],"doc":"","default":null},{"name":"_hoodie_commit_seqno","type":["null","string"],"doc":"","default":null},{"name":"_hoodie_record_key","type":["null","string"],"doc":"","default":null},{"name":"_hoodie_partition_path","type":["null","string"],"doc":"","default":null},{"name":"_hoodie_file_name","type":["null","string"],"doc":"","default":null},{"name":"id","type":["null","int"],"default":null},{"name":"arr_null_elem","type":["null",{"type":"array","items":["null","int"]}],"default":null},{"name":"map_null_val","type":["null",{"type":"map","values":["null","int"]}],"default":null},{"name":"st_null_field","type":["null",{"type":"record","name":"st_null_field","namespace":"hoodie.h2.h2_record","fields":[{"name":"a","type":["null","int"],"default":null},{"name":"b","type":["null","string"],"default":null}]}],"default":null},{"name":"arr_empty","type":["null",{"type":"array","items":["null","string"]}],"default":null},{"name":"map_empty","type":["null",{"type":"map","values":["null","int"]}],"default":null},{"name":"emptyinit_arr","type":["null",{"type":"array","items":["null","int"]}],"default":null},{"name":"ts","type":["null","long"],"default":null}]}"#;
 
-/// Extract (id -> Vec<Option<i32>>) for an INT-array column, sorted by id.
-///
-/// Narrow contract: caller guarantees `id` (Int32) and `col_name` (ListArray
-/// of Int32) are present in `batch`. A panic here is an acceptable test-failure
-/// UX because a missing/wrong-typed column would indicate fixture or schema
-/// regression, not a harness bug.
+/// `(id, values)` of an int array column, sorted by id. Panics on a missing or mistyped column.
 fn id_to_int_array(
     batch: &arrow_array::RecordBatch,
     col_name: &str,
@@ -858,9 +754,7 @@ fn id_to_str_array(batch: &arrow_array::RecordBatch, col_name: &str) -> IdStrLis
     rows
 }
 
-/// Extract (id -> Vec<(key, Option<value>)>) for a `map<string,int>` column,
-/// sorted by id. A null map value surfaces as `None`. Same narrow contract as
-/// [`id_to_int_array`].
+/// `(id, entries)` of a `map<string, int>` column, sorted by id. A null value is `None`.
 fn id_to_int_map(batch: &arrow_array::RecordBatch, col_name: &str) -> IdIntMapRows {
     use arrow_array::{Array, Int32Array, MapArray, StringArray};
     let ids = batch
@@ -903,9 +797,7 @@ fn id_to_int_map(batch: &arrow_array::RecordBatch, col_name: &str) -> IdIntMapRo
     rows
 }
 
-/// Extract (id -> (Option<a>, Option<b>)) for the `st_null_field` struct column
-/// (fields `a: int`, `b: string`), sorted by id. A null field surfaces as
-/// `None`. Same narrow contract as [`id_to_int_array`].
+/// `(id, (a, b))` of the `st_null_field` struct column, sorted by id. A null field is `None`.
 fn id_to_struct_ab(batch: &arrow_array::RecordBatch, col_name: &str) -> IdStructAbRows {
     use arrow_array::{Array, Int32Array, StringArray, StructArray};
     let ids = batch
@@ -1025,10 +917,7 @@ fn validate_null_containers(batch: &arrow_array::RecordBatch) -> std::result::Re
     Ok(())
 }
 
-// NULL elements inside containers, read through the FFI-style explicit-schema
-// path: data/requested schemas derived from the table's Avro schema JSON
-// (what Gluten passes over FFI). Base has arrays without NULLs; the log
-// UPDATE carries [1, NULL, 3] — the NULL element must survive the merge.
+// The log update carries `[1, NULL, 3]`, and no array in the base file holds a NULL.
 fn case_null_containers() -> FgReaderCase {
     let avro_derived: SchemaRef = Arc::new(
         crate::schema::resolver::avro_json_to_arrow_schema(NULL_CONTAINERS_AVRO_JSON)
@@ -1069,33 +958,8 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Instant-range + latest-commit-time watermark coverage (the block-filter
-// gates, matching Java). Read configs are set on the case; expected values
-// follow Java semantics. Any hudi-rs divergence is captured as an
-// #[ignore]d case — never a weakened expectation.
-//
-// -- V9MorNonpart3Commits timeline & data (verified from the extracted zip) ---
-// c1 = 20260409002001492  base (insert), 7 rows ids 0-6
-// c2 = 20260409002002957  log block 1: DELETE ids 0,1,2
-// c3 = 20260409002003963  log block 2: UPDATE ids 4,5,6
-//
-// Base parquet original values (read directly from the c1 base file, pre-merge):
-//   id | name | price | ts
-//    0 |  X   | 20.0  | 100
-//    1 |  A   | 10.0  | 100
-//    2 |  B   | 20.0  | 100
-//    3 |  C   | 30.0  | 100
-//    4 |  D   | 40.0  | 100
-//    5 |  E   | 50.0  | 100
-//    6 |  F   | 60.0  | 100
-// c3 rewrites ids 4,5,6 -> D2/E2/F2 at prices 45.0/55.0/65.0 (see
-// harness_v9_mor_nonpart_multi_log, which reads all 3 commits).
-//
-// -- V9Mor8I4UCommitTime, partition city=sf -----------------------------------
-// base = 20260408053032350  ids 1,2 -> Alice(30), Bob(25)
-// log  = 20260408053037787  UPDATE id=1 -> Alice-V2(31); id=2 untouched
-// =============================================================================
+// V9MorNonpart3Commits: c1 inserts ids 0-6, c2 deletes ids 0-2, c3 updates ids 4-6.
+// V9Mor8I4UCommitTime, city=sf: the base file holds ids 1 and 2, and the log updates id 1.
 
 const NONPART_C1: &str = "20260409002001492";
 const NONPART_C2: &str = "20260409002002957";
@@ -1113,9 +977,7 @@ const I8I4U_SF_BASE: &str =
 const I8I4U_SF_LOG: &str =
     ".fee86b18-67b1-4479-b517-075683aeb2d1-0_20260408053037787.log.1_0-27-73";
 
-// (a) Watermark = c2: the c3 UPDATE block (INSTANT_TIME=c3 > c2) is a FUTURE
-// block (Gate 2) and is excluded. The c2 DELETE block still applies.
-// => ids 0,1,2 deleted; ids 4,5,6 keep ORIGINAL values; id=3 untouched.
+// The c3 block is after the watermark. The c2 delete block still applies.
 fg_case_test!(
     harness_watermark_excludes_future_blocks,
     FgReaderCase {
@@ -1167,10 +1029,7 @@ fg_case_test!(
     }
 );
 
-// (c) instant_range up_to(c2) (inclusive end): the c3 UPDATE block's
-// INSTANT_TIME=c3 is outside the range and is skipped; the c2 DELETE
-// block (INSTANT_TIME=c2, in range) applies. Watermark left at default.
-// => same expectation as case (a).
+// The end of the range is inclusive, so the c2 delete block applies and the c3 block does not.
 fn instant_range_up_to_c2() -> InstantRange {
     InstantRange::up_to(NONPART_C2, "local")
 }
@@ -1198,12 +1057,7 @@ fg_case_test!(
     }
 );
 
-// (d) instant_range within_open_closed(base, log] on V9Mor8I4UCommitTime sf:
-// the base commit (INSTANT_TIME=base) is EXCLUDED (open start) so base rows are
-// filtered out by _hoodie_commit_time; the log commit (INSTANT_TIME=log) is in
-// range. Matching Java, log records in range are emitted standalone. The log carries
-// only the id=1 UPDATE (Alice-V2/31); id=2 has no log record, so with its base
-// row filtered out it disappears. => only id=1 Alice-V2.
+// The open start leaves out the base commit, so id=2, which has no log record, disappears.
 fn instant_range_excludes_base() -> InstantRange {
     InstantRange::within_open_closed(I8I4U_BASE, I8I4U_LOG, "local")
 }
@@ -1226,9 +1080,7 @@ fg_case_test!(
     }
 );
 
-// (e) instant_range up_to(base) on V9Mor8I4UCommitTime sf: the log commit
-// (INSTANT_TIME=log > base) is outside the range and skipped; the base commit
-// (INSTANT_TIME=base, inclusive end) is in range. => original Alice(30)/Bob(25).
+// The log commit is outside the range, and the base commit is its inclusive end.
 fn instant_range_up_to_base() -> InstantRange {
     InstantRange::up_to(I8I4U_BASE, "local")
 }
@@ -1251,22 +1103,8 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Supported-matrix boundary: unsupported-config loud-error cases.
-//
-// The normative supported matrix: table v9, MOR snapshot,
-// COMMIT_TIME_ORDERING ONLY, schema-on-write only.
-// These cases prove the boundary — unsupported configs must error loudly.
-//
-// Fixture: V9Mor8I4UCommitTime, partition city=sf (base + log; MOR merge path).
-// =============================================================================
-
-// EVENT_TIME_ORDERING on a MOR fixture.
-// buffer/loader.rs accepts EVENT_TIME_ORDERING and KeyBasedFileGroupRecordBuffer
-// merges base-vs-log by ordering value (the base record carries its ordering
-// value — has_next_base_record_keyed). For this 8I4U fixture the updates carry the
-// latest ordering, so EVENT_TIME picks the same winners as COMMIT_TIME — expected
-// rows match case_sf_merge().
+// The updates in this fixture carry the latest ordering value, so the rows are the same as in
+// `case_sf_merge`.
 fg_case_test!(
     harness_v9_mor_event_time_sf_merge,
     FgReaderCase {
@@ -1285,11 +1123,7 @@ fg_case_test!(
     }
 );
 
-// CUSTOM merge mode on a MOR fixture.
-// Only COMMIT_TIME_ORDERING is supported; CUSTOM (partial-update
-// / custom merger) is not implemented. The loader.rs guard rejects it with:
-// "Unsupported merge mode: 'CUSTOM'. Only COMMIT_TIME_ORDERING is supported
-// (table v9 MOR scan path)." — stable substring: "Unsupported merge mode".
+// Refused because the case's table config names no payload class that has a merger.
 fg_case_test!(
     harness_unsupported_custom_merge_mode,
     FgReaderCase {
@@ -1304,17 +1138,8 @@ fg_case_test!(
     }
 );
 
-// use_record_position=true on a MOR fixture with a base file.
-// This slice satisfies every condition for position-based merge: a parquet base file
-// whose instant the harness derives from its name, log files to merge, and a log block
-// carrying a RECORD_POSITIONS header recorded against that same instant. So the loader
-// builds a PositionBasedFileGroupRecordBuffer and the base read attaches the row-position
-// column the buffer matches on — without it the read fails outright, because the buffer
-// looks the column up by name.
-// The rows are the same ones key-based merge produces (`case_sf_merge`): id=1 updated to
-// Alice-V2/31, id=2 (Bob/25) carried from the base — this file group has no duplicate
-// record keys, which is the only thing the two strategies disagree about. The
-// `table_duplicate_keys` fixture (gold_parity_tests.rs) is the one that does.
+// The log block's positions refer to this base file. No record key is duplicated, so the rows
+// are the same as those of a merge by key.
 fg_case_test!(
     harness_record_position_merges_by_position,
     FgReaderCase {
@@ -1336,10 +1161,8 @@ fg_case_test!(
     }
 );
 
-// The record-key skip, end to end. A position-merged read whose output leaves
-// out the record key reads the base file without it; projecting the key, or
-// a filter that may read it, keeps it in the base read. The rows match the
-// unskipped read either way.
+// A merge by position leaves the record key out of the base read, unless the output or a filter
+// needs it.
 fn requested_id_name_age() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, true),
@@ -1455,32 +1278,8 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Filter-pushdown e2e coverage via
-//   HoodieFileGroupReaderBuilder::with_row_filter_builder + with_mor_pk_safe.
-//
-// Declarative `RowFilterSpec` on the case is compiled by the harness into a
-// parquet `RowFilter` (one `ArrowPredicateFn`); filtered cases route through
-// the builder/projected path (the only path that threads the filter onto the
-// base parquet read). Poison principle: if the filter is NOT applied, extra
-// rows survive and the exact-rows assert fails.
-//
-// Java contract (SparkFileFormatInternalRowReaderContext.filterIsSafeForPrimaryKey):
-//   - PK-safe filters (record-key columns) may be pushed under MOR merge.
-//   - Data-column filters may be pushed only on the CoW path (no log files).
-//   - The gate `base_read_pushdown_is_safe() = no log files on the split ||
-//     mor_pk_safe` blocks unsafe pushes; when blocked, ALL rows return and the
-//     post-merge filter (above the FG reader, e.g. Velox/Spark) evaluates the
-//     predicate.
-//
-// Record-key format for V9Mor8I4UCommitTime: plain id value ("1", "2", ...)
-// (verified by reading the sf base parquet's _hoodie_record_key column).
-// =============================================================================
-
-// (1) PK eq under MOR merge: `_hoodie_record_key` Eq "1", mor_pk_safe=true.
-// The gate is open (pk-safe), so the filter is pushed onto the base parquet:
-// only the id=1 base row survives, then the log UPDATE applies -> Alice-V2(31).
-// If the filter were NOT applied, Bob(25) would leak and the assert fails.
+// The record keys of this fixture are the plain ids. Without the pushdown, id=2 would be in
+// the output.
 fg_case_test!(
     harness_filter_pk_eq_mor_merge,
     FgReaderCase {
@@ -1504,20 +1303,8 @@ fg_case_test!(
     }
 );
 
-// (2) PK range filter under MOR merge: `_hoodie_record_key` Lt "2",
-// mor_pk_safe=true. Keys "1","2" compared as strings: only "1" < "2".
-// The gate is open (pk-safe), so the filter pushes onto the base parquet:
-// only the id=1 base row survives; the (avro) log UPDATE for id=1 then applies
-// -> Alice-V2(31). Unfiltered would be {Alice-V2, Bob} (2 rows), so this
-// exact-row assert poisons if the base pushdown did not engage.
-//
-// NB: a PK *Gt* "1" filter is NOT discriminating on this fixture. Its log is
-// an AVRO data block, and the Java contract pushes the filter only to base
-// parquet + PARQUET log blocks (never avro blocks). Gt "1" prunes id=1 from the
-// base, but the unfiltered avro log re-introduces id=1's UPDATE during merge,
-// so the result is {Alice-V2, Bob} — identical to unfiltered. That matches
-// Java (the merge must not lose a log-sourced record), just not a
-// poison test; Lt "2" is used here because base+log agree on id=1.
+// `Gt "1"` would prove nothing: an Avro log block is not filtered, so its update brings id=1
+// back into the output.
 fg_case_test!(
     harness_filter_pk_lt_mor_merge,
     FgReaderCase {
@@ -1541,10 +1328,7 @@ fg_case_test!(
     }
 );
 
-// (3) Data-column filter on a base-only slice of a MOR table: `age` Gt "27",
-// mor_pk_safe=false. No log files, so nothing merges and the gate is open on
-// the split alone: the filter is pushed, Alice(30) survives, Bob(25) is
-// filtered out. Poisons if the split-level gate stops opening.
+// No log files, so nothing merges and a filter on a data column may be pushed down.
 fg_case_test!(
     harness_filter_data_col_base_only,
     FgReaderCase {
@@ -1568,10 +1352,7 @@ fg_case_test!(
     }
 );
 
-// (4) Logical/typed-column filter on a base-only slice: MorLayoutAllDataTypes
-// base-only read, `long_field` (Int64) Gt "250". Base values long_field =
-// 100,200,300,400,500 for keys k1..k5 (read from the base parquet, pre-merge).
-// => k3,k4,k5 (300,400,500) survive.
+// In the base file, `long_field` is 100, 200, 300, 400 and 500 for k1 to k5.
 fg_case_test!(
     harness_filter_logical_type_base_only,
     FgReaderCase {
@@ -1599,14 +1380,8 @@ fg_case_test!(
     }
 );
 
-// (5) NEGATIVE gate case: data-column filter under MOR merge with
-// mor_pk_safe=false. `age` Gt "27" — pushing this under merge could DROP a
-// base row (Bob, age 25) whose log update might later have made it match, so
-// the gate (no log files = false, mor_pk_safe = false) BLOCKS the push. The post-merge filter (above the FG reader) is responsible instead, so
-// the FG reader returns ALL merged rows: Alice-V2(31) AND Bob(25).
-// (Unsafe because the predicate evaluated on BASE values can disagree with post-merge values for
-// the same key: a log update may change the column so a pruned base row would have matched after
-// merge.)
+// A log update can change `age`, so filtering base rows on it could drop a row that matches
+// after the merge. The reader returns every merged row instead.
 fg_case_test!(
     harness_filter_unsafe_not_pushed_mor,
     FgReaderCase {
@@ -1630,29 +1405,7 @@ fg_case_test!(
     }
 );
 
-// ---------------------------------------------------------------------------
-// Tier-2 fixtures: corrupt-tail / parquet-log / partial / hfile.
-// Provenance: Hudi Spark `TestMORFileSliceLayoutsFixturesV2`,
-// a self-validating layout generator. All v9 MOR,
-// COMMIT_TIME_ORDERING, non-partitioned; schema key STRING / ts LONG /
-// value STRING / num INT. See the `QuickstartTripsTable` doc comments.
-// ---------------------------------------------------------------------------
-
-// (a) Corrupt tail block: base + 2 AVRO logs, the second followed by appended
-// garbage forming a CORRUPT tail block. Gold (4 rows) reflects the data with
-// the corrupt tail ignored; the corrupt block must surface LOUDLY in
-// read_stats (total_corrupt_log_blocks >= 1) rather than aborting the read,
-// matching Java's HoodieLogFileReader semantics (Gate 1: corrupt → skip).
-//
-// The reader validates each block via a
-// footer reverse-pointer probe (`LogFileReader::is_block_corrupted`) before
-// parsing its body; on an anomaly (oversized/truncated block length, footer
-// mismatch, or missing next MAGIC) it synthesizes a `BlockType::Corrupted`
-// block spanning to the next MAGIC marker or EOF and re-seeks there to continue
-// scanning (`create_corrupted_block` + `scan_for_next_block_offset`). Gate 1 in
-// `log_record_reader.rs` then skips the corrupt block while incrementing
-// `total_corrupt_blocks`, surfaced as `total_corrupt_log_blocks` in read_stats.
-// Net: the 4 valid rows are read and the corrupt tail is counted, not fatal.
+// The second log file ends in a corrupt block, which is skipped and counted.
 fg_case_test!(
     harness_corrupt_tail_block_skipped,
     FgReaderCase {
@@ -1679,15 +1432,7 @@ fg_case_test!(
     }
 );
 
-// (b) Parquet log blocks: base + 2 PARQUET_DATA_BLOCK logs + 1 DELETE block.
-// Exercises the parquet-format log decode path plus delete handling; gold has
-// 3 rows. Gold comparison sorts by "key" (harness default).
-/// A primary-key predicate is pushed into the parquet log blocks themselves.
-///
-/// The fixture holds three keys; filtering to one has to return exactly that
-/// row. This is the whole chain — the merge-on-read reader decides the predicate
-/// is safe, hands it to the log file reader, which hands it to the block decoder
-/// — so it fails if any link drops it.
+/// A filter on the record key is pushed into the parquet log blocks as well as the base file.
 fn case_parquet_log_block_pk_filter() -> FgReaderCase {
     let mut case = FgReaderCase {
         name: "parquet_log_block_pk_filter",
@@ -1748,11 +1493,7 @@ fg_case_test!(
     }
 );
 
-// (c) Partial-update block: base + 1 AVRO log carrying an IS_PARTIAL=true data
-// block. hudi-rs applies IS_PARTIAL / KEEP_VALUES blocks by overlaying the
-// updated column subset onto the prior record. The case asserts the read
-// SUCCEEDS and matches the gold Spark `SELECT *` snapshot (the merge-correct
-// truth, 4 rows) — any divergence from gold surfaces an incorrect partial merge.
+// The log file holds one Avro data block with `IS_PARTIAL=true`.
 fg_case_test!(
     harness_partial_update_block_applied,
     FgReaderCase {
@@ -1766,29 +1507,8 @@ fg_case_test!(
     }
 );
 
-// (d) HFile log block: base + 1 HFILE_DATA_BLOCK log. The case asserts a loud
-// refusal while parsing the log block header: a build without HFile support
-// does not recognize the HFILE_DATA_BLOCK type ordinal (4) and rejects it with
-// `LogFormatError("Invalid block type: 4")` (the stable text matched here,
-// formatted by `BlockType::TryFrom` in log_block.rs), so the data is never
-// silently dropped. This crate does recognize HFile blocks, so the read
-// completes; the case stays #[ignore]d until the expectation is re-derived
-// (see the ignore reason) rather than being silently inverted.
-// An HFile log block merges, so its updates reach the output.
-//
-// The expectation is derived from the inputs, not from this reader: the base file
-// was read with the parquet reader and the block's two records were decoded with
-// `apache_avro::from_avro_datum` against the schema in the block header. Both
-// sides carry `ts = 100`, so event-time ordering ties and the case's commit-time
-// ordering decides, which makes the log write win on k1 and k2.
-//
-// This is NOT a Hudi-parity oracle. The fixture has no gold data, because Spark
-// cannot read it either, so nothing here checks hudi-rs against Hudi. It checks
-// the merge against the decoded inputs.
-//
-// `key` is asserted because it is the column the HFile entry key is filled into.
-// The log writer left it empty and the base file holds it, so without the fill k1
-// and k2 would read as empty next to k3 and k4 holding their own keys.
+// The expected rows were decoded from the two input files; the fixture has no gold data. The log
+// writer leaves `key` empty, so it has to be filled from the HFile entry key.
 fg_case_test!(
     harness_hfile_log_block_merges,
     FgReaderCase {
@@ -1817,25 +1537,9 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// DELETE-block orderingVal wrapper-type e2e fixtures
-//
-// Six real MOR v9 COMMIT_TIME_ORDERING tables generated by Hudi Spark.
-// Each table: 4 rows inserted (ids 1-4), ids 3 and 4 deleted via upsert with
-// `_hoodie_is_deleted=true`. After applying the DELETE log block: ids 1 and 2
-// remain. The DELETE block's orderingVal is wrapped in the Avro type named by
-// the fixture; these cases exercise arrow-avro decoding of each wrapper type
-// end-to-end through the HoodieFileGroupReader MOR snapshot path.
-//
-// Schema: id INT32, val STRING, ts <type> (non-partitioned).
-// Precombine field: ts (set via table_config, matching hoodie.properties).
-//
-// Generated by Hudi Spark with `hoodie.table.format=native`.
-// =============================================================================
+// Each table below inserts ids 1 to 4 and deletes 3 and 4. The delete block wraps the ordering
+// value in the Avro type that the fixture is named after.
 
-// DELETE block orderingVal: IntWrapper (Avro int, Java Integer).
-// ts is INT32; delete block carries [4, 3] for ids 4 and 3.
-// After merge: ids 1 and 2 survive.
 fg_case_test!(
     harness_delete_ord_int,
     FgReaderCase {
@@ -1853,9 +1557,6 @@ fg_case_test!(
     }
 );
 
-// DELETE block orderingVal: LongWrapper (Avro long, Java Long).
-// ts is INT64; delete block carries [4000, 3000] for ids 4 and 3.
-// After merge: ids 1 and 2 survive.
 fg_case_test!(
     harness_delete_ord_long,
     FgReaderCase {
@@ -1873,9 +1574,6 @@ fg_case_test!(
     }
 );
 
-// DELETE block orderingVal: DoubleWrapper (Avro double, Java Double).
-// ts is FLOAT64; delete block carries [6.0, 4.5] for ids 4 and 3.
-// After merge: ids 1 and 2 survive.
 fg_case_test!(
     harness_delete_ord_double,
     FgReaderCase {
@@ -1893,9 +1591,6 @@ fg_case_test!(
     }
 );
 
-// DELETE block orderingVal: StringWrapper (Avro string, Java String).
-// ts is UTF8; delete block carries ["ord_4", "ord_3"] for ids 4 and 3.
-// After merge: ids 1 and 2 survive.
 fg_case_test!(
     harness_delete_ord_string,
     FgReaderCase {
@@ -1913,16 +1608,7 @@ fg_case_test!(
     }
 );
 
-// DELETE block orderingVal: DecimalWrapper (Avro bytes + decimal logical type,
-// precision=30 scale=15, Java BigDecimal). ts is DECIMAL(20,4); delete block
-// carries [4.000000000000000, 3.000000000000000] for ids 4 and 3.
-// After merge: ids 1 and 2 survive.
-//
-// Exercises decimal ordering parity with the Java reader: the base column
-// (DECIMAL(20,4)) and the delete wrapper (scale 15) carry DIFFERENT scales, so
-// this pins the value-based, scale-independent decimal compare (`cmp_decimal`)
-// — `4.0000` == `4.000000000000000`. `OrderingValue::Decimal` decodes on both the
-// read path and the DELETE path (`scalar_ordering_value`).
+// `ts` has scale 4 and the delete block's value scale 15, so the two must compare by value.
 fg_case_test!(
     harness_delete_ord_decimal,
     FgReaderCase {
@@ -1940,11 +1626,7 @@ fg_case_test!(
     }
 );
 
-// DELETE block orderingVal: TimestampMicrosWrapper (Avro long / epoch micros).
-// ts is TIMESTAMP[us, UTC]; delete block carries Long (epoch micros) values.
-// Java's unwrapAvroValueWrapper returns Long, not Instant, and the
-// decoder must handle TimestampMicrosWrapper.value as a
-// plain long. After merge: ids 1 and 2 survive.
+// `TimestampMicrosWrapper` holds a plain long of epoch microseconds.
 fg_case_test!(
     harness_delete_ord_timestamp,
     FgReaderCase {
@@ -1962,26 +1644,6 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Filter-pushdown extensions: IN predicates and logical/typed
-// columns. Scope note: the supported matrix is
-// parquet BASE + avro LOG only, and Java never pushes filters into avro log
-// blocks, so pushdown coverage targets the base parquet read (CoW path and
-// the PK-safe MOR cases above).
-//
-// MorLayoutAllDataTypes BASE parquet ground truth (pre-merge; logs excluded):
-//   k1..k5, severity 1..5, boolean F/T/F/T/F,
-//   date_nullable_field raw days 19723/19754/19783/19814/19844,
-//   timestamp_micros_nullable_field (us, UTC)
-//     1704067201000000 / 1706745602000000 / 1709251203000000 /
-//     1711929604000000 / 1714521605000000,
-//   decimal_field (20,2) 100.10/200.20/300.30/400.40/500.50,
-//   float_field (f32) 1.2/2.3/3.4/4.5/5.6.
-// =============================================================================
-
-// PK IN on the CoW path (base-only): V9MorNonpart3Commits base has ids
-// 0-6; IN ("1","4") keeps exactly those two original rows. Unfiltered would
-// be 7 rows.
 fg_case_test!(
     harness_filter_pk_in_base_only,
     FgReaderCase {
@@ -2005,10 +1667,7 @@ fg_case_test!(
     }
 );
 
-// Logical/typed-column filters on the CoW path (MorLayoutAllDataTypes
-// base-only). The predicate column does NOT need to be projected — the filter
-// reads it through its own ProjectionMask — so the output stays on simple
-// columns while the comparison exercises the typed arm.
+// The filter reads its column through its own `ProjectionMask`, so the output need not hold it.
 
 // Boolean Eq: true rows are k2, k4.
 fg_case_test!(
@@ -2131,16 +1790,7 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Log-only file-group read-config coverage: projection,
-// instant-range, and watermark on a file group with NO base file.
-//
-// MorLayoutLogOnly ground truth (decoded from the log blocks):
-//   c1 = 20260409030525348  AVRO insert: k1 INFO/1, k2 WARN/2, k3 ERROR/3
-//                           (all ts=100, round=1)
-//   c2 = 20260409030527298  AVRO update: k1 -> UPD, round=2
-//   c3 = 20260409030528554  DELETE: k3
-// =============================================================================
+// MorLayoutLogOnly: c1 inserts k1 to k3, c2 updates k1, c3 deletes k3.
 
 const LOG_ONLY_C1: &str = "20260409030525348";
 const LOG_ONLY_C2: &str = "20260409030527298";
@@ -2168,11 +1818,7 @@ fn log_only_table_schema() -> SchemaRef {
     ]))
 }
 
-// Projection on a log-only file group. No base footer exists, so the
-// data schema must come in explicitly (FFI-style); the requested schema
-// prunes to [key, level] and merge-internal fields must be stripped from the
-// output. Validates the avro log decode honors the required schema without a
-// base file.
+// There is no base file footer to take the data schema from, so the case gives it.
 fg_case_test!(
     harness_log_only_projection,
     FgReaderCase {
@@ -2198,9 +1844,7 @@ fg_case_test!(
     }
 );
 
-// Instant-range up_to(c2) on a log-only file group: the c3 DELETE block
-// is outside the range and skipped, so k3 survives with its insert values and
-// k1 keeps the c2 update.
+// The c3 delete block is outside the range, so k3 survives.
 fn log_only_instant_range_up_to_c2() -> InstantRange {
     InstantRange::up_to(LOG_ONLY_C2, "local")
 }
@@ -2227,9 +1871,7 @@ fg_case_test!(
     }
 );
 
-// Watermark = c1 on a log-only file group: the c2 update and c3 delete
-// are FUTURE blocks (INSTANT_TIME > latest_commit_time) and excluded — the
-// read returns exactly the c1 inserts.
+// The c2 update and the c3 delete are after the watermark.
 fg_case_test!(
     harness_log_only_watermark_excludes_updates,
     FgReaderCase {
@@ -2252,17 +1894,7 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Schema-on-write evolution e2e.
-//
-// Fixtures from Hudi Spark's `TestMORFileSliceLayoutsSchemaEvo` (self-
-// validating generator): one file group whose two AVRO log blocks were written
-// under DIFFERENT writer schemas. Read through `SchemaSpec::ExplicitJson` —
-// the full FFI mirror — so `reader_schema_json` is armed and the log-block
-// decoder takes the avro RESOLUTION branch (older writer schema resolved
-// against the required schema), and the base parquet goes through
-// intersection-read + projection (null-fill / promotion).
-// =============================================================================
+// In each fixture below, the two Avro log blocks were written with different schemas.
 
 /// table_evo_add_col table avro schema (printed by the generator; what Gluten
 /// would pass over FFI as data_schema_json after the ALTER).
@@ -2287,9 +1919,7 @@ const EVO_PROMOTION_LOGS: &[&str] = &[
     ".25e4b267-703d-40b3-b80f-98464549c6ab-0_20260611035352695.log.1_0-120-209",
 ];
 
-// Added column: base + log1 predate `extra`; log2 carries it. The merged read
-// must null-fill `extra` for k1 (updated via the OLD-schema log block), k3, k4
-// and surface x2 for k2. Validated against the Spark gold snapshot.
+// The base file and log 1 predate `extra`, and log 2 carries it.
 fg_case_test!(
     harness_evo_add_col,
     FgReaderCase {
@@ -2307,9 +1937,7 @@ fg_case_test!(
     }
 );
 
-// Added column + projection: requested = [key, val, extra]. Proves the
-// required-schema JSON path prunes correctly while still resolving the
-// old-writer-schema log block (k1's update has no `extra` → NULL).
+// k1's update comes from the block written without `extra`, so its value is NULL.
 fn validate_evo_add_col_projection(
     batch: &arrow_array::RecordBatch,
 ) -> std::result::Result<(), String> {
@@ -2377,11 +2005,7 @@ fg_case_test!(
     }
 );
 
-// Type promotion: base + log1 wrote num INT / fnum FLOAT; log2 wrote num LONG
-// (5000000000, beyond i32) / fnum DOUBLE after the schema-on-write promotion.
-// The base parquet's INT/FLOAT columns and log1's INT/FLOAT avro block must
-// both surface as LONG/DOUBLE under the promoted required schema. Validated
-// against the gold snapshot (which contains the >i32 value).
+// The base file and log 1 hold INT and FLOAT, log 2 LONG and DOUBLE with a value beyond i32.
 fg_case_test!(
     harness_evo_promotion_int_to_long,
     FgReaderCase {
@@ -2399,16 +2023,7 @@ fg_case_test!(
     }
 );
 
-// =============================================================================
-// Read-boundary hardening regression cases.
-// =============================================================================
-
-// Empty latest_commit_time must read the FULL snapshot, not base-file-only.
-// Poison: without the loader's empty-watermark guard, "" would flow into Gate 2
-// as the lexicographic upper bound, making `instant > ""` true for every log
-// block — all log records silently dropped → the 7 original base rows (ids
-// 0-6) with no error. With the guard, empty defaults to the far-future
-// sentinel and the full 3-commit merge applies (ids 0-2 deleted, 4-6 updated).
+// An empty watermark means no upper bound. Compared as text, every log block would be after it.
 fg_case_test!(
     harness_empty_watermark_reads_full_snapshot,
     FgReaderCase {
@@ -2432,11 +2047,7 @@ fg_case_test!(
     }
 );
 
-// A lowercase merge mode must be accepted (Java's getMergeMode is
-// case-insensitive). Poison: without the loader upper-casing merge_mode, the
-// schema handler would accept "commit_time_ordering" (eq_ignore_ascii_case) but
-// the loader gate's exact match would reject it with "Unsupported merge mode",
-// failing a semantically-supported read. With normalization the full merge runs.
+// The schema handler and the loader must agree on a merge mode whatever its case.
 fg_case_test!(
     harness_merge_mode_lowercase_accepted,
     FgReaderCase {

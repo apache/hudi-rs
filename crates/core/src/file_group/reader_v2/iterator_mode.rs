@@ -18,16 +18,8 @@
  */
 
 //! Mirrors `org.apache.hudi.common.table.read.IteratorMode`.
-//!
-//! Controls what form the output records take when iterating.
 
-/// The mode in which the file group reader yields records.
-///
-/// In Java Hudi, this controls whether the iterator produces engine-native
-/// records, HoodieRecord wrappers, or just record keys.
-///
-/// In hudi-rs, we always work with Arrow RecordBatch, so `EngineRecord`
-/// is the primary mode. The other modes are kept for API symmetry.
+/// The form in which the reader yields records. Only Arrow batches are implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IteratorMode {
     /// Yield engine-native records (Arrow RecordBatch in Rust).
@@ -61,9 +53,6 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    /// Every mode Java names round-trips, and the default is the one this crate
-    /// actually implements — Arrow batches. A `Default` that drifted to an
-    /// unimplemented mode would make the reader yield nothing recognisable.
     #[test]
     fn test_iterator_mode_parses_every_java_name() {
         assert_eq!(
@@ -81,9 +70,6 @@ mod tests {
         assert_eq!(IteratorMode::default(), IteratorMode::EngineRecord);
     }
 
-    /// An unrecognised mode names the value it refused rather than silently
-    /// falling back to the default — the same posture the reader-version and
-    /// merge-mode parses take.
     #[test]
     fn test_iterator_mode_unknown_value_is_an_error_naming_it() {
         let err = IteratorMode::from_str("engine_record")

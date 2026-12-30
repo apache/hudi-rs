@@ -33,16 +33,8 @@ use crate::file_group::reader_v2::schema_handler::FileGroupReaderSchemaHandler;
 use crate::timeline::selector::InstantRange;
 use std::collections::HashMap;
 
-/// Resolve the MOR reader context from `hudi_configs`, which the caller has
-/// already merged read options into.
-///
-/// `base_file_path` decides the base file format when the table names none:
-/// a format is knowable from the extension alone, and resolving from config
-/// alone would call such a file parquet and fail on its footer. Passed as the
-/// same `Option<&str>` that `FileGroupReader::version_two_unsupported_reason`
-/// hands to `resolve_from_configs`, so the gate that admits a slice and the
-/// reader that opens it cannot disagree about its format. `None` for a caller
-/// with no base file — a log-only slice resolves no base file format.
+/// Build the reader context from `hudi_configs`, which already hold the read options.
+/// `base_file_path` decides the base file format when the table names none.
 pub(crate) fn resolve_reader_context(
     hudi_configs: &HudiConfigs,
     has_log_files: bool,
@@ -50,18 +42,14 @@ pub(crate) fn resolve_reader_context(
 ) -> Result<ReaderContext> {
     let table_path: String = hudi_configs.get(HudiTableConfig::BasePath)?.into();
 
-    // Resolved by `Table::prepare_reader_options` for table-level reads. A
-    // `FileGroupReader` built straight from a base URI never loads the timeline,
-    // so the caller must supply it; defaulting here would silently widen the read.
+    // Required, because a default would silently widen a read whose caller forgot the bound.
     let latest_commit_time: String = hudi_configs
         .try_get(HudiReadConfig::EndTimestamp)?
         .ok_or_else(|| ConfigError::NotFound(HudiReadConfig::EndTimestamp.as_ref().to_string()))?
         .into();
 
-    // A slice with no log files or with skip_merge consults no merger, so an unsupported merge
-    // mode (CUSTOM, or one inferred from a custom payload class) must not
-    // refuse it: `version_two_unsupported_reason` deliberately serves such
-    // reads. Commit-time ordering stands in as the mode nothing reads.
+    // A slice that consults no merger must not be refused for its merge mode, so commit-time
+    // ordering stands in as a mode that nothing reads.
     let merge_mode = match resolve_merge_mode(hudi_configs) {
         Ok(mode) => mode,
         Err(CoreError::Unsupported(_))
@@ -103,48 +91,33 @@ pub(crate) fn resolve_reader_context(
         has_bootstrap_base_file: false,
         needs_bootstrap_merge: false,
         enable_logical_timestamp_field_repair: false,
-        // Predicate pushdown into the merge path has no caller here, so no
-        // filter is installed, nothing prunes row groups, and the
-        // primary-key-safety gate is irrelevant.
+        // `adapter` installs a filter pushdown after this returns.
         row_filter_builder: None,
         row_group_selector: None,
         page_selector: None,
         key_predicate: None,
         mor_pk_safe: false,
-        // No pushed predicate, so no column can be misread by one and the
-        // per-file repair check never arms.
+        // Stays empty: `adapter` pushes no filter into a file that stores a filter column in
+        // another type than the table's.
         repair_risk_columns: Vec::new(),
-        // The table-version < 8 completion gate needs a timeline the caller
-        // has not loaded; leaving it unset keeps the gate a no-op.
+        // `adapter` sets it when its caller has the timeline. Unset, the gate is a no-op.
         completion_gate_inputs: None,
         record_context: RecordContext::default(),
         schema_handler: FileGroupReaderSchemaHandler::new(),
     })
 }
 
-/// How a v9 table states its merge semantics. Not modelled as a
-/// [`HudiTableConfig`] yet — this crate does not otherwise read it — so it is
-/// looked up by name.
+/// The merge mode that a table states. No [`HudiTableConfig`] models it, so it is read by name.
 const RECORD_MERGE_MODE: &str = "hoodie.record.merge.mode";
 
 /// Prefix identifying a per-read config.
 const READ_CONFIG_PREFIX: &str = "hoodie.read.";
 
-/// Prefixes identifying configs that steer this crate's own behavior. They are
-/// neither something the table declares about itself nor a per-read override,
-/// so they reach the reader through neither map.
+/// Prefixes of configs that steer this crate: neither table properties nor per-read overrides.
 const CRATE_CONFIG_PREFIXES: [&str; 2] = ["hoodie.internal.", "hoodie.plan."];
 
-/// Per-read configs Hudi does *not* spell `hoodie.read.*`.
-///
-/// The reader looks these up on `ReaderContext::hoodie_reader_config`, so the
-/// prefix rule alone would route them to the table properties instead and every
-/// one of them would read as unset — the merge budget silently back at its 1 GiB
-/// default, the spill directory back at `/tmp`, the hard memory cap off, and
-/// `skip_merge` undetected (so a read asking for unmerged output would get merged rows).
-///
-/// Listed by reference to the constants that consume them so a rename cannot
-/// leave this behind.
+/// Per-read configs without the `hoodie.read.` prefix. A key missing here goes to the table
+/// properties, and the reader silently sees it as unset.
 const READER_CONFIG_KEYS: [&str; 5] = [
     spillable_map::CONFIG_MERGE_MAX_SIZE,
     spillable_map::CONFIG_MAX_PEAK_MEMORY,
@@ -153,12 +126,8 @@ const READER_CONFIG_KEYS: [&str; 5] = [
     CONFIG_MERGE_TYPE,
 ];
 
-/// Split the merged config bag into the table's own properties and the
-/// per-read overrides, so the merge code can tell one from the other.
-///
-/// Anything belonging to neither is dropped rather than swept into the table
-/// properties: a reader has no way to tell a swept-in crate config from
-/// something the table actually declared.
+/// Split the merged configs into the table's own properties and the per-read overrides.
+/// A key that is neither is dropped.
 fn partition_configs(
     hudi_configs: &HudiConfigs,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -179,11 +148,8 @@ fn partition_configs(
     (table_config, reader_config)
 }
 
-/// Build the window bounding which instants the log scan admits.
-///
-/// Mirrors the bounds file group reader version 1 applies, so a version 2 read
-/// sees the same log blocks: exclusive at the start, inclusive at the pinned
-/// commit.
+/// The instants that the log scan admits: exclusive at the start, inclusive at the end.
+/// Must match `FileGroupReader::create_instant_range_for_log_file_scan`.
 fn resolve_instant_range(hudi_configs: &HudiConfigs) -> Result<InstantRange> {
     let timezone: String = hudi_configs
         .get_or_default(HudiTableConfig::TimelineTimezone)
@@ -204,12 +170,8 @@ fn resolve_instant_range(hudi_configs: &HudiConfigs) -> Result<InstantRange> {
     ))
 }
 
-/// Whether this read should match log records to base rows by position.
-///
-/// Read strictly rather than through `get_or_default`, which falls back to the
-/// default when a value fails to parse: a typo would silently merge by key and
-/// return rows that look ordinary, which is exactly what this setting exists to
-/// change.
+/// Whether to match log records to base rows by position. A value that does not parse is an
+/// error, because falling back to the default would silently merge by key.
 fn resolve_use_record_position(hudi_configs: &HudiConfigs) -> Result<bool> {
     Ok(hudi_configs
         .try_get(HudiReadConfig::MergeUseRecordPositions)?
@@ -217,12 +179,7 @@ fn resolve_use_record_position(hudi_configs: &HudiConfigs) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Keys Hudi writes the merge inputs under. None is modelled as a
-/// [`HudiTableConfig`] — this crate does not otherwise read them.
-/// Both spellings of the strategy id, newest first. Table version 8 renamed it;
-/// a pre-v8 table — the only kind that reaches the inference without stating a
-/// merge mode — writes the older one, so reading only the new key means the
-/// strategy is always empty for exactly the tables it exists to serve.
+/// Both spellings of the merge strategy id, newest first. Tables below version 8 write the older.
 pub(crate) const RECORD_MERGE_STRATEGY_ID_KEYS: [&str; 2] = [
     "hoodie.record.merge.strategy.id",
     "hoodie.compaction.record.merger.strategy",
@@ -292,17 +249,8 @@ fn mode_from_strategy_id(strategy_id: &str) -> Option<InferredMode> {
     }
 }
 
-/// Work out how a table that predates `hoodie.record.merge.mode` merges.
-///
-/// Mirrors Java's `HoodieTableConfig.inferMergingConfigsForPreV9Table`, which is
-/// what the engine integrations call for the same tables:
-///
-/// - nothing set at all → the ordering field decides. A table with one orders by
-///   event time; a table without one orders by commit time.
-/// - a payload class or a strategy id → the mode each implies, and anything not
-///   built in is a merger of the table's own.
-/// - from table version 8 the strategy id is authoritative; before that the
-///   payload class is.
+/// The merge mode of a table that does not state one. Mirrors Java's
+/// `HoodieTableConfig.inferMergingConfigsForPreV9Table`.
 fn infer_merge_mode(hudi_configs: &HudiConfigs) -> Result<InferredMode> {
     let options = hudi_configs.as_options();
     let payload_class = PAYLOAD_CLASS_KEYS
@@ -374,20 +322,14 @@ fn infer_merge_mode(hudi_configs: &HudiConfigs) -> Result<InferredMode> {
     })
 }
 
-/// How this table merges records.
-///
-/// A table from version 9 on states it outright. Older ones are inferred the way
-/// Java infers them, from the payload class, the merge strategy id, and finally
-/// whether an ordering field is set.
+/// How this table merges records: the mode it states, or else the one [`infer_merge_mode`] finds.
 pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode> {
     if let Some(mode) = hudi_configs.as_options().get(RECORD_MERGE_MODE) {
         log::debug!("merge mode {mode}: stated by the table");
         return match mode.to_ascii_uppercase().as_str() {
             "COMMIT_TIME_ORDERING" => Ok(MergeMode::CommitTimeOrdering),
             "EVENT_TIME_ORDERING" => Ok(MergeMode::EventTimeOrdering),
-            // A CUSTOM table is served only when its payload class names a merger
-            // this crate implements. The strategy id cannot make this call: every
-            // payload-based custom table carries the same all-zeros sentinel.
+            // The strategy id cannot decide: every payload-based table has the same all-zeros id.
             "CUSTOM" if resolve_custom_merger(&hudi_configs.as_options()).is_some() => {
                 Ok(MergeMode::Custom)
             }
@@ -402,14 +344,8 @@ pub(crate) fn resolve_merge_mode(hudi_configs: &HudiConfigs) -> Result<MergeMode
     match infer_merge_mode(hudi_configs)? {
         InferredMode::CommitTime => Ok(MergeMode::CommitTimeOrdering),
         InferredMode::EventTime => Ok(MergeMode::EventTimeOrdering),
-        // A table with its own merger cannot be reproduced by merging on key and
-        // ordering value alone. Engines that know better — gluten remaps a
-        // Debezium payload to event-time ordering, having injected the delete
-        // marker its merge needs) says so by setting the merge mode outright,
-        // which is handled above. Inferring the same thing here would read such
-        // a table without those configs and drop its deletes silently.
-        // A payload this crate implements a merger for is reproducible, so it is
-        // served rather than refused. Anything else keeps the refusal.
+        // Served only when the payload class has a merger here. Merging by an ordering instead
+        // would drop deletes silently.
         InferredMode::Custom if resolve_custom_merger(&hudi_configs.as_options()).is_some() => {
             Ok(MergeMode::Custom)
         }
@@ -432,9 +368,7 @@ mod tests {
     use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
     use std::sync::Arc;
 
-    /// Configs with just enough set for the resolver to succeed. Includes an
-    /// ordering field so the table derives `overwrite_with_latest` rather than
-    /// the append-only fallback exercised in its own tests below.
+    /// The least that the resolver needs, plus an ordering field.
     fn minimal_configs() -> Vec<(String, String)> {
         vec![
             (
@@ -461,16 +395,8 @@ mod tests {
         )
     }
 
-    /// [`resolve_instant_range`] deliberately reproduces the bounds version 1
-    /// file group reader computes, so that a read through either path admits
-    /// the same log blocks. Nothing but this test enforces that: the two live
-    /// in different modules and neither calls the other, so an edit to one
-    /// would otherwise drift silently.
-    ///
-    /// Compares the `Debug` rendering rather than the fields because
-    /// `InstantRange`'s fields are private — which also means a field added to
-    /// the struct is covered here for free, instead of being silently skipped
-    /// by an explicit field-by-field comparison.
+    /// The two versions build their bounds separately, and only this test keeps them equal. It
+    /// compares `Debug` output because the fields of `InstantRange` are private.
     #[test]
     fn instant_range_matches_file_group_reader_version_one() {
         let mut options = minimal_configs();
@@ -507,9 +433,6 @@ mod tests {
         assert_eq!(ctx.table_path, "file:///tmp/t");
     }
 
-    /// Regression test: a slice with no log files consults no merger, so a merge
-    /// mode this reader cannot serve must not refuse it:
-    /// `version_two_unsupported_reason` deliberately serves such reads.
     #[test]
     fn resolves_a_base_only_slice_of_a_custom_merge_table() {
         let mut options = minimal_configs();
@@ -604,9 +527,6 @@ mod tests {
         assert_eq!(ctx.base_file_format, BaseFileFormatValue::Parquet.as_ref());
     }
 
-    /// Regression test: the format came from config alone, so a base file whose
-    /// format only its extension names was resolved as parquet and opened with
-    /// the parquet reader, which fails on the footer.
     #[test]
     fn resolves_base_file_format_from_the_path_when_the_table_names_none() {
         let configs = HudiConfigs::new(minimal_configs());
@@ -634,14 +554,7 @@ mod tests {
         }
     }
 
-    /// An explicit format outranks the extension, which is what
-    /// `resolve_from_configs` promises and what the fallback gate in
-    /// `FileGroupReader` assumes when it makes the same call.
-    ///
-    /// The configured format is `hfile`, not `parquet`: parquet is also the
-    /// default and also what a path resolution failure falls back to, so a
-    /// parquet expectation here would pass even if the config were ignored
-    /// entirely. `hfile` can only come from the config.
+    /// The configured format is `hfile`: parquet is also the default and would prove nothing.
     #[test]
     fn an_explicit_base_file_format_outranks_the_path() {
         let mut options = minimal_configs();
@@ -682,18 +595,7 @@ mod tests {
         );
     }
 
-    /// Regression test: every per-read key Hudi spells without the `hoodie.read.`
-    /// prefix must still reach the reader config.
-    ///
-    /// The split used to key on that prefix alone, so the merge budget, the
-    /// spill directory, the hard memory cap and the merge type all landed in the
-    /// table properties and read as unset — the memory limits were unreachable
-    /// from configuration, and `skip_merge` was undetected so an unmerged read
-    /// silently returned merged output instead of the unsupported-mode error.
-    ///
-    /// This asserts through `resolve_reader_context` on purpose: the buffer tests
-    /// insert straight into `hoodie_reader_config`, which proves the map honors
-    /// the key but not that the key ever arrives.
+    /// Goes through `resolve_reader_context` to show that each key reaches the reader config.
     #[test]
     fn routes_the_non_read_prefixed_per_read_keys_to_the_reader_config() {
         let mut options = minimal_configs();
@@ -735,9 +637,6 @@ mod tests {
         assert_eq!(spill.max_peak_in_memory_size, Some(209715200));
     }
 
-    /// The reader is handed the table's own configs and the per-read overrides
-    /// as separate maps, so a read config can never be mistaken for a table
-    /// property (or vice versa) once it reaches the merge code.
     #[test]
     fn separates_table_configs_from_read_configs() {
         let configs = HudiConfigs::new(minimal_configs());
@@ -767,11 +666,6 @@ mod tests {
         );
     }
 
-    /// Neither map is a catch-all. Configs that steer this crate's own behavior
-    /// are not table properties and are not per-read overrides, so they belong
-    /// in neither — sweeping them into the table properties would leave a
-    /// reader unable to tell them from something the table declared about
-    /// itself.
     #[test]
     fn drops_configs_that_are_neither_table_nor_read() {
         let crate_configs = [
@@ -824,9 +718,6 @@ mod tests {
         assert!(ctx.should_merge_use_record_position);
     }
 
-    /// A value that is not a boolean fails the read rather than falling back to
-    /// the default — a typo would otherwise merge by key and return rows that
-    /// look ordinary, which is the one outcome this setting exists to change.
     #[test]
     fn rejects_a_non_boolean_position_merge_setting() {
         let mut options = minimal_configs();
@@ -845,9 +736,6 @@ mod tests {
         );
     }
 
-    /// Defaults chosen to match what version 1 returns today: deletes
-    /// are applied but never emitted, output keeps merge order, and only
-    /// completed instants are read.
     #[test]
     fn defaults_reader_parameters_to_version_one_behavior() {
         let params = ReaderParameters::default();
@@ -857,10 +745,6 @@ mod tests {
         assert!(!params.allow_inflight_instants);
     }
 
-    /// An ordering field and nothing else resolves to event-time ordering,
-    /// through the whole `resolve_reader_context` build rather than through
-    /// `infer_merge_mode` alone — the payload-class and strategy-id mappings are
-    /// `infers_the_mode_java_infers`'s job, and this config sets neither.
     #[test]
     fn resolves_event_time_ordering_from_an_ordering_field() {
         let configs = HudiConfigs::new(minimal_configs());
@@ -870,13 +754,6 @@ mod tests {
         assert_eq!(ctx.merge_mode, MergeMode::EventTimeOrdering.as_ref());
     }
 
-    /// With nothing else set, the ordering field decides — and its absence
-    /// means commit-time ordering, not "cannot merge".
-    ///
-    /// This is the case that refused every v6 table: the strategy this crate
-    /// used to derive has no counterpart in Hudi's merge modes, and the reader
-    /// rejected it. Java infers commit-time ordering here, which is a table this
-    /// reader can serve.
     #[test]
     fn infers_commit_time_ordering_without_an_ordering_field() {
         let configs = configs_without(HudiTableConfig::OrderingFields.as_ref());
@@ -887,8 +764,6 @@ mod tests {
     }
 
     /// Whether meta fields are populated says nothing about how records merge.
-    /// A virtual-key table with an ordering field is ordered by event time like
-    /// any other.
     #[test]
     fn infers_event_time_ordering_for_a_virtual_key_table() {
         let mut options = minimal_configs();
@@ -1012,12 +887,7 @@ mod tests {
         }
     }
 
-    /// A real table this reader used to refuse now resolves.
-    ///
-    /// Its meta fields are off, which the previous rule read as "append only" —
-    /// a strategy with no merge-mode counterpart, so the read was rejected.
-    /// Nothing about meta fields says how records merge; its payload class does,
-    /// and it says commit-time ordering.
+    /// The payload class of this table implies commit-time ordering.
     #[tokio::test]
     async fn resolves_a_v6_table_that_was_refused_before() {
         use hudi_test::SampleTable;
@@ -1035,9 +905,6 @@ mod tests {
         assert_eq!(ctx.merge_mode, MergeMode::CommitTimeOrdering.as_ref());
     }
 
-    /// A table with its own merger is refused rather than merged as if it had
-    /// none. An engine that knows the merge is reproducible says so by setting
-    /// the mode outright, which is read before any of this runs.
     #[test]
     fn refuses_a_table_with_its_own_merger() {
         let mut options = minimal_configs();

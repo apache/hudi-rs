@@ -18,14 +18,8 @@
  */
 
 //! Mirrors `org.apache.hudi.common.table.read.ReaderParameters`.
-//!
-//! Pure query-object holding the four boolean flags that control how the
-//! file group reader behaves.
 
-/// Configuration flags for the file group reader.
-///
-/// These are extracted from the reader context and drive the buffer
-/// selection logic in [`super::buffer::loader::DefaultFileGroupRecordBufferLoader`].
+/// How the file group reader behaves for one read.
 #[derive(Debug, Clone, Default)]
 pub struct ReaderParameters {
     /// Whether to use record positions for merging (position-based merge).

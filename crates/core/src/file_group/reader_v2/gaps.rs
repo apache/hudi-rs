@@ -16,25 +16,13 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-//! Behaviors this reader does not reproduce, and what a read does about them.
-//!
-//! Two kinds. Most are **refused**: a table that needs one gets an error naming
-//! it, so nothing silently returns the wrong rows. A few are **quietly not
-//! done** — the read succeeds and differs from what another reader would return.
-//! Those are the dangerous ones, and the reason this module exists: each is
-//! reported when a read touches it, so the difference is visible rather than
-//! discovered later.
-//!
-//! Keep this list current. A gap that is closed should lose its entry, and a new
-//! one should gain a test asserting how it is handled.
+//! Reads that succeed but may differ from what another reader returns. Each is logged as a
+//! warning. A read that this reader cannot serve is an error and does not belong here.
 
 use crate::file_group::reader_v2::reader_context::ReaderContext;
 use crate::file_group::reader_v2::reader_parameters::ReaderParameters;
 
-/// A reader whose behavior this one is being compared against.
-///
-/// All three are named even while only one is in use, so that an entry added
-/// later picks its comparison target rather than inventing one.
+/// A reader whose behavior this one is compared with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComparedWith {
     /// Hudi's own reader.
@@ -56,20 +44,10 @@ pub(crate) enum ComparedWith {
 /// Something another reader does that this one does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gap {
-    /// A slice this reader cannot merge by record position even though the read
-    /// asked for it — the base file's instant could not be read from its name,
-    /// or its format is not parquet. Hudi's reader is handed the instant by the
-    /// file slice and never has to decline. Merging by key instead returns the
-    /// same rows unless the file group holds duplicate record keys.
+    /// The read asked for a merge by position, and this slice is merged by record key instead.
     PositionBasedMergeDeclined,
-    /// A read that *started* merging by record position gave it up partway
-    /// through, because a log block's positions were not usable — its
-    /// base-file-instant header named a different base file, or its bitmap was
-    /// empty. Everything from that block on is merged by record key.
-    ///
-    /// Reported separately from [`Self::PositionBasedMergeDeclined`] because the
-    /// cause is in the data rather than in the read's setup, and because it
-    /// happens after the read has been accepted: the setup gate saw nothing wrong.
+    /// A merge by position went over to record keys during the scan, because a log block had no
+    /// usable positions.
     PositionBasedMergeAbandonedMidScan,
 }
 
@@ -80,9 +58,7 @@ impl Gap {
             // Version 1 has no position-based merge at all, so it is not the
             // reader this is measured against.
             Gap::PositionBasedMergeDeclined => ComparedWith::Jvm,
-            // Hudi's reader falls back the same way, so the rows agree with it.
-            // Reported anyway: the read no longer does what it was asked to, and
-            // on a file group with duplicate keys that changes the answer.
+            // Hudi's reader falls back too. Reported because repeated keys change the rows.
             Gap::PositionBasedMergeAbandonedMidScan => ComparedWith::Jvm,
         }
     }
@@ -104,16 +80,8 @@ impl Gap {
     }
 }
 
-/// Report every gap this read runs into.
-///
-/// Called once per read, *after* the log scan — early enough to precede the rows,
-/// late enough to see what the scan actually did. Only gaps that are *silently*
-/// not done belong here; anything refused already says so through its error.
-///
-/// `chose_position_merge` is the reader's setup decision for this slice, and
-/// `still_merging_by_position` is whether the scan was still doing it at the end.
-/// The difference between the two is what separates declining up front from
-/// giving up partway through.
+/// Log a warning for every gap of this read. Called after the log scan, where a merge by position
+/// can end: chosen at the start, but not still in use.
 pub(crate) fn report_for_read(
     context: &ReaderContext,
     parameters: &ReaderParameters,
@@ -193,9 +161,6 @@ mod tests {
         assert!(gaps.is_empty());
     }
 
-    /// Asking and being declined is reported, because the read still succeeds
-    /// and returns something Hudi's reader would not on a file group with
-    /// duplicate keys.
     #[test]
     fn test_declining_to_merge_by_position_is_reported() {
         let gaps = applicable(&mor_context(), &asked_for_positions(), false, false);
@@ -217,10 +182,6 @@ mod tests {
         assert_eq!(gaps, vec![Gap::PositionBasedMergeDeclined]);
     }
 
-    /// Choosing position merge and then abandoning it partway through is its own
-    /// report: the setup gate saw nothing wrong, so the earlier
-    /// `PositionBasedMergeDeclined` entry never fires — which is how a read that
-    /// silently stopped doing what it was asked went unreported.
     #[test]
     fn test_abandoning_position_merge_mid_scan_is_reported() {
         let gaps = applicable(&mor_context(), &asked_for_positions(), true, false);
@@ -233,9 +194,6 @@ mod tests {
         );
     }
 
-    /// A slice with no log files has nothing to merge, so neither strategy can
-    /// win — reporting there would fire on every base-only read of a table
-    /// configured for position merge.
     #[test]
     fn test_a_slice_with_no_log_files_is_not_reported() {
         let gaps = applicable(

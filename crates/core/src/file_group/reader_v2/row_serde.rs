@@ -17,18 +17,8 @@
  * under the License.
  */
 
-//! Arrow IPC serialization for spilled records.
-//!
-//! These are the primitives the spill path uses to move a `RecordBatch` to disk
-//! and back. They are pure functions over Arrow values — they read no reader
-//! state — so they live here rather than on
-//! [`RecordContext`](super::record_context::RecordContext), which is what
-//! Java's `RecordContext.toBinaryRow` / `seal` correspond to.
-//!
-//! Keeping them separate also keeps the module graph acyclic: `buffered_record`
-//! and the spill map need these functions, `record_context` needs
-//! `buffered_record`, and routing the first two through `record_context` would
-//! close a cycle.
+//! Arrow IPC serialization for spilled records: pure functions over Arrow values, kept apart
+//! from `RecordContext` because they need no reader state.
 
 use crate::Result;
 use crate::error::CoreError;
@@ -38,26 +28,13 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use std::io::Cursor;
 
-/// Convert an engine record to binary format. **Spill-only.**
-///
-/// Mirrors Java's `RecordContext.toBinaryRow(HoodieSchema, T)`.
-///
-/// For Spark: converts `InternalRow` -> `UnsafeRow` (compact off-heap binary).
-/// For Arrow: serializes `RecordBatch` -> Arrow IPC stream bytes.
-///
-/// As of A2 this is NOT called on the in-memory merge hot path (the merge map
-/// holds zero-copy [`RecordPayload::BatchRef`](super::buffered_record::RecordPayload::BatchRef)
-/// entries). It is retained as the spill serialization primitive that A1's
-/// `SpillableRecordMap` consumes when an entry is evicted to disk.
+/// Serialize a batch as a self-describing IPC stream, for a batch that
+/// [`to_binary_row_body`] cannot encode.
 pub fn to_binary_row(_schema: &SchemaRef, record: &RecordBatch) -> Vec<u8> {
     let mut buf = Vec::new();
     {
-        // INVARIANT (not reachable-by-input): the writer is an in-memory
-        // `Vec<u8>` whose `io::Write` impl is infallible, and `record` is an
-        // already-validated Arrow batch produced by this reader's own decode
-        // path. An IPC encode failure here would mean an internal bug
-        // (a malformed batch we constructed), not bad external input — so a
-        // panic is the correct signal rather than a `CoreError`.
+        // A failure here is an internal bug: the `Vec` writer cannot fail, and `record` comes
+        // from this reader's own decoder.
         let mut writer =
             StreamWriter::try_new(&mut buf, &record.schema()).expect("IPC writer creation");
         writer.write(record).expect("IPC write");
@@ -66,16 +43,8 @@ pub fn to_binary_row(_schema: &SchemaRef, record: &RecordBatch) -> Vec<u8> {
     buf
 }
 
-/// Encode JUST the record-batch body (Arrow IPC RecordBatch message + buffers)
-/// WITHOUT the schema. The schema is identical for every record in a file
-/// group's spill map, so the map caches it once out-of-band and supplies it at
-/// decode time ([`from_binary_body`]). This drops the per-record schema framing
-/// that [`to_binary_row`] re-serializes into every blob (the dominant B5 spill
-/// cost).
-///
-/// Returns `None` if the batch carries dictionaries (they would need their own
-/// out-of-band messages) — the caller then falls back to the self-describing
-/// [`to_binary_row`]. Blob layout: `[u32 LE ipc_message_len][ipc_message][arrow_data]`.
+/// Encode the record batch without its schema, as `[u32 LE ipc_message_len][ipc_message]
+/// [arrow_data]`. Returns `None` if that fails or the batch has dictionary columns.
 pub fn to_binary_row_body(record: &RecordBatch) -> Option<Vec<u8>> {
     let generator = arrow_ipc::writer::IpcDataGenerator {};
     let mut dict_tracker = arrow_ipc::writer::DictionaryTracker::new(false);
@@ -131,11 +100,7 @@ pub fn from_binary_body(bytes: &[u8], schema: SchemaRef) -> Result<RecordBatch> 
     })
 }
 
-/// Seal the binary record to ensure data referenced in memory does not change.
-///
-/// Mirrors Java's `RecordContext.seal(T)`. For Spark it calls
-/// `UnsafeRow.copy()` to make the row self-contained; for Arrow it is a no-op,
-/// since IPC bytes are already self-contained (owned `Vec<u8>`).
+/// Mirrors Java's `RecordContext#seal`. A no-op, because IPC bytes are already owned.
 #[expect(
     dead_code,
     reason = "Java's `RecordContext.seal`, which copies an engine row before it is buffered; Arrow IPC bytes are already owned, so the merge has nothing to seal"
@@ -144,14 +109,7 @@ pub fn seal(bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// Deserialize binary IPC bytes back to a RecordBatch. **Spill-only.**
-///
-/// This is the Rust-specific "unwrap" counterpart to [`to_binary_row`].
-/// In Java, unwrapping is implicit because `UnsafeRow` IS an `InternalRow`.
-/// In Rust/Arrow, we must explicitly deserialize IPC bytes back to `RecordBatch`.
-///
-/// As of A2 this is not used on the in-memory path; it is retained for A1's
-/// spill reload path (reading an entry back from disk).
+/// Read back a batch written by [`to_binary_row`].
 pub fn from_binary(bytes: &[u8]) -> Result<RecordBatch> {
     let cursor = Cursor::new(bytes);
     let mut reader = StreamReader::try_new(cursor, None)
@@ -208,9 +166,7 @@ mod tests {
         );
     }
 
-    /// The body-only encoding carries no schema, so it only round-trips when the
-    /// caller supplies the same schema it was written with. Nothing asserted this
-    /// directly before — the pair was only exercised through the spill map.
+    /// The body carries no schema, so decoding needs the schema it was written with.
     #[test]
     fn test_to_binary_row_body_and_from_binary_body_roundtrip() {
         let batch = make_test_batch();

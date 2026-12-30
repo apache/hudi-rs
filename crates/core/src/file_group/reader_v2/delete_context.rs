@@ -17,12 +17,8 @@
  * under the License.
  */
 
+//! How a read recognizes delete records, from the table config and the schemas.
 //! Mirrors `org.apache.hudi.common.table.read.DeleteContext`.
-//!
-//! Knows how to detect delete operations from schema metadata and
-//! table properties. Constructed in two phases:
-//! 1. `new(properties, table_schema)` — in the schema handler
-//! 2. `with_reader_schema(reader_schema)` — in the record buffer
 
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
@@ -30,24 +26,11 @@ use std::collections::HashMap;
 
 use crate::config::error::{ConfigError, Result as ConfigResult};
 
-/// Context for detecting delete records in the merge pipeline.
-///
-/// Built from table properties and schema. Tells the buffer
-/// "how do I detect a delete in a record?"
-///
-/// ## Java counterpart
-/// `org.apache.hudi.common.table.read.DeleteContext`
-///
-/// ## Two-phase construction (mirrors Java)
-/// - Phase 1: `new(props, table_schema)` — created in `FileGroupReaderSchemaHandler`
-///   Sets `custom_delete_marker` and `has_built_in_delete_field` from props + tableSchema.
-/// - Phase 2: `with_reader_schema(schema)` — called in `FileGroupRecordBuffer`
-///   Sets `reader_schema` and computes `hoodie_operation_pos` from the reader schema.
+/// How to detect a delete in a record. [`Self::new`] reads the table config and table schema,
+/// then [`Self::with_reader_schema`] completes it from the reader schema.
 #[derive(Debug, Clone)]
 pub struct DeleteContext {
-    /// Custom delete marker key-value pair, if configured.
-    /// When set, a record is considered deleted if it contains this key-value.
-    /// Sourced from `DELETE_KEY` and `DELETE_MARKER` table properties.
+    /// The field and value that mark a record as deleted, when the table config sets them.
     pub custom_delete_marker: Option<(String, String)>,
 
     /// Whether the schema has a built-in delete field (`_hoodie_is_deleted`).
@@ -68,23 +51,19 @@ const DELETE_KEY_PROP: &str = "hoodie.payload.delete.field";
 /// Mirrors Java's `DefaultHoodieRecordPayload.DELETE_MARKER`.
 const DELETE_MARKER_PROP: &str = "hoodie.payload.delete.marker";
 
-/// Prefix under which the delete key/marker are persisted in the table config.
-/// Mirrors Java's `HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX`;
-/// `HoodieTableConfig.getTableMergeProperties()` extracts keys with this prefix
-/// (stripping it) into the reader's merge properties.
+/// Prefix the table config stores merge properties under.
+/// Mirrors Java's `HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX`.
 const RECORD_MERGE_PROPERTY_PREFIX: &str = "hoodie.record.merge.property.";
 
-/// Table config key for the table version (Java `HoodieTableConfig.VERSION`). Below
-/// version NINE, legacy payload classes have their delete key/marker synthesized in
-/// `getTableMergeProperties()` rather than stored as properties.
+/// Table version. Below NINE, a legacy payload class implies its delete key and marker.
 const TABLE_VERSION_KEY: &str = "hoodie.table.version";
 
 /// First table version (Java `HoodieTableVersion.NINE`) that persists legacy-payload
 /// merge properties directly, so no payload-class synthesis is needed at or above it.
 const MERGE_PROPS_SYNTHESIS_MAX_TABLE_VERSION: i32 = 9;
 
-/// Payload-class config keys, checked in Java `HoodieRecordPayload.getPayloadClassName`
-/// order (write class, then persisted table-config classes).
+/// Payload-class config keys in lookup order: the two that Java's
+/// `HoodieRecordPayload.getPayloadClassName` reads, then the legacy key.
 const PAYLOAD_CLASS_KEYS: [&str; 3] = [
     "hoodie.compaction.payload.class",
     "hoodie.datasource.write.payload.class",
@@ -92,15 +71,8 @@ const PAYLOAD_CLASS_KEYS: [&str; 3] = [
 ];
 
 impl DeleteContext {
-    /// Phase 1: Create a `DeleteContext` from table properties and table schema.
-    ///
-    /// Mirrors Java's `new DeleteContext(Properties props, Schema tableSchema)`.
-    /// - Extracts custom delete marker from properties (DELETE_KEY, DELETE_MARKER).
-    /// - Checks if `_hoodie_is_deleted` field exists in the table schema.
-    /// - `hoodie_operation_pos` is NOT set here (set in `with_reader_schema`).
-    ///
-    /// Fails when only half of the custom delete marker is configured; see
-    /// [`Self::get_custom_delete_marker`].
+    /// Phase 1: `hoodie_operation_pos` stays `None` until [`Self::with_reader_schema`]. Fails when
+    /// only half of the custom delete marker is set, see [`Self::get_custom_delete_marker`].
     pub fn new(props: &HashMap<String, String>, table_schema: &SchemaRef) -> ConfigResult<Self> {
         let custom_delete_marker = Self::get_custom_delete_marker(props)?;
         let has_built_in_delete_field = table_schema
@@ -115,14 +87,7 @@ impl DeleteContext {
         })
     }
 
-    /// Create a `DeleteContext` from table properties only (no schema yet).
-    ///
-    /// Used at buffer construction time when the reader schema is not yet
-    /// available. Uses conservative defaults for schema-dependent fields
-    /// (`has_built_in_delete_field = true`) so that delete detection falls
-    /// through to runtime column lookups rather than skipping checks.
-    ///
-    /// Call `with_reader_schema()` later to provide actual schema info.
+    /// Phase 1 for a read that has no table schema.
     pub fn from_props(props: &HashMap<String, String>) -> ConfigResult<Self> {
         let custom_delete_marker = Self::get_custom_delete_marker(props)?;
         Ok(Self {
@@ -135,11 +100,7 @@ impl DeleteContext {
         })
     }
 
-    /// Phase 2: Enrich with the reader schema.
-    ///
-    /// Mirrors Java's `DeleteContext.withReaderSchema(Schema readerSchema)`.
-    /// Sets `reader_schema` and computes `hoodie_operation_pos` and
-    /// `has_built_in_delete_field` from it.
+    /// Phase 2: locate `_hoodie_operation` and `_hoodie_is_deleted` in the reader schema.
     pub fn with_reader_schema(mut self, schema: SchemaRef) -> Self {
         self.has_built_in_delete_field = schema.column_with_name("_hoodie_is_deleted").is_some();
         self.hoodie_operation_pos = schema
@@ -149,24 +110,8 @@ impl DeleteContext {
         self
     }
 
-    /// Extract the custom delete marker key-value from the table properties.
-    ///
-    /// Mirrors Java's `DeleteContext.getCustomDeleteMarkerKeyValue(Properties)` where
-    /// the properties are `HoodieTableConfig.getTableMergeProperties()`. hudi-rs
-    /// receives the RAW table config, so it must reproduce that method:
-    /// 1. The delete key/marker are persisted under the
-    ///    [`RECORD_MERGE_PROPERTY_PREFIX`] (e.g. a v9 `DefaultHoodieRecordPayload`
-    ///    table sets `hoodie.record.merge.property.hoodie.payload.delete.field`). The
-    ///    non-prefixed form is also accepted in case a caller already stripped it.
-    /// 2. For a table below version NINE, the delete key/marker for the legacy
-    ///    `AWSDmsAvroPayload` / `MySqlDebeziumAvroPayload` / `PostgresDebeziumAvroPayload`
-    ///    payloads are SYNTHESIZED from the payload class (they are not stored).
-    ///
-    /// Both the key and marker must be present and non-empty. When only one of
-    /// them resolves and no legacy payload supplies the pair, this fails with
-    /// [`ConfigError::InvalidValue`], as Java's
-    /// `Either custom delete key or marker is not specified` does: ignoring the
-    /// half config would leave the rows meant as deletes visible.
+    /// The custom delete key and marker of a raw table config, or `None` when neither is set.
+    /// Half a pair is an error: ignoring it would leave rows meant as deletes visible.
     pub(crate) fn get_custom_delete_marker(
         props: &HashMap<String, String>,
     ) -> ConfigResult<Option<(String, String)>> {
@@ -198,10 +143,8 @@ impl DeleteContext {
         )))
     }
 
-    /// Synthesize the delete key/marker from the payload class for tables below
-    /// version NINE, mirroring Java `HoodieTableConfig.getTableMergeProperties()`.
-    /// Returns `None` for version >= NINE (properties are persisted, not synthesized),
-    /// an unparseable version, or a payload class without a legacy delete convention.
+    /// The delete key and marker that a legacy payload class implies below table version NINE.
+    /// Mirrors Java's `HoodieTableConfig.getTableMergeProperties`.
     fn synthesize_legacy_delete_marker(
         props: &HashMap<String, String>,
     ) -> Option<(String, String)> {
@@ -227,10 +170,8 @@ impl DeleteContext {
     }
 }
 
-/// The batch's `_hoodie_is_deleted` column, when it is a boolean and the
-/// context reads it. A context whose reader schema has no such field ignores
-/// one a log block carries. The record map and the vectorized position merge
-/// both decide built-in deletes here, so they cannot disagree.
+/// The boolean `_hoodie_is_deleted` column, or `None` when the context's reader schema lacks it.
+/// The record map and the position merge both decide built-in deletes here, so they agree.
 pub(crate) fn built_in_delete_column<'a>(
     batch: &'a RecordBatch,
     context: Option<&DeleteContext>,
@@ -257,14 +198,7 @@ mod tests {
         ]))
     }
 
-    /// G-D: the custom delete marker MUST be read under the Java property keys
-    /// (`hoodie.payload.delete.field` / `.marker`, persisted under the
-    /// `hoodie.record.merge.property.` prefix) — NOT the non-existent
-    /// `hoodie.datasource.write.payload.delete.*` keys hudi-rs used before. A record
-    /// whose marker field equals the marker value is then a delete.
-    ///
-    /// Discriminating: with the old (wrong) keys, the same config produced NO custom
-    /// delete marker, so the marked record was NOT detected as a delete.
+    /// The keys are Java's, with or without the `hoodie.record.merge.property.` prefix.
     #[test]
     fn test_custom_delete_marker_read_under_java_keys() {
         let props = HashMap::from([
@@ -316,9 +250,6 @@ mod tests {
         );
     }
 
-    /// G-D: for a table below version NINE, a legacy payload's delete key/marker are
-    /// SYNTHESIZED from the payload class (mirrors Java `getTableMergeProperties`).
-    /// At/above version NINE they are persisted, not synthesized.
     #[test]
     fn test_legacy_payload_delete_marker_synthesis() {
         let aws_v6 = HashMap::from([
@@ -368,9 +299,7 @@ mod tests {
         );
     }
 
-    /// Only one half of the custom delete marker configured is a config error,
-    /// as Java's `Either custom delete key or marker is not specified`. A legacy
-    /// payload that supplies the pair is not.
+    /// Half a pair is accepted only when a legacy payload class supplies the whole pair.
     #[test]
     fn test_get_custom_delete_marker_half_config_is_refused() {
         let props = |pairs: &[(&str, &str)]| -> HashMap<String, String> {

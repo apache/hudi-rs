@@ -17,14 +17,8 @@
  * under the License.
  */
 
-//! Mirrors `org.apache.hudi.common.table.read.buffer.FileGroupRecordBuffer`.
-//!
-//! Common state for all record buffer variants. In Java this is an abstract class
-//! with fields for the records map (ExternalSpillableMap), merger, delete context,
-//! update processor, base file iterator, and total log records.
-//!
-//! In Rust, this is a struct used via composition by concrete implementations
-//! (e.g. `KeyBasedFileGroupRecordBuffer`).
+//! State shared by the record buffers. Mirrors Java's abstract class `FileGroupRecordBuffer`,
+//! as a struct that the buffers hold instead of a class that they extend.
 
 use crate::Result;
 use crate::file_group::reader_v2::buffer::spillable_map::{SpillDrainIter, SpillableRecordMap};
@@ -37,22 +31,8 @@ use arrow_schema::SchemaRef;
 use std::sync::Arc;
 use std::vec::IntoIter;
 
-/// Common state for all file group record buffer implementations.
-///
-/// Mirrors Java's `FileGroupRecordBuffer<T>` abstract class.
-///
-/// ## Key fields (matching Java):
-/// - `records` — Java's `ExternalSpillableMap<Serializable, BufferedRecord<T>>`
-///   (in Rust: [`SpillableRecordMap`] — size-tracked, RocksDB-spillable)
-/// - `buffered_record_merger` — for delta merge (log-vs-log) and final merge (base-vs-log)
-/// - `update_processor` — strategy for processing updates during merge iteration
-/// - `base_file_source` / `current_base_batch` / `base_row_idx` — lazy
-///   counterpart of Java's `baseFileIterator`, and used only by the row-wise
-///   legacy path (`has_next`/`next`/`merge_and_collect_with_stats`) and the
-///   tests that drive it. The batch-at-a-time merge the reader uses is handed
-///   each base batch by its caller and holds no source. The current batch is
-///   interned into an `Arc` so base records become zero-copy `BatchRef`s.
-/// - `next_record` — Java's `nextRecord` (the lookahead for has_next/next pattern)
+/// State shared by the record buffers: the buffered log records, the merger, and the base
+/// file source of the row-at-a-time merge.
 pub struct FileGroupRecordBuffer {
     /// The per-key records map. Mirrors Java's `ExternalSpillableMap`: keeps
     /// entries in memory until the merge budget is hit, then spills to RocksDB.
@@ -74,25 +54,10 @@ pub struct FileGroupRecordBuffer {
     pub update_processor: Box<dyn UpdateProcessor>,
 
     // ── Base file iteration state (lazy source + batch-ref) ──
-    /// Lazy base file source set by [`HoodieFileGroupRecordBuffer::set_base_file_source`].
-    /// `None` until log scan + base open has run, or for log-only file groups.
-    ///
-    /// A3 — the base file is pulled one parquet row-group at a
-    /// time from this `RecordBatchReader` instead of being eagerly collected
-    /// and concatenated into a `Vec<RecordBatch>`.
-    ///
-    /// Only the row-wise legacy path reads it — `has_next`/`next` and
-    /// `merge_and_collect_with_stats`, plus the tests that drive them. The
-    /// reader's own path merges a batch it is handed, so it sets nothing here.
+    /// Base file source of the row-at-a-time merge. The reader's own path leaves it `None`.
     pub base_file_source: Option<Box<dyn RecordBatchReader + Send>>,
 
-    /// The current base file batch being iterated, interned into a single
-    /// `Arc` when pulled from `base_file_source`. Held as `Arc<RecordBatch>`
-    /// so base records can become zero-copy
-    /// [`RecordPayload::BatchRef`](crate::file_group::reader_v2::buffered_record::RecordPayload::BatchRef)
-    /// views into the *streamed* batch rather than per-row clones during
-    /// the base-vs-log merge. The batch-pinning valve still applies: a streamed
-    /// batch stays alive only while a surviving `BatchRef` points into it.
+    /// The base batch being iterated. Base records refer to its rows, so they share this `Arc`.
     pub current_base_batch: Option<Arc<RecordBatch>>,
 
     /// Current row index within `current_base_batch`.
@@ -109,13 +74,8 @@ pub struct FileGroupRecordBuffer {
     /// Drain iterator for remaining log records (created lazily on first call to has_next_log_record).
     pub log_record_iter: Option<IntoIter<BufferedRecord>>,
 
-    /// Streaming drain iterator for the chunked log-only-insert flush
-    /// ([`drain_log_only_inserts`](super::HoodieFileGroupRecordBuffer::drain_log_only_inserts)).
-    /// Created lazily on the first drain call by moving `records` into a
-    /// [`SpillDrainIter`]; each drain call pulls one bounded (`DEFAULT_BATCH_SIZE`)
-    /// chunk from it. Distinct from `log_record_iter` (the eager `read()`-path
-    /// drain). Bounds drain-time memory to ~one output batch instead of
-    /// re-materializing the whole (possibly-spilled) map at once.
+    /// Chunked drain of the log-only records, made from `records` by the first
+    /// `drain_log_only_inserts` call. `log_record_iter` is the row-at-a-time counterpart.
     pub log_drain_iter: Option<SpillDrainIter>,
 
     // ── Stage timings (perf harness) ──────────────────────
@@ -167,11 +127,7 @@ impl FileGroupRecordBuffer {
         }
     }
 
-    /// Return the next merged buffered record.
-    ///
-    /// Mirrors Java's `next()`: take and return nextRecord. Named `take_next`
-    /// (not `next`) to avoid colliding with the `Iterator::next` contract, since
-    /// this type is not an iterator (it pairs with `has_next`).
+    /// Takes the next merged record. Not named `next`, because this type is not an `Iterator`.
     #[expect(
         dead_code,
         reason = "Java's `FileGroupRecordBuffer.next`; the key-based and position-based buffers both take `next_record` off the field directly"
@@ -180,12 +136,8 @@ impl FileGroupRecordBuffer {
         self.next_record.take()
     }
 
-    /// Merge a base record with its corresponding log record (if any).
-    ///
-    /// Mirrors Java's `hasNextBaseRecord(T baseRecord, BufferedRecord<T> logRecordInfo)`.
-    ///
-    /// If `log_record_info` is Some, does a final merge (base vs log).
-    /// If None, the base record is an insert (no log record for this key).
+    /// Merges a base record with its log record, or passes it through when there is none.
+    /// Mirrors Java's `hasNextBaseRecord(T, BufferedRecord<T>)`.
     pub fn has_next_base_record(
         &mut self,
         base_record: &BufferedRecord,
@@ -211,17 +163,11 @@ impl FileGroupRecordBuffer {
         Ok(true)
     }
 
-    /// Iterate remaining log records not consumed by base file iteration.
-    ///
-    /// Mirrors Java's `hasNextLogRecord()`. A `process_update` failure is
-    /// propagated as `Err`: swallowing it into `Ok(false)` would
-    /// silently truncate the merged output, mirroring Java's checked-exception
-    /// behavior on the `doHasNext` → `hasNext` chain.
+    /// Moves to the next log record that no base row matched. Mirrors Java's
+    /// `hasNextLogRecord()`. An error is returned, since `Ok(false)` would cut the output short.
     pub fn has_next_log_record(&mut self) -> Result<bool> {
         if self.log_record_iter.is_none() {
-            // Drain remaining records from the map (in-memory tier first, then
-            // any spilled disk tier — SpillableRecordMap::drain_iter order).
-            // `drain_iter` consumes the map, so swap in a fresh empty one.
+            // `drain_iter` consumes the map, so an empty one takes its place.
             let map = std::mem::take(&mut self.records);
             let remaining: Vec<BufferedRecord> = map.drain_iter().collect::<Result<Vec<_>>>()?;
             self.log_record_iter = Some(remaining.into_iter());
@@ -243,25 +189,8 @@ impl FileGroupRecordBuffer {
         Ok(false)
     }
 
-    /// Get the next base file row as a `(shared batch, row index)` pair and
-    /// advance the position. Pulls a fresh row-group from `base_file_source`
-    /// whenever `current_base_batch` is exhausted (or absent on first call).
-    ///
-    /// Lazy: pulls one parquet row-group at a time from the streaming source
-    /// rather than walking an eagerly collected `Vec<RecordBatch>`. Each
-    /// pulled batch is interned into a single
-    /// `Arc` so the returned `(Arc<RecordBatch>, row_idx)` lets the caller
-    /// build a zero-copy
-    /// [`RecordPayload::BatchRef`](crate::file_group::reader_v2::buffered_record::RecordPayload::BatchRef)
-    /// into the *streamed* batch instead of slicing/cloning a single-row
-    /// batch per base row. The interned `Arc` is the single mint point per
-    /// streamed batch, so `Arc::as_ptr` stays a valid compaction grouping key.
-    ///
-    /// # Errors
-    /// A source error mid-stream is **propagated** (not swallowed as
-    /// end-of-stream): returning `Ok(None)` on error would silently truncate the
-    /// base file and drop rows. The `Result` lets the surrounding `do_has_next`
-    /// surface it loudly.
+    /// Returns the next base row as its shared batch and row index, pulling a batch when needed.
+    /// A source error is returned and never treated as the end of the base.
     pub fn next_base_row(&mut self) -> Result<Option<(Arc<RecordBatch>, usize)>> {
         loop {
             // Slice + advance from the current batch if rows remain.
@@ -286,22 +215,13 @@ impl FileGroupRecordBuffer {
                     return Ok(None);
                 }
                 Some(Ok(batch)) => {
-                    // Intern the streamed row-group into one `Arc` (the
-                    // single mint point per base batch). BatchRefs built from
-                    // it share this `Arc`; it stays alive only while a
-                    // surviving ref pins it — the compaction valve applies.
+                    // The only place that wraps a base batch, so its `Arc` address identifies it.
                     self.current_base_batch = Some(Arc::new(batch));
                     self.base_row_idx = 0;
                     // Loop again to slice the first row of the new batch.
                 }
                 Some(Err(e)) => {
-                    // A mid-stream base source error must NOT be treated as
-                    // end-of-stream — silently ending iteration here would drop
-                    // the remaining base rows and truncate the read (silent data
-                    // loss). Release the source and propagate the error loudly so
-                    // the caller (`do_has_next`, `Result`-returning) surfaces it.
-                    // Matches the vectorized `next_merged_base_batch`, which
-                    // errors the same way.
+                    // Ending here without an error would drop the remaining base rows.
                     self.current_base_batch = None;
                     self.base_file_source = None;
                     return Err(crate::error::CoreError::ReadFileSliceError(format!(
@@ -436,13 +356,7 @@ mod tests {
         buffer
     }
 
-    /// `next_base_row` lazily pulls a multi-row-group base source one
-    /// row-group at a time, returning a `(Arc<RecordBatch>, row_idx)` into the
-    /// *streamed* batch (zero-copy). Every row of a given row-group shares
-    /// ONE `Arc` (the per-batch intern point → stable `Arc::as_ptr` for
-    /// compaction grouping), and rows from a DIFFERENT row-group carry a
-    /// DIFFERENT `Arc` — proving the source is decoded incrementally, not
-    /// collected + concatenated into one batch.
+    /// One `Arc` per source batch shows that batches are pulled one by one, not concatenated.
     #[test]
     fn next_base_row_streams_row_groups_with_per_batch_arc_identity() {
         // Three "row groups" of 2 rows each.
@@ -459,9 +373,7 @@ mod tests {
         let mut buffer = buffer_with_source(Box::new(reader));
 
         let mut pulled: Vec<(usize, i64)> = Vec::new();
-        // Retain each returned Arc clone for the whole run so freed-then-reused
-        // allocator addresses can't alias distinct row-groups (the identity
-        // check below relies on every live Arc keeping a stable address).
+        // Keeps every `Arc` alive, so that a later batch cannot reuse a freed address.
         let mut held: Vec<Arc<RecordBatch>> = Vec::new();
         while let Some((batch, row_idx)) = buffer.next_base_row().unwrap() {
             let col = batch
@@ -508,12 +420,7 @@ mod tests {
         );
     }
 
-    /// A source error mid-stream is PROPAGATED, not swallowed. The rows
-    /// pulled before the error are yielded, then the call that hits the error
-    /// returns `Err` (rather than `Ok(None)`, which would silently truncate the
-    /// base file and drop rows — data loss). The source is released so a later
-    /// call doesn't re-pull a closed stream. Parity with the vectorized
-    /// `next_merged_base_batch`, which already errors.
+    /// `Ok(None)` on the error would cut the base file short without any sign of it.
     #[test]
     fn next_base_row_source_error_propagates_after_good_rows() {
         let schema = id_batch(&[0]).schema();

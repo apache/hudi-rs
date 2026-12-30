@@ -17,17 +17,8 @@
  * under the License.
  */
 
-//! Calls the merge-on-read reader with the arguments the existing reader takes.
-//!
-//! The two readers want different things. The existing one is handed a base
-//! path, some log paths and a [`ReadOptions`] per call, and works out the rest.
-//! The merge-on-read reader wants a context, an input split, reader parameters
-//! and its schemas up front, and reads one slice per instance. This turns the
-//! first into the second.
-//!
-//! Filters and projection are deliberately *not* handled here. The caller
-//! applies them to whatever comes back, through the same code the existing
-//! reader's result goes through, so the two cannot drift on what a filter means.
+//! Calls the version 2 file group reader with the arguments that `FileGroupReader` has.
+//! The caller still applies its filters and projection to the result.
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -46,12 +37,8 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use std::sync::Arc;
 
-/// Read one file slice through the merge-on-read reader.
-///
-/// `partition_path` is the partition the slice lives in, which the reader needs
-/// to resolve partition-valued fields. `data_schema` is the table's schema; the
-/// merge-on-read reader requires it up front rather than deriving it from the
-/// data as the existing reader does.
+/// Read one file slice into one batch. `partition_path` is the slice's partition, and
+/// `data_schema` is the table's schema, which this reader needs up front.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_file_slice(
     hudi_configs: Arc<HudiConfigs>,
@@ -83,11 +70,8 @@ pub(crate) async fn read_file_slice(
     reader.read().await
 }
 
-/// Read one file slice through the merge-on-read reader, a batch at a time.
-///
-/// Same merge as [`read_file_slice`], but the base file is decoded one row group
-/// at a time instead of whole, so peak memory tracks a row group rather than the
-/// file. Arguments carry the same meaning.
+/// As [`read_file_slice`], but returns the merged output as a stream of batches, and whether the
+/// Variant projection runs before the merge.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_file_slice_stream(
     hudi_configs: Arc<HudiConfigs>,
@@ -144,19 +128,14 @@ fn build_reader(
 ) -> Result<HoodieFileGroupReader> {
     let has_log_files = !log_file_paths.is_empty();
     let hudi_configs = with_unbounded_end_timestamp(hudi_configs);
-    // A slice with no base file reports an empty path; the engine keys its
-    // log-only handling on `None`, not on an empty string, and an empty path
-    // names no format either.
+    // An empty path means no base file. The engine tells a log-only slice by `None`.
     let base_file_path = (!base_file_path.is_empty()).then_some(base_file_path);
     let mut context = resolve_reader_context(&hudi_configs, has_log_files, base_file_path)?;
-    // The scan's committed/inflight gate. Supplied by a caller holding the
-    // timeline; `None` leaves the gate a no-op, which is what a caller reading
-    // from paths alone (the cxx bridge) can offer.
+    // `None` for a caller without a timeline, which leaves the gate a no-op.
     context.completion_gate_inputs = completion_gate_inputs;
     if let Some(pushdown) = pushdown {
-        // `repair_risk_columns` stays empty: the pushdown refuses any file that
-        // stores a filter column in a type other than the table's, which covers
-        // every file the logical timestamp repair would reinterpret.
+        // `repair_risk_columns` stays empty: the pushdown refuses a file that stores a filter
+        // column in another type, which covers every file the timestamp repair would change.
         context.row_filter_builder = Some(pushdown.row_filter);
         context.row_group_selector = Some(pushdown.row_groups);
         context.page_selector = pushdown.pages;
@@ -177,9 +156,7 @@ fn build_reader(
     )
     .with_base_file_size(base_file_size);
 
-    // Changelog reads opt into delete emission. All other reads retain the
-    // existing snapshot behavior. The engine uses key-based merge when emitting
-    // deletes so it can reconstruct the original primary-key fields.
+    // The loader still merges by key when `parameters` asks for deletes to be emitted.
     parameters.use_record_position = context.should_merge_use_record_position;
 
     context.schema_handler.variant_projection = scalar.filter(|projection| {
@@ -196,14 +173,8 @@ fn build_reader(
     )
 }
 
-/// The instant a base file was written at, taken from its name
-/// (`<fileId>_<writeToken>_<commit>.<ext>`).
-///
-/// Position-based merge needs it: a log block's positions are only meaningful
-/// against the base file they were computed over, and the block names that file
-/// by its instant. Without it the reader merges by key instead, so an
-/// unparseable name costs correctness nothing — it just declines the faster
-/// path rather than trusting positions it cannot check.
+/// The instant a base file was written at, from its name, or `None` when that does not parse.
+/// Position-based merge needs it, and a read without it merges by key.
 fn base_file_commit_time(base_file_path: &str) -> Option<String> {
     let file_name = base_file_path.rsplit('/').next().unwrap_or(base_file_path);
     file_name
@@ -212,17 +183,8 @@ fn base_file_commit_time(base_file_path: &str) -> Option<String> {
         .map(|base_file| base_file.commit_time)
 }
 
-/// Pin the read to the end of the timeline when the caller did not bound it.
-///
-/// [`resolve_reader_context`] requires an end timestamp, because a caller that
-/// means to read a point in time and forgets to say so should not silently get
-/// the present. The existing reader has no such requirement: it passes the
-/// bound through as an `Option` and an absent one means unbounded.
-///
-/// This adapter has to reproduce the existing reader's semantics, not the
-/// resolver's preference, so an absent bound becomes an explicit far-future
-/// one. Every real instant sorts before [`MAX_INSTANT_TIME`], making the two
-/// equivalent.
+/// Set a far-future end timestamp when the caller gave none, because
+/// [`resolve_reader_context`] requires one and here no bound means unbounded.
 fn with_unbounded_end_timestamp(hudi_configs: Arc<HudiConfigs>) -> Arc<HudiConfigs> {
     let key = HudiReadConfig::EndTimestamp.as_ref();
     let mut options = hudi_configs.as_options();
@@ -233,11 +195,8 @@ fn with_unbounded_end_timestamp(hudi_configs: Arc<HudiConfigs>) -> Arc<HudiConfi
     Arc::new(HudiConfigs::new(options))
 }
 
-/// Whether the merge-on-read reader can serve this read.
-///
-/// Returning a reason rather than a bool so the caller can say why it refused —
-/// silently falling back would hide that the engine the caller asked for was
-/// not the one that ran.
+/// Why this reader cannot serve the read, or `None` when it can.
+/// The caller returns the reason as an error, so no other engine takes over silently.
 pub(crate) fn refuse_reason(
     is_metadata_table: bool,
     data_schema: Option<&SchemaRef>,
@@ -274,10 +233,7 @@ mod tests {
         )]))
     }
 
-    /// A metadata table is refused rather than attempted. Not for want of
-    /// HFile support: its record key, merge rule and partition come from its
-    /// own configuration, so letting this path try would fail somewhere deeper
-    /// and less clearly.
+    /// The metadata table's record key, merge rule and partition come from its own config.
     #[test]
     fn refuses_a_metadata_table() {
         let reason = refuse_reason(true, Some(&schema())).expect("should refuse");
@@ -303,10 +259,7 @@ mod tests {
         assert!(refuse_reason(false, Some(&schema())).is_none());
     }
 
-    /// Position-based merge only engages when the base file's instant is known,
-    /// and the only place it is written down for a slice read by path is the
-    /// file name. Passing `None` here — as this adapter used to — makes every
-    /// read fall back to key-based merge no matter what was configured.
+    /// Position-based merge runs only when this instant is known.
     #[test]
     fn reads_the_base_file_instant_out_of_its_name() {
         assert_eq!(

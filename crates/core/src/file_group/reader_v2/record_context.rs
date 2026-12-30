@@ -17,17 +17,8 @@
  * under the License.
  */
 
+//! Key, ordering value and delete extraction from Arrow batches.
 //! Mirrors `org.apache.hudi.common.engine.RecordContext<T>`.
-//!
-//! In Java Hudi, `RecordContext<T>` is an abstract class with engine-specific
-//! implementations (Spark, Flink, Avro). It provides APIs for record operations
-//! including key extraction, ordering value extraction, delete detection,
-//! and schema management. Binary conversion (`toBinaryRow`) and sealing (`seal`)
-//! live in the `row_serde` module, since they need no reader state. (Not an
-//! intra-doc link: that module is built only with the `spill-rocksdb` feature.)
-//!
-//! In hudi-rs, the engine is always Arrow, so `RecordContext` is a concrete
-//! struct.
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -49,13 +40,7 @@ use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Largest decimal scale hudi-rs decodes as an ordering value. Matches the Arrow
-/// `Decimal128` / Parquet / Avro decimal domain (precision `1..=38`, so
-/// `scale ∈ 0..=38`). A `Decimal128` column whose scale falls outside this range
-/// is out-of-contract; rather than risk a non-exact (overflowing) value-based
-/// rescale in [`cmp_decimal`](super::buffered_record::OrderingValue), such a column
-/// is treated as an unsupported ordering type — silently on the read path,
-/// LOUDLY on the delete path (matching every other unsupported ordering type).
+/// Largest decimal scale read as an ordering value: `cmp_decimal` is exact only for `0..=38`.
 const MAX_DECIMAL_ORDERING_SCALE: i8 = 38;
 
 fn delete_timestamp_ordering(micros: i64, unit: TimeUnit) -> Result<OrderingValue> {
@@ -70,9 +55,8 @@ fn delete_timestamp_ordering(micros: i64, unit: TimeUnit) -> Result<OrderingValu
     })
 }
 
-/// Resolve delete columns once per decoded log batch. The reader schema
-/// controls which built-in markers apply, but the arrays come from the batch
-/// because a projected Avro log block keeps its writer's field order.
+/// The delete columns of one log batch, resolved once. They are found in the batch itself, since a
+/// projected Avro log block keeps its writer's field order.
 struct DeleteMarkers<'a> {
     built_in: Option<&'a BooleanArray>,
     operation: Option<&'a StringArray>,
@@ -164,11 +148,7 @@ impl<'a> DeleteMarkers<'a> {
     }
 }
 
-/// Lazy, single-row ordering-value accessor over one batch column.
-///
-/// Produced by [`RecordContext::ordering_accessor`]; the column is resolved and
-/// downcast once, and an [`OrderingValue`] is constructed only for the row index
-/// passed to [`Self::value_at`]. See `ordering_accessor` for why this exists.
+/// Reads the ordering value of single rows from a column that is resolved and downcast once.
 pub enum OrderingAccessor<'b> {
     /// No ordering field configured, the field is absent from the batch, or the
     /// column is an unsupported ordering type — every row reports `None`.
@@ -188,33 +168,15 @@ pub enum OrderingAccessor<'b> {
     Float32(&'b arrow_array::Float32Array),
     Utf8(&'b StringArray),
     LargeUtf8(&'b arrow_array::LargeStringArray),
-    /// Fixed-point decimal ordering column (`decimal(p,s)`). Carries the whole
-    /// array so `value_at` can read both the `i128` unscaled value and the
-    /// column's `scale` per row → [`OrderingValue::Decimal`].
+    /// `decimal(p,s)`. Holds the array, since `value_at` also needs the column's scale.
     Decimal(&'b arrow_array::Decimal128Array),
-    /// Multi-field (composite) ordering — `OrderingValue::Composite` cannot be
-    /// built lazily from a single column, so it is precomputed eagerly via
-    /// [`RecordContext::get_ordering_values`] and indexed by row. Composite
-    /// ordering, and a nested single field under a struct with null rows (whose
-    /// column must be copied to carry the struct's nulls), pay the full-batch
-    /// allocation.
+    /// Values of the whole batch: a composite, or a nested field under a struct with null rows.
     Precomputed(Vec<Option<OrderingValue>>),
 }
 
 impl<'b> OrderingAccessor<'b> {
-    /// Resolve a single ordering column to a typed accessor, downcasting **once**.
-    /// The scalar variants make [`Self::value_at`] downcast-free (one match on the
-    /// enum discriminant), so both the lazy base-record path and the eager
-    /// [`RecordContext::column_to_ordering_values`] path pay the downcast a single
-    /// time per column — not once per row. An unsupported column type resolves to
-    /// [`Self::None`], matching the eager path's silent "no ordering value".
-    ///
-    /// This is the single source of truth for which scalar types carry an ordering
-    /// value on the READ path (integers/dates/timestamps/boolean → `Long`,
-    /// `Float64`/`Float32` → `Double`, `Decimal128` → `Decimal`,
-    /// `Utf8`/`LargeUtf8` → `String`). The DELETE path's `scalar_ordering_value`
-    /// is intentionally separate: it errors loudly on an unsupported/complex
-    /// ordering type rather than falling back silently.
+    /// Resolves and downcasts a column once. This is the list of types that have an ordering
+    /// value; any other type gives [`Self::None`].
     fn from_column(col: &'b dyn Array) -> Self {
         macro_rules! dc {
             ($arr_ty:ty, $variant:ident) => {
@@ -248,9 +210,7 @@ impl<'b> OrderingAccessor<'b> {
             DataType::Float32 => dc!(arrow_array::Float32Array, Float32),
             DataType::Utf8 => dc!(StringArray, Utf8),
             DataType::LargeUtf8 => dc!(arrow_array::LargeStringArray, LargeUtf8),
-            // Only in-domain scales (`0..=38`) are decoded; an out-of-contract
-            // scale falls through to `None` (unsupported), so `cmp_decimal` never
-            // sees a scale it cannot rescale exactly.
+            // A scale out of range is unsupported: `cmp_decimal` could not rescale it exactly.
             DataType::Decimal128(_, scale) if (0..=MAX_DECIMAL_ORDERING_SCALE).contains(scale) => {
                 dc!(arrow_array::Decimal128Array, Decimal)
             }
@@ -258,19 +218,10 @@ impl<'b> OrderingAccessor<'b> {
         }
     }
 
-    /// Build the [`OrderingValue`] for row `idx`. A NULL cell in a supported
-    /// ordering column yields [`OrderingValue::Default`] (the null-coerced default,
-    /// Java `OrderingValues.getDefault()` == `Integer(0)`) — NOT `None` — so a
-    /// null-ordering record does not auto-win a merge. `None` is returned
-    /// only for [`OrderingAccessor::None`] (no ordering field configured, the field
-    /// is absent from the batch, or the column is an unsupported ordering type),
-    /// which the caller treats as "no ordering value". Downcast-free — the column
-    /// was downcast once in [`Self::from_column`].
+    /// The ordering value of row `idx`. A null cell gives [`OrderingValue::Default`]; `None` means
+    /// that the batch has no usable ordering column.
     pub fn value_at(&self, idx: usize) -> Option<OrderingValue> {
-        // Integer-backed comparable primitives (integers/dates/timestamps/boolean)
-        // map to `Long`; the stored i64 ordering is monotonic within a field. A
-        // null cell coerces to `Default` (Java coerces a null field value to
-        // `OrderingValues.getDefault()` per `RecordContext.getOrderingValue`).
+        // Integers, dates, timestamps and booleans all become `Long`.
         macro_rules! long_at {
             ($a:expr) => {
                 if $a.is_null(idx) {
@@ -289,13 +240,8 @@ impl<'b> OrderingAccessor<'b> {
                 }
             };
         }
-        // An `int` (Arrow `Int32`) field's value of `0` is Java `Integer(0)`, which
-        // IS the default ordering value (`OrderingValues.isDefault` ==
-        // `Integer(0).equals(x)`). Every OTHER integer-domain type
-        // (`Int64`/`Int16`/`Int8`/`Date`/`Timestamp`/`Boolean`) boxes to a class
-        // that is NOT `Integer`, so its `0` is a GENUINE value (`Long(0)`), NOT the
-        // default — a genuine `bigint 0` must be ordering-compared, not treated as
-        // natural-order.
+        // Java boxes an `int` zero as `Integer(0)`, its default ordering value. A zero of any
+        // other type is a real value.
         macro_rules! int32_at {
             ($a:expr) => {
                 if $a.is_null(idx) || $a.value(idx) == 0 {
@@ -349,40 +295,13 @@ impl<'b> OrderingAccessor<'b> {
     }
 }
 
-/// Record context for Arrow engine record operations.
-///
-/// Mirrors Java's `org.apache.hudi.common.engine.RecordContext<T>`.
-///
-/// In Java, `RecordContext` is the engine-specific "glue" that lets the
-/// engine-agnostic `FileGroupRecordBuffer` and `BufferedRecordMerger`
-/// infrastructure manipulate engine records without knowing the type system.
-///
-/// ## Instance methods (record-level operations needing config):
-/// - `get_record_keys` — mirrors `RecordContext.getRecordKey(T, Schema)`
-/// - `get_ordering_values` — mirrors `RecordContext.getOrderingValue(T, Schema, List<String>)`
-/// - `batch_to_buffered_records` — extracts keys and ordering values and detects deletes
-/// - `delete_batch_to_keys_with_ordering` — extracts record keys and ordering values from delete batches
-///
-/// ## Associated functions (engine-level, no config needed):
-/// - `to_binary_row` — mirrors `RecordContext.toBinaryRow(Schema, T)`
-/// - `seal` — mirrors `RecordContext.seal(T)`
-/// - `from_binary` — Arrow-specific IPC deserialization
-/// - `get_schema_from_buffer_record` — mirrors `RecordContext.getSchemaFromBufferRecord`
+/// Reads keys, ordering values and delete markers from Arrow batches, as the table config says.
 #[derive(Debug, Clone)]
 pub struct RecordContext {
-    /// Which column contains the record key (e.g. `_hoodie_record_key` or a PK column).
-    /// Mirrors Java's `recordKeyExtractor` strategy. For a composite virtual key this is
-    /// the FIRST field only; the full merge key is built from [`Self::record_key_fields`].
+    /// The first record key column. [`Self::record_key_fields`] holds all of them.
     pub record_key_field: String,
 
-    /// ALL record-key field columns used to build the merge key. `["_hoodie_record_key"]`
-    /// for meta-field tables; the single PK column for a simple virtual key; or every
-    /// configured record-key field for a COMPOSITE virtual key
-    /// (`hoodie.populate.meta.fields=false` with a multi-field `recordkey.fields`). When it
-    /// has >1 entry, [`Self::record_key_array`] reconstructs `field:val,field:val` per row,
-    /// mirroring Java `KeyGenerator.constructRecordKey`. Kept alongside
-    /// [`Self::record_key_field`] so single-field call sites (schema naming, tests) are
-    /// unchanged.
+    /// All record key columns: `_hoodie_record_key` with meta fields, else the configured fields.
     pub record_key_fields: Vec<String>,
 
     /// Ordering (precombine) field names for conflict resolution.
@@ -393,11 +312,7 @@ pub struct RecordContext {
     /// microseconds, even when it is one component of a composite key.
     pub(crate) ordering_timestamp_units: Vec<Option<TimeUnit>>,
 
-    /// Whether meta fields are populated (affects key extraction strategy).
-    /// When true, reads `_hoodie_record_key` directly.
-    /// When false, computes key from configured record key columns.
-    /// Carried from the table config for parity; key extraction keys off the record
-    /// key fields directly.
+    /// Whether meta fields are populated. Key extraction goes by the record key fields instead.
     #[cfg_attr(
         not(test),
         expect(
@@ -418,17 +333,8 @@ pub struct RecordContext {
     )]
     pub partition_path: String,
 
-    /// Whether a SINGLE-field virtual key must be encoded as `<field>:<value>`
-    /// (rather than the bare `<value>`), matching a `ComplexKeyGenerator` /
-    /// `ComplexAvroKeyGenerator` writer. Mirrors Java
-    /// `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen`
-    /// (`tableVersion >= NINE || !COMPLEX_KEYGEN_NEW_ENCODING`, default `true`) gated
-    /// on the table's key-generator class and single-record-key-field shape. Only
-    /// meaningful for virtual-key tables (`hoodie.populate.meta.fields=false`);
-    /// meta-field tables read the encoded key straight from `_hoodie_record_key`.
-    /// When set, [`Self::record_key_array`] reconstructs the `field:value` key so it
-    /// matches the writer's stored key (else a delete keyed `id:42` would not match a
-    /// base row keyed `42`, and the deleted row would resurface).
+    /// Whether a single virtual key is stored as `field:value`, as complex key generators write
+    /// it. It has to match the writer, or a log delete misses its base row.
     pub encode_single_key_field: bool,
 }
 
@@ -439,15 +345,8 @@ impl Default for RecordContext {
 }
 
 impl RecordContext {
-    /// Canonical parse of the table's record-key field list — the single source of truth
-    /// shared with [`ReaderContext::record_key_fields_from`] (which delegates here) so the
-    /// reader can't disagree with the record context on what the key fields are.
-    ///
-    /// Meta-field tables (`hoodie.populate.meta.fields=true`, the default) key on the single
-    /// meta column `_hoodie_record_key`. Virtual-key tables return EVERY configured
-    /// `hoodie.table.recordkey.fields` entry (a list of length >1 => composite key). Entries
-    /// are trimmed and empties dropped (a stray trailing comma must not yield a `""` field);
-    /// if the config is missing or empty it falls back to the meta key.
+    /// The table's record key fields, also used by `ReaderContext::record_key_fields_from`. Falls
+    /// back to `_hoodie_record_key` when a virtual-key table configures none.
     pub(crate) fn record_key_fields_from(table_config: &HashMap<String, String>) -> Vec<String> {
         let populate_meta_fields = table_config
             .get(HudiTableConfig::PopulatesMetaFields.as_ref())
@@ -473,29 +372,14 @@ impl RecordContext {
             .unwrap_or_default()
     }
 
-    /// Create a new RecordContext from table configuration.
-    ///
-    /// Mirrors Java's `RecordContext(HoodieTableConfig tableConfig, JavaTypeConverter typeConverter)`.
-    ///
-    /// In Java, the constructor reads `tableConfig.populateMetaFields()` to choose
-    /// the key extraction strategy (metadata vs virtual keys), and later
-    /// `initOrderingValueConverter(schema, orderingFieldNames)` is called via
-    /// `setSchemaHandler()`.
-    ///
-    /// The table config supplies the names. Once the table schema is known,
-    /// [`Self::bind_ordering_units`] resolves the timestamp units for deletes.
-    /// - `populate_meta_fields` from `hoodie.populate.meta.fields` (default: true)
-    /// - `record_key_field` from `_hoodie_record_key` (meta) or `hoodie.table.recordkey.fields` (virtual)
-    /// - `ordering_field_names` from `hoodie.table.precombine.field` or `hoodie.table.ordering.fields`
+    /// Reads the key and ordering field names from the table config. The timestamp units for
+    /// deletes come later, from [`Self::bind_ordering_units`].
     pub fn new(table_config: &HashMap<String, String>, partition_path: String) -> Self {
         let populate_meta_fields = table_config
             .get(HudiTableConfig::PopulatesMetaFields.as_ref())
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
 
-        // ALL record-key fields (canonical parse shared with ReaderContext). Meta-field tables
-        // key on `_hoodie_record_key`; virtual-key tables use every configured
-        // `hoodie.table.recordkey.fields` (>1 => composite).
         let record_key_fields = Self::record_key_fields_from(table_config);
         // First field — used for single-field key extraction and schema naming; the composite
         // merge key (when there are >1 fields) is built in `record_key_array`.
@@ -504,9 +388,7 @@ impl RecordContext {
             .cloned()
             .unwrap_or_else(|| MetaField::RecordKey.as_ref().to_string());
 
-        // `ordering.fields` is the primary config here, with the deprecated
-        // `precombine.field` still honored — the reverse of upstream, which
-        // predates that rename.
+        // `hoodie.table.precombine.field` is the deprecated name of the same config.
         let ordering_field_names = table_config
             .get(HudiTableConfig::OrderingFields.as_ref())
             .or_else(|| table_config.get("hoodie.table.precombine.field"))
@@ -548,12 +430,8 @@ impl RecordContext {
         }
     }
 
-    /// Whether a single-field VIRTUAL key is stored as `<field>:<value>` by the
-    /// writer's key generator, so the reader must reconstruct the same shape.
-    /// Resolved by the writer's own rule (key generator class, then type, then
-    /// inference, plus `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen`).
-    /// Only applies to virtual-key tables; meta-field tables read the
-    /// already-encoded key from `_hoodie_record_key`.
+    /// Whether the writer's key generator stores a single virtual key as `field:value`. Always
+    /// false with meta fields, where `_hoodie_record_key` already holds the encoded key.
     pub(crate) fn should_encode_single_complex_key_field(
         table_config: &HashMap<String, String>,
         populate_meta_fields: bool,
@@ -568,16 +446,7 @@ impl RecordContext {
         crate::keygen::encodes_single_key_field_name(&configs).unwrap_or(false)
     }
 
-    // =========================================================================
-    // Instance methods — record-level operations (mirrors Java RecordContext<T>)
-    // =========================================================================
-
-    /// Extract record key strings from a RecordBatch column.
-    ///
-    /// Mirrors Java's `RecordContext.getRecordKey(T record, Schema schema)`,
-    /// applied to each row in the batch.
-    ///
-    /// Uses `self.record_key_field` to locate the key column.
+    /// The merge key of every row as owned strings, built by [`Self::record_key_array`].
     pub fn get_record_keys(&self, batch: &RecordBatch) -> Result<Vec<String>> {
         let key_array = self.record_key_array(batch)?;
         Ok((0..key_array.len())
@@ -585,35 +454,10 @@ impl RecordContext {
             .collect())
     }
 
-    /// Materialize the record-key column as a [`StringArray`] of merge keys.
-    ///
-    /// Meta-field tables key on `_hoodie_record_key`, which is always `Utf8`, so
-    /// that path is an O(1) clone (Arc-backed buffers — no per-row `String`
-    /// allocation, preserving the vectorized base-merge kernel's hot path). With
-    /// VIRTUAL KEYS (`hoodie.populate.meta.fields=false`) the key field is a real
-    /// data column whose Arrow type is NOT necessarily `Utf8` — e.g. an
-    /// `id INT` primary key. Such a column is stringified the way the Java key
-    /// generator renders the field value (shared with the writer through
-    /// [`render_key_field`]). Both the base-file side (here) and the log side
-    /// ([`Self::get_record_keys`] via `batch_to_buffered_records`) go through this
-    /// method, so their merge keys are stringified identically and match by
-    /// construction.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::ReadFileSliceError`] if the key field is absent from
-    /// `batch`, and [`CoreError::Unsupported`] if a virtual-key column has a type
-    /// hudi-rs does not derive record keys from (see [`render_key_field`]).
+    /// The merge key of every row. The base side and the log side both build their keys here, so
+    /// that they match.
     pub fn record_key_array(&self, batch: &RecordBatch) -> Result<StringArray> {
-        // Composite virtual key (>1 record-key field): reconstruct `field:val,field:val`
-        // per row, mirroring Java `KeyGenerator.constructRecordKey`. Both the base-file side
-        // and the log side route through this method, so their merge keys match by
-        // construction.
-        //
-        // A SINGLE-field virtual key written by a ComplexKeyGenerator is encoded as
-        // `field:val` too (see [`Self::encode_single_key_field`]); it routes
-        // through the same builder, which for one field yields `field:val` (no
-        // trailing separator) and errors on a null/empty key (matching Java's
-        // single-field `HoodieKeyException`).
+        // One field takes the same path when the key generator writes `field:value`.
         if self.record_key_fields.len() > 1 || self.encode_single_key_field {
             return self.build_composite_record_key_array(batch);
         }
@@ -630,11 +474,7 @@ impl RecordContext {
         render_key_field(batch.column(col_idx).as_ref(), &self.record_key_field)
     }
 
-    /// Build the merge key for a COMPOSITE virtual key (>1 record-key field), or a single
-    /// field the complex key generator encodes, through Java
-    /// `KeyGenerator.constructRecordKey` (shared with the writer). All record-key fields are
-    /// present in the batch because the schema handler adds every one to the required
-    /// schema.
+    /// Builds `field:value,field:value` keys, as Java's `KeyGenerator.constructRecordKey` does.
     fn build_composite_record_key_array(&self, batch: &RecordBatch) -> Result<StringArray> {
         let mut per_field: Vec<StringArray> = Vec::with_capacity(self.record_key_fields.len());
         for field in &self.record_key_fields {
@@ -654,16 +494,8 @@ impl RecordContext {
         Ok(StringArray::from(keys))
     }
 
-    /// Extract ordering values from the first ordering field column.
-    ///
-    /// Mirrors Java's `RecordContext.getOrderingValue(T, Schema, List<String>)`,
-    /// applied to each row in the batch.
-    ///
-    /// Uses `self.ordering_field_names` to locate the ordering column, by
-    /// top-level name or by dotted path to a nested field (`meta.ts`), as
-    /// [`nested_column`] resolves it.
-    /// Supports Int32, Int64, Float32, Float64, and Utf8 column types.
-    /// Returns None if no ordering fields specified or column not found.
+    /// The ordering value of every row: a scalar for one ordering field, a composite for several.
+    /// `None` if there is no ordering field, or if one is absent or of an unsupported type.
     pub fn get_ordering_values(
         &self,
         batch: &RecordBatch,
@@ -676,17 +508,8 @@ impl RecordContext {
                 // Ordering field not present in this batch's schema → no ordering value.
                 None => Ok(None),
             },
-            // Multi-field (composite) ordering, e.g. MySql Debezium's
-            // `(_event_bin_file, _event_pos)`. Build one `OrderingValue::Composite`
-            // per row by zipping the per-field scalar values, compared
-            // lexicographically field-by-field (mirrors Java `OrderingValues`).
-            // A field missing from this batch's schema, or an unsupported field
-            // type, yields no ordering value (matching the scalar path's silent
-            // fallback). A NULL in an individual field coerces that element to
-            // `OrderingValue::Default` (Java coerces each null ordering field to
-            // `OrderingValues.getDefault()` per element — see
-            // `OrderingValues.create(List, Function)`), so a null composite element
-            // does not nullify the whole key.
+            // One absent or unsupported field gives no ordering value at all, because a shorter
+            // composite would compare against full ones.
             fields => {
                 let mut per_field: Vec<Vec<Option<OrderingValue>>> =
                     Vec::with_capacity(fields.len());
@@ -708,7 +531,7 @@ impl RecordContext {
                         for field_vals in &per_field {
                             match &field_vals[row] {
                                 Some(v) => elems.push(v.clone()),
-                                // Any null field → no ordering value for this row.
+                                // Not reached: a null cell is `Default`, not `None`.
                                 None => return None,
                             }
                         }
@@ -720,32 +543,11 @@ impl RecordContext {
         }
     }
 
-    /// Lazy counterpart to [`Self::get_ordering_values`]: resolve the ordering
-    /// column + downcast **once**, then build an [`OrderingValue`] only for the
-    /// row index actually requested (via [`OrderingAccessor::value_at`]).
-    ///
-    /// The eager `get_ordering_values` allocates a full-batch
-    /// `Vec<Option<OrderingValue>>` (plus a `String` per row for Utf8 ordering)
-    /// even though, in the base-merge kernel, ordering is consulted only on the
-    /// rare rows that have a conflicting log entry. This accessor pays the
-    /// per-row cost only on those rows, leaving the no-conflict hot path
-    /// allocation-free.
-    ///
-    /// Type support and semantics mirror [`Self::column_to_ordering_values`]
-    /// exactly, because the single-column case and the eager path both resolve the
-    /// column through [`OrderingAccessor::from_column`]: integers/dates/timestamps/
-    /// boolean → `Long`, `Float64`/`Float32` → `Double`, `Utf8`/`LargeUtf8` →
-    /// `String`; null or unsupported type → `None`; multi-column or nested field
-    /// → eager values via [`Self::get_ordering_values`].
+    /// Lazy form of [`Self::get_ordering_values`]: resolves the column once and builds a value
+    /// only for a row that is asked for.
     pub fn ordering_accessor<'b>(&self, batch: &'b RecordBatch) -> Result<OrderingAccessor<'b>> {
         match self.ordering_field_names.as_slice() {
             [] => Ok(OrderingAccessor::None),
-            // Single ordering column → typed accessor, downcast once via
-            // `from_column`. `value_at` is then downcast-free and covers EVERY
-            // scalar type (Float/Timestamp/Date/... included, not just
-            // Int64/Int32/Utf8 — that gap silently degraded EVENT_TIME MOR merges
-            // over e.g. a `Double` `weight` field to commit-time/log-always-wins).
-            // An unsupported column type resolves to `None`.
             [field_name] => match batch.schema().index_of(field_name) {
                 Ok(col_idx) => Ok(OrderingAccessor::from_column(
                     batch.column(col_idx).as_ref(),
@@ -757,10 +559,7 @@ impl RecordContext {
                     None => self.precomputed_ordering_accessor(batch),
                 },
             },
-            // Multi-field (composite) ordering: build the per-row composite
-            // values eagerly via the shared path, then index into them. Returns
-            // `OrderingAccessor::None` when no composite applies (field absent /
-            // unsupported element type / no rows), matching `get_ordering_values`.
+            // A composite cannot be borrowed from one column, so the whole batch is built.
             _ => self.precomputed_ordering_accessor(batch),
         }
     }
@@ -775,47 +574,17 @@ impl RecordContext {
         }
     }
 
-    /// Convert one Arrow column into per-row ordering values for the general
-    /// (non-delete) read path. Handles every comparable primitive Hudi allows as
-    /// an ordering/precombine field: integers, dates, timestamps, and boolean →
-    /// `Long`; `Float64`/`Float32` → `Double`; `Utf8`/`LargeUtf8` → `String`.
-    ///
-    /// Returns `None` for unsupported column types (struct/array/map/...), which
-    /// the caller treats as "no ordering value".
-    ///
-    /// LIMITATION: this is intentionally SILENT (not a loud error)
-    /// on the general path. `get_ordering_values` runs for every record
-    /// regardless of merge mode, so erroring here would falsely fail a
-    /// COMMIT_TIME table that merely carries an unsupported precombine field it
-    /// never uses; and a complex type is not a valid EVENT_TIME ordering key
-    /// anyway (ordering needs a Comparable scalar). The DELETE path DOES reject
-    /// unsupported/composite ordering values loudly — both the union decode
-    /// ([`scalar_ordering_value`] / [`decode_delete_wrapper_ordering`]) and the
-    /// bare-primitive fallback in [`delete_batch_to_keys_with_ordering`] — since
-    /// a dropped delete ordering value silently corrupts the merge.
+    /// The ordering values of a column, or `None` for an unsupported type. That is no error here,
+    /// since a commit-time merge comes through here too and never uses the values.
     fn column_to_ordering_values(col: &dyn Array) -> Option<Vec<Option<OrderingValue>>> {
-        // One downcast via `OrderingAccessor::from_column`, then a downcast-free
-        // per-row `value_at` (NOT a per-row downcast). An unsupported column type
-        // resolves to `OrderingAccessor::None` → outer `None` here (the caller
-        // treats it as "no ordering value"). Shares the scalar type table with the
-        // lazy accessor, so the eager (log-side) and lazy (base-side) results agree
-        // by construction — the single read-path source of truth.
         match OrderingAccessor::from_column(col) {
             OrderingAccessor::None => None,
             acc => Some((0..col.len()).map(|i| acc.value_at(i)).collect()),
         }
     }
 
-    /// Decode one row of a Hudi delete-block `orderingVal` union into an
-    /// [`OrderingValue`].
-    ///
-    /// The union variants are the `org.apache.hudi.avro.model.*Wrapper` records
-    /// (each a `Struct{value: <primitive>}`), plus a `null` variant at index 0.
-    /// The `null` variant — or a null inner value — yields `None` (the
-    /// natural-order default delete). The inner value is decoded by
-    /// [`scalar_ordering_value`], which maps integral/string types and LOUDLY
-    /// rejects any other type rather than silently dropping the ordering value
-    /// (which would make the delete win unconditionally — the bug).
+    /// Decodes one row of a delete block's `orderingVal` union of wrapper structs. A null gives
+    /// `None`, and an unsupported type is an error.
     fn decode_delete_wrapper_ordering(
         &self,
         union: &UnionArray,
@@ -845,25 +614,13 @@ impl RecordContext {
                 }
                 Ok(ordering)
             }
-            // No scalar `value` field => a composite wrapper (`ArrayWrapper`), a
-            // MULTI-FIELD ordering value (e.g. MySql Debezium's
-            // `(_event_bin_file, _event_pos)`). The Avro `array<union<*Wrapper>>`
-            // `wrappedValues` decodes to Arrow `List<Union<Struct{value}>>`;
-            // decode each element's scalar (reusing this same wrapper logic) and
-            // build an `OrderingValue::Composite`. Mirrors Java `OrderingValues`
-            // for a multi-field key. Any null component → no ordering value (the
-            // natural-order default), matching the scalar path.
+            // Without `value` it is an `ArrayWrapper`, which holds a wrapper per ordering field.
             None => self.decode_composite_wrapper_ordering(st),
         }
     }
 
-    /// Decode an `ArrayWrapper` (composite/multi-field ordering) struct into an
-    /// [`OrderingValue::Composite`]. The `wrappedValues` field is an Avro
-    /// `array<union<*Wrapper>>` → Arrow `List<Union<Struct{value}>>`; each list
-    /// element is itself a wrapper union, decoded by recursing into
-    /// [`decode_delete_wrapper_ordering`]. Any null component yields `None` (the
-    /// natural-order default), matching the scalar path. Diagnostic errors carry
-    /// the observed Arrow type so an unexpected shape is identifiable.
+    /// Decodes an `ArrayWrapper`, the value of several ordering fields. One null component gives
+    /// `None` for the whole value.
     fn decode_composite_wrapper_ordering(&self, st: &StructArray) -> Result<Option<OrderingValue>> {
         let wrapped = st.column_by_name("wrappedValues").ok_or_else(|| {
             CoreError::ReadFileSliceError(format!(
@@ -880,10 +637,8 @@ impl RecordContext {
                     wrapped.data_type()
                 ))
             })?;
-        // `wrapper` (the active union variant) is a length-1 array, so the
-        // composite components live at list row 0. Guard the index: a 0-row
-        // list would panic in `ListArray::value`, so treat an empty/absent
-        // array as the natural-order default rather than crashing the reader.
+        // The wrapper has one row, so its components are at list row 0. The check comes first
+        // because `value(0)` panics on an empty list.
         if list.is_empty() || list.is_null(0) {
             return Ok(None);
         }
@@ -908,15 +663,8 @@ impl RecordContext {
         }
     }
 
-    /// Decode a single scalar ordering value at `row` from a primitive column.
-    ///
-    /// Integral/temporal/boolean types → [`OrderingValue::Long`] (covers Int/Long
-    /// and the physically-integral Date/Timestamp wrappers); `Float32`/`Float64` →
-    /// [`OrderingValue::Double`]; `Decimal128` → [`OrderingValue::Decimal`];
-    /// `Utf8`/`LargeUtf8` → [`OrderingValue::String`]; a null cell → `None`. Any
-    /// other type is rejected with a loud [`CoreError::Unsupported`]: silently
-    /// dropping it would make an EVENT_TIME delete win regardless of its ordering
-    /// value.
+    /// Decodes a delete's scalar ordering value. An unsupported type is an error, because a
+    /// dropped value would let the delete win over any record.
     fn scalar_ordering_value(value: &dyn Array, row: usize) -> Result<Option<OrderingValue>> {
         if value.is_null(row) {
             return Ok(None);
@@ -939,11 +687,7 @@ impl RecordContext {
         }
         let ordering = match value.data_type() {
             DataType::Int64 => long_at!(arrow_array::Int64Array),
-            // An `int` (Int32) wrapper value of `0` is Java `Integer(0)` — the
-            // default ordering value (`OrderingValues.isDefault`), e.g. a global-index
-            // relocate DELETE carrying `HoodieRecord.DEFAULT_ORDERING_VALUE`, which is
-            // serialized via `IntWrapper`. A genuine `bigint 0` uses `LongWrapper`
-            // (`Int64` above) and is NOT the default.
+            // Java writes its default value as `IntWrapper(0)`. A `LongWrapper(0)` is a real zero.
             DataType::Int32 => {
                 let v = value
                     .as_any()
@@ -1003,13 +747,7 @@ impl RecordContext {
                     .value(row)
                     .to_string(),
             ),
-            // `decimal(p,s)` (e.g. a Hudi `DecimalWrapper` delete-block ordering
-            // value, or a decimal precombine column) → `Decimal`, preserving the
-            // i128 unscaled value + scale for a value-based compare. Mirrors Java
-            // Hudi, whose `DecimalWrapper`/`BigDecimal` is a valid ordering key.
-            // Guarded to the in-domain scale range (`0..=38`): an out-of-contract
-            // scale falls through to the loud `other` arm rather than risk a
-            // non-exact rescale that would silently mis-pick the merge winner.
+            // A scale out of range is refused below: `cmp_decimal` could not rescale it exactly.
             DataType::Decimal128(_, scale) if (0..=MAX_DECIMAL_ORDERING_SCALE).contains(scale) => {
                 let arr = value
                     .as_any()
@@ -1034,24 +772,8 @@ impl RecordContext {
         Ok(Some(ordering))
     }
 
-    /// Convert a decoded source batch into a Vec of (key, BufferedRecord) pairs.
-    ///
-    /// Each row becomes an individual `BufferedRecord` whose payload is a
-    /// zero-copy [`RecordPayload::BatchRef`](crate::file_group::reader_v2::buffered_record::RecordPayload::BatchRef)
-    /// into the shared `batch` — no per-row slice or copy is made here. The
-    /// caller MUST intern the source batch into a single `Arc` (one `Arc` per
-    /// decoded block batch) before calling, so that the resulting `BatchRef`s all
-    /// share that `Arc` and `Arc::as_ptr` identity is a valid compaction grouping
-    /// key. Resolves key, ordering and delete columns once for the batch.
-    ///
-    /// Mirrors the Java pattern in `KeyBasedFileGroupRecordBuffer.processDataBlock()`:
-    /// ```text
-    /// for each record in dataBlock.getEngineRecordIterator():
-    ///     key = recordContext.getRecordKey(record, schema)
-    ///     ordering = recordContext.getOrderingValue(record, schema, orderingFields)
-    ///     isDelete = recordContext.isDeleteRecord(record, deleteContext)
-    ///     buffered = BufferedRecords.fromEngineRecord(record, key, ordering, isDelete)
-    /// ```
+    /// Turns a decoded batch into keyed records that point into it. Every decoded batch needs
+    /// exactly one `Arc`, because compaction groups records by `Arc::as_ptr`.
     pub fn batch_to_buffered_records(
         &self,
         batch: &Arc<RecordBatch>,
@@ -1098,18 +820,8 @@ impl RecordContext {
         Ok(records)
     }
 
-    /// Extract each delete record's key and ordering value from a delete
-    /// RecordBatch, whose schema is (recordKey, partitionPath, orderingVal).
-    ///
-    /// Required for `EVENT_TIME_ORDERING`: a delete only supersedes an existing
-    /// record when its ordering value is `>=` the existing record's, so a delete
-    /// carrying a *lower* ordering value must NOT remove the row. Dropping the
-    /// ordering value here makes
-    /// every delete unconditionally win — correct for `COMMIT_TIME_ORDERING`
-    /// (delete always wins) but wrong for `EVENT_TIME_ORDERING`.
-    ///
-    /// Falls back to `None` ordering per row when col 2 is absent or its type is
-    /// unsupported (degrades to delete-always-wins rather than failing).
+    /// The key and ordering value of each row of a delete batch (recordKey, partitionPath,
+    /// orderingVal). An unsupported `orderingVal` type is an error.
     pub fn delete_batch_to_keys_with_ordering(
         &self,
         batch: &RecordBatch,
@@ -1132,9 +844,7 @@ impl RecordContext {
         let orderings: Vec<Option<OrderingValue>> = if batch.num_columns() > 2 {
             let col = batch.column(2);
             match col.data_type() {
-                // Hudi delete blocks store orderingVal as a union of avro wrapper
-                // structs; decode each active variant (loud error on unsupported
-                // inner types rather than silently dropping the ordering value).
+                // Only a block with composite ordering values still has the wrapper union here.
                 DataType::Union(_, _) => {
                     let union = col.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
                         CoreError::ReadFileSliceError(
@@ -1157,11 +867,7 @@ impl RecordContext {
                         })
                         .collect::<Result<Vec<_>>>()?
                 }
-                // Fallback: a bare primitive orderingVal column (older format /
-                // tests). An UNSUPPORTED bare primitive type must reject loudly
-                // — never silently degrade to all-`None`, which would make
-                // a delete unconditionally win under EVENT_TIME (silent-wrong).
-                // Matches the union path and the loud-rejection contract.
+                // An unsupported type must not become `None`, which would let every delete win.
                 _ => match Self::column_to_ordering_values(col.as_ref()) {
                     Some(v) => v,
                     None => {
@@ -1187,18 +893,8 @@ impl RecordContext {
             .collect())
     }
 
-    // =========================================================================
-    // Associated functions — engine-level operations (no config needed)
-    // =========================================================================
-
-    /// Get the schema from a buffered record's data.
-    ///
+    /// The schema of a record's batch, or `None` for a delete.
     /// Mirrors Java's `RecordContext.getSchemaFromBufferRecord(BufferedRecord)`.
-    ///
-    /// In Java, this decodes the schema from the record's schema ID via a
-    /// schema registry. In Arrow, we extract the schema directly from the
-    /// record's payload batch (returns `None` for delete tombstones).
-    /// Java-parity helper; the merge already holds the schema it needs.
     #[cfg_attr(
         not(test),
         expect(
@@ -1268,10 +964,6 @@ mod tests {
         .unwrap()
     }
 
-    // =========================================================================
-    // Associated function tests (IPC roundtrip, schema extraction)
-    // =========================================================================
-
     #[test]
     fn test_get_schema_from_buffer_record() {
         let batch = make_test_batch();
@@ -1287,10 +979,6 @@ mod tests {
         let extracted = RecordContext::get_schema_from_buffer_record(&record);
         assert!(extracted.is_none());
     }
-
-    // =========================================================================
-    // Instance method tests (key extraction, ordering, batch conversion)
-    // =========================================================================
 
     #[test]
     fn test_get_record_keys() {
@@ -1318,9 +1006,7 @@ mod tests {
         assert!(ctx.get_record_keys(&batch).is_err());
     }
 
-    /// Virtual-key base batch: NO meta columns, real key column `id` (INT32) plus
-    /// a `longField` precombine (matching the gluten `TestInsertTable2` virtual-key
-    /// bulk-insert fixture — `primaryKey=id`, `preCombineField`, no meta fields).
+    /// A batch of a virtual-key table: no meta columns, and an INT32 key column `id`.
     fn make_virtual_key_base_batch(ids: &[i32]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
@@ -1358,12 +1044,7 @@ mod tests {
         RecordContext::new(&table_config, String::new())
     }
 
-    /// Regression: a virtual-key table whose record
-    /// key is a non-string data column (`id INT`) must extract string keys, NOT
-    /// error with "is not a StringArray". An unconditional
-    /// `StringArray` downcast errors on the INT column, and
-    /// in the buffer base-merge that error drops
-    /// every base row (silent-wrong: 0 rows instead of the actual data).
+    /// An INT key column has to be rendered as strings, not refused.
     #[test]
     fn test_get_record_keys_virtual_key_int_column() {
         let ctx = virtual_key_context();
@@ -1388,14 +1069,8 @@ mod tests {
         assert_eq!(key_array.value(1), "42");
     }
 
-    /// A SINGLE-field VIRTUAL key written by a `ComplexKeyGenerator` is stored
-    /// as `field:value` (Java `KeyGenUtils.encodeSingleKeyFieldNameForComplexKeyGen`,
-    /// default `true`). The reader must reconstruct the SAME shape so a delete keyed
-    /// `id:42` matches its base row (else the deleted row resurfaces).
-    ///
-    /// Discriminating: `SimpleKeyGenerator` (or no keygen) yields the bare `42`;
-    /// `ComplexKeyGenerator` yields `id:42`. A v8 table with the legacy
-    /// `hoodie.write.complex.keygen.new.encoding=true` opts OUT and yields `42`.
+    /// The reader has to build the key shape that the key generator wrote, or a delete of `id:42`
+    /// would not match its base row.
     #[test]
     fn test_record_key_array_single_field_complex_keygen_encodes_field_name() {
         let make_ctx = |extra: &[(&str, &str)]| {
@@ -1530,10 +1205,7 @@ mod tests {
         );
     }
 
-    /// A virtual-key column of a type hudi-rs does not derive record keys from
-    /// (here `Float64`) must be rejected LOUDLY with `CoreError::Unsupported`,
-    /// never silently producing a key form that could mis-match the writer's key
-    /// generator.
+    /// A float key has no rendering that is known to match the writer's.
     #[test]
     fn test_record_key_array_virtual_key_unsupported_type_errors() {
         let table_config = HashMap::from([
@@ -1564,9 +1236,7 @@ mod tests {
         );
     }
 
-    /// Build a base batch for a COMPOSITE virtual key over `id INT, name STRING`.
-    /// `name` values are passed as `Option` so null/empty placeholder cases can be
-    /// exercised.
+    /// A batch with the composite key columns `id INT` and `name STRING`, both nullable.
     fn make_composite_key_batch(rows: &[(Option<i32>, Option<&str>)]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, true),
@@ -1608,12 +1278,7 @@ mod tests {
         assert_eq!(ctx.record_key_field, "id");
     }
 
-    /// A composite virtual key (>1 record-key field) with meta fields off
-    /// must reconstruct the full `field:val,field:val` merge key per row — mirroring
-    /// Java `KeyGenerator.constructRecordKey` (ComplexKeyGenerator) — so records that
-    /// share the first field but differ on a later one get distinct keys and do not
-    /// collide. A non-string key column (`id INT`) is stringified, same as the
-    /// single-field path.
+    /// Rows that share the first key field and differ in a later one get distinct keys.
     #[test]
     fn test_composite_virtual_key_two_fields() {
         let ctx = composite_key_context();
@@ -1629,9 +1294,7 @@ mod tests {
         );
     }
 
-    /// Null and empty field values map to the Java placeholders `__null__` /
-    /// `__empty__` (KeyGenUtils), so a null and an empty string never collapse to the
-    /// same key and stay distinguishable across the base/log sides.
+    /// Java's placeholders keep a null and an empty string apart.
     #[test]
     fn test_composite_virtual_key_null_and_empty_placeholders() {
         let ctx = composite_key_context();
@@ -1651,9 +1314,7 @@ mod tests {
         );
     }
 
-    /// A row whose every composite-key field is null or empty is rejected loudly
-    /// (mirrors Java `HoodieKeyException`): a record key cannot be entirely null/empty,
-    /// and silently keying such a row would merge unrelated records.
+    /// Java throws a `HoodieKeyException` for such a row.
     #[test]
     fn test_composite_virtual_key_all_null_or_empty_errors() {
         let ctx = composite_key_context();
@@ -1678,10 +1339,7 @@ mod tests {
 
     #[test]
     fn test_get_ordering_values_double() {
-        // a floating-point precombine field (e.g. `weight`, a
-        // `double`) is a valid EVENT_TIME ordering key. The data-record read path
-        // must surface it as `OrderingValue::Double` — not silently drop it to
-        // `None`, which would degrade EVENT_TIME merge to latest-wins.
+        // `None` here would turn an event-time merge into newest-wins.
         let table_config = HashMap::from([
             (
                 HudiTableConfig::PopulatesMetaFields.as_ref().to_string(),
@@ -1723,10 +1381,7 @@ mod tests {
 
     #[test]
     fn test_get_ordering_values_temporal_integral_and_large_string() {
-        // every integer-backed comparable primitive is a valid
-        // EVENT_TIME ordering key and must resolve (timestamp/date/byte/short/
-        // boolean → Long; large-utf8 → String) instead of silently dropping to
-        // `None` (which degrades EVENT_TIME merge to latest-wins).
+        // Integer-backed types give `Long`, and a large string gives `String`.
         use arrow_array::{
             ArrayRef, BooleanArray, Date32Array, Int16Array, LargeStringArray,
             TimestampMicrosecondArray,
@@ -1817,10 +1472,6 @@ mod tests {
 
     #[test]
     fn test_get_ordering_values_multi_column_composite() {
-        // A table configured with multiple ordering fields (e.g. MySql Debezium's
-        // `_event_bin_file,_event_pos`) builds an `OrderingValue::Composite` per
-        // row, compared lexicographically field-by-field. The comma-separated
-        // `ordering.fields` is split into a real list at construction.
         let table_config = HashMap::from([
             (
                 HudiTableConfig::PopulatesMetaFields.as_ref().to_string(),
@@ -1872,21 +1523,11 @@ mod tests {
         assert!(values[1] > values[0], "first field dominates the ordering");
     }
 
-    /// Both ordering-value entry points — the lazy per-row [`OrderingAccessor`]
-    /// (base records) and the eager whole-column
-    /// [`RecordContext::get_ordering_values`] (log records) — must extract the
-    /// SAME, CORRECT `OrderingValue` for every supported scalar type. Asserted
-    /// against independent expected constants (NOT lazy-vs-eager parity, which is
-    /// tautological since both resolve the column through
-    /// [`OrderingAccessor::from_column`]). Widening beyond Int64/Utf8 matters: a
-    /// `Double`/`Timestamp`/... precombine field that extracted a value on
-    /// the log side but `None` on the base side would silently degrade EVENT_TIME
-    /// MOR merges to commit-time (log-always-wins).
+    /// The lazy path serves base rows and the eager path serves log rows. A type that only one of
+    /// them supported would turn an event-time merge into newest-wins.
     #[test]
     fn test_ordering_value_extraction_lazy_and_eager() {
-        // Assert BOTH entry points yield `expected` for a single-ordering-column
-        // batch — against an independent hand-written expectation, so a wrong
-        // mapping cannot hide behind lazy==eager (both call `from_column`).
+        // Expected values are constants, since both paths share `from_column`.
         fn assert_extracts(
             field: &str,
             array: arrow_array::ArrayRef,
@@ -1931,10 +1572,7 @@ mod tests {
         }
         use OrderingValue::{Default, Double, Long, String as OStr};
 
-        // Scalar types — absolute expected values (a wrong mapping cannot hide
-        // behind lazy==eager, since both entry points call `from_column`).
-        // A NULL cell coerces to `Default`; an `Int32` value of `0` also
-        // coerces to `Default` (Java `Integer(0)` is the default).
+        // A null cell and an `Int32` zero are both `Default`.
         assert_extracts(
             "i64",
             Arc::new(Int64Array::from(vec![Some(5i64), None, Some(7i64)])),
@@ -2030,9 +1668,7 @@ mod tests {
             Arc::new(arrow_array::LargeStringArray::from(vec!["p", "q"])),
             &[Some(OStr("p".to_string())), Some(OStr("q".to_string()))],
         );
-        // Decimal128 → Decimal, preserving the i128 unscaled value + scale (the
-        // mirror of Java's DecimalWrapper/BigDecimal ordering key). 123.45, null,
-        // -0.50 at scale 2.
+        // 123.45, null and -0.50 at scale 2.
         assert_extracts(
             "amount",
             Arc::new(
@@ -2053,10 +1689,7 @@ mod tests {
             ],
         );
 
-        // Multi-field composite → the eager `Precomputed` accessor arm. Its values
-        // are validated by `test_get_ordering_values_multi_column_composite`; here
-        // we confirm it IS a Composite and that the lazy accessor indexes the same
-        // composite the eager path builds.
+        // A composite takes the `Precomputed` arm.
         let comp_ctx = RecordContext::new(
             &HashMap::from([(
                 "hoodie.table.ordering.fields".to_string(),
@@ -2139,15 +1772,7 @@ mod tests {
         assert!(!markers.is_delete(1));
     }
 
-    /// The `_hoodie_operation` meta column stores the HoodieOperation NAME as the
-    /// writer persists it: DELETE="D", UPDATE_BEFORE="-U", UPDATE_AFTER="U",
-    /// INSERT="I". A DELETE or UPDATE_BEFORE row is a delete; UPDATE_AFTER and
-    /// INSERT are live rows.
-    ///
-    /// Discriminating: comparing against the long enum
-    /// identifiers ("DELETE"/"UPDATE_BEFORE") never matches the persisted
-    /// short names, so operation-field deletes would be silently ignored and the
-    /// deleted rows resurface (TestDataSourceReadWithDeletes: 4 rows, not 2).
+    /// The column stores the short names of `HoodieOperation`, not the enum identifiers.
     #[test]
     fn test_is_delete_record_hoodie_operation() {
         let schema = Arc::new(Schema::new(vec![
@@ -2191,11 +1816,7 @@ mod tests {
 
     #[test]
     fn test_delete_batch_to_keys_with_ordering_extracts_ordering() {
-        // Mirrors a HoodieDeleteBlock batch: recordKey (0), partitionPath (1),
-        // orderingVal (2). Regression guard: the ordering value
-        // MUST survive extraction so EVENT_TIME delete merge can reject a
-        // lower-ordering delete. Row "9" has a null ordering → the null-coerced
-        // `Default`; `Default` and `None` are both the natural-order default.
+        // The null cell gives `Default`, which counts as no ordering value, as `None` does.
         let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("recordKey", DataType::Utf8, false),
@@ -2225,11 +1846,7 @@ mod tests {
 
     #[test]
     fn test_delete_batch_to_keys_with_ordering_unsupported_bare_primitive_is_loud() {
-        // A bare-primitive orderingVal column of an unsupported type must reject
-        // LOUDLY, not silently degrade to all-`None` — which would make the
-        // delete win unconditionally under EVENT_TIME (silent-wrong). `Binary`
-        // is used because it is not a comparable ordering scalar, so the
-        // reject-loudly contract holds even as the supported scalar set widens.
+        // All-`None` values would let these deletes win over any record.
         use arrow_array::BinaryArray;
         let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
@@ -2340,12 +1957,7 @@ mod tests {
 
     #[test]
     fn test_scalar_ordering_value_out_of_domain_decimal_scale_is_loud() {
-        // A Decimal128 whose scale is outside the supported `0..=38` domain is
-        // out-of-contract: the value-based rescale in `cmp_decimal` cannot be
-        // exact, so the DELETE path must refuse it LOUDLY (not silently drop the
-        // ordering → delete-always-wins). Negative scale is the arrow-constructible
-        // out-of-domain case. In-domain decimals are covered by
-        // `test_scalar_ordering_value_supported_types`.
+        // Arrow allows a negative scale, which `cmp_decimal` cannot rescale exactly.
         let out_of_domain = arrow_array::Decimal128Array::from(vec![12345i128])
             .with_precision_and_scale(20, -1)
             .expect("arrow permits a negative decimal scale");
@@ -2357,12 +1969,7 @@ mod tests {
 
     #[test]
     fn test_scalar_ordering_value_unsupported_type_is_loud() {
-        // A genuinely unrepresentable ordering type must be a LOUD error — silently
-        // dropping it would make an EVENT_TIME delete win unconditionally.
-        // Binary is not a valid Comparable ordering field, so it
-        // stands in for the "no representation" case. NB: integral, temporal,
-        // boolean, float, decimal, and string types are all SUPPORTED — see
-        // test_scalar_ordering_value_supported_types.
+        // `Binary` stands in for any type without an ordering value.
         let binary = arrow_array::BinaryArray::from(vec![b"blob".as_ref()]);
         let result = RecordContext::scalar_ordering_value(&binary, 0);
         assert!(
@@ -2373,12 +1980,7 @@ mod tests {
 
     #[test]
     fn test_decode_delete_wrapper_ordering_union() {
-        // Pins the REAL production path: a Hudi delete-block `orderingVal` is an
-        // Arrow DenseUnion of avro wrapper structs. Build one with a scalar
-        // `LongWrapper{value:i64}` and a malformed `ArrayWrapper{wrappedValues}`
-        // (whose `wrappedValues` is not a list) and assert the scalar decodes
-        // while the malformed composite is a LOUD error (not a silent drop →
-        // delete-wins).
+        // A valid `LongWrapper`, and an `ArrayWrapper` whose `wrappedValues` is not a list.
         use arrow_array::{ArrayRef, Int64Array, StructArray, UnionArray};
         use arrow_buffer::ScalarBuffer;
         use arrow_schema::{Field, UnionFields};
@@ -2422,7 +2024,7 @@ mod tests {
     #[test]
     fn test_delete_batch_to_keys_with_ordering_missing_ordering_col() {
         // No orderingVal column → every delete falls back to None ordering
-        // (delete-always-wins), matching the key-only extractor.
+        // (delete-always-wins).
         let ctx = RecordContext::default();
         let schema = Arc::new(Schema::new(vec![
             Field::new("recordKey", DataType::Utf8, false),
@@ -2522,11 +2124,8 @@ mod tests {
         }
     }
 
-    /// A projected read's reader schema appends `_hoodie_operation` after the
-    /// projection, while a log block is decoded at its writer schema, where the
-    /// field sits elsewhere. The operation marker must be read from the batch's
-    /// own `_hoodie_operation`, not from whatever column holds the reader
-    /// schema's position.
+    /// A log block keeps its writer's field order, so the reader schema's position can point at
+    /// another column. The marker is then found by name.
     #[test]
     fn test_operation_marker_is_read_by_name_when_the_reader_schema_is_narrower() {
         let reader_schema = Arc::new(Schema::new(vec![
@@ -2569,9 +2168,7 @@ mod tests {
         assert!(ctx.partition_path.is_empty());
     }
 
-    /// Composite ordering (e.g. MySql Debezium's `(_event_bin_file,
-    /// _event_pos)`) zips one scalar per field into an
-    /// `OrderingValue::Composite` per row, compared field by field.
+    /// Several ordering fields give one `OrderingValue::Composite` per row.
     #[test]
     fn test_get_ordering_values_builds_a_composite_per_row() {
         let table_config = HashMap::from([
@@ -2613,9 +2210,7 @@ mod tests {
         );
     }
 
-    /// A composite ordering field absent from the batch yields no ordering at
-    /// all, rather than a partial composite — a shorter tuple would compare
-    /// against full ones and pick the wrong merge winner.
+    /// A shorter composite would compare against full ones and pick the wrong winner.
     #[test]
     fn test_get_ordering_values_composite_missing_field_yields_none() {
         let table_config = HashMap::from([
@@ -2672,9 +2267,7 @@ mod tests {
         assert!(ctx.get_ordering_values(&batch).unwrap().is_none());
     }
 
-    /// A null in any composite element leaves that row without an ordering
-    /// value, so the merge falls back to commit-time ordering for it rather
-    /// than comparing a tuple with a hole in it.
+    /// A null element is `Default` inside the composite, so the row still has an ordering value.
     #[test]
     fn test_get_ordering_values_composite_null_element_yields_none_for_that_row() {
         let table_config = HashMap::from([
@@ -2724,10 +2317,8 @@ mod tests {
         assert!(ctx.get_ordering_values(&batch).unwrap().is_none());
     }
 
-    /// A dotted ordering field resolves through its parent struct on both the
-    /// eager (log) and lazy (base) paths. A null parent reads as a null value
-    /// even where the child slot holds one; a path that resolves to nothing
-    /// gives no ordering value.
+    /// A null parent struct reads as a null value even where the child slot holds one. A path that
+    /// resolves to nothing gives no ordering value.
     #[test]
     fn test_ordering_values_resolve_nested_field() {
         let ts = Arc::new(Field::new("ts", DataType::Int64, true));
