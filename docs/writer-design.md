@@ -316,9 +316,14 @@ blocks of an instant that is active on neither timeline (§3.3).
   not cover. Staged commits keep the stricter check of the writer spec.
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
-  one, with either index. Java's RLI keeps the record in its old partition by
-  default (`hoodie.record.index.update.partition.path=false`), so the same
-  upserts can leave a different layout than a Spark writer would.
+  one, with either index. Tagging is always global: Java's default index
+  (`hoodie.index.type=SIMPLE`) is non-global and leaves a copy in each
+  partition when a record moves partitions, and Java's RLI keeps the record in
+  its old partition by default (`hoodie.record.index.update.partition.path=false`),
+  so the same upserts can leave a different layout than a Spark writer would.
+  When `hoodie.index.type` names a non-global index (`SIMPLE`, `BLOOM`,
+  `BUCKET`, `RECORD_LEVEL_INDEX`), writes emit a warning (`hoodie.index.type`
+  only controls whether Parquet base files carry a bloom filter).
 
 ### 4.3 Small-file packing and sizing
 
