@@ -82,6 +82,20 @@ class StreamOnly:
         return self._table.__arrow_c_stream__(requested_schema)
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_delete_records_accepts_polars_partition_strings(tmp_path, table_type):
+    table = new_table(tmp_path, table_type)
+    records = polars().DataFrame({"city": ["sf"], "id": ["t1"]})
+    arrow_records = records.to_arrow()
+    assert arrow_records.schema.field("city").type == pa.large_string()
+    assert arrow_records.schema.field("id").type == pa.large_string()
+
+    result = table.delete_records(records)
+
+    assert result.num_deletes == 1
+    assert set(snapshot(table)) == {"t2", "t3"}
+
+
 class ArrayOnly:
     """Exposes only the Arrow PyCapsule array interface for one record batch."""
 
