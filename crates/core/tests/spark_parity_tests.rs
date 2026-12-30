@@ -38,7 +38,7 @@ use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::index::HoodieKey;
 use hudi_core::metadata::compaction::{CompactionOperation, CompactionPlan};
-use hudi_core::table::{QueryType, ReadOptions, Table};
+use hudi_core::table::{QueryType, ReadOptions, SavepointOptions, Table};
 use tempfile::tempdir;
 
 /// Harness row: (id, part, ts, value); `part` empty for unpartitioned tables.
@@ -298,6 +298,30 @@ async fn rs_create_with(
         builder = builder.with_option(key, *value);
     }
     builder.create().await.unwrap()
+}
+
+async fn rs_create_version(path: &Path, table_type: TableTypeValue, version: isize) -> Table {
+    Table::create(path.to_str().unwrap())
+        .with_table_name("parity")
+        .with_table_version(version)
+        .with_table_type(table_type)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .with_partition_fields(["part"])
+        .create()
+        .await
+        .unwrap()
+}
+
+fn table_version(path: &Path) -> String {
+    table_property(path, "hoodie.table.version")
+}
+
+fn table_property(path: &Path, key: &str) -> String {
+    let properties = std::fs::read_to_string(path.join(".hoodie/hoodie.properties")).unwrap();
+    let mut entries = properties.lines().filter_map(|line| line.split_once('='));
+    let (_, value) = entries.find(|(name, _)| *name == key).unwrap();
+    value.to_string()
 }
 
 /// Java's bloom index reads the record-key bloom filter from each base file
@@ -1812,8 +1836,16 @@ fn completion_time(timeline: &Path, requested: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario N: savepoints across engines. N2: rs lists a Spark savepoint and
-// its archival stops at it.
+// Scenario N: savepoints across engines. N1: Spark lists an rs savepoint, its
+// cleaner keeps what the savepoint pins, and Spark restores the table to it.
+// N2: rs lists a Spark savepoint and its archival stops at it, and Spark sees
+// an rs delete. N3: Spark's restore also takes the metadata table rs wrote back
+// to the savepoint, and both engines read what rs writes next. Each runs on table
+// versions 8 and 9, and the table keeps its version. N4: Spark's restore upgrades
+// a version 8 table to 9, as it does by default, and rs goes on with that table.
+// N5: an rs savepoint of an older commit names the files Spark's names, and Spark
+// keeps them and restores the table to it. N6: Spark's restore deletes and rebuilds a
+// metadata table that rs compacted after the savepoint, and both engines go on.
 // ---------------------------------------------------------------------------
 
 fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
@@ -1821,6 +1853,13 @@ fn spark_savepoint(env: &SparkEnv, path: &Path, op: &str, args: &[&str]) {
     let mut all = vec!["--path", path.as_str(), "--op", op];
     all.extend_from_slice(args);
     run_spark(env, "spark_savepoint.py", &all);
+}
+
+fn spark_show_savepoints(env: &SparkEnv, path: &Path) -> Vec<String> {
+    let out = path.with_extension("savepoints.json");
+    let out_str = out.to_string_lossy().to_string();
+    spark_savepoint(env, path, "show", &["--out", out_str.as_str()]);
+    serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap()
 }
 
 fn timeline_names(path: &Path) -> Vec<String> {
@@ -1837,6 +1876,596 @@ fn is_active_commit(path: &Path, instant: &str) -> bool {
     })
 }
 
+/// Every file `instant`'s savepoint pins, as `partition/file` paths.
+fn savepointed_files(path: &Path, instant: &str) -> Vec<PathBuf> {
+    let timeline = path.join(".hoodie/timeline");
+    let name = timeline_names(path)
+        .into_iter()
+        .find(|n| n.starts_with(&format!("{instant}_")) && n.ends_with(".savepoint"))
+        .expect("completed savepoint");
+    let metadata = hudi_core::metadata::savepoint::SavepointMetadata::from_avro_bytes(
+        &std::fs::read(timeline.join(name)).unwrap(),
+    )
+    .unwrap();
+    metadata
+        .partition_metadata
+        .values()
+        .flat_map(|p| {
+            p.savepoint_data_file
+                .iter()
+                .map(|f| path.join(&p.partition_path).join(f))
+        })
+        .collect()
+}
+
+/// Cleaning and archival as tight as Java allows, and a compaction of a
+/// merge-on-read table on every delta commit. The metadata table is off: Spark
+/// 1.2.1 fails a write after such a clean on an rs-created table with or without
+/// a savepoint (`HoodieMetadataPayload` column_stats
+/// `ArrayIndexOutOfBoundsException`).
+fn tight_table_services(type_name: &str) -> Vec<&'static str> {
+    let mut services = vec![
+        "--write-option",
+        "hoodie.metadata.enable=false",
+        "--write-option",
+        "hoodie.clean.commits.retained=1",
+        "--write-option",
+        "hoodie.keep.min.commits=2",
+        "--write-option",
+        "hoodie.keep.max.commits=3",
+    ];
+    if type_name == "mor" {
+        services.extend([
+            "--write-option",
+            "hoodie.compact.inline=true",
+            "--write-option",
+            "hoodie.compact.inline.max.delta.commits=1",
+        ]);
+    }
+    services
+}
+
+fn copy_table(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_table(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The files the savepoint of `instant` names, relative to the table.
+fn savepointed_names(path: &Path, instant: &str) -> Vec<PathBuf> {
+    let files = savepointed_files(path, instant).into_iter();
+    let mut names: Vec<PathBuf> = files
+        .map(|file| file.strip_prefix(path).unwrap().to_path_buf())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n1_rs_savepoint_spark_honours() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (version, table_type, type_name) in [
+        (8, TableTypeValue::CopyOnWrite, "cow"),
+        (8, TableTypeValue::MergeOnRead, "mor"),
+        (9, TableTypeValue::CopyOnWrite, "cow"),
+        (9, TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let write_version = format!("hoodie.write.table.version={version}");
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create_version(path, table_type, version).await;
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        let before_savepoint = latest_completed_instant(path);
+        table
+            .upsert([batch(&[row("a", Some("sf"), 2, 11)])])
+            .await
+            .unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let at_savepoint = rs_read(path).await;
+        let instant = savepoint.requested_time;
+        assert_eq!(
+            spark_show_savepoints(&env, path),
+            vec![instant.clone()],
+            "[{type_name} v{version}] spark lists the rs savepoint"
+        );
+
+        // Spark writes on with its table services as tight as Java allows.
+        let mut services = vec!["--write-option", write_version.as_str()];
+        services.extend(tight_table_services(type_name));
+        for ts in 3..7 {
+            spark_write_with(
+                &env,
+                path,
+                "upsert",
+                type_name,
+                true,
+                &[
+                    row("a", Some("sf"), ts, 100 + ts),
+                    row("b", Some("nyc"), ts, 200 + ts),
+                ],
+                &services,
+            );
+        }
+        assert!(
+            timeline_names(path).iter().any(|n| n.ends_with(".clean")),
+            "[{type_name} v{version}] spark cleaned"
+        );
+        assert!(
+            !is_active_commit(path, &before_savepoint),
+            "[{type_name} v{version}] spark archived the commit before the savepoint"
+        );
+        for file in savepointed_files(path, &instant) {
+            assert!(
+                file.is_file(),
+                "[{type_name} v{version}] spark clean kept {file:?}"
+            );
+        }
+        assert!(
+            is_active_commit(path, &instant),
+            "[{type_name} v{version}] spark archival stopped at the rs savepoint"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            vec![row("a", Some("sf"), 6, 106), row("b", Some("nyc"), 6, 206)]
+        );
+
+        spark_savepoint(&env, path, "rollback", &["--instant", instant.as_str()]);
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{type_name} v{version}] rs reads the table spark restored to the rs savepoint"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            at_savepoint,
+            "[{type_name} v{version}] spark read"
+        );
+
+        spark_savepoint(&env, path, "delete", &["--instant", instant.as_str()]);
+        assert!(
+            !timeline_names(path)
+                .iter()
+                .any(|n| n.contains(".savepoint")),
+            "[{type_name} v{version}] spark deleted the rs savepoint"
+        );
+        assert_eq!(table_version(path), version.to_string(), "[{type_name}]");
+    }
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n3_spark_restores_a_table_with_an_rs_metadata_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (version, table_type) in [
+        (8, TableTypeValue::CopyOnWrite),
+        (8, TableTypeValue::MergeOnRead),
+        (9, TableTypeValue::CopyOnWrite),
+        (9, TableTypeValue::MergeOnRead),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create_version(path, table_type.clone(), version).await;
+        let upsert = |ts, fare| [batch(&[row("a", Some("sf"), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert(2, 11)).await.unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let at_savepoint = rs_read(path).await;
+        table.upsert(upsert(3, 12)).await.unwrap();
+        table
+            .append([batch(&[row("c", Some("sf"), 4, 30)])])
+            .await
+            .unwrap();
+
+        let instant = savepoint.requested_time;
+        spark_savepoint(&env, path, "rollback", &["--instant", instant.as_str()]);
+        assert!(
+            path.join(".hoodie/metadata").exists(),
+            "[{table_type:?} v{version}] the restore kept the metadata table"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{table_type:?} v{version}] rs read"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            at_savepoint,
+            "[{table_type:?} v{version}] spark read"
+        );
+
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        table.upsert(upsert(5, 13)).await.unwrap();
+        let expected = vec![row("a", Some("sf"), 5, 13), row("b", Some("nyc"), 1, 20)];
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "[{table_type:?} v{version}] rs read"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{table_type:?} v{version}] spark read"
+        );
+        assert_eq!(table_version(path), version.to_string(), "[{table_type:?}]");
+    }
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n4_rs_goes_on_after_a_spark_restore_upgrades_the_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let metadata_table = path.join(".hoodie/metadata");
+        let mut table = rs_create_version(path, table_type.clone(), 8).await;
+        let upsert = |ts, fare| [batch(&[row("a", Some("sf"), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert(2, 11)).await.unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let at_savepoint = rs_read(path).await;
+        table.upsert(upsert(3, 12)).await.unwrap();
+        assert_eq!(table_version(path), "8", "[{table_type:?}]");
+        assert_eq!(table_version(&metadata_table), "8", "[{table_type:?}]");
+
+        let instant = savepoint.requested_time.clone();
+        let restore = ["--instant", instant.as_str(), "--auto-upgrade"];
+        spark_savepoint(&env, path, "rollback", &restore);
+        assert_eq!(table_version(path), "9", "[{table_type:?}]");
+        assert_eq!(table_version(&metadata_table), "9", "[{table_type:?}]");
+        assert_eq!(
+            table_property(&metadata_table, "hoodie.table.initial.version"),
+            "8",
+            "[{table_type:?}] spark upgraded the metadata table and did not rebuild it"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{table_type:?}] rs read after the restore"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            at_savepoint,
+            "[{table_type:?}] spark read after the restore"
+        );
+
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            table.savepoints().await.unwrap(),
+            [savepoint],
+            "[{table_type:?}] rs lists its savepoint"
+        );
+        table.upsert(upsert(5, 13)).await.unwrap();
+        table
+            .append([batch(&[row("c", Some("sf"), 5, 30)])])
+            .await
+            .unwrap();
+        let expected = vec![
+            row("a", Some("sf"), 5, 13),
+            row("b", Some("nyc"), 1, 20),
+            row("c", Some("sf"), 5, 30),
+        ];
+        assert_eq!(rs_read(path).await, expected, "[{table_type:?}] rs read");
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{table_type:?}] spark read"
+        );
+
+        // The upgrade keeps the column stats at their version 8 layout, and Spark
+        // prunes files by the stats rs adds to them.
+        for (filter, matching) in [
+            ("value = 13", &expected[..1]),
+            ("value = 30", &expected[2..]),
+        ] {
+            assert_eq!(
+                spark_read_where(&env, path, filter),
+                matching,
+                "[{table_type:?}] spark read where {filter}"
+            );
+        }
+
+        let latest = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(latest.requested_time, latest_completed_instant(path));
+        table.delete_savepoint(&instant).await.unwrap();
+        assert_eq!(
+            spark_show_savepoints(&env, path),
+            vec![latest.requested_time],
+            "[{table_type:?}] spark lists the savepoint rs created on version 9"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n5_rs_savepoint_of_an_older_commit_spark_honours() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, type_name) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = &dir.path().join("rs");
+        let mut table = rs_create(path, table_type, true).await;
+        let upsert = |key, part, ts, fare| [batch(&[row(key, Some(part), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert("a", "sf", 2, 11)).await.unwrap();
+        let older = latest_completed_instant(path);
+        let at_older = rs_read(path).await;
+        table.upsert(upsert("a", "sf", 3, 12)).await.unwrap();
+        table.upsert(upsert("b", "nyc", 4, 21)).await.unwrap();
+
+        let spark_path = &dir.path().join("spark");
+        copy_table(path, spark_path);
+        spark_savepoint(
+            &env,
+            spark_path,
+            "create",
+            &["--instant", older.as_str(), "--user", "spark_user"],
+        );
+        let options = SavepointOptions {
+            instant_time: Some(older.clone()),
+            ..Default::default()
+        };
+        let savepoint = table.create_savepoint(options).await.unwrap();
+        assert_eq!(savepoint.requested_time, older, "[{type_name}]");
+        let names = savepointed_names(path, &older);
+        assert!(!names.is_empty(), "[{type_name}]");
+        assert_eq!(
+            names,
+            savepointed_names(spark_path, &older),
+            "[{type_name}] rs and spark name the same files"
+        );
+        assert_eq!(
+            spark_show_savepoints(&env, path),
+            vec![older.clone()],
+            "[{type_name}] spark lists the rs savepoint"
+        );
+
+        for ts in 5..9 {
+            spark_write_with(
+                &env,
+                path,
+                "upsert",
+                type_name,
+                true,
+                &[
+                    row("a", Some("sf"), ts, 100 + ts),
+                    row("b", Some("nyc"), ts, 200 + ts),
+                ],
+                &tight_table_services(type_name),
+            );
+        }
+        assert!(
+            timeline_names(path).iter().any(|n| n.ends_with(".clean")),
+            "[{type_name}] spark cleaned"
+        );
+        for file in savepointed_files(path, &older) {
+            assert!(file.is_file(), "[{type_name}] spark clean kept {file:?}");
+        }
+        spark_savepoint(&env, path, "rollback", &["--instant", older.as_str()]);
+        assert_eq!(rs_read(path).await, at_older, "[{type_name}] rs read");
+        assert_eq!(spark_read(&env, path), at_older, "[{type_name}] spark read");
+    }
+}
+
+/// Requested times of the metadata table's completed compactions.
+fn metadata_compaction_times(path: &Path) -> Vec<String> {
+    let metadata_table = path.join(".hoodie/metadata");
+    if !metadata_table.exists() {
+        return Vec::new();
+    }
+    let names = timeline_names(&metadata_table).into_iter();
+    names
+        .filter(|name| name.ends_with(".commit"))
+        .filter_map(|name| Some(name.split_once('_')?.0.to_string()))
+        .collect()
+}
+
+fn has_record_index(path: &Path) -> bool {
+    let partitions = table_property(path, "hoodie.table.metadata.partitions");
+    partitions.split(',').any(|name| name == "record_index")
+}
+
+/// Completed delta commits of the metadata table, with their completion times.
+fn metadata_delta_commits(path: &Path) -> Vec<String> {
+    let names = timeline_names(&path.join(".hoodie/metadata")).into_iter();
+    names
+        .filter(|name| name.ends_with(".deltacommit"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_n6_spark_restore_rebuilds_a_compacted_metadata_table() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, type_name, record_index) in [
+        (TableTypeValue::CopyOnWrite, "cow", false),
+        (TableTypeValue::CopyOnWrite, "cow", true),
+        (TableTypeValue::MergeOnRead, "mor", false),
+        (TableTypeValue::MergeOnRead, "mor", true),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut table = rs_create(path, table_type, true).await;
+        let upsert = |ts, fare| [batch(&[row("a", Some("sf"), ts, fare)])];
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table.upsert(upsert(2, 11)).await.unwrap();
+        let savepoint = table
+            .create_savepoint(SavepointOptions::default())
+            .await
+            .unwrap();
+        let instant = savepoint.requested_time.clone();
+        let at_savepoint = rs_read(path).await;
+        assert!(
+            metadata_compaction_times(path).is_empty(),
+            "[{type_name} index={record_index}]"
+        );
+
+        let mut table = Table::new_with_options(path.to_str().unwrap(), [(MDT_COMPACT_EVERY, "2")])
+            .await
+            .unwrap();
+        for ts in 3..6 {
+            table.upsert(upsert(ts, 100 + ts)).await.unwrap();
+        }
+        let compactions = metadata_compaction_times(path);
+        assert!(
+            !compactions.is_empty() && compactions.iter().all(|time| *time >= instant),
+            "[{type_name} index={record_index}] rs compacted the metadata table after {instant}: {compactions:?}"
+        );
+
+        // A metadata table that was only rolled back would keep the delta commits
+        // rs created it with; a new one has its own.
+        let before = metadata_delta_commits(path);
+        let mut restore = vec!["--instant", instant.as_str()];
+        if record_index {
+            restore.push("--record-index");
+        }
+        assert!(has_record_index(path), "[{type_name} index={record_index}]");
+        spark_savepoint(&env, path, "rollback", &restore);
+        let after = metadata_delta_commits(path);
+        assert!(
+            !after.is_empty() && after.iter().all(|name| !before.contains(name)),
+            "[{type_name} index={record_index}] spark rebuilt the metadata table: {before:?} {after:?}"
+        );
+        assert_eq!(
+            has_record_index(path),
+            record_index,
+            "[{type_name} index={record_index}] the record index is kept only if the session enables it"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            at_savepoint,
+            "[{type_name} index={record_index}] rs read"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            at_savepoint,
+            "[{type_name} index={record_index}] spark read"
+        );
+
+        let mut table = Table::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(table.savepoints().await.unwrap(), [savepoint]);
+        let written = table
+            .upsert([batch(&[
+                row("a", Some("sf"), 6, 13),
+                row("b", Some("nyc"), 6, 22),
+                row("c", Some("sf"), 6, 30),
+            ])])
+            .await
+            .unwrap();
+        // A key the index lookup misses counts as an insert.
+        assert_eq!(
+            (written.num_updates, written.num_inserts),
+            (2, 1),
+            "[{type_name} index={record_index}]"
+        );
+        assert_eq!(
+            has_record_index(path),
+            record_index,
+            "[{type_name} index={record_index}]"
+        );
+        let mut expected = vec![
+            row("a", Some("sf"), 6, 13),
+            row("b", Some("nyc"), 6, 22),
+            row("c", Some("sf"), 6, 30),
+        ];
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "[{type_name} index={record_index}] rs read after an rs write"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{type_name} index={record_index}] spark read after an rs write"
+        );
+
+        let rows = [row("b", Some("nyc"), 7, 21)];
+        spark_write(&env, path, "upsert", type_name, true, &rows);
+        expected[1] = row("b", Some("nyc"), 7, 21);
+        assert!(
+            !has_record_index(path),
+            "[{type_name} index={record_index}] a spark write without the setting drops the record index"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "[{type_name} index={record_index}] rs read after a spark write"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "[{type_name} index={record_index}] spark read after a spark write"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
 async fn parity_n2_spark_savepoint_rs_honours() {
@@ -1844,62 +2473,73 @@ async fn parity_n2_spark_savepoint_rs_honours() {
         return;
     }
     let env = spark_env();
-    let dir = tempdir().unwrap();
-    let path = dir.path();
-    let upsert = |fare| {
-        let rows = [row("a", Some("sf"), 1, fare)];
-        spark_write(&env, path, "upsert", "cow", true, &rows);
-        latest_completed_instant(path)
-    };
-    let before = upsert(9);
-    let instant = upsert(10);
-    spark_savepoint(
-        &env,
-        path,
-        "create",
-        &[
-            "--instant",
-            instant.as_str(),
-            "--user",
-            "spark_user",
-            "--comments",
-            "tag=from_spark",
-        ],
-    );
+    for version in [8, 9] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let write_version = format!("hoodie.write.table.version={version}");
+        let write_version = ["--write-option", write_version.as_str()];
+        let upsert = |fare| {
+            let rows = [row("a", Some("sf"), 1, fare)];
+            spark_write_with(&env, path, "upsert", "cow", true, &rows, &write_version);
+            latest_completed_instant(path)
+        };
+        let before = upsert(9);
+        let instant = upsert(10);
+        spark_savepoint(
+            &env,
+            path,
+            "create",
+            &[
+                "--instant",
+                instant.as_str(),
+                "--user",
+                "spark_user",
+                "--comments",
+                "tag=from_spark",
+            ],
+        );
 
-    let mut table = Table::new_with_options(
-        path.to_str().unwrap(),
-        [
-            ("hoodie.keep.min.commits", "2"),
-            ("hoodie.keep.max.commits", "3"),
-            // Archival waits for the metadata table to compact.
-            (MDT_COMPACT_EVERY, "2"),
-        ],
-    )
-    .await
-    .unwrap();
-    let listed = table.savepoints().await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].requested_time, instant);
-    assert_eq!(listed[0].user, "spark_user");
-    assert_eq!(listed[0].comments, "tag=from_spark");
-    assert!(listed[0].completion_time.is_some());
+        let mut table = Table::new_with_options(
+            path.to_str().unwrap(),
+            [
+                ("hoodie.keep.min.commits", "2"),
+                ("hoodie.keep.max.commits", "3"),
+                // Archival waits for the metadata table to compact.
+                (MDT_COMPACT_EVERY, "2"),
+            ],
+        )
+        .await
+        .unwrap();
+        let listed = table.savepoints().await.unwrap();
+        assert_eq!(listed.len(), 1, "[v{version}]");
+        assert_eq!(listed[0].requested_time, instant);
+        assert_eq!(listed[0].user, "spark_user");
+        assert_eq!(listed[0].comments, "tag=from_spark");
+        assert!(listed[0].completion_time.is_some());
 
-    let mut expected = vec![row("a", Some("sf"), 1, 10)];
-    for i in 0..5 {
-        let key = format!("k{i}");
-        table
-            .append([batch(&[row(&key, Some("nyc"), 1, i)])])
-            .await
-            .unwrap();
-        expected.push(row(&key, Some("nyc"), 1, i));
+        let mut expected = vec![row("a", Some("sf"), 1, 10)];
+        for i in 0..5 {
+            let key = format!("k{i}");
+            table
+                .append([batch(&[row(&key, Some("nyc"), 1, i)])])
+                .await
+                .unwrap();
+            expected.push(row(&key, Some("nyc"), 1, i));
+        }
+        expected.sort();
+        assert!(
+            !is_active_commit(path, &before),
+            "[v{version}] rs archived nothing"
+        );
+        assert!(
+            is_active_commit(path, &instant),
+            "[v{version}] rs archived the savepointed commit"
+        );
+        assert_eq!(rs_read(path).await, expected, "[v{version}] rs read");
+        assert_eq!(spark_read(&env, path), expected, "[v{version}] spark read");
+
+        table.delete_savepoint(&instant).await.unwrap();
+        assert!(spark_show_savepoints(&env, path).is_empty());
+        assert_eq!(table_version(path), version.to_string());
     }
-    expected.sort();
-    assert!(!is_active_commit(path, &before), "rs archival ran");
-    assert!(
-        is_active_commit(path, &instant),
-        "rs archival stopped at the spark savepoint"
-    );
-    assert_eq!(rs_read(path).await, expected);
-    assert_eq!(spark_read(&env, path), expected);
 }

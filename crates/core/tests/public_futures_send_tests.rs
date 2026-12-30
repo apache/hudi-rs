@@ -46,8 +46,8 @@ use hudi_core::table::builder::{OptionResolver, TableBuilder};
 use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{AppendOptions, ReadOptions, Table, UpsertOptions};
 use hudi_core::write::{
-    AppendHandle, CommitOptions, CreateHandle, MergeHandle, StartCommitOptions, WriteOperationType,
-    WriteStatus,
+    AppendHandle, CommitOptions, CreateHandle, MergeHandle, SavepointOptions, StartCommitOptions,
+    WriteOperationType, WriteStatus,
 };
 
 fn assert_send<F: std::future::Future + Send>(_: F) {}
@@ -85,6 +85,8 @@ fn write_futures_are_send(table: &mut Table) {
     assert_send(table.append_with(vec![batch()], AppendOptions::default()));
     assert_send(table.compact());
     assert_send(table.await_compaction());
+    assert_send(table.create_savepoint(SavepointOptions::default()));
+    assert_send(table.delete_savepoint("0"));
 }
 
 #[allow(dead_code)]

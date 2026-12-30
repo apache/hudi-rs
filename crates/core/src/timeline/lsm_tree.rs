@@ -421,6 +421,30 @@ pub(crate) async fn archived_completion_times(
     completion_times_in_files(storage, history_dir, &files).await
 }
 
+pub(crate) async fn has_archived_after(
+    storage: &Storage,
+    history_dir: &str,
+    instant: &str,
+) -> Result<bool> {
+    read_current_history(storage, history_dir, |manifest| async move {
+        let mut to_read = Vec::new();
+        for entry in &manifest.files {
+            let Some((first, second)) = file_name_parts(entry) else {
+                continue;
+            };
+            if first.max(second) > instant {
+                return Ok(true);
+            }
+            if first > second {
+                to_read.push(entry);
+            }
+        }
+        let times = completion_times_in_files(storage, history_dir, &to_read).await?;
+        Ok(times.keys().any(|requested| requested.as_str() > instant))
+    })
+    .await
+}
+
 /// The two instants a history file's name gives, in name order. Archival
 /// compares them as written, which never fails, so it selects the files it
 /// always did.
@@ -1132,6 +1156,43 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(times.is_empty(), "{instant}: {times:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_has_archived_after_reads_a_file_whose_name_does_not_bound_it() {
+        const REVERSED: &str = "20260101000000500_20260101000000300_0.parquet";
+        let dir = tempfile::tempdir().unwrap();
+        let rows = |instants: &[&str]| {
+            let rows: Vec<_> = instants.iter().map(|i| (*i, Some(*i))).collect();
+            history_file(&rows)
+        };
+        publish(
+            dir.path(),
+            1,
+            &[
+                (B, rows(&["20260101000000200", "20260101000000300"])),
+                (
+                    REVERSED,
+                    rows(&[
+                        "20260101000000500",
+                        "20260101000000600",
+                        "20260101000000300",
+                    ]),
+                ),
+            ],
+            &[B, REVERSED],
+        );
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        for (instant, expected) in [
+            ("20260101000000250", true),
+            ("20260101000000500", true),
+            ("20260101000000600", false),
+        ] {
+            let archived_after = has_archived_after(&storage, HISTORY, instant).await;
+            assert_eq!(archived_after.unwrap(), expected, "{instant}");
+        }
+        let empty = storage_over(&dir.path().join("none"), Arc::new(LocalFileSystem::new()));
+        assert!(!has_archived_after(&empty, HISTORY, "0").await.unwrap());
     }
 
     /// A `_version_` that is missing or does not parse, as a Java archiver can
