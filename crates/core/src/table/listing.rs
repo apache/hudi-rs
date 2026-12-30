@@ -457,7 +457,7 @@ mod test {
     #[tokio::test]
     async fn list_partition_paths_for_nonpartitioned_table() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let lister = FileLister::new(
             hudi_table.hudi_configs.clone(),
             hudi_table.file_system_view.storage.clone(),
@@ -472,7 +472,7 @@ mod test {
     #[tokio::test]
     async fn list_partition_paths_for_complexkeygen_table() {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let fs_view = &hudi_table.file_system_view;
         let lister = FileLister::new(
             fs_view.hudi_configs.clone(),

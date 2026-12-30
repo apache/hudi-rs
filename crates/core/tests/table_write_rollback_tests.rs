@@ -677,6 +677,7 @@ async fn test_pending_rollback_deletes_java_plan_paths_with_special_characters()
     std::fs::create_dir_all(dir.path().join(partition)).unwrap();
     let partial = dir.path().join(partition).join(&file_name);
     std::fs::write(&partial, b"partial parquet bytes").unwrap();
+    let base_path = dir.path().to_str().unwrap().replace('\\', "/");
     let plan = HoodieRollbackPlan {
         instant_to_rollback: Some(HoodieInstantInfo {
             commit_time: crashed_ts.to_string(),
@@ -687,8 +688,8 @@ async fn test_pending_rollback_deletes_java_plan_paths_with_special_characters()
             file_id: Some(file_name.split('_').next().unwrap().to_string()),
             latest_base_instant: Some(crashed_ts.to_string()),
             files_to_be_deleted: vec![format!(
-                "file:{}/{partition}/{file_name}",
-                dir.path().to_str().unwrap()
+                "file:/{}/{partition}/{file_name}",
+                base_path.trim_start_matches('/')
             )],
             log_blocks_to_be_deleted: Some(Default::default()),
         }]),
