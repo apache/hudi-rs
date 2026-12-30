@@ -27,9 +27,9 @@
 
 # shellcheck disable=SC2034
 BUILDS=(
-  "docs hudi-core       | docs.rs hudi-core                         | 4687 |  703 | 152"
+  "docs hudi-core       | docs.rs hudi-core                         | 1173 |  402 |  52"
   "docs hudi-datafusion | docs.rs hudi-datafusion                   | 1513 |  481 | 157"
-  "docs hudi            | docs.rs hudi                              | 4746 |  782 | 221"
+  "docs hudi            | docs.rs hudi                              | 1371 |  465 | 165"
   "build hudi-core      | build --lib -p hudi-core                  | 3668 | 1772 | 478"
   "build hudi           | build --lib -p hudi --features datafusion | 6965 | 3232 | 731"
 )

@@ -133,10 +133,9 @@ tokio = { workspace = true, features = ["test-util"] }
 result_large_err = "allow"
 
 [package.metadata.docs.rs]
-# Documented without `spill-rocksdb`, which gates no public item; building the
-# bundled RocksDB alongside Lance runs docs.rs out of memory.
+# Documented without `lance`: checking its dependencies on nightly takes more
+# memory than docs.rs gives a build. `spill-rocksdb` gates no public item.
 no-default-features = true
-features = ["lance"]
 
 [features]
 default = ["spill-rocksdb"]
