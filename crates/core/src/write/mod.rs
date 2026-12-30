@@ -1291,9 +1291,11 @@ pub(crate) async fn complete_write(
     let updated = match update_metadata_table(table, instant, schema, updates).await {
         Ok(updated) => updated,
         Err(error) => {
-            for path in written_paths {
-                let _ = table.file_system_view.storage.delete_file(path).await;
-            }
+            let _ = table
+                .file_system_view
+                .storage
+                .delete_files(written_paths.to_vec())
+                .await;
             return Err(error);
         }
     };
@@ -1465,9 +1467,7 @@ pub(crate) async fn complete_updated_write(
     if let Some(index_definitions) = index_definitions
         && let Err(error) = index_definitions.put(storage.as_ref()).await
     {
-        for path in written_paths {
-            let _ = storage.delete_file(path).await;
-        }
+        let _ = storage.delete_files(written_paths.to_vec()).await;
         return Err(error);
     }
     // A write whose heartbeat expired may be rolled back by another writer
@@ -1514,9 +1514,7 @@ pub(crate) async fn complete_updated_write(
                 Ok(())
             };
             if let Err(error) = metadata_commit {
-                for path in &written_paths_owned {
-                    let _ = task_storage.delete_file(path).await;
-                }
+                let _ = task_storage.delete_files(written_paths_owned.clone()).await;
                 return Err(error);
             }
             let completion = if append::is_layout_two(&task_table) {
