@@ -729,7 +729,7 @@ pub(crate) async fn commit(
     let action;
     let partition_to_replace_file_ids;
     let evolved;
-    let metadata_commit_fenced = {
+    let (metadata_commit_fenced, schema) = {
         let lock = super::lock::lock_provider_for(table);
         let locked = lock.lock().await?;
         let files = timeline_files(table).await?;
@@ -759,7 +759,8 @@ pub(crate) async fn commit(
             )));
         }
         ensure_not_rolling_back(table, &files, instant).await?;
-        evolved = evolved_schema(table, &files, instant, schema).await?;
+        let schema = super::normalize_write_schema(schema, super::table_version(table))?;
+        evolved = evolved_schema(table, &files, instant, &schema).await?;
         let operation = started_operation(table, instant, inflight).await?;
         let partition_paths = if action == Action::ReplaceCommit {
             started_partition_paths(table, instant).await?
@@ -801,7 +802,7 @@ pub(crate) async fn commit(
         }
         let fenced = rollback_and_fence_metadata_commit(table, instant).await?;
         drop(locked);
-        fenced
+        (fenced, schema)
     };
     let partitions: BTreeSet<&str> = stats
         .iter()
@@ -847,7 +848,7 @@ pub(crate) async fn commit(
         merged
             .iter()
             .map(|status| (&status.stat, status.column_ranges)),
-        schema,
+        &schema,
     )
     .await?;
     let (record_index_inserts, record_index) = record_index.unwrap_or_default();
@@ -873,7 +874,7 @@ pub(crate) async fn commit(
     let updated = update_metadata_table(
         table,
         instant,
-        schema,
+        &schema,
         updates,
         crate::write::metadata::LogPut::Overwrite,
     )
