@@ -149,8 +149,9 @@ fn restore_modification_times(name: &str, root: &Path) {
 /// and compare. Earlier plans stay pending, so their file groups must be
 /// excluded as Java excluded them.
 async fn assert_plans_match_java(name: &str, options: &[(&str, &str)]) {
-    let root = hudi_test::extract_test_table_fresh(&fixture_zip(name));
-    restore_modification_times(name, &root);
+    let fresh = hudi_test::extract_test_table_fresh(&fixture_zip(name));
+    let root = fresh.as_path();
+    restore_modification_times(name, root);
     let table_path = root.join(name);
     let plans = java_plans(&table_path);
     let options: HashMap<String, String> = options
