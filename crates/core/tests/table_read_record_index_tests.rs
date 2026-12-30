@@ -701,7 +701,7 @@ async fn test_an_active_index_build_hides_no_key_of_an_archived_compaction() {
     let zip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../test/data/secondary_index/cow_dropped.zip");
     let path = hudi_test::extract_test_table_fresh(&zip).join("cow_dropped");
-    let path = path.to_str().unwrap();
+    let path = path.as_str();
     let mut table = Table::new(path).await.unwrap();
     let all = ReadOptions::new();
     let (slices, ids) = slices_and_ids(&table, &all).await;
