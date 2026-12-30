@@ -24,7 +24,7 @@ use crate::config::table::BaseFileFormatValue;
 use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::base_file::BaseFile;
-use crate::file_group::builder::assemble_file_groups;
+use crate::file_group::builder::{assemble_file_groups, includes_file_id};
 use crate::file_group::log_file::LogFile;
 use crate::metadata::HUDI_METADATA_DIR;
 use crate::metadata::LAKE_FORMAT_METADATA_DIRS;
@@ -36,6 +36,7 @@ use crate::table::partition::{
     EMPTY_PARTITION_PATH, PARTITION_METAFIELD_PREFIX, PartitionPruner, is_table_partitioned,
 };
 use crate::timeline::completion_time::CompletionTimeView;
+use crate::timeline::view::TimelineView;
 use dashmap::DashMap;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -64,7 +65,7 @@ impl FileLister {
         }
     }
 
-    fn should_exclude_for_listing(file_name: &str) -> bool {
+    fn is_partition_marker(file_name: &str) -> bool {
         file_name.starts_with(PARTITION_METAFIELD_PREFIX)
     }
 
@@ -76,10 +77,10 @@ impl FileLister {
     ///
     /// Files whose commit timestamps are not found in the completion time view
     /// (i.e., uncommitted files) will have `completion_time = None`.
-    pub(crate) async fn list_file_groups_for_partition<V: CompletionTimeView>(
+    pub(crate) async fn list_file_groups_for_partition(
         &self,
         partition_path: &str,
-        completion_time_view: &V,
+        completion_time_view: &TimelineView,
         estimator: Option<&FileStatsEstimator>,
     ) -> Result<Vec<FileGroup>> {
         let listed_file_metadata = self.storage.list_files(Some(partition_path)).await?;
@@ -93,20 +94,40 @@ impl FileLister {
 
     /// [`Self::list_file_groups_for_partition`] from a listing of the partition
     /// already taken.
-    pub(crate) fn file_groups_from_listing<V: CompletionTimeView>(
+    pub(crate) fn file_groups_from_listing(
         &self,
         partition_path: &str,
         listed_file_metadata: Vec<FileMetadata>,
-        completion_time_view: &V,
+        completion_time_view: &TimelineView,
         estimator: Option<&FileStatsEstimator>,
     ) -> Result<Vec<FileGroup>> {
         let configured_base_file_format = BaseFileFormatValue::from_configs(&self.hudi_configs)?;
+        let touched = if let Some(groups) = &completion_time_view.touched_file_groups {
+            let Some(ids) = groups.get(partition_path) else {
+                return Ok(Vec::new());
+            };
+            // Incremental reads bypass partitions_from. Check its marker rule
+            // against the existing listing, before parsing any foreign files.
+            if partition_path
+                .split('/')
+                .next()
+                .is_some_and(|root| LAKE_FORMAT_METADATA_DIRS.contains(&root))
+                && !listed_file_metadata
+                    .iter()
+                    .any(|file| Self::is_partition_marker(&file.name))
+            {
+                return Ok(Vec::new());
+            }
+            Some(ids)
+        } else {
+            None
+        };
 
         let mut file_id_to_base_files: HashMap<String, Vec<BaseFile>> = HashMap::new();
         let mut file_id_to_log_files: HashMap<String, Vec<LogFile>> = HashMap::new();
 
         for file_metadata in listed_file_metadata {
-            if FileLister::should_exclude_for_listing(&file_metadata.name) {
+            if Self::is_partition_marker(&file_metadata.name) {
                 continue;
             }
 
@@ -118,6 +139,9 @@ impl FileLister {
                 // After excluding the unintended files,
                 // we expect a file that has the base file extension to be a valid base file.
                 let mut base_file = BaseFile::try_from(file_metadata)?;
+                if !includes_file_id(touched, &base_file.file_id) {
+                    continue;
+                }
 
                 // Look up completion timestamp, and skip the file outright if the
                 // commit that wrote it never completed.
@@ -145,6 +169,9 @@ impl FileLister {
             } else {
                 match LogFile::try_from(file_metadata) {
                     Ok(mut log_file) => {
+                        if !includes_file_id(touched, &log_file.file_id) {
+                            continue;
+                        }
                         // Look up completion timestamp, and skip the file outright
                         // if its instant does not let it be read.
                         log_file.set_completion_time(completion_time_view);
@@ -171,6 +198,23 @@ impl FileLister {
         }
 
         assemble_file_groups(partition_path, file_id_to_base_files, file_id_to_log_files)
+    }
+
+    async fn partition_paths_for_view(&self, view: &TimelineView) -> Result<Vec<String>> {
+        let Some(paths) = self.partition_pruner.touched_partitions(view) else {
+            return self.list_relevant_partition_paths().await;
+        };
+        // Only .hoodie is always reserved. A partition marker can distinguish
+        // a data partition named metadata or _delta_log from a foreign directory.
+        Ok(paths
+            .filter(|path| {
+                path.is_empty()
+                    || path.split('/').enumerate().all(|(i, part)| {
+                        !matches!(part, "" | "." | "..") && (i != 0 || part != HUDI_METADATA_DIR)
+                    })
+            })
+            .map(str::to_owned)
+            .collect())
     }
 
     pub(crate) async fn list_relevant_partition_paths(&self) -> Result<Vec<String>> {
@@ -268,9 +312,7 @@ impl FileLister {
             let (child_dirs, files) = self.storage.list_dir_and_file_names(&dir).await?;
             drop(permit);
 
-            let has_metadata_file = files
-                .iter()
-                .any(|file| file.starts_with(PARTITION_METAFIELD_PREFIX));
+            let has_metadata_file = files.iter().any(|file| Self::is_partition_marker(file));
             let mut partitions = Vec::new();
             if has_metadata_file
                 || (child_dirs.is_empty() && !inside_partition && !inside_lake_format_metadata_dir)
@@ -325,12 +367,14 @@ impl FileLister {
     ///
     /// # Arguments
     /// * `completion_time_view` - View to look up completion timestamps.
-    pub async fn list_file_groups_for_relevant_partitions<V: CompletionTimeView + Sync>(
+    pub async fn list_file_groups_for_relevant_partitions(
         &self,
-        completion_time_view: &V,
+        completion_time_view: &TimelineView,
         estimator: Option<&FileStatsEstimator>,
     ) -> Result<DashMap<String, Vec<FileGroup>>> {
-        if !is_table_partitioned(&self.hudi_configs)? {
+        if completion_time_view.touched_file_groups.is_none()
+            && !is_table_partitioned(&self.hudi_configs)?
+        {
             let file_groups = self
                 .list_file_groups_for_partition(
                     EMPTY_PARTITION_PATH,
@@ -343,8 +387,8 @@ impl FileLister {
             return Ok(file_groups_map);
         }
 
-        let pruned_partition_paths = self.list_relevant_partition_paths().await?;
-        let file_groups_map = Arc::new(DashMap::with_capacity(pruned_partition_paths.len()));
+        let pruned_partition_paths = self.partition_paths_for_view(completion_time_view).await?;
+        let file_groups_map = DashMap::with_capacity(pruned_partition_paths.len());
         let parallelism = self.listing_parallelism()?;
         stream::iter(pruned_partition_paths)
             .map(|p| async move {
@@ -355,15 +399,12 @@ impl FileLister {
             })
             .buffer_unordered(parallelism)
             .try_for_each(|(p, file_groups)| {
-                let file_groups_map = file_groups_map.clone();
-                async move {
-                    file_groups_map.insert(p, file_groups);
-                    Ok(())
-                }
+                file_groups_map.insert(p, file_groups);
+                futures::future::ready(Ok(()))
             })
             .await?;
 
-        Ok(file_groups_map.as_ref().to_owned())
+        Ok(file_groups_map)
     }
 
     /// Stream file groups one partition at a time.
@@ -374,17 +415,16 @@ impl FileLister {
     /// `hoodie.plan.listing.parallelism` partition listings are then in flight,
     /// so callers can consume completed partitions without retaining every
     /// table file group or slice in memory.
-    pub async fn list_file_groups_for_relevant_partitions_stream<
-        V: CompletionTimeView + Send + Sync + 'static,
-    >(
+    pub async fn list_file_groups_for_relevant_partitions_stream(
         &self,
-        completion_time_view: Arc<V>,
+        completion_time_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
     ) -> Result<BoxStream<'static, Result<(String, Vec<FileGroup>)>>> {
         let parallelism = self.listing_parallelism()?;
         let lister = self.clone();
+        let view = completion_time_view.clone();
         let partition_paths = stream::once(async move {
-            let paths = lister.list_relevant_partition_paths().await?;
+            let paths = lister.partition_paths_for_view(&view).await?;
             Ok::<_, CoreError>(stream::iter(paths.into_iter().map(Ok)))
         })
         .try_flatten()
@@ -397,10 +437,10 @@ impl FileLister {
         ))
     }
 
-    fn file_groups_from_partition_paths<V: CompletionTimeView + Send + Sync + 'static>(
+    fn file_groups_from_partition_paths(
         &self,
         partition_paths: BoxStream<'static, Result<String>>,
-        completion_time_view: Arc<V>,
+        completion_time_view: Arc<TimelineView>,
         estimator: Option<FileStatsEstimator>,
         parallelism: usize,
     ) -> BoxStream<'static, Result<(String, Vec<FileGroup>)>> {
@@ -452,6 +492,96 @@ mod test {
             &Arc::new(HudiConfigs::new([("hoodie.timeline.layout.version", "1")])),
             Some("99999999999999999".to_string()),
         )
+    }
+
+    #[tokio::test]
+    async fn test_incremental_listing_requires_markers_under_metadata_directories() -> Result<()> {
+        use crate::storage::counting::CountingObjectStore;
+
+        let dir = tempdir().unwrap();
+        let marked = ["metadata", "_delta_log", "metadata/2025"];
+        let unmarked = "_delta_log/_sidecars";
+        let mut touched = HashSet::new();
+        for partition in marked.into_iter().chain([unmarked]) {
+            let path = dir.path().join(partition);
+            std::fs::create_dir_all(&path).unwrap();
+            if partition != unmarked {
+                std::fs::write(path.join(".hoodie_partition_metadata"), []).unwrap();
+            }
+            std::fs::write(path.join("a_0-7-24_20250101120000000.parquet"), []).unwrap();
+            touched.insert(FileGroup::new("a".into(), partition.into()));
+        }
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), url.as_str()),
+            (PartitionFields.as_ref(), "partition"),
+        ]));
+        let mut storage = Storage::new(Arc::new(HashMap::new()), configs.clone())?;
+        let (store, counts) = CountingObjectStore::new(storage.object_store.clone());
+        Arc::get_mut(&mut storage).unwrap().object_store = store;
+        let pruner = PartitionPruner::new(&[], &arrow_schema::Schema::empty(), &configs)?;
+        let lister = FileLister::new(configs, storage, pruner);
+        let view = layout_v1_view().with_touched_file_groups(touched);
+        let eager = lister
+            .list_file_groups_for_relevant_partitions(&view, None)
+            .await?;
+        let streamed = lister
+            .list_file_groups_for_relevant_partitions_stream(Arc::new(view), None)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        for groups in [eager.into_iter().collect::<Vec<_>>(), streamed] {
+            let listed = groups
+                .into_iter()
+                .filter(|(_, files)| !files.is_empty())
+                .map(|(path, _)| path)
+                .collect::<HashSet<_>>();
+            assert_eq!(listed, HashSet::from(marked.map(str::to_owned)));
+        }
+        // Each planner can check the marker in its one listing per touched path.
+        assert_eq!(counts.lists(), 2 * (marked.len() + 1));
+        assert_eq!((counts.heads(), counts.gets()), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_listing_scopes_file_ids_to_each_partition() -> Result<()> {
+        let dir = tempdir().unwrap();
+        for partition in ["2025/01", "2025/02"] {
+            let path = dir.path().join(partition);
+            std::fs::create_dir_all(&path).unwrap();
+            for id in ["a", "b"] {
+                std::fs::write(
+                    path.join(format!("{id}_0-7-24_20250101120000000.parquet")),
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), url.as_str()),
+            (PartitionFields.as_ref(), "year,month"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), configs.clone())?;
+        let pruner = PartitionPruner::new(&[], &arrow_schema::Schema::empty(), &configs)?;
+        let lister = FileLister::new(configs, storage, pruner);
+        let view = layout_v1_view().with_touched_file_groups(HashSet::from([
+            FileGroup::new("a".into(), "2025/01".into()),
+            FileGroup::new("b".into(), "2025/02".into()),
+            FileGroup::new("a".into(), ".hoodie/metadata".into()),
+            FileGroup::new("b".into(), "2025/../2025/01".into()),
+        ]));
+        let listed = lister
+            .list_file_groups_for_relevant_partitions(&view, None)
+            .await?;
+        assert_eq!(listed.len(), 2);
+        for (path, id) in [("2025/01", "a"), ("2025/02", "b")] {
+            let groups = listed.get(path).unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].file_id, id);
+        }
+        Ok(())
     }
 
     #[tokio::test]
