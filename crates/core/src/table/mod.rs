@@ -39,7 +39,10 @@ pub(crate) mod validation;
 pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, ClusteringOptions, CompactionOptions, CompactionResult, Savepoint,
+    UpsertOptions, WriteResult,
+};
 pub use history::HistoryEntry;
 
 use crate::Result;

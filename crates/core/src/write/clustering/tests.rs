@@ -28,19 +28,9 @@ use crate::storage::file_metadata::FileMetadata;
 // Parity with plans Java wrote for the same tables
 // ---------------------------------------------------------------------------
 
-/// The options `generate.py` passes Java for the `*_limits` and
-/// `*_incremental` fixtures.
-const LIMITS: [(&str, &str); 3] = [
-    (
-        "hoodie.clustering.plan.strategy.max.bytes.per.group",
-        "11500",
-    ),
-    (
-        "hoodie.clustering.plan.strategy.target.file.max.bytes",
-        "5000",
-    ),
-    ("hoodie.clustering.plan.strategy.max.num.groups", "4"),
-];
+/// The group size, target file size and group count `generate.py` passes Java
+/// for the `*_limits` and `*_incremental` fixtures.
+const LIMITS: Option<(i64, u64, usize)> = Some((11500, 5000, 4));
 
 fn fixture_zip(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -148,24 +138,35 @@ fn restore_modification_times(name: &str, root: &Path) {
 /// later one) from the timeline, plan with this crate at the same instant,
 /// and compare. Earlier plans stay pending, so their file groups must be
 /// excluded as Java excluded them.
-async fn assert_plans_match_java(name: &str, options: &[(&str, &str)]) {
+///
+/// Java's group count has no counterpart here: the size limit is set to what
+/// Java's plan reads, so the groups Java left out do not fit.
+async fn assert_plans_match_java(name: &str, limits: Option<(i64, u64, usize)>) {
     let fresh = hudi_test::extract_test_table_fresh(&fixture_zip(name));
     let root = fresh.as_path();
     restore_modification_times(name, root);
     let table_path = root.join(name);
     let plans = java_plans(&table_path);
-    let options: HashMap<String, String> = options
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    let config = ClusteringPlanConfig::from_options(&options).unwrap();
     for (timestamp, path, java_plan) in plans.into_iter().rev() {
         std::fs::remove_file(&path).unwrap();
         let table = Table::new(table_path.to_str().unwrap()).await.unwrap();
-        let snapshot = ClusteringSnapshot::from_table(&table, &config, Some(&timestamp))
+        let snapshot = ClusteringSnapshot::from_table(&table, &timestamp)
             .await
             .unwrap();
-        let ours = build_clustering_plan(&snapshot, &config)
+        let mut options = ClusteringOptions::default();
+        let mut max_group_bytes = MAX_GROUP_BYTES;
+        if let Some((group_bytes, target_file_bytes, max_groups)) = limits {
+            assert!(java_plan.input_groups.as_ref().unwrap().len() <= max_groups);
+            let planned: HashSet<_> = java_plan.file_group_ids().collect();
+            let read = snapshot.file_slices.iter().filter(|slice| {
+                planned.contains(&(slice.partition_path.clone(), slice.file_id().to_string()))
+            });
+            options.max_input_bytes = Some(read.map(FileSlice::total_size_bytes).sum());
+            options.target_file_bytes = target_file_bytes;
+            max_group_bytes = group_bytes;
+        }
+        let ours = build_clustering_plan(&snapshot, &options, max_group_bytes)
+            .unwrap()
             .unwrap_or_else(|| panic!("{name}: no plan where Java scheduled {timestamp}"));
 
         let base_path = snapshot.base_path.trim_end_matches('/');
@@ -206,24 +207,24 @@ macro_rules! java_parity_tests {
 }
 
 java_parity_tests! {
-    test_build_clustering_plan_v6_cow_matches_java => "v6_cow", &[];
-    test_build_clustering_plan_v8_cow_matches_java => "v8_cow", &[];
-    test_build_clustering_plan_v9_cow_matches_java => "v9_cow", &[];
-    test_build_clustering_plan_v6_cow_nonpart_matches_java => "v6_cow_nonpart", &[];
-    test_build_clustering_plan_v8_cow_nonpart_matches_java => "v8_cow_nonpart", &[];
-    test_build_clustering_plan_v9_cow_nonpart_matches_java => "v9_cow_nonpart", &[];
-    test_build_clustering_plan_v6_cow_limits_matches_java => "v6_cow_limits", &LIMITS;
-    test_build_clustering_plan_v8_cow_limits_matches_java => "v8_cow_limits", &LIMITS;
-    test_build_clustering_plan_v9_cow_limits_matches_java => "v9_cow_limits", &LIMITS;
-    test_build_clustering_plan_v6_mor_matches_java => "v6_mor", &[];
-    test_build_clustering_plan_v8_mor_matches_java => "v8_mor", &[];
-    test_build_clustering_plan_v9_mor_matches_java => "v9_mor", &[];
-    test_build_clustering_plan_v6_mor_pending_compaction_matches_java => "v6_mor_pending_compaction", &[];
-    test_build_clustering_plan_v8_mor_pending_compaction_matches_java => "v8_mor_pending_compaction", &[];
-    test_build_clustering_plan_v9_mor_pending_compaction_matches_java => "v9_mor_pending_compaction", &[];
-    test_build_clustering_plan_v6_cow_incremental_matches_java => "v6_cow_incremental", &LIMITS;
-    test_build_clustering_plan_v8_cow_incremental_matches_java => "v8_cow_incremental", &LIMITS;
-    test_build_clustering_plan_v9_cow_incremental_matches_java => "v9_cow_incremental", &LIMITS;
+    test_build_clustering_plan_v6_cow_matches_java => "v6_cow", None;
+    test_build_clustering_plan_v8_cow_matches_java => "v8_cow", None;
+    test_build_clustering_plan_v9_cow_matches_java => "v9_cow", None;
+    test_build_clustering_plan_v6_cow_nonpart_matches_java => "v6_cow_nonpart", None;
+    test_build_clustering_plan_v8_cow_nonpart_matches_java => "v8_cow_nonpart", None;
+    test_build_clustering_plan_v9_cow_nonpart_matches_java => "v9_cow_nonpart", None;
+    test_build_clustering_plan_v6_cow_limits_matches_java => "v6_cow_limits", LIMITS;
+    test_build_clustering_plan_v8_cow_limits_matches_java => "v8_cow_limits", LIMITS;
+    test_build_clustering_plan_v9_cow_limits_matches_java => "v9_cow_limits", LIMITS;
+    test_build_clustering_plan_v6_mor_matches_java => "v6_mor", None;
+    test_build_clustering_plan_v8_mor_matches_java => "v8_mor", None;
+    test_build_clustering_plan_v9_mor_matches_java => "v9_mor", None;
+    test_build_clustering_plan_v6_mor_pending_compaction_matches_java => "v6_mor_pending_compaction", None;
+    test_build_clustering_plan_v8_mor_pending_compaction_matches_java => "v8_mor_pending_compaction", None;
+    test_build_clustering_plan_v9_mor_pending_compaction_matches_java => "v9_mor_pending_compaction", None;
+    test_build_clustering_plan_v6_cow_incremental_matches_java => "v6_cow_incremental", LIMITS;
+    test_build_clustering_plan_v8_cow_incremental_matches_java => "v8_cow_incremental", LIMITS;
+    test_build_clustering_plan_v9_cow_incremental_matches_java => "v9_cow_incremental", LIMITS;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,8 +265,23 @@ fn snapshot(slices: Vec<FileSlice>, partitions: &[&str]) -> ClusteringSnapshot {
         file_slices: slices,
         window_partitions: partitions.iter().map(|p| p.to_string()).collect(),
         excluded_file_groups: HashSet::new(),
-        commits_since_last_clustering: 0,
     }
+}
+
+fn plan(
+    snapshot: &ClusteringSnapshot,
+    options: &ClusteringOptions,
+    max_group_bytes: i64,
+) -> Option<ClusteringPlan> {
+    build_clustering_plan(snapshot, options, max_group_bytes).unwrap()
+}
+
+fn missing(plan: &ClusteringPlan) -> Vec<&str> {
+    plan.missing_schedule_partitions
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
 }
 
 fn group_file_ids(plan: &ClusteringPlan) -> Vec<Vec<String>> {
@@ -278,12 +294,11 @@ fn group_file_ids(plan: &ClusteringPlan) -> Vec<Vec<String>> {
 
 #[test]
 fn test_build_clustering_plan_packs_by_size_descending_into_groups() {
-    let config = ClusteringPlanConfig {
-        max_bytes_per_group: 100,
-        target_file_max_bytes: 40,
+    let options = ClusteringOptions {
+        target_file_bytes: 40,
         ..Default::default()
     };
-    let plan = build_clustering_plan(
+    let plan = plan(
         &snapshot(
             vec![
                 slice("p", "a", Some(30), &[]),
@@ -293,7 +308,8 @@ fn test_build_clustering_plan_packs_by_size_descending_into_groups() {
             ],
             &["p"],
         ),
-        &config,
+        &options,
+        100,
     )
     .unwrap();
     // 60 + 50 > 100 starts a second group; 50 + 30 + 10 fits.
@@ -318,8 +334,8 @@ fn test_build_clustering_plan_packs_by_size_descending_into_groups() {
 
 #[test]
 fn test_build_clustering_plan_skips_large_and_excluded_file_groups() {
-    let config = ClusteringPlanConfig {
-        small_file_limit: 100,
+    let options = ClusteringOptions {
+        small_file_bytes: 100,
         ..Default::default()
     };
     let mut snap = snapshot(
@@ -333,27 +349,22 @@ fn test_build_clustering_plan_skips_large_and_excluded_file_groups() {
     );
     snap.excluded_file_groups
         .insert(("p".to_string(), "pending".to_string()));
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["small"], vec!["other"]]);
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), vec![vec!["small"], vec!["other"]]);
 
     snap.window_partitions = vec!["q".to_string()];
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["other"]]);
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), vec![vec!["other"]]);
 
     snap.window_partitions.clear();
-    assert_eq!(build_clustering_plan(&snap, &config), None);
+    assert_eq!(plan(&snap, &options, MAX_GROUP_BYTES), None);
 }
 
 /// A slice without a base file counts as a full parquet file when packing
 /// and as a full write in the metrics, and lists its logs newest first.
 #[test]
 fn test_build_clustering_plan_counts_a_log_only_slice_as_a_full_file() {
-    let config = ClusteringPlanConfig {
-        parquet_max_file_size: 3 * MIB,
-        max_bytes_per_group: 4 * MIB,
-        ..Default::default()
-    };
-    let plan = build_clustering_plan(
+    let plan = plan(
         &snapshot(
             vec![
                 slice(
@@ -371,10 +382,11 @@ fn test_build_clustering_plan_counts_a_log_only_slice_as_a_full_file() {
             ],
             &[""],
         ),
-        &config,
+        &ClusteringOptions::default(),
+        121 * MIB,
     )
     .unwrap();
-    // The log-only slice sorts first at 3 MiB; 3 + 2 > 4 splits them.
+    // The log-only slice sorts first at 120 MiB; 120 + 2 > 121 splits them.
     assert_eq!(group_file_ids(&plan), vec![vec!["logs"], vec!["base"]]);
     let first = &plan.input_groups.as_ref().unwrap()[0];
     let info = &first.slices.as_ref().unwrap()[0];
@@ -390,73 +402,119 @@ fn test_build_clustering_plan_counts_a_log_only_slice_as_a_full_file() {
     assert_eq!(metrics["TOTAL_LOG_FILES"], 2.0);
     assert_eq!(metrics["TOTAL_LOG_FILES_SIZE"], (MIB + 7) as f64);
     assert_eq!(metrics["TOTAL_IO_READ_MB"], 1.0);
-    assert_eq!(metrics["TOTAL_IO_WRITE_MB"], 3.0);
-    assert_eq!(metrics["TOTAL_IO_MB"], 4.0);
+    assert_eq!(metrics["TOTAL_IO_WRITE_MB"], 120.0);
+    assert_eq!(metrics["TOTAL_IO_MB"], 121.0);
 }
 
+/// The size limit takes the groups that fit, and leaves the partitions of the
+/// others for the next clustering.
 #[test]
-fn test_build_clustering_plan_drops_single_slice_groups_when_disabled() {
-    let config = ClusteringPlanConfig {
-        max_bytes_per_group: 10,
-        target_file_max_bytes: 10,
-        single_group_clustering_enabled: false,
-        ..Default::default()
-    };
+fn test_build_clustering_plan_takes_the_groups_that_fit_the_size_limit() {
     let snap = snapshot(
         vec![
-            slice("p", "a", Some(8), &[]),
-            slice("p", "b", Some(4), &[]),
-            slice("p", "c", Some(3), &[]),
-            slice("q", "d", Some(20), &[]),
-        ],
-        &["p", "q"],
-    );
-    // [a] alone is dropped; [b, c] stays; [d] writes two file groups, so stays.
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["b", "c"], vec!["d"]]);
-}
-
-/// The max-groups limit stops a partition's packing, and cuts the plan
-/// across partitions; both leave their partitions for the next schedule
-/// when incremental, and neither records any when not.
-#[test]
-fn test_build_clustering_plan_records_partitions_the_group_limit_leaves_out() {
-    let mut config = ClusteringPlanConfig {
-        max_bytes_per_group: 5,
-        max_num_groups: 2,
-        ..Default::default()
-    };
-    let snap = snapshot(
-        vec![
-            slice("a", "a1", Some(5), &[]),
-            slice("a", "a2", Some(4), &[]),
-            slice("a", "a3", Some(3), &[]),
-            slice("b", "b1", Some(5), &[]),
+            slice("a", "a1", Some(4), &[]),
+            slice("a", "a2", Some(2), &[]),
+            // Its logs count: this group reads 24 bytes.
+            slice("b", "b1", Some(3), &[("20260101000000001", 20)]),
+            slice("b", "b2", Some(1), &[]),
             slice("c", "c1", Some(5), &[]),
+            slice("c", "c2", Some(3), &[]),
         ],
         &["c", "b", "a"],
     );
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["a1"], vec!["a2"]]);
-    assert_eq!(
-        plan.missing_schedule_partitions,
-        Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+    let limited = |limit: Option<u64>| {
+        let options = ClusteringOptions {
+            max_input_bytes: limit,
+            ..Default::default()
+        };
+        build_clustering_plan(&snap, &options, MAX_GROUP_BYTES)
+    };
+    let (a, b, c) = (vec!["a1", "a2"], vec!["b1", "b2"], vec!["c1", "c2"]);
+    for limit in [None, Some(38)] {
+        let all = limited(limit).unwrap().unwrap();
+        assert_eq!(group_file_ids(&all), [a.clone(), b.clone(), c.clone()]);
+        assert_eq!(missing(&all), [""; 0]);
+    }
+    let some = limited(Some(37)).unwrap().unwrap();
+    assert_eq!(group_file_ids(&some), [a.clone(), b]);
+    assert_eq!(missing(&some), ["c"]);
+    // A group over the limit does not hold back the ones after it.
+    let small = limited(Some(14)).unwrap().unwrap();
+    assert_eq!(group_file_ids(&small), [a, c]);
+    assert_eq!(missing(&small), ["b"]);
+    let error = limited(Some(2)).unwrap_err();
+    assert!(
+        matches!(&error, CoreError::InvalidValue(m) if m.contains("max_input_bytes 2,")),
+        "{error}"
     );
+}
 
-    config.incremental = false;
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["a1"], vec!["a2"]]);
-    assert_eq!(plan.missing_schedule_partitions, None);
+/// Under a limit that leaves groups out, a group that would only copy one file
+/// is left out too, so calling again gets to the rest. Sorting it is not a
+/// copy, and neither is merging its logs or splitting it.
+#[test]
+fn test_build_clustering_plan_under_a_limit_skips_groups_that_copy_one_file() {
+    let snap = snapshot(
+        vec![
+            slice("a", "alone", Some(5), &[]),
+            slice("b", "b1", Some(4), &[]),
+            slice("b", "b2", Some(2), &[]),
+        ],
+        &["a", "b"],
+    );
+    let mut options = ClusteringOptions {
+        max_input_bytes: Some(10),
+        ..Default::default()
+    };
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), [["b1", "b2"]]);
+    assert_eq!(missing(&planned), ["a"]);
 
-    config.max_num_groups = 0;
-    assert_eq!(build_clustering_plan(&snap, &config), None);
+    options.sort_columns = vec!["ts".to_string()];
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), [["alone"]]);
+    assert_eq!(missing(&planned), ["b"]);
+
+    // Everything fits: planned as Java plans it.
+    options.sort_columns.clear();
+    options.max_input_bytes = Some(11);
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), [vec!["alone"], vec!["b1", "b2"]]);
+
+    let copies = |slice: FileSlice, num_outputs: i32| {
+        PackedGroup {
+            partition: "p",
+            slices: vec![&slice],
+            num_outputs,
+        }
+        .copies_one_file()
+    };
+    assert!(copies(slice("p", "f", Some(5), &[]), 1));
+    assert!(!copies(slice("p", "f", Some(5), &[]), 2));
+    let logged = slice("p", "f", Some(5), &[("20260101000000001", 1)]);
+    assert!(!copies(logged, 1));
+}
+
+/// Groups are packed no larger than the size limit, so a limit below the
+/// group size still clusters.
+#[test]
+fn test_build_clustering_plan_packs_groups_within_the_size_limit() {
+    let slices = ["a", "b", "c", "d"].map(|id| slice("p", id, Some(5), &[]));
+    let options = ClusteringOptions {
+        max_input_bytes: Some(10),
+        ..Default::default()
+    };
+    let planned = plan(&snapshot(slices.to_vec(), &["p"]), &options, 100).unwrap();
+    let groups = group_file_ids(&planned);
+    assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [2]);
+    assert_eq!(missing(&planned), ["p"]);
 }
 
 #[test]
 fn test_build_clustering_plan_selected_partitions_leave_the_rest_of_the_window() {
-    let config = ClusteringPlanConfig {
-        partition_selected: Some(vec!["b".to_string()]),
-        sort_columns: Some("rider,ts".to_string()),
+    let mut options = ClusteringOptions {
+        partitions: Some(vec!["b".to_string(), "b".to_string()]),
+        sort_columns: vec!["rider".to_string(), "ts".to_string()],
         ..Default::default()
     };
     let snap = snapshot(
@@ -466,16 +524,13 @@ fn test_build_clustering_plan_selected_partitions_leave_the_rest_of_the_window()
         ],
         &["a", "b"],
     );
-    let plan = build_clustering_plan(&snap, &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["b1"]]);
-    assert_eq!(
-        plan.missing_schedule_partitions,
-        Some(vec!["a".to_string()])
-    );
-    let strategy = plan.strategy.unwrap();
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), vec![vec!["b1"]]);
+    assert_eq!(missing(&planned), ["a"]);
+    let strategy = planned.strategy.unwrap();
     assert_eq!(
         strategy.strategy_class_name.as_deref(),
-        Some(DEFAULT_EXECUTION_STRATEGY)
+        Some(EXECUTION_STRATEGY)
     );
     assert_eq!(
         strategy.strategy_params,
@@ -484,156 +539,73 @@ fn test_build_clustering_plan_selected_partitions_leave_the_rest_of_the_window()
             "rider,ts".to_string()
         )]))
     );
+    options.partitions = Some(Vec::new());
+    assert_eq!(plan(&snap, &options, MAX_GROUP_BYTES), None);
 }
 
 #[test]
-fn test_build_clustering_plan_sorts_by_instant_time_when_configured() {
-    let mut newer = slice("p", "newer", Some(9), &[]);
-    newer.base_file.as_mut().unwrap().commit_time = "20260102000000000".to_string();
-    let older = slice("p", "older", Some(1), &[]);
-    let config = ClusteringPlanConfig {
-        file_slices_sort_by: vec![FileSliceSortBy::InstantTime, FileSliceSortBy::Size],
+fn test_build_clustering_plan_refuses_options_no_plan_can_carry() {
+    let snap = snapshot(vec![slice("p", "a", Some(5), &[])], &["p"]);
+    let sorted_by = |column: &str| ClusteringOptions {
+        sort_columns: vec!["ts".to_string(), column.to_string()],
         ..Default::default()
     };
-    let plan = build_clustering_plan(&snapshot(vec![newer, older], &["p"]), &config).unwrap();
-    assert_eq!(group_file_ids(&plan), vec![vec!["older", "newer"]]);
-}
-
-#[test]
-fn test_clustering_plan_config_from_options_reads_java_keys_and_refuses_the_rest() {
-    let options = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+    let no_target = ClusteringOptions {
+        target_file_bytes: 0,
+        ..Default::default()
     };
-    assert_eq!(
-        ClusteringPlanConfig::from_options(&HashMap::new()).unwrap(),
-        ClusteringPlanConfig::default()
-    );
-    let config = ClusteringPlanConfig::from_options(&options(&[
-        ("hoodie.clustering.plan.strategy.small.file.limit", "10"),
-        ("hoodie.clustering.plan.strategy.max.num.groups", "3"),
-        (
-            "hoodie.clustering.plan.strategy.single.group.clustering.enabled",
-            "FALSE",
-        ),
-        (
-            "hoodie.clustering.plan.strategy.file.slices.sort.by",
-            "instant_time, SIZE",
-        ),
-        (
-            "hoodie.clustering.plan.strategy.partition.selected",
-            "a,b,,",
-        ),
-        ("hoodie.table.services.incremental.enabled", "false"),
-        ("hoodie.parquet.max.file.size", "7"),
-        (
-            "hoodie.clustering.plan.strategy.class",
-            "org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy",
-        ),
-        ("hoodie.clustering.plan.partition.filter.mode", "none"),
-        ("hoodie.clustering.schedule.inline", "true"),
-        ("hoodie.clustering.async.max.commits", "2"),
-    ]))
-    .unwrap();
-    assert_eq!(config.small_file_limit, 10);
-    assert_eq!(config.max_num_groups, 3);
-    assert!(!config.single_group_clustering_enabled);
-    assert_eq!(
-        config.file_slices_sort_by,
-        vec![FileSliceSortBy::InstantTime, FileSliceSortBy::Size]
-    );
-    assert_eq!(
-        config.partition_selected,
-        Some(vec!["a".to_string(), "b".to_string()])
-    );
-    assert!(!config.incremental);
-    assert_eq!(config.parquet_max_file_size, 7);
-    assert!(config.async_or_schedule_inline && !config.inline);
-    assert_eq!(config.async_max_commits, 2);
-    assert_eq!(config.inline_max_commits, 4);
-
-    // The older keys count only without the current ones.
-    let aliased = ClusteringPlanConfig::from_options(&options(&[
-        ("hoodie.datasource.clustering.inline.enable", "true"),
-        ("hoodie.datasource.clustering.async.enable", "true"),
-        ("hoodie.clustering.async.enabled", "false"),
-    ]))
-    .unwrap();
-    assert!(aliased.inline && !aliased.async_or_schedule_inline);
-
-    for (key, value) in [
-        ("hoodie.clustering.plan.strategy.class", "org.example.Other"),
-        (
-            "hoodie.clustering.plan.partition.filter.mode",
-            "RECENT_DAYS",
-        ),
-        (
-            "hoodie.clustering.plan.strategy.partition.regex.pattern",
-            "a.*",
-        ),
-    ] {
-        assert!(matches!(
-            ClusteringPlanConfig::from_options(&options(&[(key, value)])),
-            Err(CoreError::Unsupported(_))
-        ));
+    for options in [sorted_by("a,b"), sorted_by(" "), sorted_by(""), no_target] {
+        let refused = build_clustering_plan(&snap, &options, MAX_GROUP_BYTES);
+        assert!(
+            matches!(refused, Err(CoreError::InvalidValue(_))),
+            "{options:?}"
+        );
     }
-    assert!(matches!(
-        ClusteringPlanConfig::from_options(&options(&[
-            ("hoodie.index.type", "bucket"),
-            ("hoodie.index.bucket.engine", "CONSISTENT_HASHING"),
-        ])),
-        Err(CoreError::Unsupported(_))
-    ));
-    assert!(matches!(
-        ClusteringPlanConfig::from_options(&options(&[
-            ("hoodie.clustering.inline", "true"),
-            ("hoodie.clustering.schedule.inline", "true"),
-        ])),
-        Err(CoreError::InvalidValue(_))
-    ));
-    for (key, value) in [
-        ("hoodie.clustering.plan.strategy.max.bytes.per.group", "2GB"),
-        ("hoodie.clustering.plan.strategy.max.num.groups", "-1"),
-        ("hoodie.clustering.plan.strategy.target.file.max.bytes", "0"),
-        (
-            "hoodie.clustering.plan.strategy.single.group.clustering.enabled",
-            "yes",
-        ),
-        (
-            "hoodie.clustering.plan.strategy.file.slices.sort.by",
-            "NAME",
-        ),
-    ] {
-        assert!(matches!(
-            ClusteringPlanConfig::from_options(&options(&[(key, value)])),
-            Err(CoreError::InvalidValue(_))
-        ));
-    }
+    // Sizes past what the plan counts in are as good as unbounded.
+    let huge = ClusteringOptions {
+        small_file_bytes: u64::MAX,
+        target_file_bytes: u64::MAX,
+        max_input_bytes: Some(u64::MAX),
+        ..Default::default()
+    };
+    assert!(plan(&snap, &huge, MAX_GROUP_BYTES).is_some());
 }
 
-/// With inline or async clustering on, Java schedules nothing until enough
-/// commits completed since the last clustering.
 #[test]
-fn test_build_clustering_plan_waits_for_the_commit_threshold() {
-    let mut snap = snapshot(vec![slice("p", "a", Some(5), &[])], &["p"]);
-    snap.commits_since_last_clustering = 3;
-    assert!(build_clustering_plan(&snap, &ClusteringPlanConfig::default()).is_some());
-    for config in [
-        ClusteringPlanConfig {
-            inline: true,
-            ..Default::default()
-        },
-        ClusteringPlanConfig {
-            async_or_schedule_inline: true,
-            ..Default::default()
-        },
-    ] {
-        snap.commits_since_last_clustering = 3;
-        assert_eq!(build_clustering_plan(&snap, &config), None);
-        snap.commits_since_last_clustering = 4;
-        assert!(build_clustering_plan(&snap, &config).is_some());
+fn test_unread_configs_names_the_clustering_configs_of_other_engines() {
+    let keys = [
+        "hoodie.table.name",
+        "hoodie.table.services.incremental.enabled",
+        "hoodie.layout.optimize.strategy",
+        "hoodie.datasource.clustering.inline.enable",
+        "hoodie.compact.inline",
+        "hoodie.clustering.plan.strategy.sort.columns",
+    ];
+    assert_eq!(
+        unread_configs(keys.into_iter()),
+        [keys[5], keys[3], keys[2], keys[1]]
+    );
+}
+
+/// Refused whatever else is set, and nothing else about the index is.
+#[tokio::test]
+async fn test_plan_clustering_refuses_a_consistent_hashing_index() {
+    let fresh = hudi_test::extract_test_table_fresh(&fixture_zip("v9_cow"));
+    let path = fresh.as_path().join("v9_cow");
+    for (engine, refused) in [("consistent_hashing", true), ("SIMPLE", false)] {
+        let options = [
+            ("hoodie.index.type", "bucket"),
+            ("hoodie.index.bucket.engine", engine),
+        ];
+        let table = Table::new_with_options(path.to_str().unwrap(), options)
+            .await
+            .unwrap();
+        let planned = table.plan_clustering(&ClusteringOptions::default()).await;
+        assert_eq!(
+            matches!(planned, Err(CoreError::Unsupported(_))),
+            refused,
+            "{planned:?}"
+        );
     }
 }
 
@@ -789,11 +761,8 @@ fn test_java_file_group_order_matches_java_at_the_resize_threshold() {
 fn test_build_clustering_plan_keeps_java_order_for_equal_keys() {
     let ids = ["fg-a-0", "fg-b-0", "fg-c-0", "fg-d-0", "fg-e-0"];
     let slices = ids.iter().map(|id| slice("p", id, Some(5), &[])).collect();
-    let config = ClusteringPlanConfig {
-        file_slices_sort_by: vec![FileSliceSortBy::InstantTime],
-        ..Default::default()
-    };
-    let plan = build_clustering_plan(&snapshot(slices, &["p"]), &config).unwrap();
+    let options = ClusteringOptions::default();
+    let plan = plan(&snapshot(slices, &["p"]), &options, MAX_GROUP_BYTES).unwrap();
     let java: Vec<String> = java_file_group_order(&ids, &[])
         .into_iter()
         .map(str::to_string)
