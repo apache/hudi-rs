@@ -30,11 +30,15 @@ use crate::error::CoreError;
 use crate::file_group::FileGroup;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::compaction::CompactionPlan;
+use crate::metadata::rollback::RollbackMetadata;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::timeline::instant::Instant;
 use crate::timeline::loader::TimelineLoader;
-use crate::timeline::lsm_tree::read_archived_completion_times;
+use crate::timeline::lsm_tree::{
+    read_archived_completed_instants_in_any_file, read_archived_completion_times,
+    read_archived_rolled_back_clustering_instants, read_version,
+};
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -74,6 +78,12 @@ pub(crate) struct LogPlacementCache {
     /// Completion times by requested time; `None` for an instant the history
     /// does not hold.
     archived: tokio::sync::Mutex<HashMap<String, Option<String>>>,
+    /// Per-instant rollback match results (`clustering` or `replacecommit`) in
+    /// the LSM history, keyed by the manifest version they were read from.
+    archived_rolled_back: tokio::sync::Mutex<Option<(i64, HashMap<String, bool>)>>,
+    /// Per-instant completed presence across every LSM history file (ignoring
+    /// file-name ranges), keyed by manifest version.
+    archived_completed_any: tokio::sync::Mutex<Option<(i64, HashMap<String, bool>)>>,
 }
 
 impl LogPlacementCache {
@@ -108,6 +118,11 @@ pub(crate) struct LogPlacementReader {
     history_dir: String,
     /// Compactions completed on the active timeline: their plans are readable.
     completed_compactions: Arc<HashSet<String>>,
+    /// Rollbacks completed on the active timeline.
+    active_rollbacks: Vec<Instant>,
+    /// Whether the archived timeline can be trusted to hold every completed
+    /// instant (`hoodie.fail.on.timeline.archiving`, default `true`).
+    trust_archived_history: bool,
     cache: Arc<LogPlacementCache>,
 }
 
@@ -117,6 +132,8 @@ impl LogPlacementReader {
         active_loader: TimelineLoader,
         history_dir: String,
         completed_compactions: Arc<HashSet<String>>,
+        active_rollbacks: Vec<Instant>,
+        trust_archived_history: bool,
         cache: Arc<LogPlacementCache>,
     ) -> Self {
         Self {
@@ -124,8 +141,142 @@ impl LogPlacementReader {
             active_loader,
             history_dir,
             completed_compactions,
+            active_rollbacks,
+            trust_archived_history,
             cache,
         }
+    }
+
+    /// Whether the archived timeline can be trusted to hold every completed
+    /// instant (`hoodie.fail.on.timeline.archiving`).
+    pub(crate) fn trust_archived_history(&self) -> bool {
+        self.trust_archived_history
+    }
+
+    /// Subset of `targets` rolled back with action `clustering` or
+    /// `replacecommit` by any completed rollback on the active or archived
+    /// timeline, stopping once every target has a match.
+    pub(crate) async fn rolled_back_clustering_instants(
+        &self,
+        targets: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        if targets.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut matched = HashSet::new();
+        for instant in &self.active_rollbacks {
+            let bytes = match self.active_loader.load_instant_bytes(instant).await {
+                Ok(bytes) => bytes,
+                Err(CoreError::Storage(StorageError::ObjectStoreError(
+                    object_store::Error::NotFound { .. },
+                ))) => continue,
+                Err(error) => return Err(error),
+            };
+            // A crash can leave an empty .rollback file on the active timeline.
+            if bytes.is_empty() {
+                continue;
+            }
+            let meta = RollbackMetadata::from_avro_bytes(&bytes)?;
+            for rolled_back in meta.rolled_back_clustering_instants() {
+                if targets.contains(rolled_back) {
+                    matched.insert(rolled_back.to_string());
+                }
+            }
+            if matched.len() == targets.len() {
+                return Ok(matched);
+            }
+        }
+
+        let remaining: HashSet<String> = targets
+            .iter()
+            .filter(|t| !matched.contains(*t))
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            return Ok(matched);
+        }
+        let version = read_version(&self.storage, &self.history_dir).await?;
+        let mut cache = self.cache.archived_rolled_back.lock().await;
+        if cache.as_ref().is_some_and(|(v, _)| *v != version) {
+            *cache = None;
+        }
+        let (_, cached) = cache.get_or_insert_with(|| (version, HashMap::new()));
+        let mut uncached = HashSet::new();
+        for instant in &remaining {
+            match cached.get(instant) {
+                Some(true) => {
+                    matched.insert(instant.clone());
+                }
+                Some(false) => {}
+                None => {
+                    uncached.insert(instant.clone());
+                }
+            }
+        }
+        if !uncached.is_empty() {
+            let archived = read_archived_rolled_back_clustering_instants(
+                &self.storage,
+                &self.history_dir,
+                version,
+                &uncached,
+            )
+            .await?;
+            for instant in uncached {
+                let found = archived.contains(&instant);
+                cached.insert(instant.clone(), found);
+                if found {
+                    matched.insert(instant);
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Subset of `requested` that has a completed entry in any LSM history file
+    /// regardless of the file's name range, cached by manifest version.
+    pub(crate) async fn archived_completed_in_any_file(
+        &self,
+        requested: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        if requested.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let version = read_version(&self.storage, &self.history_dir).await?;
+        let mut cache = self.cache.archived_completed_any.lock().await;
+        if cache.as_ref().is_some_and(|(v, _)| *v != version) {
+            *cache = None;
+        }
+        let (_, cached) = cache.get_or_insert_with(|| (version, HashMap::new()));
+        let mut matched = HashSet::new();
+        let mut uncached = HashSet::new();
+        for instant in requested {
+            match cached.get(instant) {
+                Some(true) => {
+                    matched.insert(instant.clone());
+                }
+                Some(false) => {}
+                None => {
+                    uncached.insert(instant.clone());
+                }
+            }
+        }
+        if !uncached.is_empty() {
+            let found = read_archived_completed_instants_in_any_file(
+                &self.storage,
+                &self.history_dir,
+                version,
+                &uncached,
+            )
+            .await?;
+            for instant in uncached {
+                let present = found.contains(&instant);
+                cached.insert(instant.clone(), present);
+                if present {
+                    matched.insert(instant);
+                }
+            }
+        }
+        Ok(matched)
     }
 
     /// Whether `instant` is a compaction completed on the active timeline.
@@ -480,6 +631,106 @@ mod tests {
             verdict(vec![], &[500]),
             PlanVerdict::History,
             "a base not from an active compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_archived_rolled_back_clustering_instants_uses_cache() {
+        use crate::config::HudiConfigs;
+        use crate::config::table::HudiTableConfig::{
+            BasePath, TimelineHistoryPath, TimelineLayoutVersion, TimelinePath,
+        };
+        use crate::metadata::rollback::{HoodieInstantInfo, HoodieRollbackMetadata};
+        use crate::timeline::lsm_tree::lsm_instant_schema;
+        use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+        use url::Url;
+
+        const MATCHED: &str = "20240101000000000";
+        const UNMATCHED: &str = "20240102000000000";
+        const RB_INSTANT: &str = "20240103000000000";
+
+        let dir = tempfile::tempdir().unwrap();
+        let history_dir = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+
+        let rb_bytes = HoodieRollbackMetadata {
+            start_rollback_time: RB_INSTANT.to_string(),
+            instants_rollback: vec![HoodieInstantInfo {
+                commit_time: MATCHED.to_string(),
+                action: "clustering".to_string(),
+            }],
+            ..Default::default()
+        }
+        .to_avro_bytes()
+        .unwrap();
+        let schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![RB_INSTANT])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("20240103000001000")])),
+                Arc::new(StringArray::from(vec!["rollback"])),
+                Arc::new(BinaryArray::from(vec![Some(rb_bytes.as_slice())])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(Int32Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let lsm_name = format!("{MATCHED}_{RB_INSTANT}_0.parquet");
+        let mut lsm_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut lsm_buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let lsm_len = lsm_buf.len() as i64;
+        std::fs::write(history_dir.join(&lsm_name), &lsm_buf).unwrap();
+        std::fs::write(history_dir.join("_version_"), "1").unwrap();
+        std::fs::write(
+            history_dir.join("manifest_1"),
+            format!(r#"{{"files":[{{"fileName":"{lsm_name}","fileLen":{lsm_len}}}]}}"#),
+        )
+        .unwrap();
+
+        let base_url = Url::from_directory_path(dir.path()).unwrap();
+        let hudi_configs = Arc::new(HudiConfigs::new([
+            (BasePath.as_ref(), base_url.as_str()),
+            (TimelineLayoutVersion.as_ref(), "2"),
+            (TimelinePath.as_ref(), "timeline"),
+            (TimelineHistoryPath.as_ref(), "history"),
+        ]));
+        let storage = Storage::new(Arc::new(HashMap::new()), hudi_configs.clone()).unwrap();
+        let loader = TimelineLoader::new_layout_two_active(hudi_configs, storage.clone());
+        let cache = Arc::new(LogPlacementCache::default());
+        let reader = LogPlacementReader::new(
+            storage,
+            loader,
+            ".hoodie/timeline/history".to_string(),
+            Arc::new(HashSet::new()),
+            Vec::new(),
+            true,
+            cache,
+        );
+
+        let targets = HashSet::from([MATCHED.to_string(), UNMATCHED.to_string()]);
+        let expected = HashSet::from([MATCHED.to_string()]);
+        assert_eq!(
+            reader
+                .rolled_back_clustering_instants(&targets)
+                .await
+                .unwrap(),
+            expected
+        );
+        // Remove the history parquet file so a second call can only succeed from cache.
+        std::fs::remove_file(history_dir.join(&lsm_name)).unwrap();
+        assert_eq!(
+            reader
+                .rolled_back_clustering_instants(&targets)
+                .await
+                .unwrap(),
+            expected
         );
     }
 }

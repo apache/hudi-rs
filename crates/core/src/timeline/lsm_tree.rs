@@ -26,6 +26,7 @@ use crate::config::table::HudiTableConfig::{TimelineHistoryPath, TimelinePath};
 use crate::error::CoreError;
 use crate::file_group::base_file::parquet::ObjectStoreReader;
 use crate::metadata::HUDI_METADATA_DIR;
+use crate::metadata::rollback::RollbackMetadata;
 use crate::storage::Storage;
 use crate::storage::error::StorageError;
 use crate::storage::util::join_url_segments;
@@ -169,7 +170,7 @@ pub(crate) fn lsm_instant_schema() -> Arc<Schema> {
 /// again, so a `_version_` that cannot be read or parsed falls back to the
 /// latest `manifest_N` listed, as Java's `LSMTimeline.latestSnapshotVersion`
 /// does.
-async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
+pub(crate) async fn read_version(storage: &Storage, history_dir: &str) -> Result<i64> {
     let path = format!("{history_dir}/_version_");
     match storage.get_file_data(&path).await {
         Ok(bytes) => match String::from_utf8_lossy(&bytes).trim().parse() {
@@ -654,6 +655,136 @@ fn string_column(
             entry.file_name
         ))),
     }
+}
+
+/// Subset of `requested` that has a completed entry in any file of the LSM
+/// history at `version`, ignoring file-name ranges (which can omit older rows
+/// after a Hudi 0.15 -> 1.x upgrade). Retries once if `_version_` moves.
+pub(crate) async fn read_archived_completed_instants_in_any_file(
+    storage: &Storage,
+    history_dir: &str,
+    mut version: i64,
+    requested: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    if requested.is_empty() || version == 0 {
+        return Ok(HashSet::new());
+    }
+    let mut retried = false;
+    loop {
+        let read = async {
+            let manifest = read_manifest_at(storage, history_dir, version).await?;
+            let times = archived_completion_times(storage, history_dir, &manifest, "", "~").await?;
+            Ok(requested
+                .iter()
+                .filter(|instant| times.contains_key(*instant))
+                .cloned()
+                .collect())
+        };
+        match read.await {
+            Err(error) if !retried => {
+                let latest = read_version(storage, history_dir).await?;
+                if latest == version {
+                    return Err(error);
+                }
+                version = latest;
+                retried = true;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Subset of `targets` rolled back with action `clustering` or `replacecommit`
+/// by any completed rollback in the LSM history at `version`, stopping once
+/// every target is matched (retrying once if the published manifest version
+/// moves mid-read).
+pub(crate) async fn read_archived_rolled_back_clustering_instants(
+    storage: &Storage,
+    history_dir: &str,
+    version: i64,
+    targets: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    if targets.is_empty() || version == 0 {
+        return Ok(HashSet::new());
+    }
+    read_current_history(storage, history_dir, |manifest| async move {
+        let mut matched = HashSet::new();
+        for entry in &manifest.files {
+            // Do not prune by file-name range: upgraded history files can
+            // hold instants later than both timestamps in their names.
+            let found = rolled_back_clustering_in(storage, history_dir, entry).await?;
+            for instant in found {
+                if targets.contains(&instant) {
+                    matched.insert(instant);
+                }
+            }
+            if matched.len() == targets.len() {
+                break;
+            }
+        }
+        Ok(matched)
+    })
+    .await
+}
+
+async fn rolled_back_clustering_in(
+    storage: &Storage,
+    history_dir: &str,
+    entry: &LsmFileEntry,
+) -> Result<Vec<String>> {
+    let read_error = |e: parquet::errors::ParquetError| {
+        CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
+    };
+    let builder = open_history_file(storage, history_dir, entry).await?;
+    let cols = ProjectionMask::columns(builder.parquet_schema(), ["action", "metadata"]);
+    let mut batches = builder.with_projection(cols).build().map_err(read_error)?;
+    let mut instants = Vec::new();
+    while let Some(batch) = batches.try_next().await.map_err(read_error)? {
+        let Some(actions) = string_column(&batch, "action", entry)? else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'action' column",
+                entry.file_name
+            )));
+        };
+        let Some(metadatas) = batch.column_by_name("metadata") else {
+            return Err(CoreError::Timeline(format!(
+                "read LSM file {}: it has no 'metadata' column",
+                entry.file_name
+            )));
+        };
+        let strict = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let metadatas = arrow_cast::cast_with_options(metadatas, &DataType::Binary, &strict)
+            .map_err(|e| {
+                CoreError::Timeline(format!(
+                    "read LSM file {}: column 'metadata': {e}",
+                    entry.file_name
+                ))
+            })?;
+        let Some(metadatas) = metadatas.as_any().downcast_ref::<BinaryArray>() else {
+            continue;
+        };
+        for row in 0..batch.num_rows() {
+            if !actions.is_valid(row) || actions.value(row) != "rollback" {
+                continue;
+            }
+            if !metadatas.is_valid(row) || metadatas.value(row).is_empty() {
+                continue;
+            }
+            let bytes = metadatas.value(row);
+            // Hudi 1.0.2 upgrades from table version 6 store archived rollback
+            // metadata as a bare Avro record without the `Obj\x01` container header.
+            let meta = if bytes.starts_with(b"Obj\x01") {
+                RollbackMetadata::from_avro_bytes(bytes)?
+            } else {
+                RollbackMetadata::from_bare_avro_bytes(bytes)?
+            };
+            instants.extend(meta.rolled_back_clustering_instants().map(str::to_string));
+        }
+    }
+    Ok(instants)
 }
 
 #[cfg(test)]
@@ -1210,5 +1341,71 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_archived_rolled_back_clustering_instants_reads_bare_avro_record() {
+        use crate::schema::avsc::hoodie_rollback_metadata_schema;
+        use apache_avro::types::Value;
+
+        let target = "20260101000000100";
+        let schema = hoodie_rollback_metadata_schema().unwrap();
+        let record = Value::Record(vec![
+            (
+                "startRollbackTime".to_string(),
+                Value::String("20260101000000200".to_string()),
+            ),
+            ("timeTakenInMillis".to_string(), Value::Long(10)),
+            ("totalFilesDeleted".to_string(), Value::Int(1)),
+            (
+                "commitsRollback".to_string(),
+                Value::Array(vec![Value::String(target.to_string())]),
+            ),
+            ("partitionMetadata".to_string(), Value::Map(HashMap::new())),
+            (
+                "version".to_string(),
+                Value::Union(0, Box::new(Value::Int(1))),
+            ),
+            (
+                "instantsRollback".to_string(),
+                Value::Array(vec![Value::Record(vec![
+                    ("commitTime".to_string(), Value::String(target.to_string())),
+                    (
+                        "action".to_string(),
+                        Value::String("clustering".to_string()),
+                    ),
+                ])]),
+            ),
+        ]);
+        let bare = apache_avro::to_avro_datum(schema, record).unwrap();
+        assert!(!bare.starts_with(b"Obj\x01"));
+
+        let lsm_schema = lsm_instant_schema();
+        let batch = RecordBatch::try_new(
+            lsm_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["20260101000000200"])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("20260101000000250")])),
+                Arc::new(StringArray::from(vec!["rollback"])),
+                Arc::new(BinaryArray::from(vec![Some(bare.as_slice())])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let mut parquet = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut parquet, lsm_schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        publish(dir.path(), 1, &[(A, parquet)], &[A]);
+        let storage = storage_over(dir.path(), Arc::new(LocalFileSystem::new()));
+        let targets = HashSet::from([target.to_string()]);
+        let found = read_archived_rolled_back_clustering_instants(&storage, HISTORY, 1, &targets)
+            .await
+            .unwrap();
+        assert_eq!(found, targets);
     }
 }

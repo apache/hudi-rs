@@ -1160,7 +1160,11 @@ async fn list_partition_to_replace_file_ids(
     let Some(timestamp) = table.timeline.get_latest_commit_time_as_option() else {
         return Ok(partitions.into_iter().map(|p| (p, Vec::new())).collect());
     };
-    let view = table.timeline.create_view_as_of(timestamp).await?;
+    let view = table
+        .timeline
+        .create_view_as_of(timestamp)
+        .await?
+        .with_abandoned_resize_logs();
     let fs_view = &table.file_system_view;
     let listings: Vec<_> = partitions
         .into_iter()

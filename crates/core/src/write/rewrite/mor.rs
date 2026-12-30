@@ -51,7 +51,7 @@ type SliceFiles = HashMap<String, HashMap<String, Arc<MorFileLocation>>>;
 
 async fn latest_slice_files(table: &Table) -> Result<SliceFiles> {
     let mut slices_by_file_id = SliceFiles::new();
-    for slice in table.plan_file_slices(&ReadOptions::new()).await? {
+    for slice in table.plan_file_slices_for_replace().await? {
         let location = MorFileLocation {
             file_id: slice.file_id().to_string(),
             partition_path: slice.partition_path.clone(),
@@ -184,7 +184,7 @@ async fn mor_upsert_rows(
     let mut moved_candidates: HashMap<String, Vec<HoodieKey>> = HashMap::new();
     let mut mor_slice_by_file_id: HashMap<String, crate::file_group::file_slice::FileSlice> =
         HashMap::new();
-    for slice in table.plan_file_slices(&ReadOptions::new()).await? {
+    for slice in table.plan_file_slices_for_replace().await? {
         mor_slice_by_file_id.insert(slice.file_id().to_string(), slice);
     }
     for (index, key) in incoming_keys.iter().enumerate() {

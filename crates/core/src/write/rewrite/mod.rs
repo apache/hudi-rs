@@ -1004,7 +1004,7 @@ async fn replaced_groups_from_listing(
     Vec<crate::file_group::file_slice::FileSlice>,
     Vec<String>,
 )> {
-    let slices = table.plan_file_slices(&ReadOptions::new()).await?;
+    let slices = table.plan_file_slices_for_replace().await?;
     let mut file_ids = Vec::new();
     let mut old_paths = Vec::new();
     // Log-only MOR slices have no base path but must still be excluded by

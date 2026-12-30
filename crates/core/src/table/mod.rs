@@ -1737,6 +1737,38 @@ impl Table {
         self.plan_file_slices_with(options, FileStats::Skip).await
     }
 
+    /// Like [`Self::plan_file_slices`] for the latest snapshot, but keeps
+    /// abandoned rolled-back clustering/replacecommit log files so a replace
+    /// commit still names every file group on storage.
+    pub(crate) async fn plan_file_slices_for_replace(&self) -> Result<Vec<FileSlice>> {
+        let Some(timestamp) = self.timeline.get_latest_commit_time_as_option() else {
+            return Ok(Vec::new());
+        };
+        let prepared = self.prepare_reader_options(&ReadOptions::new()).await?;
+        let base_file_only = self.is_base_file_only(&prepared)?;
+        let schema_instants = self.schema_instants(&prepared)?;
+        let view = self
+            .timeline
+            .create_view_as_of(timestamp)
+            .await?
+            .with_abandoned_resize_logs();
+        let ((), file_slices) = futures::try_join!(self.ensure_readable_schema_history(), async {
+            Ok(Box::pin(self.get_file_slices_in_view(
+                timestamp,
+                async { Ok(view) },
+                &prepared.filters,
+                base_file_only,
+                KeyLookup::UseIndex {
+                    secondary: self.uses_secondary_index(&prepared)?,
+                },
+                FileStats::Skip,
+                &schema_instants,
+            ))
+            .await)
+        })?;
+        file_slices
+    }
+
     async fn plan_file_slices_with(
         &self,
         options: &ReadOptions,

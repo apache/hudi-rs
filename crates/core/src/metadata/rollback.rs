@@ -43,9 +43,19 @@ pub struct RollbackMetadata {
     /// The commits this rollback rolled back. Their log blocks were written and
     /// then re-applied, which is why the metadata table counts them as valid.
     pub commits_rollback: Vec<String>,
+    /// The instants this rollback rolled back, with their action names.
+    #[serde(default)]
+    pub instants_rollback: Vec<HoodieInstantInfo>,
 }
 
 impl RollbackMetadata {
+    /// Instants this rollback rolled back with action `clustering` or `replacecommit`.
+    pub(crate) fn rolled_back_clustering_instants(&self) -> impl Iterator<Item = &str> {
+        self.instants_rollback
+            .iter()
+            .filter(|info| info.action == "clustering" || info.action == "replacecommit")
+            .map(|info| info.commit_time.as_str())
+    }
     /// Decode the bytes of a completed `.rollback` instant.
     ///
     /// The file is an Avro **object container** -- schema in the header, one
@@ -68,6 +78,21 @@ impl RollbackMetadata {
             })?;
         from_value::<Self>(&value).map_err(|e| {
             CoreError::CommitMetadata(format!("Failed to deserialize rollback metadata: {e}"))
+        })
+    }
+
+    /// Decode a bare Avro `HoodieRollbackMetadata` record (no container header).
+    ///
+    /// Hudi 1.0.2 upgrades from table version 6 copy older rollback metadata
+    /// into LSM history files as a raw Avro datum without the `Obj\x01` header.
+    pub(crate) fn from_bare_avro_bytes(bytes: &[u8]) -> Result<Self> {
+        let schema = crate::schema::avsc::hoodie_rollback_metadata_schema()?;
+        let value =
+            apache_avro::from_avro_datum(schema, &mut Cursor::new(bytes), None).map_err(|e| {
+                CoreError::CommitMetadata(format!("Failed to read bare rollback record: {e}"))
+            })?;
+        from_value::<Self>(&value).map_err(|e| {
+            CoreError::CommitMetadata(format!("Failed to deserialize bare rollback metadata: {e}"))
         })
     }
 }
@@ -184,7 +209,7 @@ impl RollbackPlan {
 // ---- Write-side rollback plan / metadata (full Java shapes, serialized by the writer) ----
 
 /// Java `HoodieInstantInfo`: the instant being rolled back.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HoodieInstantInfo {
     pub commit_time: String,
