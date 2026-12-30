@@ -466,9 +466,13 @@ fn pack_partition<'a>(
 /// left out too: it would use up the limit and be planned again by the next
 /// clustering, so repeated calls would not get to the rest.
 ///
+/// When every partition has only such a group, nothing is taken: there is
+/// nothing to gain.
+///
 /// # Errors
 ///
-/// [`CoreError::InvalidValue`] when there are groups and none is taken.
+/// [`CoreError::InvalidValue`] when there is something to gain and no group
+/// fits.
 fn fit_groups<'a>(
     groups: Vec<PackedGroup<'a>>,
     max_input_bytes: Option<u64>,
@@ -480,6 +484,15 @@ fn fit_groups<'a>(
     let total: u64 = groups.iter().map(PackedGroup::input_bytes).sum();
     if total <= limit {
         return Ok((groups, BTreeSet::new()));
+    }
+    // Two groups of one partition may be small files the limit kept apart.
+    let worthwhile = sorted
+        || groups.iter().any(|group| !group.copies_one_file())
+        || groups
+            .windows(2)
+            .any(|pair| pair[0].partition == pair[1].partition);
+    if !worthwhile {
+        return Ok((Vec::new(), BTreeSet::new()));
     }
     let mut remaining = limit;
     let mut left_out = BTreeSet::new();

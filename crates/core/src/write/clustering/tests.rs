@@ -495,6 +495,30 @@ fn test_build_clustering_plan_under_a_limit_skips_groups_that_copy_one_file() {
     assert!(!copies(logged, 1));
 }
 
+/// With one plain small file in every partition there is nothing to merge, so
+/// a limit they exceed plans nothing rather than failing.
+#[test]
+fn test_build_clustering_plan_over_the_limit_with_nothing_to_merge_is_none() {
+    let snap = snapshot(
+        vec![
+            slice("a", "a1", Some(5), &[]),
+            slice("b", "b1", Some(5), &[]),
+        ],
+        &["a", "b"],
+    );
+    let mut options = ClusteringOptions {
+        max_input_bytes: Some(9),
+        ..Default::default()
+    };
+    assert_eq!(plan(&snap, &options, MAX_GROUP_BYTES), None);
+
+    // Sorting is a gain, and one of the two fits.
+    options.sort_columns = vec!["ts".to_string()];
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(group_file_ids(&planned), [["a1"]]);
+    assert_eq!(missing(&planned), ["b"]);
+}
+
 /// Groups are packed no larger than the size limit, so a limit below the
 /// group size still clusters.
 #[test]
