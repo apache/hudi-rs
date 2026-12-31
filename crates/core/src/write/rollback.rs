@@ -169,6 +169,9 @@ pub(crate) async fn rollback_pending_write(
 /// Roll back a compaction a crash left pending, deleting the base files its
 /// markers list, before a new one is planned.
 ///
+/// A compaction whose heartbeat is live is running elsewhere, and fails the
+/// call with [`CoreError::WriteConflict`] before anything is rolled back.
+///
 /// Java keeps the plan and reverts the instant to requested so the same plan
 /// runs again; this writer plans afresh from the latest file slices, which
 /// under its single-writer model names the same log files plus any appended
@@ -199,6 +202,28 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
             )));
         }
     }
+    // A compaction keeps a heartbeat while it runs, so one that is live is
+    // running in another handle or process, not crashed.
+    let compactions: Vec<&PendingInstant> = pending
+        .iter()
+        .filter(|instant| instant.action == "compaction")
+        .collect();
+    ensure_no_live_heartbeat(table, storage.as_ref(), &compactions).await?;
+    // One that completed in another process after the listing has deleted its
+    // heartbeat by now, so list again. A compaction seen only now was not
+    // checked, and is left alone.
+    let listing = if compactions.is_empty() {
+        listing
+    } else {
+        let mut relisted = list_timeline(storage.as_ref(), &timeline).await?;
+        relisted.pending.retain(|instant| {
+            instant.action != "compaction"
+                || compactions
+                    .iter()
+                    .any(|checked| checked.timestamp == instant.timestamp)
+        });
+        relisted
+    };
     rollback_pending_instants(table, PendingKind::Compaction, listing, None).await?;
     Ok(())
 }
