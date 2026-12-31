@@ -33,6 +33,53 @@ use hudi_core::table::partition::PartitionPruner;
 use hudi_core::table::{QueryType, ReadOptions, Table, UpsertOptions};
 use tempfile::tempdir;
 
+struct WarnCollector(std::sync::Mutex<Vec<String>>);
+
+impl log::Log for WarnCollector {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if record.level() == log::Level::Warn {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+impl WarnCollector {
+    fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn warn_collector() -> &'static WarnCollector {
+    static COLLECTOR: std::sync::OnceLock<&'static WarnCollector> = std::sync::OnceLock::new();
+    COLLECTOR.get_or_init(|| {
+        let leaked: &'static WarnCollector =
+            Box::leak(Box::new(WarnCollector(std::sync::Mutex::new(Vec::new()))));
+        log::set_logger(leaked)
+            .expect("no other global logger should be installed in table_write_tests");
+        log::set_max_level(log::LevelFilter::Warn);
+        leaked
+    })
+}
+
 fn sample_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -5936,6 +5983,200 @@ async fn test_cow_upsert_and_delete_without_meta_fields() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn test_upsert_warns_when_record_index_update_partition_path_is_false() {
+    const KEY: &str = "hoodie.record.index.update.partition.path";
+
+    let collector = warn_collector();
+
+    let dir = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .create()
+        .await
+        .unwrap();
+
+    // Absent key: silent.
+    collector.clear();
+    table
+        .append([partitioned_batch(vec![("id1", "sf", 1)])])
+        .await
+        .unwrap();
+    let absent_warnings = collector.snapshot();
+    assert!(
+        !absent_warnings.iter().any(|w| w.contains(KEY)),
+        "did not expect warning when key is absent, got {absent_warnings:?}"
+    );
+
+    // Explicit false with active record index: single warning, and write still moves partition.
+    let mut false_table = Table::new_with_options(uri, [(KEY, "false")])
+        .await
+        .unwrap();
+    assert!(
+        false_table.is_metadata_table_enabled()
+            && hudi_core::index::is_record_index_enabled(&false_table),
+        "expected active record index config before upsert"
+    );
+    assert!(
+        matches!(
+            hudi_core::index::for_table_checked(&false_table).await,
+            hudi_core::index::TableIndex::Record(_)
+        ),
+        "expected active populated record index before upsert"
+    );
+
+    // Non-upsert writes do not move partitions and must not warn.
+    collector.clear();
+    false_table
+        .append([partitioned_batch(vec![("id2", "sf", 10)])])
+        .await
+        .unwrap();
+    false_table
+        .delete_keys([HoodieKey {
+            record_key: "missing".to_string(),
+            partition_path: "city=sf".to_string(),
+        }])
+        .await
+        .unwrap();
+    let non_upsert_warnings = collector.snapshot();
+    assert!(
+        !non_upsert_warnings.iter().any(|w| w.contains(KEY)),
+        "did not expect warning on non-upsert writes, got {non_upsert_warnings:?}"
+    );
+
+    collector.clear();
+    false_table
+        .upsert([partitioned_batch(vec![("id1", "la", 2)])])
+        .await
+        .unwrap();
+    let false_warnings: Vec<_> = collector
+        .snapshot()
+        .into_iter()
+        .filter(|w| w.contains(KEY))
+        .collect();
+    assert_eq!(
+        false_warnings.len(),
+        1,
+        "expected exactly one warning for {KEY}=false, got {false_warnings:?}"
+    );
+    assert!(
+        false_warnings[0].contains("is ignored")
+            && false_warnings[0].contains("moves the record")
+            && false_warnings[0].contains("keeps it in its old partition"),
+        "unexpected warning message: {:?}",
+        false_warnings[0]
+    );
+    let batches = false_table.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        rows_by_id(&batches),
+        vec![("id1".to_string(), 2), ("id2".to_string(), 10)]
+    );
+    let cities: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let col = batch
+                .column_by_name("city")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .filter(|&i| ids.value(i) == "id1")
+                .map(|i| col.value(i).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(cities, vec!["la".to_string()]);
+
+    // Explicit true and malformed values: silent.
+    for value in ["true", "not_a_bool"] {
+        collector.clear();
+        let mut reopened = Table::new_with_options(uri, [(KEY, value)]).await.unwrap();
+        reopened
+            .upsert([partitioned_batch(vec![("id1", "nyc", 3)])])
+            .await
+            .unwrap();
+        let warnings = collector.snapshot();
+        assert!(
+            !warnings.iter().any(|w| w.contains(KEY)),
+            "did not expect warning for {KEY}={value}, got {warnings:?}"
+        );
+    }
+
+    // Explicit false with record index disabled (SimpleIndex) or MDT disabled: silent.
+    for metadata_enabled in [true, false] {
+        let inactive_dir = tempdir().unwrap();
+        let inactive_uri = inactive_dir.path().to_str().unwrap();
+        let mut inactive = Table::create(inactive_uri)
+            .with_table_name("trips_no_rli")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_metadata_table_enabled(metadata_enabled)
+            .with_record_index_enabled(false)
+            .create()
+            .await
+            .unwrap();
+        inactive
+            .append([partitioned_batch(vec![("id1", "sf", 1)])])
+            .await
+            .unwrap();
+
+        collector.clear();
+        let mut reopened = Table::new_with_options(inactive_uri, [(KEY, "false")])
+            .await
+            .unwrap();
+        reopened
+            .upsert([partitioned_batch(vec![("id1", "la", 2)])])
+            .await
+            .unwrap();
+        let warnings = collector.snapshot();
+        assert!(
+            !warnings.iter().any(|w| w.contains(KEY)),
+            "did not expect warning with record index inactive (mdt={metadata_enabled}), got {warnings:?}"
+        );
+    }
+
+    // Explicit false on an unpartitioned table (even with active record index): silent.
+    let unpart_dir = tempdir().unwrap();
+    let unpart_uri = unpart_dir.path().to_str().unwrap();
+    let mut unpartitioned = Table::create(unpart_uri)
+        .with_table_name("trips_unpartitioned")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    unpartitioned
+        .append([batch(vec![("id1", 1)])])
+        .await
+        .unwrap();
+
+    let mut reopened = Table::new_with_options(unpart_uri, [(KEY, "false")])
+        .await
+        .unwrap();
+    assert!(
+        reopened.is_metadata_table_enabled()
+            && hudi_core::index::is_record_index_enabled(&reopened),
+        "expected active record index on unpartitioned table"
+    );
+    collector.clear();
+    reopened.upsert([batch(vec![("id1", 2)])]).await.unwrap();
+    let warnings = collector.snapshot();
+    assert!(
+        !warnings.iter().any(|w| w.contains(KEY)),
+        "did not expect warning on unpartitioned table, got {warnings:?}"
+    );
+}
+
 /// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
 /// before an instant is requested: the merge would resolve to append-only and
 /// let an older row replace a newer one.
@@ -7357,32 +7598,7 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
 #[tokio::test]
 #[serial_test::serial]
 async fn test_upsert_warns_on_non_global_index_type() {
-    use std::sync::{Mutex, OnceLock};
-
-    struct WarnCollector(Mutex<Vec<String>>);
-    impl log::Log for WarnCollector {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Warn
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if record.level() == log::Level::Warn {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(record.args().to_string());
-            }
-        }
-        fn flush(&self) {}
-    }
-
-    static COLLECTOR: OnceLock<&'static WarnCollector> = OnceLock::new();
-    let collector = *COLLECTOR.get_or_init(|| {
-        let leaked: &'static WarnCollector =
-            Box::leak(Box::new(WarnCollector(Mutex::new(Vec::new()))));
-        let _ = log::set_logger(leaked);
-        log::set_max_level(log::LevelFilter::Warn);
-        leaked
-    });
+    let collector = warn_collector();
 
     let dir = tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -7398,7 +7614,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .await
         .unwrap();
 
-    collector.0.lock().unwrap().clear();
+    collector.clear();
     let mut simple = Table::new_with_options(uri, [("hoodie.index.type", "SIMPLE")])
         .await
         .unwrap();
@@ -7406,7 +7622,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .upsert([partitioned_batch(vec![("id1", "la", 2)])])
         .await
         .unwrap();
-    let warnings = collector.0.lock().unwrap().clone();
+    let warnings = collector.snapshot();
     assert!(
         warnings
             .iter()
@@ -7418,7 +7634,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         vec![("id1".to_string(), 2)]
     );
 
-    collector.0.lock().unwrap().clear();
+    collector.clear();
     let mut global = Table::new_with_options(uri, [("hoodie.index.type", "GLOBAL_SIMPLE")])
         .await
         .unwrap();
@@ -7426,7 +7642,7 @@ async fn test_upsert_warns_on_non_global_index_type() {
         .upsert([partitioned_batch(vec![("id1", "nyc", 3)])])
         .await
         .unwrap();
-    let global_warnings = collector.0.lock().unwrap().clone();
+    let global_warnings = collector.snapshot();
     assert!(
         !global_warnings
             .iter()
