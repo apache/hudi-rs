@@ -108,7 +108,6 @@ pub(crate) fn column_ranges_from_parquet_bytes_with_partition_stats(
             metadata.as_ref(),
             schema.as_ref(),
             &NanColumns::default(),
-            partition_stats_enabled,
         ));
     }
     let projection_mask = ProjectionMask::roots(builder.parquet_schema(), float_roots);
@@ -127,7 +126,6 @@ pub(crate) fn column_ranges_from_parquet_bytes_with_partition_stats(
         metadata.as_ref(),
         schema.as_ref(),
         &nan_columns,
-        partition_stats_enabled,
     ))
 }
 
@@ -209,7 +207,6 @@ pub(crate) fn column_ranges_from_parquet_metadata(
     metadata: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     nan_columns: &NanColumns,
-    partition_stats_enabled: bool,
 ) -> Vec<ColumnRangeStats> {
     let type_by_name: HashMap<&str, &DataType> = schema
         .fields()
@@ -296,8 +293,8 @@ pub(crate) fn column_ranges_from_parquet_metadata(
         .into_iter()
         .map(|(column_name, mut acc)| {
             // For columns with NaN, use infinity as the max bound to avoid Spark
-            // skipping files unnecessarily. This strategy depends on partition_stats:
-            if partition_stats_enabled && nan_columns.contains_nan(&column_name) {
+            // skipping files unnecessarily.
+            if nan_columns.contains_nan(&column_name) {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
                         acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
@@ -308,24 +305,20 @@ pub(crate) fn column_ranges_from_parquet_metadata(
                     _ => {}
                 }
             }
-            // For all-NaN files, only set infinity bounds if partition_stats are enabled.
-            // With partition_stats index, the bounds are published and known bounds prevent pruning.
-            // Without partition_stats, skip the column stats record to let Spark read the file
-            // when querying that column, avoiding false negatives from infinity bounds.
-            if partition_stats_enabled
-                && nan_columns.contains_only_nan(&column_name)
-                && !acc.stats_unavailable
-            {
+            // For all-NaN files, set bounds to [NEG_INFINITY, INFINITY] but mark range as not known.
+            // The range_known flag is set to true later in update_column_stats_partitions only
+            // when partition_stats index is enabled, allowing Spark to use these bounds for pruning.
+            // Without partition_stats, Spark treats the range as unknown and reads the file.
+            let only_nan = nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable;
+            if only_nan {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
-                        acc.min = Some(ColumnStatValue::Float(f32::INFINITY));
+                        acc.min = Some(ColumnStatValue::Float(f32::NEG_INFINITY));
                         acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
-                        acc.range_incomplete = false;
                     }
                     Some(DataType::Float64) => {
-                        acc.min = Some(ColumnStatValue::Double(f64::INFINITY));
+                        acc.min = Some(ColumnStatValue::Double(f64::NEG_INFINITY));
                         acc.max = Some(ColumnStatValue::Double(f64::INFINITY));
-                        acc.range_incomplete = false;
                     }
                     _ => {}
                 }
@@ -333,7 +326,9 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             let range_incomplete = acc.range_incomplete;
             ColumnRangeStats {
                 column_name,
-                range_known: !range_incomplete,
+                // Bounds of an all-NaN column are set but not known, until
+                // partition_stats eligibility is determined downstream.
+                range_known: !range_incomplete && !only_nan,
                 min_value: (!range_incomplete).then_some(acc.min).flatten(),
                 max_value: (!range_incomplete).then_some(acc.max).flatten(),
                 value_count: acc.value_count,

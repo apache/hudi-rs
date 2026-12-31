@@ -1596,7 +1596,6 @@ pub(crate) async fn column_stats_updates_from_base_files<'a>(
                         &footer,
                         &schema,
                         &nan_columns,
-                        is_partition_stats_enabled(table),
                     )
                 }
             };
@@ -1688,7 +1687,7 @@ pub async fn update_column_stats_partitions(
         stats_version,
     )?;
     // Footers carry every supported column; only the indexed ones are written.
-    let updates: Vec<StatsFileUpdate> = updates
+    let mut updates: Vec<StatsFileUpdate> = updates
         .iter()
         .map(|update| {
             let mut update = update.clone();
@@ -1698,6 +1697,17 @@ pub async fn update_column_stats_partitions(
             update
         })
         .collect();
+    // Set range_known = true for all-NaN files only when partition_stats index is enabled.
+    // This allows Spark to use the infinity bounds for file pruning.
+    if is_partition_stats_enabled(table) {
+        for update in &mut updates {
+            for range in &mut update.ranges {
+                if !range.range_known && range.min_value.is_some() && range.max_value.is_some() {
+                    range.range_known = true;
+                }
+            }
+        }
+    }
     let updates = updates.as_slice();
     let mut column_records: Vec<(String, ColumnStatsMetadata)> = Vec::new();
 
