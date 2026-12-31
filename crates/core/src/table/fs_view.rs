@@ -40,6 +40,7 @@ use crate::table::Table;
 use crate::table::file_pruner::FilePruner;
 use crate::table::listing::FileLister;
 use crate::table::partition::PartitionPruner;
+use crate::timeline::PendingFileGroups;
 use crate::timeline::view::TimelineView;
 use crate::write::metadata::ColumnStatsSource;
 use futures::TryStreamExt;
@@ -614,6 +615,76 @@ impl FileSystemView {
             false,
         )
         .await
+    }
+
+    /// Every file group the timeline view sees, with all of its file slices,
+    /// in the partition at `partition_path` or in every partition: from
+    /// `files_partition_records`, which hold only the partitions asked for, or
+    /// else listed from storage. The file groups the view excludes, such as
+    /// those a replace commit replaced, are kept. A file group in
+    /// `pending_compactions` gets a slice at the compaction's instant before
+    /// the log files of archived delta commits are placed, so one that
+    /// completed after the compaction was scheduled lands in it. With an
+    /// `estimator`, base files get estimated `byte_size` and `num_records`.
+    pub(crate) async fn get_file_groups(
+        &self,
+        partition_path: Option<&str>,
+        timeline_view: &TimelineView,
+        files_partition_records: Option<&HashMap<String, FilesPartitionRecord>>,
+        pending_compactions: &PendingFileGroups,
+        estimator: Option<&FileStatsEstimator>,
+    ) -> Result<Vec<FileGroup>> {
+        let mut file_groups: Vec<FileGroup> = match files_partition_records {
+            Some(records) => file_groups_from_files_partition_records(
+                records,
+                self.configured_base_file_format()?.as_ref(),
+                timeline_view,
+                estimator,
+            )?
+            .into_iter()
+            .flat_map(|(_, file_groups)| file_groups)
+            .collect(),
+            None => {
+                let lister = FileLister::new(
+                    self.hudi_configs.clone(),
+                    self.storage.clone(),
+                    PartitionPruner::empty(),
+                );
+                match partition_path {
+                    Some(partition_path) => {
+                        lister
+                            .list_file_groups_for_partition(
+                                partition_path,
+                                timeline_view,
+                                estimator,
+                            )
+                            .await?
+                    }
+                    None => lister
+                        .list_file_groups_for_relevant_partitions(timeline_view, estimator)
+                        .await?
+                        .into_iter()
+                        .flat_map(|(_, file_groups)| file_groups)
+                        .collect(),
+                }
+            }
+        };
+        for file_group in &mut file_groups {
+            let key = (
+                file_group.partition_path.clone(),
+                file_group.file_id.clone(),
+            );
+            if let Some(instant) = pending_compactions.get(&key) {
+                file_group.add_pending_compaction_slice(instant);
+            }
+        }
+        timeline_view
+            .place_archived_log_files(file_groups.iter_mut())
+            .await?;
+        file_groups.sort_unstable_by(|a, b| {
+            (&a.partition_path, &a.file_id).cmp(&(&b.partition_path, &b.file_id))
+        });
+        Ok(file_groups)
     }
 
     /// Whether the snapshot of `timeline_view` has a file slice for each of

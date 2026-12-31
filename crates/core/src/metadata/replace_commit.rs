@@ -49,8 +49,9 @@ pub struct HoodieReplaceCommitMetadata {
 }
 
 /// Java `HoodieRequestedReplaceMetadata`: the "plan" persisted into a
-/// `.replacecommit.requested` instant. Our writers only produce
-/// insert-overwrite operations, so `clusteringPlan` is always null.
+/// `.replacecommit.requested` or `.clustering.requested` instant. hudi-rs
+/// writers only produce insert-overwrite operations, whose `clusteringPlan` is
+/// null; a clustering plan written by another writer carries it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HoodieRequestedReplaceMetadata {
@@ -149,6 +150,16 @@ impl HoodieRequestedReplaceMetadata {
             }
         }
         Ok(groups)
+    }
+
+    /// The (partition path, file id) of every file group a pending replace
+    /// plans to replace: none for one without a clustering plan, such as an
+    /// insert overwrite, and otherwise [`Self::clustering_file_groups`].
+    pub(crate) fn planned_file_groups(&self) -> Result<Vec<(String, String)>> {
+        if self.clustering_plan.as_ref().is_none_or(Value::is_null) {
+            return Ok(Vec::new());
+        }
+        self.clustering_file_groups()
     }
 }
 
@@ -322,6 +333,46 @@ mod tests {
         let metadata: HoodieReplaceCommitMetadata = serde_json::from_value(json).unwrap();
         let count = metadata.iter_replace_file_ids().count();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_planned_file_groups() {
+        let plan: HoodieRequestedReplaceMetadata = serde_json::from_value(json!({
+            "operationType": "CLUSTER",
+            "clusteringPlan": {"inputGroups": [
+                {"slices": [
+                    {"partitionPath": "p1", "fileId": "a-0"},
+                    {"partitionPath": "p2", "fileId": "b-0"}
+                ]},
+                {"slices": [{"partitionPath": "", "fileId": "c-0"}]}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(
+            plan.planned_file_groups().unwrap(),
+            [
+                ("p1".to_string(), "a-0".to_string()),
+                ("p2".to_string(), "b-0".to_string()),
+                (String::new(), "c-0".to_string()),
+            ]
+        );
+        assert!(
+            HoodieRequestedReplaceMetadata::for_operation("INSERT_OVERWRITE")
+                .planned_file_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            requested_with_plan(Value::Null)
+                .planned_file_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            requested_with_plan(json!({"inputGroups": [{"slices": [{"partitionPath": "p1"}]}]}))
+                .planned_file_groups()
+                .is_err()
+        );
     }
 
     #[test]

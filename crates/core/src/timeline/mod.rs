@@ -167,6 +167,10 @@ pub(crate) struct ListedInstants {
     data_schemas: Arc<Mutex<HashMap<String, CommitSchemaCell>>>,
 }
 
+/// Pending table service instants by the `(partition path, file id)` of each
+/// file group their plans name.
+pub(crate) type PendingFileGroups = std::collections::HashMap<(String, String), String>;
+
 /// A commit's data schema once resolved, `None` inside for one without any.
 type CommitSchemaCell = Arc<tokio::sync::OnceCell<Option<SchemaRef>>>;
 
@@ -462,6 +466,138 @@ impl Timeline {
     /// [`ListedInstants::pending`].
     pub(crate) async fn all_pending_instant_times(&self) -> Result<HashSet<String>> {
         self.active_loader.list_pending_instant_times().await
+    }
+
+    /// The file groups, keyed by partition path and file id, that the plans of
+    /// the compactions and the clusterings pending in this timeline's listing
+    /// name, each with the instant of the plan naming it: compactions first,
+    /// clusterings second.
+    ///
+    /// One listing of the active timeline finds the clustering plans, a
+    /// `clustering.requested` file on timeline layout 2 or a
+    /// `replacecommit.requested` one, which an insert overwrite also writes
+    /// with no plan. Then one read of each plan, compaction and clustering.
+    pub(crate) async fn pending_table_service_file_groups(
+        &self,
+    ) -> Result<(PendingFileGroups, PendingFileGroups)> {
+        use crate::metadata::compaction::{CompactionOperation, CompactionPlan};
+        use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+        use crate::storage::util::join_path_segments;
+        use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
+
+        if self.listed.pending.is_empty() {
+            return Ok(Default::default());
+        }
+        let dir = self.active_loader.get_timeline_dir();
+        let mut compactions: Vec<&String> = self.pending_compactions.iter().collect();
+        compactions.sort();
+        let compaction_plans =
+            bounded_in_order(&compactions, TIMELINE_READ_CONCURRENCY, |instant| {
+                let path = join_path_segments(&dir, &format!("{instant}.compaction.requested"));
+                async move {
+                    let bytes = self.storage.get_file_data(&path).await?;
+                    let plan = CompactionPlan::from_avro_bytes(&bytes).map_err(|e| {
+                        CoreError::Timeline(format!("Failed to read compaction plan {path}: {e}"))
+                    })?;
+                    Ok::<_, CoreError>(
+                        plan.operations
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|op| {
+                                let file_group = (
+                                    op.partition_path.clone().unwrap_or_default(),
+                                    op.file_id.clone()?,
+                                );
+                                Some((file_group, Some(op)))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            })
+            .await?;
+
+        let mut clustering_files: Vec<(String, String)> = self
+            .active_loader
+            .list_active_files()
+            .await?
+            .into_iter()
+            .filter_map(|file| {
+                let instant = file
+                    .name
+                    .strip_suffix(".clustering.requested")
+                    .or_else(|| file.name.strip_suffix(".replacecommit.requested"))?;
+                self.listed
+                    .pending
+                    .contains(instant)
+                    .then(|| (instant.to_string(), join_path_segments(&dir, &file.name)))
+            })
+            .collect();
+        clustering_files.sort();
+        let clustering_plans = bounded_in_order(
+            &clustering_files,
+            TIMELINE_READ_CONCURRENCY,
+            |(_, path)| async move {
+                let bytes = self.storage.get_file_data(path).await?;
+                if bytes.is_empty() {
+                    return Ok::<_, CoreError>(Vec::new());
+                }
+                let requested =
+                    HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).map_err(|e| {
+                        CoreError::Timeline(format!("Failed to read clustering plan {path}: {e}"))
+                    })?;
+                Ok(requested
+                    .planned_file_groups()
+                    .map_err(|e| {
+                        CoreError::Timeline(format!("Failed to read clustering plan {path}: {e}"))
+                    })?
+                    .into_iter()
+                    .map(|file_group| (file_group, None))
+                    .collect())
+            },
+        )
+        .await?;
+
+        // Java refuses a file group that two pending clustering plans name
+        // (`ClusteringUtils.getAllFileGroupsInPendingClusteringPlans`), and
+        // two pending compaction plans with different operations for it,
+        // keeping the later of two identical ones
+        // (`CompactionUtils.getAllPendingCompactionOperationsInPendingCompactionPlans`).
+        // A clustering's file groups carry no operation.
+        type PlannedFileGroups = Vec<((String, String), Option<CompactionOperation>)>;
+        let by_file_group = |kind: &str, instants: Vec<&String>, plans: Vec<PlannedFileGroups>| {
+            let mut pending: std::collections::HashMap<
+                (String, String),
+                (String, Option<CompactionOperation>),
+            > = std::collections::HashMap::new();
+            for (instant, file_groups) in instants.into_iter().zip(plans) {
+                for (file_group, operation) in file_groups {
+                    if let Some((other, other_operation)) = pending.get(&file_group)
+                        && (operation.is_none() || operation != *other_operation)
+                    {
+                        return Err(CoreError::Timeline(format!(
+                            "File group {}/{} is in two pending {kind} plans, {other} and {instant}",
+                            file_group.0, file_group.1
+                        )));
+                    }
+                    pending.insert(file_group, (instant.clone(), operation));
+                }
+            }
+            Ok(pending
+                .into_iter()
+                .map(|(file_group, (instant, _))| (file_group, instant))
+                .collect::<PendingFileGroups>())
+        };
+        Ok((
+            by_file_group("compaction", compactions, compaction_plans)?,
+            by_file_group(
+                "clustering",
+                clustering_files
+                    .iter()
+                    .map(|(instant, _)| instant)
+                    .collect(),
+                clustering_plans,
+            )?,
+        ))
     }
 
     /// A listing of the active timeline for
@@ -926,7 +1062,24 @@ impl Timeline {
         &self,
         timestamp: &str,
     ) -> Result<HashSet<FileGroup>> {
-        let mut file_groups: HashSet<FileGroup> = HashSet::new();
+        Ok(self
+            .get_replaced_file_group_instants_as_of(timestamp)
+            .await?
+            .into_keys()
+            .map(|(partition_path, file_id)| FileGroup::new(file_id, partition_path))
+            .collect())
+    }
+
+    /// The file groups the replace commits completed by `timestamp` replaced,
+    /// keyed by partition path and file id, each with the instant of the
+    /// replace commit that names it, the latest requested one when several do
+    /// (concurrent insert overwrites of one partition), as Java's file system
+    /// view keeps it.
+    pub(crate) async fn get_replaced_file_group_instants_as_of(
+        &self,
+        timestamp: &str,
+    ) -> Result<std::collections::HashMap<(String, String), String>> {
+        let mut file_groups = std::collections::HashMap::new();
         let selector = TimelineSelector::completed_replacecommits_in_range(
             self.hudi_configs.clone(),
             None,
@@ -934,11 +1087,14 @@ impl Timeline {
         )?;
         for instant in selector.select(self)? {
             let commit_metadata = self.get_instant_metadata(&instant).await?;
-            file_groups.extend(replaced_file_groups_from_replace_commit(&commit_metadata)?);
+            for file_group in replaced_file_groups_from_replace_commit(&commit_metadata)? {
+                // Instants come in requested-time order, so the latest wins.
+                file_groups.insert(
+                    (file_group.partition_path, file_group.file_id),
+                    instant.requested_time.clone(),
+                );
+            }
         }
-
-        // TODO: return file group and instants, and handle multi-writer fg id conflicts
-
         Ok(file_groups)
     }
 

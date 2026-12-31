@@ -274,6 +274,10 @@ pub(crate) enum PlanVerdict {
     Read(PlanKey),
     /// Only the log file's completion time can place it.
     History,
+    /// The walk reached the file group's pending compaction, whose plan does
+    /// not decide: the log file's completion time places it, or, when the
+    /// history does not hold it, the slice the plans before proved.
+    HistoryOr(String),
 }
 
 /// Where the compaction plans of the slices with a base file after
@@ -300,7 +304,14 @@ pub(crate) fn slice_by_compaction_plans(
     let mut slice = None;
     for instant in file_group.base_instants_after(&log_file.delta_commit_time) {
         if !is_active_compaction(instant) {
-            return PlanVerdict::History;
+            return match slice {
+                Some(slice)
+                    if file_group.pending_compaction_instant.as_deref() == Some(instant) =>
+                {
+                    PlanVerdict::HistoryOr(slice)
+                }
+                _ => PlanVerdict::History,
+            };
         }
         let key = (
             instant.to_string(),
@@ -480,6 +491,27 @@ mod tests {
             verdict(vec![], &[500]),
             PlanVerdict::History,
             "a base not from an active compaction"
+        );
+
+        let mut pending = file_group.clone();
+        pending.file_slices.remove(&instant(500));
+        pending.add_pending_compaction_slice(&instant(500));
+        let plans = HashMap::from([(key(300), compacted(100, &[]))]);
+        assert_eq!(
+            slice_by_compaction_plans(&pending, &log_file(200), &plans, |i| i == instant(300)),
+            PlanVerdict::HistoryOr(instant(300)),
+            "the pending compaction after the slice the plans proved"
+        );
+        let mut only_pending = FileGroup::new(FILE_ID.to_string(), PARTITION.to_string());
+        only_pending
+            .add_base_file_from_name(&format!("{FILE_ID}_0-7-24_{}.parquet", instant(100)))
+            .unwrap();
+        only_pending.add_log_files([log_file(200)]).unwrap();
+        only_pending.add_pending_compaction_slice(&instant(300));
+        assert_eq!(
+            slice_by_compaction_plans(&only_pending, &log_file(200), &HashMap::new(), |_| false),
+            PlanVerdict::History,
+            "a pending compaction right after the log file"
         );
     }
 }
