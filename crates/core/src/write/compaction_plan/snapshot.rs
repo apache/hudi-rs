@@ -21,8 +21,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::Value;
-
 use super::{CompactionOptions, CompactionSnapshot, SnapshotInstant, plan_compaction};
 use crate::Result;
 use crate::config::table::HudiTableConfig;
@@ -95,27 +93,6 @@ async fn read_plan(storage: &Storage, dir: &str, requested_time: &str) -> Result
     CompactionPlan::from_avro_bytes(&bytes)
 }
 
-/// `(partition path, file id)` of the file groups a clustering plan's input
-/// groups read.
-fn clustering_file_groups(plan: &Value) -> Vec<(String, String)> {
-    let field = |value: &Value, name: &str| -> Option<String> {
-        value.get(name).and_then(Value::as_str).map(str::to_string)
-    };
-    plan.get("inputGroups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|group| {
-            group
-                .get("slices")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|slice| Some((field(slice, "partitionPath")?, field(slice, "fileId")?)))
-        .collect()
-}
-
 /// Java `ClusteringUtils#getAllFileGroupsInPendingClusteringPlans`: a pending
 /// `clustering` (layout 2) or `replacecommit` (layout 1) instant whose
 /// requested file records a `CLUSTER` operation. An empty requested file, as
@@ -140,10 +117,11 @@ async fn pending_clustering_file_groups(
     if metadata.operation_type.as_deref() != Some("CLUSTER") {
         return Ok(Vec::new());
     }
-    Ok(metadata
-        .clustering_plan
-        .map(|plan| clustering_file_groups(&plan))
-        .unwrap_or_default())
+    // Strict, as a write reads it (`PendingClustering`), so compaction never
+    // plans a file group a write would refuse as clustered, or the reverse.
+    metadata.clustering_file_groups().map_err(|e| {
+        CoreError::Timeline(format!("cannot read the clustering plan in '{path}': {e}"))
+    })
 }
 
 impl CompactionSnapshot {
@@ -532,27 +510,5 @@ mod tests {
                 ("4", "deltacommit", false)
             ]
         );
-    }
-
-    #[test]
-    fn test_clustering_file_groups_reads_input_slices() {
-        let plan = serde_json::json!({
-            "inputGroups": [
-                {"slices": [
-                    {"partitionPath": "p1", "fileId": "f1"},
-                    {"partitionPath": "p1", "fileId": "f2"}
-                ]},
-                {"slices": [{"partitionPath": "p2", "fileId": "f3"}]}
-            ]
-        });
-        assert_eq!(
-            clustering_file_groups(&plan),
-            vec![
-                ("p1".to_string(), "f1".to_string()),
-                ("p1".to_string(), "f2".to_string()),
-                ("p2".to_string(), "f3".to_string())
-            ]
-        );
-        assert!(clustering_file_groups(&serde_json::json!({})).is_empty());
     }
 }
