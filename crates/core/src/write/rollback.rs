@@ -209,6 +209,21 @@ pub(crate) async fn rollback_pending_compactions(table: &Table) -> Result<()> {
         .filter(|instant| instant.action == "compaction")
         .collect();
     ensure_no_live_heartbeat(table, storage.as_ref(), &compactions).await?;
+    // One that completed in another process after the listing has deleted its
+    // heartbeat by now, so list again. A compaction seen only now was not
+    // checked, and is left alone.
+    let listing = if compactions.is_empty() {
+        listing
+    } else {
+        let mut relisted = list_timeline(storage.as_ref(), &timeline).await?;
+        relisted.pending.retain(|instant| {
+            instant.action != "compaction"
+                || compactions
+                    .iter()
+                    .any(|checked| checked.timestamp == instant.timestamp)
+        });
+        relisted
+    };
     rollback_pending_instants(table, PendingKind::Compaction, listing, None).await?;
     Ok(())
 }

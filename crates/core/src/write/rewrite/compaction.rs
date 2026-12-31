@@ -1129,6 +1129,98 @@ mod tests {
         assert_eq!(completed_commits(dir.path()).len(), 1);
     }
 
+    /// The files under `path`, relative to it.
+    fn files_under(path: &Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![path.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap().path();
+                if entry.is_dir() {
+                    dirs.push(entry);
+                } else {
+                    files.push(entry.strip_prefix(path).unwrap().to_path_buf());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn copy_files(from: &Path, to: &Path) {
+        for file in files_under(from) {
+            std::fs::create_dir_all(to.join(&file).parent().unwrap()).unwrap();
+            std::fs::copy(from.join(&file), to.join(&file)).unwrap();
+        }
+    }
+
+    /// A compaction of another process completes, deleting its heartbeat,
+    /// after the timeline was listed and before its heartbeat is read. It is
+    /// not taken for a crashed one, and neither is one scheduled since. The
+    /// other process runs on a copy of the table, so the two share no lock.
+    #[tokio::test]
+    async fn test_compactions_completed_or_scheduled_after_the_listing_are_not_rolled_back() {
+        for schedules_another in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (theirs, ours) = (dir.path().join("theirs"), dir.path().join("ours"));
+            let mut running = mor_table(&theirs, &[]).await;
+            running
+                .append([batch(&[("a", "sf", 1, 10)])])
+                .await
+                .unwrap();
+            running
+                .upsert([batch(&[("a", "sf", 2, 11)])])
+                .await
+                .unwrap();
+            let (instant, slices) = request_compaction(&mut running).await.unwrap().unwrap();
+            copy_files(&theirs, &ours);
+            let heartbeat = crate::write::heartbeat::heartbeat_path(&instant);
+            let expected = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let store = crate::storage::fault::BeforeRequestStore::before_head(
+                Arc::new(object_store::local::LocalFileSystem::new()),
+                {
+                    let heartbeat = heartbeat.clone();
+                    move |location| location.as_ref().ends_with(&heartbeat)
+                },
+                Box::pin({
+                    let (ours, expected) = (ours.clone(), expected.clone());
+                    async move {
+                        execute_compaction(&mut running, &instant, slices)
+                            .await
+                            .unwrap();
+                        if schedules_another {
+                            running
+                                .upsert([batch(&[("a", "sf", 3, 12)])])
+                                .await
+                                .unwrap();
+                            request_compaction(&mut running).await.unwrap().unwrap();
+                        }
+                        copy_files(&theirs, &ours);
+                        std::fs::remove_file(ours.join(&heartbeat)).unwrap();
+                        *expected.lock().unwrap() = files_under(&ours);
+                    }
+                }),
+            );
+            let table = crate::table::builder::TableBuilder::from_base_uri(ours.to_str().unwrap())
+                .with_object_store(store.clone())
+                .build()
+                .await
+                .unwrap();
+            crate::write::rollback::rollback_pending_compactions(&table)
+                .await
+                .unwrap();
+            assert!(!store.is_armed());
+            assert_eq!(files_under(&ours), *expected.lock().unwrap());
+            assert_eq!(completed_commits(&ours).len(), 1);
+            let table = Table::new(ours.to_str().unwrap()).await.unwrap();
+            let (ts, v) = if schedules_another { (3, 12) } else { (2, 11) };
+            assert_eq!(
+                data_only(&snapshot(&table).await),
+                vec![("a".into(), "sf".into(), ts, v)]
+            );
+        }
+    }
+
     /// A background compaction runs on its own handle, outside any write
     /// verb, so nothing but its failure path stops its heartbeat. Once it
     /// fails, no heartbeat of it is left to hold off the next compaction.
