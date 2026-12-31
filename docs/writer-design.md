@@ -58,7 +58,9 @@ design as implemented in `crates/core/src/write/`.
   log compaction; compaction strategies other than "every file slice with log
   files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
-  tables; CDC-format writes; `delete_partition`.
+  tables; CDC-format writes; a single-call `delete_partition` verb (a staged
+  commit can delete partitions: `Table::start_commit_with_options` takes the
+  operation and the partition paths).
 
 ## 2. Design principles
 
