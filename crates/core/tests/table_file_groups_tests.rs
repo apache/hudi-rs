@@ -25,7 +25,7 @@ use hudi_core::error::Result;
 use hudi_core::file_group::FileGroup;
 use hudi_core::metadata::compaction::CompactionPlan;
 use hudi_core::table::{ReadOptions, Table};
-use hudi_test::{QuickstartTripsTable, SampleTable, TableFormat};
+use hudi_test::{FreshTable, QuickstartTripsTable, SampleTable, TableFormat};
 use std::path::Path;
 
 /// One slice as `(base instant, base file name or "", sorted log file names)`.
@@ -105,7 +105,7 @@ fn flags(file_groups: &[FileGroup]) -> Vec<(String, [Option<&str>; 3])> {
 /// A fresh copy of the merge-on-read `v9_txns_simple_meta` fixture with the
 /// completed file of `instant_file` removed from its data timeline, which
 /// leaves that table service pending.
-fn v9_txns_simple_meta_without(instant_file: &str) -> String {
+fn v9_txns_simple_meta_without(instant_file: &str) -> FreshTable {
     let path = SampleTable::V9TxnsSimpleMeta.path_fresh(TableFormat::MorAvro);
     std::fs::remove_file(Path::new(&path).join(".hoodie/timeline").join(instant_file)).unwrap();
     path
