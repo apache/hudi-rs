@@ -355,6 +355,70 @@ pub fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
 /// skips (`.crc` files, subdirectories).
 const LIST_SINGLE_PAGE_FILES: usize = 500;
 
+/// Reads `hoodie.table.version` from the table's `.hoodie/hoodie.properties`, without opening
+/// the table.
+///
+/// Opening a table whose version is not in
+/// [`READABLE_TABLE_VERSIONS`](crate::table::READABLE_TABLE_VERSIONS) fails (unless config
+/// validation is skipped), so this is how a caller learns the version of such a table and
+/// decides before opening it. `options` are resolved as [`Table::new_with_options`] resolves
+/// them, so storage options (credentials, endpoints) apply; a `hoodie.table.version` among
+/// them is ignored, since only the table's own properties say what it is.
+///
+/// ```no_run
+/// use hudi_core::table::{Table, is_table_version_readable, read_table_version};
+///
+/// # async fn run() -> hudi_core::error::Result<()> {
+/// let base_uri = "s3://bucket/table";
+/// let version = read_table_version(base_uri, [("aws_region", "us-west-2")]).await?;
+/// if is_table_version_readable(version) {
+///     let _table = Table::new_with_options(base_uri, [("aws_region", "us-west-2")]).await?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Fails with [`CoreError::TableNotFound`] when there is no `hoodie.properties` (as
+/// [`Table::new`] does), and otherwise when it cannot be read or parsed, or holds no valid
+/// `hoodie.table.version`.
+pub async fn read_table_version<I, K, V>(base_uri: &str, options: I) -> Result<isize>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let mut resolver = OptionResolver::new_with_options(base_uri, options);
+    let storage = resolver.resolve_storage(None)?;
+    let (bytes, _) = read_table_properties_file(&storage).await?;
+    let table_properties = parse_properties(&bytes)?;
+    let version = HudiConfigs::new(table_properties).get(HudiTableConfig::TableVersion)?;
+    Ok(version.into())
+}
+
+/// The bytes and last-modified time of `.hoodie/hoodie.properties`, failing with
+/// [`CoreError::TableNotFound`] when the file is missing.
+async fn read_table_properties_file(storage: &Storage) -> Result<(bytes::Bytes, DateTime<Utc>)> {
+    match storage
+        .get_file_data_and_last_modified(".hoodie/hoodie.properties")
+        .await
+    {
+        Ok(found) => Ok(found),
+        // A backup without the file is a table-config update in progress,
+        // not a missing table.
+        Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+            if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+        {
+            Err(CoreError::TableNotFound(format!(
+                "no Hudi table at '{}': {e}",
+                storage.base_url
+            )))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
@@ -533,23 +597,7 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (bytes, last_modified) = match storage
-            .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-            .await
-        {
-            Ok(found) => found,
-            // A backup without the file is a table-config update in progress,
-            // not a missing table.
-            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
-                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
-            {
-                return Err(CoreError::TableNotFound(format!(
-                    "no Hudi table at '{}': {e}",
-                    storage.base_url
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (bytes, last_modified) = read_table_properties_file(&storage).await?;
         let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)

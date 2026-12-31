@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{Int64Array, RecordBatch, StringArray, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::HudiConfigs;
 use hudi_core::config::table::{HudiTableConfig, TableTypeValue};
@@ -38,6 +38,7 @@ use hudi_core::metadata::table::records::{FilesPartitionRecord, decode_files_par
 use hudi_core::storage::Storage;
 use hudi_core::table::Table;
 use hudi_core::timeline::InstantRange;
+use hudi_core::write::{CommitOptions, CreateHandle, WriteOperationType};
 use tempfile::tempdir;
 use url::Url;
 
@@ -657,6 +658,203 @@ async fn test_partition_stats_local_timestamp_merge_keeps_min_le_max() {
         );
         assert!(sf_ts.is_tight_bound, "tv{version}");
     }
+}
+
+#[tokio::test]
+async fn test_view_string_append_preserves_stats_and_filtered_rows() {
+    use arrow_array::{LargeStringArray, StringViewArray};
+    use hudi_core::table::ReadOptions;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = create_partitioned(dir.path(), table_type.clone()).await;
+        let view_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("city", DataType::Utf8, false),
+                Field::new("label", DataType::Utf8View, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["view"])),
+                Arc::new(StringArray::from(vec!["sf"])),
+                Arc::new(StringViewArray::from(vec!["aaa"])),
+            ],
+        )
+        .unwrap();
+        let string_batch = |id: &str, label: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("label", DataType::Utf8, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec!["sf"])),
+                    Arc::new(StringArray::from(vec![label])),
+                ],
+            )
+            .unwrap()
+        };
+        let large_string_batch = |id: &str, label: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("city", DataType::Utf8, false),
+                    Field::new("label", DataType::LargeUtf8, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(StringArray::from(vec!["sf"])),
+                    Arc::new(LargeStringArray::from(vec![label])),
+                ],
+            )
+            .unwrap()
+        };
+
+        table.append([view_batch]).await.unwrap();
+        table
+            .append([
+                string_batch("string", "zzz"),
+                large_string_batch("large", "mmm"),
+            ])
+            .await
+            .unwrap();
+
+        for file in base_file_names(dir.path(), "city=sf") {
+            let builder = ParquetRecordBatchReaderBuilder::try_new(
+                std::fs::File::open(dir.path().join("city=sf").join(file)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                builder
+                    .schema()
+                    .field_with_name("label")
+                    .unwrap()
+                    .data_type(),
+                &DataType::Utf8,
+                "{table_type:?}"
+            );
+        }
+
+        let column_stats = read_stats_records(&table, dir.path(), "column_stats").await;
+        let label_stats: Vec<_> = column_stats
+            .values()
+            .filter(|stats| stats.column_name == "label")
+            .collect();
+        assert_eq!(label_stats.len(), 2, "{table_type:?}: {label_stats:?}");
+        assert!(
+            label_stats.iter().any(|stats| {
+                stats.min_value == string_stat("aaa") && stats.max_value == string_stat("aaa")
+            }),
+            "{table_type:?}: {label_stats:?}"
+        );
+        assert!(
+            label_stats.iter().any(|stats| {
+                stats.min_value == string_stat("mmm") && stats.max_value == string_stat("zzz")
+            }),
+            "{table_type:?}: {label_stats:?}"
+        );
+
+        let partition_stats = read_stats_records(&table, dir.path(), "partition_stats").await;
+        let label_partition_stats = partition_stats
+            .get(&partition_stats_index_key("city=sf", "label"))
+            .expect("partition stats for label");
+        assert_eq!(label_partition_stats.min_value, string_stat("aaa"));
+        assert_eq!(label_partition_stats.max_value, string_stat("zzz"));
+
+        let filtered = table
+            .read(
+                &ReadOptions::new()
+                    .with_filters([("label", "=", "aaa")])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<_> = filtered
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(ids, vec!["view"], "{table_type:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_staged_view_schema_is_normalized_for_column_stats_index() {
+    let dir = tempdir().unwrap();
+    let mut table = create_partitioned(dir.path(), TableTypeValue::CopyOnWrite).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+        Field::new("label", DataType::Utf8View, false),
+    ]));
+    let instant = table
+        .start_commit(WriteOperationType::Insert)
+        .await
+        .unwrap();
+    let mut handle = CreateHandle::builder(table.base_url().as_str())
+        .with_resolved_options(table.hudi_options())
+        .with_data_schema(schema.clone())
+        .with_instant_time(&instant)
+        .with_partition_path("city=sf")
+        .with_file_id("group-0")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .build()
+        .unwrap();
+    let rows = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("_hoodie_record_key", DataType::Utf8, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("label", DataType::Utf8View, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["z"])),
+            Arc::new(StringArray::from(vec!["z"])),
+            Arc::new(StringArray::from(vec!["sf"])),
+            Arc::new(StringViewArray::from(vec!["zzz"])),
+        ],
+    )
+    .unwrap();
+    handle.write(&rows).await.unwrap();
+    let status = handle.close().await.unwrap();
+    table
+        .commit(
+            &instant,
+            vec![status],
+            schema.as_ref(),
+            &CommitOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    let definition_path = dir.path().join(".hoodie/.index_defs/index.json");
+    let definitions: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(definition_path).unwrap()).unwrap();
+    let source_fields = definitions["indexDefinitions"]["column_stats"]["sourceFields"]
+        .as_array()
+        .unwrap();
+    assert!(
+        source_fields.iter().any(|field| field == "label"),
+        "{source_fields:?}"
+    );
+    let records = read_stats_records(&table, dir.path(), "column_stats").await;
+    assert!(records.values().any(|stats| {
+        stats.column_name == "label"
+            && stats.min_value == string_stat("zzz")
+            && stats.max_value == string_stat("zzz")
+    }));
 }
 
 /// Spark lays out column_stats as log-only MDT file groups (no HFile base).
