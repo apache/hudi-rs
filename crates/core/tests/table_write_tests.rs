@@ -7353,3 +7353,84 @@ async fn test_overwrites_without_meta_fields_keep_record_index_in_step() {
         );
     }
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_upsert_warns_on_non_global_index_type() {
+    use std::sync::{Mutex, OnceLock};
+
+    struct WarnCollector(Mutex<Vec<String>>);
+    impl log::Log for WarnCollector {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Warn {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static COLLECTOR: OnceLock<&'static WarnCollector> = OnceLock::new();
+    let collector = *COLLECTOR.get_or_init(|| {
+        let leaked: &'static WarnCollector =
+            Box::leak(Box::new(WarnCollector(Mutex::new(Vec::new()))));
+        let _ = log::set_logger(leaked);
+        log::set_max_level(log::LevelFilter::Warn);
+        leaked
+    });
+
+    let dir = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(uri)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![("id1", "sf", 1)])])
+        .await
+        .unwrap();
+
+    collector.0.lock().unwrap().clear();
+    let mut simple = Table::new_with_options(uri, [("hoodie.index.type", "SIMPLE")])
+        .await
+        .unwrap();
+    simple
+        .upsert([partitioned_batch(vec![("id1", "la", 2)])])
+        .await
+        .unwrap();
+    let warnings = collector.0.lock().unwrap().clone();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("hoodie.index.type=SIMPLE") && w.contains("non-global")),
+        "expected non-global index warning, got {warnings:?}"
+    );
+    assert_eq!(
+        rows_by_id(&simple.read(&ReadOptions::new()).await.unwrap()),
+        vec![("id1".to_string(), 2)]
+    );
+
+    collector.0.lock().unwrap().clear();
+    let mut global = Table::new_with_options(uri, [("hoodie.index.type", "GLOBAL_SIMPLE")])
+        .await
+        .unwrap();
+    global
+        .upsert([partitioned_batch(vec![("id1", "nyc", 3)])])
+        .await
+        .unwrap();
+    let global_warnings = collector.0.lock().unwrap().clone();
+    assert!(
+        !global_warnings
+            .iter()
+            .any(|w| w.contains("hoodie.index.type")),
+        "did not expect warning for GLOBAL_SIMPLE, got {global_warnings:?}"
+    );
+}

@@ -110,6 +110,17 @@ pub fn hfile_whole_read_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
     Ok(mb.saturating_mul(1024 * 1024))
 }
 
+/// The size below which an HFile should be read whole when the caller named
+/// keys, in bytes.
+///
+/// Caps [`hfile_whole_read_max_size`] at [`HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE`],
+/// so a keyed read stays ranged past the keyed bound while still honoring a
+/// lower [`CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB`] (such as `0` for always ranged)
+/// and propagating invalid config errors.
+pub(crate) fn hfile_whole_read_with_keys_max_size(hudi_configs: &HudiConfigs) -> Result<u64> {
+    Ok(hfile_whole_read_max_size(hudi_configs)?.min(HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE))
+}
+
 /// The streaming window size a set of configs asks for.
 ///
 /// Absent means [`DEFAULT_STREAM_WINDOW_SIZE`]. A value that is not a positive
@@ -975,5 +986,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&content[..], &expected[1000..1256]);
+    }
+
+    /// A keyed read caps the configured whole-read threshold at
+    /// `HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE`, while still honoring a lower
+    /// config such as `0` and rejecting invalid values.
+    #[test]
+    fn test_hfile_whole_read_with_keys_max_size() {
+        assert_eq!(
+            hfile_whole_read_with_keys_max_size(&HudiConfigs::empty()).unwrap(),
+            HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE
+        );
+
+        let max_u64 = u64::MAX.to_string();
+        for above in ["1", "50", max_u64.as_str()] {
+            let configs = HudiConfigs::new([(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB, above)]);
+            assert_eq!(
+                hfile_whole_read_with_keys_max_size(&configs).unwrap(),
+                HFILE_WHOLE_READ_WITH_KEYS_MAX_SIZE,
+                "config {above} MB should cap at the keyed bound"
+            );
+        }
+
+        let zero = HudiConfigs::new([(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB, "0")]);
+        assert_eq!(hfile_whole_read_with_keys_max_size(&zero).unwrap(), 0);
+
+        for bad in ["-1", "abc", ""] {
+            let configs = HudiConfigs::new([(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB, bad)]);
+            let err = hfile_whole_read_with_keys_max_size(&configs)
+                .expect_err("invalid whole-read size must be rejected");
+            assert!(
+                format!("{err}").contains(CONFIG_HFILE_WHOLE_READ_MAX_SIZE_MB),
+                "the error must name the config, got: {err}"
+            );
+        }
     }
 }
