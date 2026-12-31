@@ -22,6 +22,7 @@
 //! `HoodieLSMTimelineInstant` records, one per completed instant.
 
 use crate::Result;
+use crate::error::CoreError;
 use crate::storage::Storage;
 use crate::timeline::instant::{Action, Instant};
 use crate::timeline::loader::{check_archived_time, first_avro_record_to_json};
@@ -31,6 +32,9 @@ use crate::timeline::lsm_tree::{
 };
 use crate::timeline::selector::TimelineSelector;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
+
+/// The first bytes of an Avro data file.
+const AVRO_FILE_MAGIC: &[u8] = b"Obj\x01";
 
 /// Every instant the current version of the history in `history_dir` holds,
 /// with its action but not its metadata. No history holds none.
@@ -162,9 +166,22 @@ async fn rows_in(
 /// rollback or replace commit with the schema of the Hudi it runs, so a payload
 /// an older Hudi wrote lacks the default-filled fields it shows. An empty
 /// payload, or one holding no record, reads as an empty string.
+///
+/// Hudi 1.0.x, upgrading a table from version 6, copied the archived metadata
+/// it held as Avro records without their schema. Hudi 1.1.0 is the first to
+/// write a data file there. Such an entry is listed but its metadata is not
+/// readable, in Java either, and fails here with an error that says so.
 pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &Instant) -> Result<String> {
     if payload.is_empty() {
         return Ok(String::new());
+    }
+    if !payload.starts_with(AVRO_FILE_MAGIC) {
+        return Err(CoreError::Timeline(format!(
+            "The archived metadata of {} is not an Avro container, so it cannot be read. \
+             Upgrading a table from version 6 with Hudi 1.0.x archives metadata without its \
+             schema",
+            instant.file_name()
+        )));
     }
     Ok(first_avro_record_to_json(instant, payload)?.unwrap_or_default())
 }
@@ -851,6 +868,53 @@ mod tests {
             .into_inner()
             .unwrap();
         assert_eq!(layout_two_metadata_json(&no_record, &instant).unwrap(), "");
+    }
+
+    /// An upgrade from table version 6 by Hudi 1.0.x stored archived metadata
+    /// as a record without its schema: the instant is listed, and reading its
+    /// metadata names the cause.
+    #[tokio::test]
+    async fn test_metadata_archived_without_its_schema_is_listed_but_not_readable() {
+        let schema = apache_avro::Schema::parse_str(
+            r#"{"type":"record","name":"Payload","fields":[{"name":"ratio","type":"double"}]}"#,
+        )
+        .unwrap();
+        let mut record = apache_avro::types::Record::new(&schema).unwrap();
+        record.put("ratio", 1.5);
+        let bare = apache_avro::to_avro_datum(&schema, record).unwrap();
+        let table = table_with_files(&[(
+            "20240101000000000_20240101000000000_0.parquet",
+            history_file(&[(
+                "20240101000000000",
+                Some("20240101000000500"),
+                Some("clean"),
+                Some(&bare),
+            )]),
+        )]);
+        let configs = configs_for(&table);
+        let loader = archived_loader(&configs);
+        let instants = loader
+            .load_archived_instants(&every_instant(&configs), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            instants.iter().map(key).collect::<Vec<_>>(),
+            [(
+                "20240101000000000".to_string(),
+                "20240101000000500".to_string(),
+                "clean".to_string()
+            )]
+        );
+        let err = loader
+            .load_archived_instant_metadata_as_json(&instants[0])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("20240101000000000_20240101000000500.clean is not an Avro container")
+                && err.contains("Hudi 1.0.x"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

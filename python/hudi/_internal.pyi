@@ -1839,6 +1839,8 @@ class HudiTimeline:
         as an empty string when its archived entry carries no metadata. From table
         version 8 on, a commit read from the archive also has the ``runtimeStats`` and
         ``cdcStats`` of its write stats, which the active read leaves out.
+        Metadata that Hudi 1.0.x archived while upgrading a table from version 6 lacks its
+        schema: the instant is listed, but reading its metadata raises.
 
         Parameters:
             instant (HudiInstant): An instant from this timeline.

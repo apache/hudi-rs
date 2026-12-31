@@ -786,6 +786,10 @@ impl Timeline {
     /// same from either. A commit, delta commit or replace commit read from the
     /// archive also has the write stat fields the active read leaves out,
     /// `runtimeStats` and `cdcStats`.
+    ///
+    /// Metadata that Hudi 1.0.x archived while upgrading a table from version 6
+    /// lacks its schema and cannot be read: the instant is listed, and this
+    /// fails.
     pub async fn get_instant_metadata_in_json(&self, instant: &Instant) -> Result<String> {
         let active = self
             .active_loader
