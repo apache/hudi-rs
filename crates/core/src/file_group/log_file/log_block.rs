@@ -419,23 +419,42 @@ impl LogBlock {
         if !self.content.is_empty() {
             return Ok(());
         }
+        let bytes = self.take_content_bytes().await?;
+        self.decode_fetched(decoder, bytes)
+    }
+
+    /// The undecoded content of a block read headers-only, from its
+    /// content-length field on: the bytes the walk kept, or else its own range,
+    /// read now. The kept bytes are handed over, not copied.
+    pub(crate) async fn take_content_bytes(&mut self) -> Result<Bytes> {
         // Already in hand: the walk was holding these bytes, so there is nothing
-        // to fetch and only the decode is left.
-        if let Some(bytes) = self.resident_content.take() {
-            return self.decode_fetched(decoder, bytes);
-        }
+        // to fetch.
+        let resident = self.resident_content.take();
         let Some(DeferredContent { location, fetcher }) = self.deferred_content.as_mut() else {
             return Err(CoreError::LogBlockError(
                 "Cannot load the content of a block that was not read headers-only".to_string(),
             ));
         };
+        if let Some(bytes) = resident {
+            check_read_length(
+                location.content_position,
+                bytes.len(),
+                location.content_length,
+            )?;
+            return Ok(bytes);
+        }
 
         let prefix = fetcher.take_held_prefix();
         let bytes = fetcher
             .read_content_with_prefix(location.content_position, location.content_length, prefix)
             .await
             .map_err(CoreError::ReadLogFileError)?;
-        self.decode_fetched(decoder, bytes)
+        check_read_length(
+            location.content_position,
+            bytes.len(),
+            location.content_length,
+        )?;
+        Ok(bytes)
     }
 
     /// Decode content that was already fetched for this block.

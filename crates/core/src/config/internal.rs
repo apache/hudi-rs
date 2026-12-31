@@ -47,17 +47,13 @@ use crate::config::{ConfigParser, HudiConfigValue};
 pub enum HudiInternalConfig {
     /// Skip validating table configs when a table is opened. Defaults to `false`.
     SkipConfigValidation,
-    /// Enable reading archived timeline (v1) and LSM history (v2).
+    /// Enable reading the archived timeline. Defaults to `false`, which reads only the active
+    /// timeline.
     ///
-    /// When enabled, timeline queries with time range filters will include archived instants
-    /// in addition to active instants. When disabled (default), only active timeline is read.
-    ///
-    /// Note: Archived instants are only loaded when BOTH conditions are met:
-    /// 1. This config is set to `true`
-    /// 2. The query specifies a time range filter (start or end timestamp)
-    ///
-    /// Queries without time filters (e.g., `get_completed_commits()`) will never load
-    /// archived instants, regardless of this setting.
+    /// When enabled, `Timeline::get_archived_instants` lists the archived instants,
+    /// `Timeline::get_instant_metadata_in_json` falls back to the archive, and timeline queries
+    /// with a time range filter include archived instants. Queries without a time range (e.g.,
+    /// `get_completed_commits()`) never load archived instants.
     TimelineArchivedReadEnabled,
     /// The instant times an incremental read admits, comma-separated.
     ///

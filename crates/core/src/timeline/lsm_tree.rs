@@ -18,7 +18,7 @@
  */
 
 //! The LSM timeline history of timeline layout 2: the published files Java's
-//! `LSMTimeline` reads, and the completion times they record.
+//! `LSMTimeline` reads, and the instants they record.
 
 use crate::Result;
 use crate::config::HudiConfigs;
@@ -269,7 +269,13 @@ pub(crate) async fn archived_instants_completed_after(
             })
             .collect();
         let per_file = bounded_in_order(&files, TIMELINE_READ_CONCURRENCY, |entry| {
-            history_rows_in(storage, history_dir, entry, true)
+            read_history_file(
+                storage,
+                history_dir,
+                entry,
+                HistoryColumns::ActionIfAny,
+                None,
+            )
         })
         .await?;
         let mut kept = Vec::new();
@@ -279,11 +285,13 @@ pub(crate) async fn archived_instants_completed_after(
         for (entry, rows) in files.iter().zip(per_file) {
             let mut unknown = Vec::new();
             for row in rows {
-                if row.requested.as_str() >= boundary || row.completion.as_str() <= boundary {
+                if row.requested_time.as_str() >= boundary
+                    || row.completion_time.as_str() <= boundary
+                {
                     continue;
                 }
                 match adds_rows(row.action.as_deref()) {
-                    Some(true) => kept.push((row.requested, row.completion)),
+                    Some(true) => kept.push((row.requested_time, row.completion_time)),
                     Some(false) => {}
                     None => unknown.push(row),
                 }
@@ -299,8 +307,8 @@ pub(crate) async fn archived_instants_completed_after(
         for ((_, rows), planned) in to_check.into_iter().zip(planned) {
             kept.extend(
                 rows.into_iter()
-                    .filter(|row| !planned.contains(&row.requested))
-                    .map(|row| (row.requested, row.completion)),
+                    .filter(|row| !planned.contains(&row.requested_time))
+                    .map(|row| (row.requested_time, row.completion_time)),
             );
         }
         Ok(kept)
@@ -369,7 +377,11 @@ pub(crate) fn archive_lookup_start(after: &str) -> String {
 /// current version names can be gone by the time it is read, when another
 /// writer publishes a newer version and removes what the old one named. A
 /// failed read is therefore retried once if `_version_` has moved since.
-async fn read_current_history<T, F, Fut>(storage: &Storage, history_dir: &str, read: F) -> Result<T>
+pub(crate) async fn read_current_history<T, F, Fut>(
+    storage: &Storage,
+    history_dir: &str,
+    read: F,
+) -> Result<T>
 where
     F: Fn(LsmManifest) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -451,22 +463,44 @@ async fn completion_times_in_files(
     files: &[&LsmFileEntry],
 ) -> Result<HashMap<String, String>> {
     let per_file = bounded_in_order(files, TIMELINE_READ_CONCURRENCY, |entry| {
-        history_rows_in(storage, history_dir, entry, false)
+        read_history_file(storage, history_dir, entry, HistoryColumns::Times, None)
     })
     .await?;
     Ok(per_file
         .into_iter()
         .flatten()
-        .map(|row| (row.requested, row.completion))
+        .map(|row| (row.requested_time, row.completion_time))
         .collect())
 }
 
-/// One archived instant as a history file holds it.
-struct HistoryRow {
-    requested: String,
-    completion: String,
-    /// `None` when not read, or when the file has no `action` column.
-    action: Option<String>,
+/// Which columns of a history file a read fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryColumns {
+    /// `instantTime` and `completionTime`.
+    Times,
+    /// The times and `action`, which may be missing.
+    ActionIfAny,
+    /// The times and `action`, which must be there.
+    Instants,
+    /// The times, `action`, which must be there, and `metadata`.
+    Metadata,
+}
+
+/// One instant a history file holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryRow {
+    pub(crate) requested_time: String,
+    /// The completion time, or the requested time for an instant archived
+    /// without one, as Java's `ArchivedTimelineV2.completionTimeOrInstantTime`
+    /// maps it.
+    pub(crate) completion_time: String,
+    /// `None` when not read, or, for [`HistoryColumns::ActionIfAny`], when the
+    /// file has no `action` column.
+    pub(crate) action: Option<String>,
+    /// The serialized metadata, read for [`HistoryColumns::Metadata`]; `None`
+    /// when the instant was archived without any, or the file has no
+    /// `metadata` column, which Java's `LSMTimelineWriter` always writes.
+    pub(crate) metadata: Option<Vec<u8>>,
 }
 
 /// Open a history file for reading, its footer in one request.
@@ -510,7 +544,7 @@ async fn planned_instants_in(
     let read_error = |e: parquet::errors::ParquetError| {
         CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
     };
-    let wanted: HashSet<&str> = rows.iter().map(|row| row.requested.as_str()).collect();
+    let wanted: HashSet<&str> = rows.iter().map(|row| row.requested_time.as_str()).collect();
     let builder = open_history_file(storage, history_dir, entry).await?;
     let columns = ProjectionMask::columns(builder.parquet_schema(), ["instantTime", "plan"]);
     let mut batches = builder
@@ -561,24 +595,30 @@ fn plan_is_set(plans: &dyn Array, row: usize) -> bool {
     false
 }
 
-async fn history_rows_in(
+/// The rows of one history file, fetching only `columns`. A row without an
+/// `instantTime` is skipped, and so is, when `only` is given, one of another
+/// requested time.
+pub(crate) async fn read_history_file(
     storage: &Storage,
     history_dir: &str,
     entry: &LsmFileEntry,
-    with_action: bool,
+    columns: HistoryColumns,
+    only: Option<&str>,
 ) -> Result<Vec<HistoryRow>> {
     let read_error = |e: parquet::errors::ParquetError| {
         CoreError::Timeline(format!("read LSM file {}: {e}", entry.file_name))
     };
     let builder = open_history_file(storage, history_dir, entry).await?;
-    let names: &[&str] = if with_action {
-        &["instantTime", "completionTime", "action"]
-    } else {
-        &["instantTime", "completionTime"]
+    let names: &[&str] = match columns {
+        HistoryColumns::Times => &["instantTime", "completionTime"],
+        HistoryColumns::ActionIfAny | HistoryColumns::Instants => {
+            &["instantTime", "completionTime", "action"]
+        }
+        HistoryColumns::Metadata => &["instantTime", "completionTime", "action", "metadata"],
     };
-    let columns = ProjectionMask::columns(builder.parquet_schema(), names.iter().copied());
+    let projection = ProjectionMask::columns(builder.parquet_schema(), names.iter().copied());
     let mut batches = builder
-        .with_projection(columns)
+        .with_projection(projection)
         .build()
         .map_err(read_error)?;
     let mut rows = Vec::new();
@@ -590,31 +630,73 @@ async fn history_rows_in(
             )));
         };
         let completions = string_column(&batch, "completionTime", entry)?;
-        let actions = if with_action {
-            string_column(&batch, "action", entry)?
+        let actions = match columns {
+            HistoryColumns::Times => None,
+            HistoryColumns::ActionIfAny => string_column(&batch, "action", entry)?,
+            HistoryColumns::Instants | HistoryColumns::Metadata => {
+                let Some(actions) = string_column(&batch, "action", entry)? else {
+                    return Err(CoreError::Timeline(format!(
+                        "read LSM file {}: it has no 'action' column",
+                        entry.file_name
+                    )));
+                };
+                Some(actions)
+            }
+        };
+        let metadata = if columns == HistoryColumns::Metadata {
+            match batch.column_by_name("metadata") {
+                None => None,
+                Some(column) => {
+                    let binary = arrow_cast::cast(column, &DataType::LargeBinary).map_err(|e| {
+                        CoreError::Timeline(format!(
+                            "read LSM file {}: column 'metadata': {e}",
+                            entry.file_name
+                        ))
+                    })?;
+                    binary.as_any().downcast_ref::<LargeBinaryArray>().cloned()
+                }
+            }
         } else {
             None
         };
         for (row, requested) in requested_times.iter().enumerate() {
-            let Some(requested) = requested else {
+            let Some(requested) = requested.filter(|r| only.is_none_or(|only| only == *r)) else {
                 continue;
             };
             let completion = completions
                 .as_ref()
                 .filter(|c| c.is_valid(row))
                 .map_or(requested, |c| c.value(row));
-            let action = actions
-                .as_ref()
-                .filter(|a| a.is_valid(row))
-                .map(|a| a.value(row).to_string());
             rows.push(HistoryRow {
-                requested: requested.to_string(),
-                completion: completion.to_string(),
-                action,
+                requested_time: requested.to_string(),
+                completion_time: completion.to_string(),
+                action: actions
+                    .as_ref()
+                    .filter(|a| a.is_valid(row))
+                    .map(|a| a.value(row).to_string()),
+                metadata: metadata
+                    .as_ref()
+                    .filter(|m| m.is_valid(row))
+                    .map(|m| m.value(row).to_vec()),
             });
         }
     }
     Ok(rows)
+}
+
+/// The files of `manifest` whose name range holds `instant`, including every
+/// file whose name gives its newer instant first ([`file_range`]). A file Java
+/// wrote while upgrading a table from layout 1 can be named for a range that
+/// does not hold every instant in it, so a miss here is not proof of absence.
+pub(crate) fn files_holding<'a>(manifest: &'a LsmManifest, instant: &str) -> Vec<&'a LsmFileEntry> {
+    manifest
+        .files
+        .iter()
+        .filter(|entry| {
+            file_range(entry)
+                .is_some_and(|(file_min, file_max)| file_min <= instant && instant <= file_max)
+        })
+        .collect()
 }
 
 /// The string column `name` of `batch`, or `None` when the file has none. A

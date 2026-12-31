@@ -27,10 +27,15 @@ use crate::metadata::commit::HoodieCommitMetadata;
 use crate::metadata::replace_commit::HoodieReplaceCommitMetadata;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
-use crate::timeline::instant::{Instant, State};
+use crate::timeline::instant::{Action, Instant, State};
+use crate::timeline::layout_one_archive::{avro_value_to_json, visit_layout_one_archive};
+use crate::timeline::layout_two_archive::{
+    ArchivedRow, classify_archived_row, layout_two_metadata_json, read_layout_two_archive,
+    read_layout_two_archived_metadata,
+};
 use crate::timeline::selector::TimelineSelector;
 use bytes::Bytes;
-use log::debug;
+use log::{debug, warn};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -111,7 +116,7 @@ fn ends_a_whole_avro_block(bytes: &[u8]) -> bool {
         }
         None
     }
-    if !bytes.starts_with(b"Obj\x01") {
+    if !bytes.starts_with(AVRO_CONTAINER_MAGIC) {
         return false;
     }
     let mut pos = 4;
@@ -185,7 +190,7 @@ fn layout_one_archive_dir(hudi_configs: &HudiConfigs) -> String {
 
 /// Java's layout-1 archive log files are named `.commits_.archive.*`
 /// (HoodieArchivedTimeline.java:256 at release-0.14.1).
-const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
+pub(crate) const LAYOUT_ONE_ARCHIVE_FILE_PREFIX: &str = ".commits_.archive";
 
 /// Java's layout-2 LSM history files: a `_version_` file, `manifest_{N}`
 /// snapshots and `{min}_{max}_{level}.parquet` files
@@ -549,17 +554,21 @@ impl TimelineLoader {
     /// Note: This method assumes the archived loader was created only when
     /// `TimelineArchivedReadEnabled` is true. The config check is done in the builder.
     ///
-    /// # Not yet implemented
+    /// Layout 1 reads the instants out of the `.commits_.archive*` files, one
+    /// per archived instant state the selector admits; an instant state archived
+    /// twice (a merge leaves the source files behind until it finishes) is
+    /// returned once. An archived instant whose action [`Action`] does not name,
+    /// such as an indexing, is skipped, and so is one whose time cannot be read,
+    /// with a warning, as the active timeline skips such a file.
     ///
-    /// Neither layout reads archived instants today. V2 returns empty outright.
-    /// V1 lists only the archive logs (`.commits_.archive.*`) in the archive
-    /// folder and parses their file *names* as instants, but Hudi stores
-    /// archived instants as records inside those Avro logs rather than as one
-    /// file per instant, so that listing yields nothing either.
+    /// Layout 2 reads the completed instants, with their completion times, out
+    /// of the current version of the LSM history, skipping alike an action
+    /// `Action` does not name and, with a warning, a time the active timeline
+    /// could not read either.
     ///
-    /// Callers must therefore not treat an empty result as "no archived instants
-    /// in range"; see `Table::refuse_window_predating_active_timeline`, which
-    /// refuses such a range rather than letting a query return quietly short.
+    /// Incremental reads read no archived instants on either layout; see
+    /// `Table::refuse_window_predating_active_timeline`, which refuses a window
+    /// reaching them rather than letting a query return quietly short.
     ///
     /// # Arguments
     ///
@@ -578,32 +587,146 @@ impl TimelineLoader {
 
         match self.layout {
             TimelineLayout::V1Archived => {
-                let archive_dir = self.get_archived_timeline_dir();
-
-                // List files and try creating instants through selector
-                let files = self.storage.list_files(Some(&archive_dir)).await?;
                 let mut instants = Vec::new();
-                for file_info in files {
-                    if !file_info.name.starts_with(LAYOUT_ONE_ARCHIVE_FILE_PREFIX) {
-                        continue;
-                    }
-                    if let Ok(instant) = selector.try_create_instant(file_info.name.as_str()) {
-                        instants.push(instant);
-                    }
-                }
-                instants.sort_unstable();
+                visit_layout_one_archive(
+                    &self.hudi_configs,
+                    &self.storage,
+                    &self.get_archived_timeline_dir(),
+                    |entry| {
+                        if entry.action.parse::<Action>().is_err() {
+                            debug!(
+                                "Skipped archived instant {} of unsupported action {}",
+                                entry.requested_time, entry.action
+                            );
+                            return Ok(true);
+                        }
+                        // The selector rejects an instant it does not select and
+                        // one whose time cannot be read alike, so the second is
+                        // told apart here, where it can be reported.
+                        if let Err(reason) =
+                            check_archived_time(&entry.requested_time, selector.timezone())
+                        {
+                            warn!(
+                                "Skipped archived instant {} whose time cannot be read: {reason}",
+                                entry.instant_file_name()
+                            );
+                            return Ok(true);
+                        }
+                        if let Ok(instant) = selector.try_create_instant(&entry.instant_file_name())
+                        {
+                            instants.push(instant);
+                        }
+                        Ok(true)
+                    },
+                )
+                .await?;
+                sort_and_dedup(&mut instants);
                 if desc {
                     instants.reverse();
                 }
                 Ok(instants)
             }
             TimelineLayout::V2Archived => {
-                // TODO: Implement v2 LSM history reader. For now, return empty.
-                let _ = (selector, desc);
-                Ok(Vec::new())
+                let rows =
+                    read_layout_two_archive(&self.storage, &self.get_archived_timeline_dir())
+                        .await?;
+                let mut instants = Vec::new();
+                for row in rows {
+                    match classify_archived_row(row, selector) {
+                        ArchivedRow::Selected(instant) => instants.push(instant),
+                        ArchivedRow::NotSelected => {}
+                        ArchivedRow::Unsupported(reason) => debug!("{reason}"),
+                        ArchivedRow::Unreadable(reason) => warn!("{reason}"),
+                    }
+                }
+                sort_and_dedup(&mut instants);
+                if desc {
+                    instants.reverse();
+                }
+                Ok(instants)
             }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The metadata of an instant on the archived timeline, as JSON with object
+    /// keys sorted, or an empty string when the archived entry carries none:
+    /// Java gives no content there, and on layout 1 an empty instant file on
+    /// the active timeline reads the same.
+    ///
+    /// On layout 1 it is the archived entry's metadata field that Java's
+    /// `ArchivedTimelineV1.getInstantDetails` reads. Archive files are read
+    /// newest first and the read stops at the first entry that matches, so a
+    /// recently archived instant is found without decoding the older files.
+    ///
+    /// On layout 2 it is the record in the LSM history entry's `metadata`
+    /// payload, which hudi-cli's `show archived commits` renders. The history
+    /// files whose name range holds the instant are read first, and every
+    /// other file only when those miss it.
+    ///
+    /// # Errors
+    ///
+    /// When this is not an archived loader, when the archive cannot be read, or
+    /// when no archived entry has the instant's time, action and state.
+    pub(crate) async fn load_archived_instant_metadata_as_json(
+        &self,
+        instant: &Instant,
+    ) -> Result<String> {
+        let not_archived = || {
+            CoreError::Timeline(format!(
+                "Instant {} is not on the archived timeline",
+                instant.file_name()
+            ))
+        };
+        match self.layout {
+            TimelineLayout::V1Archived => {}
+            TimelineLayout::V2Archived => {
+                // The history holds completed instants only.
+                if instant.state != State::Completed {
+                    return Err(not_archived());
+                }
+                let metadata = read_layout_two_archived_metadata(
+                    &self.storage,
+                    &self.get_archived_timeline_dir(),
+                    &instant.requested_time,
+                    instant.action.as_ref(),
+                )
+                .await?
+                .ok_or_else(not_archived)?;
+                return match metadata {
+                    Some(payload) => layout_two_metadata_json(&payload, instant),
+                    None => Ok(String::new()),
+                };
+            }
+            TimelineLayout::V1Active | TimelineLayout::V2Active => {
+                return Err(CoreError::Unsupported(
+                    "Archived instant metadata is read only from an archived timeline.".to_string(),
+                ));
+            }
+        }
+        let mut found = None;
+        visit_layout_one_archive(
+            &self.hudi_configs,
+            &self.storage,
+            &self.get_archived_timeline_dir(),
+            |entry| {
+                if entry.requested_time == instant.requested_time
+                    && entry.action == instant.action.as_ref()
+                    && entry.state == instant.state
+                {
+                    found = Some(entry);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )
+        .await?;
+        let entry = found.ok_or_else(not_archived)?;
+        let Some(metadata) = entry.into_metadata_json()? else {
+            return Ok(String::new());
+        };
+        serde_json::to_string(&metadata)
+            .map_err(|e| CoreError::Timeline(format!("Failed to serialize metadata to JSON: {e}")))
     }
 
     /// Load instant metadata from storage and parse based on the layout version.
@@ -683,22 +806,49 @@ impl TimelineLoader {
         }
     }
 
-    /// Load instant metadata and return as a JSON string.
+    /// Load the contents of `instant`'s timeline file as a JSON string.
     ///
-    /// Layout Version 1 (before table version 8): Return raw JSON bytes
-    /// Layout Version 2 (v8+): Parse Avro and serialize to JSON
+    /// An inflight or completed commit, delta commit or replace commit is
+    /// decoded as commit metadata: layout 1 stores it as JSON and is returned
+    /// as is, layout 2 stores it as Avro. Every other instant file Java writes
+    /// as Avro (cleans, rollbacks, restores, savepoints, and the plans of
+    /// requested replace commits and pending table services, on both layouts)
+    /// carries its writer's schema, so it is decoded through that schema rather
+    /// than a per-action struct, with every field it holds. A requested or
+    /// inflight file with no contents gives an empty string: on both layouts
+    /// those are the requested files of commits and delta commits, and the
+    /// inflight files of table services (compactions, log compactions,
+    /// clusterings, cleans, rollbacks and restores) and of savepoints. An
+    /// inflight commit or delta commit is not empty: it holds the commit
+    /// metadata the write recorded when it started. A completed file with no
+    /// contents is decoded like any other, so on layout 2 it is an error.
     pub(crate) async fn load_instant_metadata_as_json(&self, instant: &Instant) -> Result<String> {
         let bytes = self.read_instant_file(instant).await?;
-
+        if bytes.is_empty() && instant.state != State::Completed {
+            return Ok(String::new());
+        }
+        // Requested commits hold no commit metadata: an empty file, or the
+        // requested-replace plan of a replace commit.
+        let is_commit_metadata = instant.state != State::Requested
+            && matches!(
+                instant.action,
+                Action::Commit | Action::DeltaCommit | Action::ReplaceCommit
+            );
         match self.layout {
             TimelineLayout::V1Active | TimelineLayout::V1Archived => {
-                // Layout 1: JSON format - return raw bytes as string
+                // JSON never starts with the Avro magic, so checking costs no
+                // commit file anything.
+                if bytes.starts_with(AVRO_CONTAINER_MAGIC) {
+                    return avro_container_to_json(instant, &bytes);
+                }
                 String::from_utf8(bytes.to_vec()).map_err(|e| {
                     CoreError::Timeline(format!("Failed to convert JSON bytes to string: {e}"))
                 })
             }
             TimelineLayout::V2Active | TimelineLayout::V2Archived => {
-                if instant.is_replacecommit() {
+                if !is_commit_metadata {
+                    avro_container_to_json(instant, &bytes)
+                } else if instant.is_replacecommit() {
                     let metadata = HoodieReplaceCommitMetadata::from_avro_bytes(&bytes)?;
                     serde_json::to_string(&metadata).map_err(|e| {
                         CoreError::Timeline(format!("Failed to serialize metadata to JSON: {e}"))
@@ -714,12 +864,149 @@ impl TimelineLoader {
     }
 }
 
+/// Whether an archived instant's time can be read as the active timeline reads
+/// one. It must be all digits, since anything else in the instant's file name
+/// would be rejected by the selector for its form rather than selection. A
+/// version-6 metadata table archives 20-digit times (a 17-digit time with an
+/// operation suffix), which the date parser, like Java, reads by their prefix.
+pub(crate) fn check_archived_time(time: &str, timezone: &str) -> std::result::Result<(), String> {
+    if !time.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("not all digits".to_string());
+    }
+    Instant::parse_datetime(time, timezone)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Sort instants by time, state, requested time and action, then drop
+/// duplicates; the total order puts equal instants next to each other, which
+/// [`Vec::dedup`] needs.
+pub(crate) fn sort_and_dedup(instants: &mut Vec<Instant>) {
+    instants.sort_unstable_by(|a, b| {
+        a.cmp(b)
+            .then_with(|| a.requested_time.cmp(&b.requested_time))
+            .then_with(|| a.action.as_ref().cmp(b.action.as_ref()))
+    });
+    instants.dedup();
+}
+
+/// The first bytes of an Avro object container file.
+pub(crate) const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
+
+/// The first record of the Avro object container `bytes`, as JSON; an error
+/// when it holds none.
+fn avro_container_to_json(instant: &Instant, bytes: &[u8]) -> Result<String> {
+    first_avro_record_to_json(instant, bytes)?.ok_or_else(|| {
+        CoreError::Timeline(format!(
+            "Instant file {} holds no record",
+            instant.file_name()
+        ))
+    })
+}
+
+/// The first record of the Avro object container `bytes`, which `instant`'s
+/// active file or archived entry holds, as JSON; `None` when it holds none.
+///
+/// Java's `TimelineMetadataUtils.deserializeAvroMetadata` likewise reads one
+/// record and ignores any after it. Unions are written as their value, without
+/// the branch name, which is how Avro's own `GenericData.toString` renders them.
+/// A float that is not finite, which a plan's metrics can hold, is written as
+/// the string Java prints for it, since JSON has no such number. The result
+/// is the JSON value Java gives, not its text: keys are ordered by name.
+pub(crate) fn first_avro_record_to_json(instant: &Instant, bytes: &[u8]) -> Result<Option<String>> {
+    let file_name = instant.file_name();
+    let mut reader = apache_avro::Reader::new(bytes).map_err(|e| {
+        CoreError::Timeline(format!(
+            "The metadata of {file_name} is not an Avro container: {e}"
+        ))
+    })?;
+    let Some(value) = reader.next() else {
+        return Ok(None);
+    };
+    let value = value.map_err(|e| {
+        CoreError::Timeline(format!("Failed to read the record of {file_name}: {e}"))
+    })?;
+    let json = avro_value_to_json(value).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to convert the record of {file_name} to JSON: {e}"
+        ))
+    })?;
+    serde_json::to_string(&json).map(Some).map_err(|e| {
+        CoreError::Timeline(format!(
+            "Failed to serialize the record of {file_name}: {e}"
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::HudiConfigs;
     use crate::config::table::HudiTableConfig;
+    use apache_avro::types::Value as AvroValue;
     use std::collections::HashMap;
+
+    /// A plan's metrics are doubles, and Java writes NaN and the infinities
+    /// there; JSON has no such number, so they are read as Java's names for
+    /// them rather than failing the whole instant.
+    #[test]
+    fn test_avro_container_to_json_writes_non_finite_floats_as_java_names() {
+        let schema = apache_avro::Schema::parse_str(
+            r#"{"type": "record", "name": "Plan", "fields": [
+                {"name": "metrics", "type": {"type": "map", "values": "double"}},
+                {"name": "ratio", "type": ["null", "float"]},
+                {"name": "size", "type": "double"},
+                {"name": "samples", "type": {"type": "array", "items": "double"}},
+                {"name": "nested", "type": {"type": "record", "name": "Nested",
+                    "fields": [{"name": "score", "type": "double"}]}}
+            ]}"#,
+        )
+        .unwrap();
+        let mut record = apache_avro::types::Record::new(&schema).unwrap();
+        record.put(
+            "metrics",
+            AvroValue::Map(HashMap::from([
+                ("nan".to_string(), AvroValue::Double(f64::NAN)),
+                ("up".to_string(), AvroValue::Double(f64::INFINITY)),
+                ("down".to_string(), AvroValue::Double(f64::NEG_INFINITY)),
+            ])),
+        );
+        record.put(
+            "ratio",
+            AvroValue::Union(1, Box::new(AvroValue::Float(f32::NAN))),
+        );
+        record.put("size", 1.5f64);
+        record.put(
+            "samples",
+            AvroValue::Array(vec![AvroValue::Double(f64::NAN), AvroValue::Double(2.0)]),
+        );
+        record.put(
+            "nested",
+            AvroValue::Record(vec![(
+                "score".to_string(),
+                AvroValue::Double(f64::INFINITY),
+            )]),
+        );
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        writer.append(record).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let instant =
+            <Instant as std::str::FromStr>::from_str("20240101000000000.compaction.requested")
+                .unwrap();
+
+        let json: Value =
+            serde_json::from_str(&avro_container_to_json(&instant, &bytes).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "metrics": {"nan": "NaN", "up": "Infinity", "down": "-Infinity"},
+                "ratio": "NaN",
+                "size": 1.5,
+                "samples": ["NaN", 2.0],
+                "nested": {"score": "Infinity"}
+            })
+        );
+    }
 
     /// Java writes only `.commits_.archive.*` logs to the layout-1 archive
     /// folder, so the archived loader takes no instant from an instant-named
@@ -747,6 +1034,41 @@ mod tests {
             }
             assert_no_archived_instants(Arc::new(HudiConfigs::new(options)), folder).await;
         }
+    }
+
+    /// A requested or inflight instant file with no contents reads as an
+    /// empty string. A completed commit file with no contents, as a damaged
+    /// write can leave, is not commit metadata and fails to decode on layout 2.
+    #[tokio::test]
+    async fn test_empty_instant_file_reads_as_empty_string_only_while_pending() {
+        use std::str::FromStr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let timeline_dir = dir.path().join(".hoodie/timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let files = [
+            "20240101000000000.deltacommit.requested",
+            "20240102000000000.compaction.inflight",
+            "20240103000000000_20240103000001000.commit",
+        ];
+        for file in files {
+            std::fs::write(timeline_dir.join(file), "").unwrap();
+        }
+        let configs = Arc::new(HudiConfigs::new([(
+            HudiTableConfig::BasePath.as_ref().to_string(),
+            format!("file://{}", dir.path().display()),
+        )]));
+        let storage = create_test_storage(configs.clone());
+        let loader = TimelineLoader::new_layout_two_active(configs, storage);
+
+        for pending in &files[..2] {
+            let instant = Instant::from_str(pending).unwrap();
+            let json = loader.load_instant_metadata_as_json(&instant).await;
+            assert_eq!(json.unwrap(), "", "{pending}");
+        }
+        let completed = Instant::from_str(files[2]).unwrap();
+        let result = loader.load_instant_metadata_as_json(&completed).await;
+        assert!(result.is_err(), "{result:?}");
     }
 
     async fn assert_no_archived_instants(configs: Arc<HudiConfigs>, folder: Option<&str>) {
@@ -861,6 +1183,23 @@ mod tests {
         let loader = TimelineLoader::new_layout_one_archived(configs, storage);
 
         assert_eq!(loader.get_archived_timeline_dir(), ".hoodie/custom_archive");
+    }
+
+    #[test]
+    fn test_check_archived_time_reads_what_the_active_timeline_reads() {
+        // Seconds, milliseconds, and a metadata table's operation suffix.
+        for time in [
+            "20240101000000",
+            "20240101000000000",
+            "20240101000000000001",
+        ] {
+            assert_eq!(check_archived_time(time, "UTC"), Ok(()), "{time}");
+        }
+        // A valid date followed by what the date parser ignores, and digits that
+        // are neither a date nor epoch milliseconds in range.
+        for time in ["20240101000000_x", "99999999999999999"] {
+            assert!(check_archived_time(time, "UTC").is_err(), "{time}");
+        }
     }
 
     /// A name an object store lists for the history folder's own marker
