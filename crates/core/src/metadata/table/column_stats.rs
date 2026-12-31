@@ -84,12 +84,11 @@ impl NanColumns {
 /// widened with positive infinity when the source batches contain one. Only float
 /// columns are decoded; all other ranges come from the footer.
 pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeStats>> {
-    column_ranges_from_parquet_bytes_with_partition_stats(bytes, true)
+    column_ranges_from_parquet_bytes_with_partition_stats(bytes)
 }
 
 pub(crate) fn column_ranges_from_parquet_bytes_with_partition_stats(
     bytes: &[u8],
-    partition_stats_enabled: bool,
 ) -> Result<Vec<ColumnRangeStats>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
         .map_err(|e| CoreError::Write(format!("Failed to open Parquet for column stats: {e}")))?;
@@ -1040,7 +1039,7 @@ mod tests {
             .build();
 
         let ranges =
-            column_ranges_from_parquet_metadata(&metadata, &schema, &NanColumns::default(), true);
+            column_ranges_from_parquet_metadata(&metadata, &schema, &NanColumns::default());
         let id = ranges.iter().find(|r| r.column_name == "id").unwrap();
         assert!(id.range_known);
         assert_eq!(id.min_value, Some(ColumnStatValue::Long(50)));
@@ -1493,7 +1492,6 @@ mod tests {
             builder.metadata().as_ref(),
             builder.schema().as_ref(),
             &nan_columns,
-            true,
         ));
     }
 

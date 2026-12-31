@@ -1168,7 +1168,6 @@ mod tests {
                     &metadata,
                     schema.as_ref(),
                     &NanColumns::default(),
-                    true,
                 )
             )
         );
