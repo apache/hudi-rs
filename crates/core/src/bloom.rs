@@ -269,14 +269,14 @@ impl RecordKeyFooter {
             .as_deref()
             .is_none_or(|min| java_cmp(key, min).is_lt())
         {
-            self.min_key = Some(key.to_string());
+            key.clone_into(self.min_key.get_or_insert_default());
         }
         if self
             .max_key
             .as_deref()
             .is_none_or(|max| java_cmp(key, max).is_gt())
         {
-            self.max_key = Some(key.to_string());
+            key.clone_into(self.max_key.get_or_insert_default());
         }
         Ok(())
     }
