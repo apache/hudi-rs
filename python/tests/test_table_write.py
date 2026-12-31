@@ -18,6 +18,7 @@
 """Tests for the HudiTable write API."""
 
 import datetime
+import json
 import math
 import multiprocessing
 from decimal import Decimal
@@ -33,6 +34,7 @@ from hudi import (
     HudiTable,
     HudiWriteResult,
 )
+from hudi._internal import get_test_table_path
 
 SCHEMA = pa.schema(
     [
@@ -987,6 +989,61 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     assert table.await_compaction() is None
 
 
+def test_plan_compaction_returns_the_plan_as_json():
+    # A Spark-written table: a compaction, then two delta commits into its one
+    # file group. The plan takes their logs, not the ones the compaction folded.
+    path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
+    table = HudiTable(path)
+    plan = json.loads(table.plan_compaction())
+    file_id = "71682de1-30cf-46a9-ae33-f473d7b0960c-0"
+    assert plan == {
+        "operations": [
+            {
+                "baseInstantTime": "20260807223529164",
+                "deltaFilePaths": [
+                    f".{file_id}_20260807223530452.log.1_0-22-29",
+                    f".{file_id}_20260807223531562.log.1_0-27-34",
+                ],
+                "dataFilePath": f"{file_id}_0-17-24_20260807223529164.parquet",
+                "fileId": file_id,
+                "partitionPath": "",
+                "metrics": {
+                    "TOTAL_IO_READ_MB": 0.0,
+                    "TOTAL_IO_WRITE_MB": 0.0,
+                    "TOTAL_IO_MB": 0.0,
+                    "TOTAL_LOG_FILES_SIZE": 1826.0,
+                    "TOTAL_LOG_FILES": 2.0,
+                },
+                "bootstrapFilePath": None,
+            }
+        ],
+        "extraMetadata": {},
+        "version": 2,
+        "strategy": None,
+        "preserveHoodieMetadata": False,
+        "missingSchedulePartitions": [],
+    }
+
+
+def test_plan_compaction_takes_what_its_arguments_let_through(tmp_path):
+    table = HudiTable(get_test_table_path("v9_mor_compacted_incremental", "mor_avro"))
+    whole = json.loads(table.plan_compaction())
+    filtered = table.plan_compaction(
+        partitions=[""], min_log_files=2, min_log_bytes=1826
+    )
+    assert json.loads(filtered) == whole
+    assert json.loads(table.plan_compaction(max_input_bytes=1 << 40)) == whole
+    assert table.plan_compaction(partitions=["other"]) is None
+    assert table.plan_compaction(min_log_files=3) is None
+    assert table.plan_compaction(min_log_bytes=1827) is None
+    with pytest.raises(HudiCoreError, match="max_input_bytes 1826"):
+        table.plan_compaction(max_input_bytes=1826)
+    with pytest.raises(TypeError):
+        table.plan_compaction("20991231000000000")
+    with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
+        new_table(tmp_path).plan_compaction()
+
+
 @pytest.mark.parametrize("codec", [None, "NONE"])
 def test_metadata_hfile_compression_survives_reopen_and_compaction(tmp_path, codec):
     path = str(tmp_path / "trips")
@@ -1034,3 +1091,83 @@ def test_compaction_in_the_background(tmp_path):
 def test_compact_rejects_copy_on_write(tmp_path):
     with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
         new_table(tmp_path).compact()
+
+
+def test_plan_clustering_groups_small_files(tmp_path):
+    path = str(tmp_path / "trips")
+    table = new_table(tmp_path)
+    table.append(trips(("s1", "sf", 2, 10.0), ("n1", "nyc", 2, 10.0)))
+
+    plan = HudiTable(path).plan_clustering()
+
+    assert plan is not None
+    assert plan["version"] == 1
+    assert plan["missingSchedulePartitions"] == []
+    assert plan["strategy"]["strategyClassName"] == (
+        "org.apache.hudi.client.clustering.run.strategy.SparkSortAndSizeExecutionStrategy"
+    )
+    files = {fg.file_id: fg.partition_path for fg in HudiTable(path).get_file_slices()}
+    groups = plan["inputGroups"]
+    assert len(groups) == 2
+    planned = {}
+    for group in groups:
+        assert group["numOutputFileGroups"] == 1
+        assert group["metrics"]["TOTAL_IO_MB"] == 0.0
+        partitions = {s["partitionPath"] for s in group["slices"]}
+        assert len(partitions) == 1
+        for s in group["slices"]:
+            assert s["dataFilePath"].startswith(path)
+            assert s["deltaFilePaths"] == []
+            planned[s["fileId"]] = s["partitionPath"]
+    assert planned == files
+
+
+def test_schedule_clustering_stores_the_plan_and_refuses_writes_to_it(tmp_path):
+    table = new_table(tmp_path)
+
+    instant = table.schedule_clustering()
+
+    assert instant is not None
+    requested = (
+        tmp_path / "trips" / ".hoodie" / "timeline" / f"{instant}.clustering.requested"
+    )
+    assert requested.is_file()
+    assert table.schedule_clustering() is None
+    with pytest.raises(HudiCoreError, match=f"pending clustering {instant}"):
+        table.upsert(trips(("t1", "sf", 3, 11.0)))
+
+
+def test_plan_clustering_takes_what_its_arguments_let_through(tmp_path):
+    table = new_table(tmp_path)
+    table.append(trips(("s1", "sf", 2, 10.0), ("n1", "nyc", 2, 10.0)))
+    table.append(trips(("s2", "sf", 2, 10.0)))
+    sizes = {}
+    for fg in table.get_file_slices():
+        sizes.setdefault(fg.partition_path, []).append(fg.base_file_size)
+
+    def planned(**options):
+        plan = table.plan_clustering(**options)
+        groups = plan["inputGroups"]
+        partitions = [g["slices"][0]["partitionPath"] for g in groups]
+        return partitions, plan["missingSchedulePartitions"]
+
+    assert planned() == (["city=nyc", "city=sf"], [])
+    assert planned(partitions=["city=sf"]) == (["city=sf"], ["city=nyc"])
+    assert planned(max_input_bytes=None) == planned()
+    # Room for the two files of one partition only.
+    assert planned(max_input_bytes=sum(sizes["city=nyc"])) == (
+        ["city=nyc"],
+        ["city=sf"],
+    )
+    assert table.plan_clustering(small_file_bytes=1) is None
+    plan = table.plan_clustering(sort_columns=["ts", "id"], target_file_bytes=100)
+    assert plan["strategy"]["strategyParams"] == {
+        "hoodie.clustering.plan.strategy.sort.columns": "ts,id"
+    }
+    assert all(group["numOutputFileGroups"] > 1 for group in plan["inputGroups"])
+    with pytest.raises(HudiCoreError, match="max_input_bytes 1,"):
+        table.plan_clustering(max_input_bytes=1)
+    with pytest.raises(HudiCoreError, match="comma"):
+        table.plan_clustering(sort_columns=["ts,id"])
+    with pytest.raises(TypeError):
+        table.plan_clustering(["ts"])

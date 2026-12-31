@@ -55,6 +55,9 @@ use crate::write::clustering::PendingClustering;
 use crate::write::keygen::{hoodie_keys_for_batch, relative_data_path};
 use crate::write::metadata::is_column_stats_enabled;
 
+mod cluster;
+#[cfg(test)]
+mod cluster_tests;
 mod compaction;
 mod cow;
 pub(crate) mod handles;
@@ -64,6 +67,7 @@ mod mor;
 mod rows;
 mod validate;
 
+pub(crate) use cluster::schedule_clustering;
 pub use compaction::CompactionResult;
 pub(crate) use compaction::{await_async_compaction, compact_table, maybe_compact_inline};
 use cow::*;

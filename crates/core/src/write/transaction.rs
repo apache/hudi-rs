@@ -30,9 +30,10 @@ use super::heartbeat::{HeartbeatSettings, heartbeat_age};
 use super::markers;
 use super::rollback::{PendingInstant, timeline_listing};
 use super::{
-    MetadataTableUpdates, WriteResult, WriteStatus, commit_metadata_bytes_with_extra,
-    complete_updated_write, ensure_partition_metadata, inflight_commit_metadata_bytes,
-    stats_by_partition, table_version, update_metadata_table, write_task_parallelism,
+    CompletionCheck, MetadataTableUpdates, WriteResult, WriteStatus,
+    commit_metadata_bytes_with_extra, complete_updated_write, ensure_partition_metadata,
+    inflight_commit_metadata_bytes, stats_by_partition, table_version, update_metadata_table,
+    write_task_parallelism,
 };
 use crate::Result;
 use crate::config::table::WRITABLE_TABLE_VERSIONS;
@@ -42,7 +43,9 @@ use crate::file_group::base_file::BaseFile;
 use crate::file_group::builder::replaced_file_groups_from_replace_commit;
 use crate::file_group::log_file::LogFile;
 use crate::metadata::commit::{HoodieCommitMetadata, HoodieWriteStat};
-use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
+use crate::metadata::replace_commit::{
+    HoodieReplaceCommitMetadata, HoodieRequestedReplaceMetadata,
+};
 use crate::metadata::table::column_stats::ColumnRangeStats;
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
@@ -763,7 +766,6 @@ pub(crate) async fn commit(
             Vec::new()
         };
         ensure_operation_input(table, instant, operation, &stats, &partition_paths)?;
-        ensure_no_pending_clustering(&files, instant, action == Action::ReplaceCommit, &stats)?;
         partition_to_replace_file_ids = if action == Action::ReplaceCommit {
             let replaced = partition_to_replace_file_ids_at_commit(
                 table,
@@ -777,6 +779,14 @@ pub(crate) async fn commit(
         } else {
             None
         };
+        ensure_no_pending_clustering(
+            table,
+            &files,
+            instant,
+            partition_to_replace_file_ids.as_ref(),
+            &stats,
+        )
+        .await?;
         bytes = commit_metadata_bytes_with_extra(
             table,
             operation.as_ref(),
@@ -868,8 +878,16 @@ pub(crate) async fn commit(
         schema: &evolved,
         marker_files: &marker_files,
     };
-    let completed =
-        complete_updated_write(table, instant, action, bytes, updated, &[], Some(staged)).await?;
+    let completed = complete_updated_write(
+        table,
+        instant,
+        action,
+        bytes,
+        updated,
+        &[],
+        CompletionCheck::Staged(staged),
+    )
+    .await?;
     Ok(WriteResult {
         completion_time: completed.completion_time,
         ..result
@@ -1037,32 +1055,146 @@ fn touches_existing_file_group(stat: &HoodieWriteStat) -> bool {
 /// reads (`BaseSparkCommitActionExecutor#clusteringHandleUpdate`,
 /// `DeletePartitionUtils#checkForPendingTableServiceActions`, and the pending
 /// clustering candidates of
-/// `SimpleConcurrentFileWritesConflictResolutionStrategy`). A staged commit
-/// does not read clustering plans, so any pending clustering refuses a
-/// replacecommit or a commit that writes an existing file group. A pending
-/// clustering is a `.clustering.*` instant: table version 8 names it so,
-/// and the upgrade to it renames version 6's clustering replacecommits.
-fn ensure_no_pending_clustering(
+/// `SimpleConcurrentFileWritesConflictResolutionStrategy`): the clustering
+/// rewrites each group from the slice its plan names, so the write would be
+/// lost. Each existing file group the commit writes, and each group a
+/// replacecommit replaces, is checked against the plans of the clusterings
+/// pending in `timeline`; a commit that only creates file groups reads none.
+/// A pending clustering is a `.clustering.*` instant: table version 8 names
+/// it so, and the upgrade to it renames version 6's clustering
+/// replacecommits.
+async fn ensure_no_pending_clustering(
+    table: &Table,
     timeline: &[FileMetadata],
     instant: &str,
-    replaces: bool,
+    replaced: Option<&HashMap<String, Vec<String>>>,
     stats: &[HoodieWriteStat],
 ) -> Result<()> {
-    if !replaces && !stats.iter().any(touches_existing_file_group) {
+    let touched: Vec<(&str, &str)> = stats
+        .iter()
+        .filter(|stat| touches_existing_file_group(stat))
+        .filter_map(|stat| {
+            Some((
+                stat.partition_path.as_deref().unwrap_or_default(),
+                stat.file_id.as_deref()?,
+            ))
+        })
+        .chain(replaced.into_iter().flat_map(|replaced| {
+            replaced.iter().flat_map(|(partition, file_ids)| {
+                file_ids
+                    .iter()
+                    .map(move |file_id| (partition.as_str(), file_id.as_str()))
+            })
+        }))
+        .collect();
+    if touched.is_empty() {
         return Ok(());
     }
-    match timeline_listing(timeline)
-        .pending
-        .iter()
-        .find(|pending| pending.action == "clustering")
-    {
-        Some(clustering) => Err(CoreError::Write(format!(
-            "cannot commit {instant}: clustering {} is pending, and a commit that replaces or \
-             writes an existing file group is not checked against clustering plans",
-            clustering.timestamp
-        ))),
-        None => Ok(()),
+    crate::write::clustering::PendingClustering::of_timeline_files(table, timeline)
+        .await?
+        .ensure_untouched(&format!("commit {instant}"), touched)
+}
+
+/// [`ensure_no_pending_clustering`] for a direct write, under the completion
+/// lock: the write read the pending clusterings when it planned, before its
+/// instant fenced the timeline, so a clustering scheduled since may plan a
+/// file group it writes. The file groups are read from `commit_bytes`, the
+/// commit the write is about to store. On a refusal the write's files and
+/// metadata table logs are removed and its heartbeat stops, for a later write
+/// to roll the instant back.
+pub(crate) async fn ensure_written_groups_not_clustering(
+    table: &Table,
+    instant: &str,
+    action: &Action,
+    commit_bytes: &[u8],
+    written_paths: &[String],
+) -> Result<()> {
+    // The plans pending when the write listed the timeline were checked as it
+    // planned; only a clustering this process scheduled since can add one. A
+    // plan another process stores meanwhile is not looked for, as Java's
+    // single-writer commit runs no conflict check: the lock provider is
+    // in-process, and catching it takes a multi-writer concurrency mode.
+    let scheduled_since = table
+        .scheduled_clusterings_before_listing
+        .is_none_or(|before| {
+            crate::write::lock::scheduled_clustering_count(table)
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != before
+        });
+    if !scheduled_since {
+        return Ok(());
     }
+    let layout_two = crate::write::append::is_layout_two(table);
+    let decode = || -> Result<_> {
+        Ok(if *action == Action::ReplaceCommit {
+            let metadata = if layout_two {
+                HoodieReplaceCommitMetadata::from_avro_bytes(commit_bytes)?
+            } else {
+                HoodieReplaceCommitMetadata::from_json_bytes(commit_bytes)?
+            };
+            (
+                metadata.partition_to_write_stats,
+                metadata.partition_to_replace_file_ids,
+            )
+        } else {
+            let metadata = if layout_two {
+                HoodieCommitMetadata::from_avro_bytes(commit_bytes)?
+            } else {
+                HoodieCommitMetadata::from_json_bytes(commit_bytes)?
+            };
+            (metadata.partition_to_write_stats, None)
+        })
+    };
+    let (stats, replaced) = decode()?;
+    // Every file group a stat names: a group the write created cannot be in a
+    // plan, and a direct write's stats do not all record the base file they
+    // merged, so no stat is left out as new.
+    let mut touched: Vec<(String, String)> = stats
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(partition, stats)| {
+            stats.into_iter().filter_map(move |stat| {
+                Some((
+                    stat.partition_path.unwrap_or_else(|| partition.clone()),
+                    stat.file_id?,
+                ))
+            })
+        })
+        .collect();
+    touched.extend(
+        replaced
+            .into_iter()
+            .flatten()
+            .flat_map(|(partition, ids)| ids.into_iter().map(move |id| (partition.clone(), id))),
+    );
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let files = timeline_files(table).await?;
+    let pending =
+        crate::write::clustering::PendingClustering::of_timeline_files(table, &files).await?;
+    let conflict = match pending.ensure_untouched(
+        &format!("commit {instant}"),
+        touched
+            .iter()
+            .map(|(partition, id)| (partition.as_str(), id.as_str())),
+    ) {
+        Ok(()) => return Ok(()),
+        // A clustering scheduled since the write planned: a lost race.
+        Err(CoreError::Write(refusal)) if refusal.contains("pending clustering") => {
+            CoreError::conflicting_write(refusal)
+        }
+        Err(error) => error,
+    };
+    table.heartbeats.stop(instant).await;
+    let storage = table.file_system_view.storage.as_ref();
+    for path in written_paths {
+        let _ = storage.delete_file(path).await;
+    }
+    if table.is_metadata_table_enabled() {
+        super::rollback::rollback_orphan_mdt_writes(storage, instant).await?;
+    }
+    Err(conflict)
 }
 
 /// The replacecommit's `partitionToReplaceFileIds`: the latest file groups of
@@ -1273,11 +1405,14 @@ pub(crate) async fn ensure_committable(
         Ok(_) => match ensure_not_rolling_back(table, &files, instant).await {
             Ok(()) => match ensure_no_conflict(table, &files, instant, staged.stats).await {
                 Ok(()) => match ensure_no_pending_clustering(
+                    table,
                     &files,
                     instant,
-                    staged.partition_to_replace_file_ids.is_some(),
+                    staged.partition_to_replace_file_ids,
                     staged.stats,
-                ) {
+                )
+                .await
+                {
                     Ok(()) => {
                         let replaced = match staged.partition_to_replace_file_ids {
                             Some(replaced) => {

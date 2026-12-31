@@ -27,14 +27,16 @@
 | Compact the metadata table | automatic | 0.6.0 |
 | Clean old file versions | not yet | |
 | Savepoints | not yet | |
-| Clustering | not yet | |
+| Schedule a clustering | [`schedule_clustering()`](#clustering) | unreleased |
+| Run a clustering | not yet | |
 
 Tables hudi-rs writes are Hudi tables like any other, so Spark can run the services hudi-rs
 does not have yet (cleaning, clustering) on them.
 
-While a clustering Spark scheduled is pending, an upsert, update, delete or overwrite that would
-change a file group in its plan is refused, as Spark refuses it: running the clustering would drop
-the change. The error names the file group and the clustering instant; run or cancel that
+While a clustering is pending, whichever engine scheduled it, an upsert, update, delete or
+overwrite that would change a file group in its plan is refused, as Spark refuses it: running the
+clustering would drop the change. A commit of a write started with `start_commit()` is refused
+the same way. The error names the file group and the clustering instant; run or cancel that
 clustering, then retry. New inserts and `compact()` go around the planned file groups.
 
 ## Compact a merge-on-read table
@@ -120,6 +122,31 @@ print(background.await_compaction())
 1
 None
 ```
+
+## Clustering
+
+`schedule_clustering()` plans to rewrite small file groups together, as `plan_clustering()`
+previews it, and stores the plan as a requested clustering instant. It returns the instant time,
+or `None` when there is nothing to cluster. Running the plan in hudi-rs is not yet implemented;
+Spark can run it. The clustering API is marked experimental.
+
+```python
+instant = table.schedule_clustering(sort_columns=["city", "ts"])
+```
+
+Both methods take the same keyword arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `sort_columns` | none | Columns to sort each group's rows by |
+| `partitions` | those written since the last clustering, and those it left out | Partitions to cluster, by relative path |
+| `small_file_bytes` | 300 MiB | Take only file groups whose base file is smaller |
+| `target_file_bytes` | 1 GiB | Size of the input each new file is written for |
+| `max_input_bytes` | 100 GiB | The most stored bytes one clustering reads; `None` sets no limit |
+
+A clustering takes the groups that fit `max_input_bytes` and records the partitions of the rest,
+which the next clustering takes up. If none fits, it fails before writing anything. The table's
+`hoodie.clustering.*` configs are not applied; a warning names the ones that are set.
 
 ## Timeline archival
 
