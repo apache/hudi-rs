@@ -1202,6 +1202,11 @@ fn store_plan(path: &Path, instant: &str, plan: &ClusteringPlan) {
 async fn test_run_clustering_restamps_rows_when_the_plan_does_not_preserve_meta_fields() {
     let dir = tempfile::tempdir().unwrap();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    // More rows than one batch of the output holds.
+    let many = super::cluster::CHUNK_ROWS + 10;
+    let ids: Vec<String> = (0..many).map(|i| format!("m{i}")).collect();
+    let rows: Vec<(&str, &str, i64)> = ids.iter().map(|id| (id.as_str(), "sf", 1)).collect();
+    table.append([batch(&rows)]).await.unwrap();
     let before = snapshot(&table).await;
     let instant = table
         .schedule_clustering(&ClusteringOptions::default())
@@ -1230,7 +1235,7 @@ async fn test_run_clustering_restamps_rows_when_the_plan_does_not_preserve_meta_
             assert!(seen.insert(seqno.to_string()), "{seqno} repeats");
         }
     }
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), many + 4);
 }
 
 /// The bytes on storage of the files each group of the plan reads.
@@ -1343,12 +1348,10 @@ async fn test_cluster_limits_what_pending_and_new_plans_read() {
             .filter(|slice| slice.partition_path == "city=ny")
             .map(|slice| slice.total_size_bytes())
             .sum();
-        // Within the limit below, so only what the pending plan read keeps the
-        // other partition out.
-        assert!(
-            (1..=planned).contains(&other),
-            "{ctx}: {other} of {planned}"
-        );
+        assert!(other > 0, "{ctx}");
+        // Room for either partition, which differ by a few bytes, so only what
+        // the pending plan reads keeps the other one out.
+        let limit = planned.max(other);
         let timeline = timeline_names(dir.path());
 
         let error = table
@@ -1375,7 +1378,7 @@ async fn test_cluster_limits_what_pending_and_new_plans_read() {
         );
         assert_eq!(timeline_names(dir.path()), timeline, "{ctx}");
 
-        let result = table.cluster(&limited(planned)).await.unwrap();
+        let result = table.cluster(&limited(limit)).await.unwrap();
         assert_eq!(result.requested_time.as_deref(), Some(pending.as_str()));
         assert_eq!(result.num_replaced_file_groups, 2, "{ctx}");
         assert!(
@@ -1417,11 +1420,13 @@ async fn test_cluster_leaves_a_pending_plan_over_what_is_left() {
     }
     let inflight = format!("{}.clustering.inflight", pending[1]);
     std::fs::write(dir.path().join(".hoodie/timeline").join(&inflight), "").unwrap();
-    let limit = planned_group_bytes(dir.path(), &pending[0])
-        .into_iter()
-        .sum();
+    // Room for either plan, which differ by a few bytes, and not for both.
+    let limit = pending
+        .iter()
+        .map(|instant| planned_group_bytes(dir.path(), instant).into_iter().sum())
+        .max();
     let limited = ClusteringOptions {
-        max_input_bytes: Some(limit),
+        max_input_bytes: limit,
         ..Default::default()
     };
     let result = table.cluster(&limited).await.unwrap();
@@ -1814,7 +1819,11 @@ async fn test_run_clustering_rolled_back_elsewhere_is_refused_at_completion() {
         .unwrap();
     let error = stalled.run_clustering(&instant, None).await.unwrap_err();
     assert!(!store.is_armed());
-    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+    assert!(
+        matches!(error, CoreError::WriteConflict { .. })
+            && error.to_string().contains("no longer inflight"),
+        "{error}"
+    );
     let names = timeline_names(dir.path());
     assert!(
         !names.iter().any(|name| name.ends_with(".replacecommit")),
