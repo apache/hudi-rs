@@ -139,8 +139,8 @@ fn restore_modification_times(name: &str, root: &Path) {
 /// and compare. Earlier plans stay pending, so their file groups must be
 /// excluded as Java excluded them.
 ///
-/// Java's group count has no counterpart here: the size limit is set to what
-/// Java's plan reads, so the groups Java left out do not fit.
+/// Java's cap on the number of groups has no option here, so it is applied to
+/// the plan.
 async fn assert_plans_match_java(name: &str, limits: Option<(i64, u64, usize)>) {
     let fresh = hudi_test::extract_test_table_fresh(&fixture_zip(name));
     let root = fresh.as_path();
@@ -155,19 +155,26 @@ async fn assert_plans_match_java(name: &str, limits: Option<(i64, u64, usize)>) 
             .unwrap();
         let mut options = ClusteringOptions::default();
         let mut max_group_bytes = MAX_GROUP_BYTES;
+        let mut max_num_groups = usize::MAX;
         if let Some((group_bytes, target_file_bytes, max_groups)) = limits {
-            assert!(java_plan.input_groups.as_ref().unwrap().len() <= max_groups);
-            let planned: HashSet<_> = java_plan.file_group_ids().collect();
-            let read = snapshot.file_slices.iter().filter(|slice| {
-                planned.contains(&(slice.partition_path.clone(), slice.file_id().to_string()))
-            });
-            options.max_input_bytes = Some(read.map(FileSlice::total_size_bytes).sum());
+            max_num_groups = max_groups;
             options.target_file_bytes = target_file_bytes;
             max_group_bytes = group_bytes;
         }
-        let ours = build_clustering_plan(&snapshot, &options, max_group_bytes)
+        let mut ours = build_clustering_plan(&snapshot, &options, max_group_bytes)
             .unwrap()
             .unwrap_or_else(|| panic!("{name}: no plan where Java scheduled {timestamp}"));
+        // Java's cap on the number of groups, which has no option here: the
+        // groups past it are left out and their partitions recorded.
+        let groups = ours.input_groups.as_mut().unwrap();
+        let left_out = groups.split_off(groups.len().min(max_num_groups));
+        let missing = ours.missing_schedule_partitions.as_mut().unwrap();
+        missing.extend(left_out.iter().map(|group| {
+            let slices = group.slices.as_ref().unwrap();
+            slices[0].partition_path.clone().unwrap()
+        }));
+        missing.sort();
+        missing.dedup();
 
         let base_path = snapshot.base_path.trim_end_matches('/');
         for (_, slice) in ours
@@ -449,11 +456,11 @@ fn test_build_clustering_plan_takes_the_groups_that_fit_the_size_limit() {
     );
 }
 
-/// Under a limit that leaves groups out, a group that would only copy one file
-/// is left out too, so calling again gets to the rest. Sorting it is not a
-/// copy, and neither is merging its logs or splitting it.
+/// Under a limit that leaves groups out, a group whose rewrite would not leave
+/// fewer files is left out too, so calling again gets to the rest. Sorting it
+/// is a gain, and so is merging its logs.
 #[test]
-fn test_build_clustering_plan_under_a_limit_skips_groups_that_copy_one_file() {
+fn test_build_clustering_plan_under_a_limit_skips_groups_that_keep_their_files() {
     let snap = snapshot(
         vec![
             slice("a", "alone", Some(5), &[]),
@@ -481,18 +488,20 @@ fn test_build_clustering_plan_under_a_limit_skips_groups_that_copy_one_file() {
     let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
     assert_eq!(group_file_ids(&planned), [vec!["alone"], vec!["b1", "b2"]]);
 
-    let copies = |slice: FileSlice, num_outputs: i32| {
+    let reduces = |slices: &[FileSlice], num_outputs: i32| {
         PackedGroup {
             partition: "p",
-            slices: vec![&slice],
+            slices: slices.iter().collect(),
             num_outputs,
         }
-        .copies_one_file()
+        .reduces_files()
     };
-    assert!(copies(slice("p", "f", Some(5), &[]), 1));
-    assert!(!copies(slice("p", "f", Some(5), &[]), 2));
+    let plain = |id: &str| slice("p", id, Some(5), &[]);
     let logged = slice("p", "f", Some(5), &[("20260101000000001", 1)]);
-    assert!(!copies(logged, 1));
+    assert!(!reduces(&[plain("a")], 1));
+    assert!(!reduces(&[plain("a"), plain("b")], 2));
+    assert!(reduces(&[plain("a"), plain("b")], 1));
+    assert!(reduces(&[logged], 1));
 }
 
 /// With one plain small file in every partition there is nothing to merge, so
@@ -517,6 +526,99 @@ fn test_build_clustering_plan_over_the_limit_with_nothing_to_merge_is_none() {
     let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
     assert_eq!(group_file_ids(&planned), [["a1"]]);
     assert_eq!(missing(&planned), ["b"]);
+}
+
+/// Rewriting what each plan takes and planning again, as calls repeated until
+/// there is no plan do, comes to an end: also when the new files are small
+/// files themselves, and when logs are most of what is read.
+#[test]
+fn test_repeated_limited_clusterings_come_to_an_end() {
+    const LOG: &str = "20260101000000001";
+    let plain = |size: u64| (0..40).map(move |i| slice("p", &format!("f{i}"), Some(size), &[]));
+    let logged = (0..10).map(|i| slice("p", &format!("f{i}"), Some(150), &[(LOG, 100)]));
+    for (name, slices, target, limit) in [
+        (
+            "target below small",
+            plain(200).collect::<Vec<_>>(),
+            128,
+            2000,
+        ),
+        ("target at small", plain(200).collect(), 300, 2000),
+        ("small limit", plain(100).collect(), 1000, 250),
+        ("logs", logged.collect(), 1000, 1100),
+    ] {
+        let options = ClusteringOptions {
+            small_file_bytes: 300,
+            target_file_bytes: target,
+            max_input_bytes: Some(limit),
+            ..Default::default()
+        };
+        let mut slices = slices;
+        let mut window = vec!["p".to_string()];
+        let mut rounds = 0;
+        loop {
+            let refs: Vec<&str> = window.iter().map(String::as_str).collect();
+            let snap = snapshot(slices.clone(), &refs);
+            // An error ends the calls too: what is left does not fit.
+            let Ok(Some(planned)) = build_clustering_plan(&snap, &options, 2000) else {
+                break;
+            };
+            for group in planned.input_groups.as_deref().unwrap() {
+                let ids: HashSet<_> = group.slices.iter().flatten().map(|s| &s.file_id).collect();
+                let read = |s: &&FileSlice| ids.contains(&Some(s.file_id().to_string()));
+                let bytes: u64 = slices
+                    .iter()
+                    .filter(read)
+                    .filter_map(base_file_size)
+                    .sum::<i64>() as u64;
+                let outputs = group.num_output_file_groups.unwrap() as u64;
+                slices.retain(|s| !read(&s));
+                let left = slices.len();
+                slices.extend((0..outputs).map(|i| {
+                    let id = format!("r{rounds}-{i}-{left}");
+                    slice("p", &id, Some(bytes / outputs), &[])
+                }));
+            }
+            window = planned.missing_schedule_partitions.unwrap();
+            rounds += 1;
+            assert!(rounds < 40, "{name} does not end");
+        }
+        assert!(slices.iter().all(|slice| !slice.has_log_file()), "{name}");
+        // Files that can be merged into fewer have been.
+        assert_eq!(rounds > 0, target > 128, "{name}: {rounds} rounds");
+    }
+}
+
+/// A group is closed before its base and log files pass the size limit, so
+/// slices with large logs are taken as far as they fit.
+#[test]
+fn test_build_clustering_plan_counts_logs_when_packing_under_a_limit() {
+    const LOG: &str = "20260101000000001";
+    let slices = ["a", "b", "c", "d"].map(|id| slice("p", id, Some(5), &[(LOG, 5)]));
+    let mut options = ClusteringOptions {
+        max_input_bytes: Some(30),
+        ..Default::default()
+    };
+    let snap = snapshot(slices.to_vec(), &["p"]);
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(
+        group_file_ids(&planned)
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    assert_eq!(missing(&planned), ["p"]);
+    // Everything fits: one group, as Java packs it.
+    options.max_input_bytes = Some(40);
+    let planned = plan(&snap, &options, MAX_GROUP_BYTES).unwrap();
+    assert_eq!(
+        group_file_ids(&planned)
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [4]
+    );
 }
 
 /// Groups are packed no larger than the size limit, so a limit below the
