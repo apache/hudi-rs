@@ -665,16 +665,10 @@ fn add_record_keys(footer: &mut RecordKeyFooter, batch: &RecordBatch) -> Result<
         .column_by_name(field)
         .ok_or_else(|| CoreError::Write(format!("base file batch is missing '{field}'")))?;
     let keys = arrow::compute::cast(keys, &arrow_schema::DataType::Utf8)?;
-    let mut keys = keys
-        .as_string::<i32>()
-        .iter()
-        .map(|key| key.ok_or_else(|| CoreError::Write(format!("'{field}' cannot be null"))));
-    if keys.len() == 1
-        && let Some(key) = keys.next()
-    {
-        return footer.add(key?);
+    for key in keys.as_string::<i32>() {
+        footer.add(key.ok_or_else(|| CoreError::Write(format!("'{field}' cannot be null")))?)?;
     }
-    footer.add_batch(keys)
+    Ok(())
 }
 
 #[cfg(test)]

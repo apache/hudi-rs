@@ -258,46 +258,27 @@ impl RecordKeyFooter {
     }
 
     pub(crate) fn add(&mut self, key: &str) -> Result<()> {
-        self.add_batch([Ok(key)])
-    }
-
-    pub(crate) fn add_batch<'a>(
-        &mut self,
-        keys: impl IntoIterator<Item = Result<&'a str>>,
-    ) -> Result<()> {
-        let previous_min = self.min_key.as_deref();
-        let previous_max = self.max_key.as_deref();
-        let mut new_min: Option<&str> = None;
-        let mut new_max: Option<&str> = None;
-        let result = keys.into_iter().try_for_each(|key| {
-            let key = key?;
-            if key.is_empty() {
-                return Err(CoreError::Write(
-                    "a record key added to the bloom filter must not be empty".to_string(),
-                ));
-            }
-            self.filter.add(key.as_bytes());
-            if new_min
-                .or(previous_min)
-                .is_none_or(|min| java_cmp(key, min).is_lt())
-            {
-                new_min = Some(key);
-            }
-            if new_max
-                .or(previous_max)
-                .is_none_or(|max| java_cmp(key, max).is_gt())
-            {
-                new_max = Some(key);
-            }
-            Ok(())
-        });
-        if let Some(min) = new_min {
-            self.min_key = Some(min.to_owned());
+        if key.is_empty() {
+            return Err(CoreError::Write(
+                "a record key added to the bloom filter must not be empty".to_string(),
+            ));
         }
-        if let Some(max) = new_max {
-            self.max_key = Some(max.to_owned());
+        self.filter.add(key.as_bytes());
+        if self
+            .min_key
+            .as_deref()
+            .is_none_or(|min| java_cmp(key, min).is_lt())
+        {
+            key.clone_into(self.min_key.get_or_insert_default());
         }
-        result
+        if self
+            .max_key
+            .as_deref()
+            .is_none_or(|max| java_cmp(key, max).is_gt())
+        {
+            key.clone_into(self.max_key.get_or_insert_default());
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(self) -> Vec<(&'static str, String)> {
@@ -426,10 +407,9 @@ mod tests {
     #[test]
     fn test_footer_holds_filter_type_code_and_key_range() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
-        footer.add("k2").unwrap();
-        footer.add_batch(std::iter::empty()).unwrap();
-        footer.add_batch(["k10", "é"].map(Ok)).unwrap();
-        footer.add("k1").unwrap();
+        for key in ["k2", "k10", "é", "k1"] {
+            footer.add(key).unwrap();
+        }
         let entries = footer.finish();
         let keys: Vec<&str> = entries.iter().map(|(key, _)| *key).collect();
         assert_eq!(
@@ -449,8 +429,9 @@ mod tests {
     fn test_footer_key_range_uses_java_string_order() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
         // U+FF21 sorts after U+1F600 in UTF-16 and before it in UTF-8.
-        footer.add_batch(["\u{FF21}", "\u{1F600}"].map(Ok)).unwrap();
-        footer.add_batch(["\u{FEFF}"].map(Ok)).unwrap();
+        for key in ["\u{FF21}", "\u{1F600}"] {
+            footer.add(key).unwrap();
+        }
         let entries = footer.finish();
         assert_eq!(
             (entries[2].1.as_str(), entries[3].1.as_str()),
@@ -469,47 +450,6 @@ mod tests {
     fn test_footer_rejects_an_empty_key() {
         let mut footer = RecordKeyFooter::new(&BloomFilterConfig::default());
         assert!(matches!(footer.add(""), Err(CoreError::Write(_))));
-        assert!(matches!(
-            footer.add_batch([Ok("")]),
-            Err(CoreError::Write(_))
-        ));
-    }
-
-    #[test]
-    fn test_footer_failed_batch_retains_the_valid_prefix() {
-        let config = small(BloomFilterType::DynamicV0);
-        let mut expected = RecordKeyFooter::new(&config);
-        let mut batched = RecordKeyFooter::new(&config);
-        batched.add("m").unwrap();
-        for key in ["m", "a", "z"] {
-            expected.add(key).unwrap();
-        }
-        assert!(matches!(
-            batched.add_batch([
-                Ok("a"),
-                Ok("z"),
-                Err(CoreError::Write("a record key is null".into())),
-                Ok("ignored"),
-            ]),
-            Err(CoreError::Write(_))
-        ));
-        assert_eq!(batched.finish(), expected.finish());
-    }
-
-    #[test]
-    fn test_footer_batches_keep_bloom_insertion_order() {
-        let config = small(BloomFilterType::DynamicV0);
-        let keys = keys(45);
-        let mut footer = RecordKeyFooter::new(&config);
-        for batch in keys.chunks(7) {
-            footer
-                .add_batch(batch.iter().map(|key| Ok(key.as_str())))
-                .unwrap();
-        }
-        assert_eq!(
-            footer.finish()[0].1,
-            filter_with(&config, &keys).serialize_to_string()
-        );
     }
 
     #[test]
