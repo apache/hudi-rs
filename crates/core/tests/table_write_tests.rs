@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BooleanArray, Decimal128Array, Int32Array, Int64Array, StringArray, StructArray,
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array,
+    StringArray, StructArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -6678,16 +6679,36 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
     assert_eq!(rows_by_id(&projected), expected);
 }
 
-/// A custom delete marker on a decimal column deletes the upserted row, whether
-/// or not the projection keeps the column.
 #[tokio::test]
 async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
+    let decimal = |values: Vec<i128>| {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(5, 2)
+                .unwrap(),
+        )
+    };
+    assert_mor_custom_delete_marker("1.00", decimal(vec![0; 3]), decimal(vec![100, 1])).await;
+}
+
+#[tokio::test]
+async fn test_merge_on_read_upsert_honors_double_custom_delete_marker() {
+    assert_mor_custom_delete_marker(
+        "1.0",
+        Arc::new(Float64Array::from(vec![0.0; 3])),
+        Arc::new(Float64Array::from(vec![1.0, 0.01])),
+    )
+    .await;
+}
+
+/// The marker must still delete the row when the projection omits its column.
+async fn assert_mor_custom_delete_marker(marker: &str, initial: ArrayRef, updates: ArrayRef) {
     let dir = tempdir().unwrap();
     let base_uri = dir.path().to_str().unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
         Field::new("value", DataType::Int64, false),
-        Field::new("removed", DataType::Decimal128(5, 2), true),
+        Field::new("removed", initial.data_type().clone(), true),
     ]));
     let mut table = Table::create(base_uri)
         .with_table_name("t")
@@ -6695,7 +6716,7 @@ async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
         .with_record_key_fields(["id"])
         .with_populates_meta_fields(true)
         .with_option("hoodie.payload.delete.field", "removed")
-        .with_option("hoodie.payload.delete.marker", "1.00")
+        .with_option("hoodie.payload.delete.marker", marker)
         .create()
         .await
         .unwrap();
@@ -6705,11 +6726,7 @@ async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
             vec![
                 Arc::new(StringArray::from(vec!["a", "b", "c"])),
                 Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(
-                    Decimal128Array::from(vec![0, 0, 0])
-                        .with_precision_and_scale(5, 2)
-                        .unwrap(),
-                ),
+                initial,
             ],
         )
         .unwrap()])
@@ -6721,11 +6738,7 @@ async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
             vec![
                 Arc::new(StringArray::from(vec!["a", "b"])),
                 Arc::new(Int64Array::from(vec![10, 20])),
-                Arc::new(
-                    Decimal128Array::from(vec![100, 1])
-                        .with_precision_and_scale(5, 2)
-                        .unwrap(),
-                ),
+                updates,
             ],
         )
         .unwrap()])
