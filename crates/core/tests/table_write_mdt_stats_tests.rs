@@ -661,6 +661,141 @@ async fn test_partition_stats_local_timestamp_merge_keeps_min_le_max() {
 }
 
 #[tokio::test]
+async fn test_nan_column_stats_preserve_partition_bounds_and_filtered_rows() {
+    use arrow_array::{Float64Array, Int64Array};
+    use hudi_core::table::ReadOptions;
+
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("f", DataType::Float64, false),
+            Field::new("g", DataType::Int64, false),
+        ]));
+        let batch = |rows: Vec<(&str, f64, i64)>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(vec!["sf"; rows.len()])),
+                    Arc::new(Float64Array::from(
+                        rows.iter().map(|(_, f, _)| *f).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|(_, _, g)| *g).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("nan-stats")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(vec![
+                ("a", 1.0, 5),
+                ("b", f64::NAN, 5),
+                ("c", 10.0, 5),
+            ])])
+            .await
+            .unwrap();
+        table.append([batch(vec![("z", 20.0, 5)])]).await.unwrap();
+        table
+            .append([batch(vec![("n", f64::NAN, 5)])])
+            .await
+            .unwrap();
+
+        let column_stats = read_stats_records(&table, dir.path(), "column_stats").await;
+        let f_stats: Vec<_> = column_stats
+            .values()
+            .filter(|stats| stats.column_name == "f")
+            .collect();
+        assert_eq!(f_stats.len(), 3, "{table_type:?}");
+        assert_eq!(
+            f_stats
+                .iter()
+                .filter(|stats| stats.max_value == Some(ColumnStatValue::Double(f64::INFINITY)))
+                .count(),
+            2,
+            "{table_type:?}: {f_stats:?}"
+        );
+        assert_eq!(
+            f_stats
+                .iter()
+                .filter(|stats| stats.min_value == Some(ColumnStatValue::Double(f64::INFINITY)))
+                .count(),
+            1,
+            "{table_type:?}: {f_stats:?}"
+        );
+        assert_eq!(
+            f_stats
+                .iter()
+                .filter(|stats| stats.max_value == Some(ColumnStatValue::Double(20.0)))
+                .count(),
+            1,
+            "{table_type:?}: {f_stats:?}"
+        );
+
+        let partition_stats = read_stats_records(&table, dir.path(), "partition_stats").await;
+        let f_partition_stats = partition_stats
+            .get(&partition_stats_index_key("city=sf", "f"))
+            .expect("partition f stats");
+        assert_eq!(
+            f_partition_stats.min_value,
+            Some(ColumnStatValue::Double(1.0)),
+            "{table_type:?}"
+        );
+        assert_eq!(
+            f_partition_stats.max_value,
+            Some(ColumnStatValue::Double(f64::INFINITY))
+        );
+
+        let filtered = table
+            .read(
+                &ReadOptions::new()
+                    .with_filters([("f", "<", "5"), ("g", "=", "5")])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ids_for = |batches: &[RecordBatch]| {
+            let mut ids: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                        .map(str::to_string)
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let ids = ids_for(&filtered);
+        assert_eq!(ids, vec!["a"], "{table_type:?}");
+
+        let above_15 = table
+            .read(&ReadOptions::new().with_filters([("f", ">", "15")]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ids_for(&above_15), vec!["b", "n", "z"], "{table_type:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_view_string_append_preserves_stats_and_filtered_rows() {
     use arrow_array::{LargeStringArray, StringViewArray};
     use hudi_core::table::ReadOptions;
