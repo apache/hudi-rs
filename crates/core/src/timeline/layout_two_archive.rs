@@ -177,7 +177,7 @@ pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &Instant) -> Res
     }
     if !payload.starts_with(AVRO_FILE_MAGIC) {
         return Err(CoreError::Timeline(format!(
-            "The archived metadata of {} is not an Avro container, so it cannot be read. \
+            "The metadata of {} is not an Avro container, so it cannot be read. \
              Upgrading a table from version 6 with Hudi 1.0.x archives metadata without its \
              schema",
             instant.file_name()
