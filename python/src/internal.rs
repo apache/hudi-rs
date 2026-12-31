@@ -2145,7 +2145,8 @@ impl HudiTable {
     }
 
     /// Return the compaction plan of this merge-on-read table now, as JSON,
-    /// without writing it; ``None`` when there is nothing to compact.
+    /// without writing it; ``None`` when there is nothing to compact, or on a table
+    /// below version 8 while an older write is pending.
     ///
     /// The plan takes every file group with log files that the arguments let
     /// through, by log size, largest first. File groups under a pending
