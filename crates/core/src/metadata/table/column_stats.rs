@@ -84,6 +84,13 @@ impl NanColumns {
 /// widened with positive infinity when the source batches contain one. Only float
 /// columns are decoded; all other ranges come from the footer.
 pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeStats>> {
+    column_ranges_from_parquet_bytes_with_partition_stats(bytes, true)
+}
+
+pub(crate) fn column_ranges_from_parquet_bytes_with_partition_stats(
+    bytes: &[u8],
+    partition_stats_enabled: bool,
+) -> Result<Vec<ColumnRangeStats>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
         .map_err(|e| CoreError::Write(format!("Failed to open Parquet for column stats: {e}")))?;
     let schema = builder.schema().clone();
@@ -101,6 +108,7 @@ pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeS
             metadata.as_ref(),
             schema.as_ref(),
             &NanColumns::default(),
+            partition_stats_enabled,
         ));
     }
     let projection_mask = ProjectionMask::roots(builder.parquet_schema(), float_roots);
@@ -119,6 +127,7 @@ pub fn column_ranges_from_parquet_bytes(bytes: &[u8]) -> Result<Vec<ColumnRangeS
         metadata.as_ref(),
         schema.as_ref(),
         &nan_columns,
+        partition_stats_enabled,
     ))
 }
 
@@ -174,15 +183,23 @@ fn record_float_values<T: Array>(
     nan_columns: &mut NanColumns,
     is_nan: impl Fn(usize) -> bool,
 ) {
+    let mut has_nan = false;
+    let mut has_non_nan = false;
     for row in 0..values.len() {
         if !values.is_valid(row) {
             continue;
         }
         if is_nan(row) {
-            nan_columns.has_nan.insert(name.to_string());
+            has_nan = true;
         } else {
-            nan_columns.has_non_nan.insert(name.to_string());
+            has_non_nan = true;
         }
+    }
+    if has_nan {
+        nan_columns.has_nan.insert(name.to_string());
+    }
+    if has_non_nan {
+        nan_columns.has_non_nan.insert(name.to_string());
     }
 }
 
@@ -192,6 +209,7 @@ pub(crate) fn column_ranges_from_parquet_metadata(
     metadata: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     nan_columns: &NanColumns,
+    partition_stats_enabled: bool,
 ) -> Vec<ColumnRangeStats> {
     let type_by_name: HashMap<&str, &DataType> = schema
         .fields()
@@ -277,7 +295,9 @@ pub(crate) fn column_ranges_from_parquet_metadata(
     let mut out: Vec<ColumnRangeStats> = by_col
         .into_iter()
         .map(|(column_name, mut acc)| {
-            if nan_columns.contains_nan(&column_name) {
+            // For columns with NaN, use infinity as the max bound to avoid Spark
+            // skipping files unnecessarily. This strategy depends on partition_stats:
+            if partition_stats_enabled && nan_columns.contains_nan(&column_name) {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
                         acc.max = Some(ColumnStatValue::Float(f32::INFINITY));
@@ -288,7 +308,11 @@ pub(crate) fn column_ranges_from_parquet_metadata(
                     _ => {}
                 }
             }
-            if nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
+            // For all-NaN files, only set infinity bounds if partition_stats are enabled.
+            // With partition_stats index, the bounds are published and known bounds prevent pruning.
+            // Without partition_stats, skip the column stats record to let Spark read the file
+            // when querying that column, avoiding false negatives from infinity bounds.
+            if partition_stats_enabled && nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
                         acc.min = Some(ColumnStatValue::Float(f32::INFINITY));
@@ -1018,7 +1042,7 @@ mod tests {
             .build();
 
         let ranges =
-            column_ranges_from_parquet_metadata(&metadata, &schema, &NanColumns::default());
+            column_ranges_from_parquet_metadata(&metadata, &schema, &NanColumns::default(), true);
         let id = ranges.iter().find(|r| r.column_name == "id").unwrap();
         assert!(id.range_known);
         assert_eq!(id.min_value, Some(ColumnStatValue::Long(50)));
@@ -1471,6 +1495,7 @@ mod tests {
             builder.metadata().as_ref(),
             builder.schema().as_ref(),
             &nan_columns,
+            true,
         ));
     }
 

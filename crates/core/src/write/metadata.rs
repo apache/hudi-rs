@@ -1596,6 +1596,7 @@ pub(crate) async fn column_stats_updates_from_base_files<'a>(
                         &footer,
                         &schema,
                         &nan_columns,
+                        is_partition_stats_enabled(table),
                     )
                 }
             };
