@@ -886,8 +886,7 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    // Only the listings are independent. Keep just the matching paths and
-    // finish deleting their logs before removing the MDT instant files.
+    // Collect matching paths across all partitions before deleting any logs.
     let log_pattern = &format!("_{failed_ts}.log.");
     partitions.retain(|partition| partition != ".hoodie");
     let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
@@ -907,9 +906,10 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
             .collect::<Vec<_>>())
     })
     .await?;
-    for path in logs.into_iter().flatten() {
-        storage.delete_file(&path).await?;
-    }
+    // Keep the MDT instant files in place for retry if any log deletion fails.
+    storage
+        .delete_files(logs.into_iter().flatten().collect())
+        .await?;
     for name in mdt_instant_files {
         storage
             .delete_file(&format!("{mdt_timeline}/{name}"))
@@ -1024,11 +1024,13 @@ mod tests {
         ] {
             assert_eq!(relative_to_base(&base, path).unwrap(), relative);
         }
-        let spaced = url::Url::from_directory_path("/tmp/my t").unwrap();
-        assert_eq!(
-            relative_to_base(&spaced, "file:/tmp/my t/f.parquet").unwrap(),
-            "f.parquet"
-        );
+        let (spaced_dir, spaced_file) = if cfg!(windows) {
+            (r"C:\tmp\my t", "file:/C:/tmp/my t/f.parquet")
+        } else {
+            ("/tmp/my t", "file:/tmp/my t/f.parquet")
+        };
+        let spaced = url::Url::from_directory_path(spaced_dir).unwrap();
+        assert_eq!(relative_to_base(&spaced, spaced_file).unwrap(), "f.parquet");
         let s3 = url::Url::parse("s3://bucket/t").unwrap();
         assert!(relative_to_base(&s3, "s3a://other-bucket/t/f.parquet").is_err());
         assert!(relative_to_base(&s3, "s3a://bucket/t/f.parquet").is_ok());

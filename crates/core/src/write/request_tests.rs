@@ -586,7 +586,7 @@ async fn test_create_puts_metadata_partition_base_files_together() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_rollback_lists_metadata_partitions_together() {
+async fn test_rollback_batches_metadata_partition_listings_and_log_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let recording = record_all_storage_requests(DELAY);
     let storage = crate::storage::Storage::new_with_base_url(
@@ -606,9 +606,18 @@ async fn test_rollback_lists_metadata_partitions_together() {
     let instant = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
     storage.put_file(instant, vec![1]).await.unwrap();
 
+    // Count streams before the recorder splits them into individual deletes.
+    let (store, counts) =
+        crate::storage::counting::CountingObjectStore::new(storage.object_store.clone());
+    let storage = crate::storage::Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        store,
+        storage.hudi_configs.clone(),
+    );
     super::rollback::rollback_orphan_mdt_writes(&storage, "123")
         .await
         .unwrap();
+    assert_eq!(counts.delete_streams(), 2); // One log batch, then the instant.
 
     let lists: Vec<_> = partitions
         .iter()
@@ -625,10 +634,59 @@ async fn test_rollback_lists_metadata_partitions_together() {
     assert_eq!(deletes.len(), partitions.len() + 1);
     let (instant_delete, logs) = deletes.split_last().unwrap();
     assert!(instant_delete.path.ends_with(instant));
+    assert_eq!(serial_round_trips(logs), 1, "{logs:?}");
     let listings_done = lists.iter().map(|r| r.end).max().unwrap();
     assert!(logs.iter().all(|r| r.start >= listings_done), "{deletes:?}");
     let logs_done = logs.iter().map(|r| r.end).max().unwrap();
     assert!(instant_delete.start >= logs_done, "{deletes:?}");
+}
+
+#[tokio::test]
+async fn test_rollback_metadata_log_delete_failure_preserves_instant_for_retry() {
+    use crate::storage::{Storage, fault::DeleteFails};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage =
+        Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let a = ".hoodie/metadata/files/.a_123.log.1_0-0-0";
+    let b = ".hoodie/metadata/files/.b_123.log.1_0-0-0";
+    let inflight = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.inflight";
+    let requested = ".hoodie/metadata/.hoodie/timeline/123.deltacommit.requested";
+    for path in [a, b, inflight, requested] {
+        storage.put_file(path, vec![1]).await.unwrap();
+    }
+    // Listing order varies. Fail the first log so a fail-fast loop would leave both.
+    static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let failing = Storage::new_with_object_store(
+        storage.base_url.as_ref().clone(),
+        Arc::new(DeleteFails(storage.object_store.clone(), |path| {
+            path.contains("_123.log.") && FAILED.get_or_init(|| path.to_owned()) == path
+        })),
+        storage.hudi_configs.clone(),
+    );
+    assert!(
+        super::rollback::rollback_orphan_mdt_writes(&failing, "123")
+            .await
+            .is_err()
+    );
+    let failed = FAILED.get().unwrap();
+    for path in [a, b] {
+        assert_eq!(
+            storage.exists(path).await.unwrap(),
+            failed.ends_with(path),
+            "{path}"
+        );
+    }
+    for path in [inflight, requested] {
+        assert!(storage.exists(path).await.unwrap(), "{path}");
+    }
+
+    super::rollback::rollback_orphan_mdt_writes(&storage, "123")
+        .await
+        .unwrap();
+    for path in [a, b, inflight, requested] {
+        assert!(!storage.exists(path).await.unwrap(), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -1549,9 +1607,11 @@ async fn test_pending_clustering_plan_requests() {
     for mor in [false, true] {
         let mut profiles = Vec::new();
         for planned in [false, true] {
+            // Keep the fresh copy alive for the whole run: the setup closure
+            // returns only the table, and the upsert below still reads files.
+            let path = hudi_test::pending_clustering_table_fresh(mor);
             let ((), requests) = requests_on(
                 async |_| {
-                    let path = hudi_test::pending_clustering_table_fresh(mor);
                     // A table opens on its timeline listing only when a
                     // timeline file is stamped in a later second than
                     // `hoodie.properties`; extraction usually stamps both in
@@ -1578,7 +1638,7 @@ async fn test_pending_clustering_plan_requests() {
                             }
                         }
                     }
-                    Table::new(path.to_str().unwrap()).await.unwrap()
+                    Table::new(path.as_str()).await.unwrap()
                 },
                 async |table| {
                     let schema = Arc::new(Schema::new(vec![
