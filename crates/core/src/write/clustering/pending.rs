@@ -25,8 +25,16 @@
 //! the clustering rewrites each group from the file slice its plan names, so
 //! anything written to the group after the plan would be dropped.
 //!
-//! The plans are those of the timeline a write listed when it started. A
-//! clustering another writer schedules while the write runs is not seen.
+//! A write checks the plans of the timeline it listed when it started, and
+//! again under the completion lock when this process scheduled, started or
+//! completed a clustering since, whichever process stored its plan: then it is
+//! also refused for a group a replacecommit completed since retired. A write
+//! that completes after another process stored a plan but before this process
+//! starts running it is not re-checked, and the run then drops its update. A plan
+//! another process stores and runs while the write runs is not seen. Both are
+//! as in Java, whose single-writer commit runs no conflict check and
+//! whose `SparkRejectUpdateStrategy` checks only when the write starts;
+//! catching it takes a multi-writer concurrency mode, not yet implemented.
 
 use std::collections::HashMap;
 
@@ -34,6 +42,7 @@ use crate::Result;
 use crate::error::CoreError;
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::table::Table;
+use crate::timeline::instant::Action;
 
 /// File groups in pending clustering, by (partition path, file id), with the
 /// clustering instant that plans each.
@@ -47,13 +56,41 @@ impl PendingClustering {
     /// Free when none is pending; otherwise one read per plan. A plan that
     /// cannot be read refuses the write, which cannot tell what it covers.
     pub(crate) async fn of_listed(table: &Table) -> Result<Self> {
+        Self::read(table, &table.timeline.listed.pending_clusterings).await
+    }
+
+    /// [`Self::of_listed`] for the clusterings pending in `files`, a listing
+    /// of the timeline directory taken now, such as under the table lock.
+    pub(crate) async fn of_timeline_files(
+        table: &Table,
+        files: &[crate::storage::file_metadata::FileMetadata],
+    ) -> Result<Self> {
+        let instants: Vec<String> = crate::write::rollback::timeline_listing(files)
+            .pending
+            .into_iter()
+            .filter(|pending| pending.action == Action::Clustering.as_ref())
+            .map(|pending| pending.timestamp)
+            .collect();
+        Self::read(table, &instants).await
+    }
+
+    async fn read(table: &Table, instants: &[String]) -> Result<Self> {
         let mut planned = HashMap::new();
         let timeline_dir = crate::write::append::timeline_dir(table);
-        for instant in &table.timeline.listed.pending_clusterings {
+        for instant in instants {
             let path = format!("{timeline_dir}/{instant}.clustering.requested");
+            // As Java's `ClusteringUtils#getClusteringPlan` reads it: an empty
+            // requested file, or one of another operation type, holds no plan.
             let groups = async {
                 let bytes = table.file_system_view.storage.get_file_data(&path).await?;
-                HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes)?.clustering_file_groups()
+                if bytes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes)?;
+                if !metadata.is_clustering() {
+                    return Ok(Vec::new());
+                }
+                metadata.clustering_file_groups()
             }
             .await
             .map_err(|e| {

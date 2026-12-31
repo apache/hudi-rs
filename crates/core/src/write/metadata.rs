@@ -43,6 +43,7 @@ use crate::metadata::table::records::{
     FilesPartitionRecord, MetadataPartitionType, MetadataRecordType,
 };
 use crate::storage::Storage;
+use crate::storage::error::StorageError;
 use crate::table::{ReadOptions, Table};
 use crate::timeline::instant::{Action, Instant, State};
 use crate::timeline::selector::InstantRange;
@@ -418,15 +419,163 @@ async fn bootstrap_empty_hfile_partition(
     .await
 }
 
+/// How a metadata table log file of a write is stored. Its name holds the
+/// write's instant alone, so two runners of one table service instant name
+/// their logs alike.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum LogPut<'a> {
+    /// Store it whatever is there, as a data write does.
+    #[default]
+    Overwrite,
+    /// Refuse it when the log exists: a table service runner another one
+    /// overtook must not replace that runner's log. The logs stored are
+    /// recorded, so a write refused for one log removes the others it stored,
+    /// which the other runner's delta commit would otherwise take in.
+    CreateOnly(&'a std::sync::Mutex<Vec<CreatedLog>>),
+}
+
+/// A log a [`LogPut::CreateOnly`] put stored, with a digest of its bytes.
+/// A refused runner removes it only while no other runner holds the instant
+/// (see `table_service::remove_refused_metadata_logs`), and only while it
+/// still holds these bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct CreatedLog {
+    pub(crate) path: String,
+    digest: u64,
+}
+
+fn log_digest(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Remove `logs`, each only while it still holds the bytes this runner
+/// stored. The digest alone cannot tell this runner's log from another
+/// runner's with the same bytes, as two runners' partition stats logs often
+/// are, so the caller first makes sure no other runner holds the instant.
+pub(crate) async fn remove_created_logs(storage: &Storage, logs: &[CreatedLog]) {
+    for log in logs {
+        let ours = match storage.get_file_data(&log.path).await {
+            Ok(bytes) => log_digest(&bytes) == log.digest,
+            Err(_) => false,
+        };
+        if ours {
+            let _ = storage.delete_file(&log.path).await;
+        }
+    }
+}
+
+/// The paths, from the metadata table's base, that the write stats of
+/// `instant`'s completed metadata delta commit name, or `None` while it has
+/// none completed.
+pub(crate) async fn committed_metadata_paths(
+    storage: &Storage,
+    instant: &str,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    let timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    let files = match storage.list_files(Some(&timeline)).await {
+        Ok(files) => files,
+        Err(StorageError::ObjectStoreError(object_store::Error::NotFound { .. })) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(completed) = files.into_iter().find(|file| {
+        file.name.starts_with(&format!("{instant}_")) && file.name.ends_with(".deltacommit")
+    }) else {
+        return Ok(None);
+    };
+    let metadata = HoodieCommitMetadata::from_avro_bytes(
+        &storage
+            .get_file_data(&format!("{timeline}/{}", completed.name))
+            .await?,
+    )?;
+    Ok(Some(
+        metadata
+            .partition_to_write_stats
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+            .filter_map(|stat| stat.path)
+            .collect(),
+    ))
+}
+
+/// Remove those of `logs` that `instant`'s completed metadata delta commit
+/// does not name, each only while it still holds the bytes this runner
+/// stored: a runner refused after another completed the instant may have
+/// stored a log in a file group that runner never wrote, which the completed
+/// instant would otherwise hand to readers. A log the commit names is the
+/// completing runner's, whatever its bytes. Without a completed delta commit
+/// nothing is removed: a runner holding the instant may still name any of
+/// them, and removes at its completion what it does not
+/// ([`crate::write::rollback::remove_unnamed_metadata_logs`]).
+pub(crate) async fn remove_uncommitted_created_logs(
+    storage: &Storage,
+    instant: &str,
+    logs: &[CreatedLog],
+) -> Result<()> {
+    let Some(named) = committed_metadata_paths(storage, instant).await? else {
+        return Ok(());
+    };
+    let uncommitted: Vec<CreatedLog> = logs
+        .iter()
+        .filter(|log| {
+            let relative = log
+                .path
+                .strip_prefix(&format!("{METADATA_BASE}/"))
+                .unwrap_or(&log.path);
+            !named.contains(relative)
+        })
+        .cloned()
+        .collect();
+    remove_created_logs(storage, &uncommitted).await;
+    Ok(())
+}
+
+async fn put_log(storage: &Storage, path: &str, block: Vec<u8>, mode: LogPut<'_>) -> Result<()> {
+    match mode {
+        LogPut::Overwrite => Ok(storage.put_file(path, block).await?),
+        LogPut::CreateOnly(created) => {
+            let digest = log_digest(&block);
+            match storage.put_file_if_absent(path, block).await {
+                Ok(()) => {}
+                // A log with these very bytes, which a refused runner of the
+                // instant left, is the log this runner would store: it is
+                // taken as stored rather than refusing the instant.
+                Err(StorageError::AlreadyExists(..))
+                    if storage
+                        .get_file_data(path)
+                        .await
+                        .is_ok_and(|existing| log_digest(&existing) == digest) => {}
+                Err(error) => return Err(crate::write::instant_conflict(error)),
+            }
+            created
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(CreatedLog {
+                    path: path.to_string(),
+                    digest,
+                });
+            Ok(())
+        }
+    }
+}
+
 /// Apply file additions and deletions to the metadata table files partition.
 ///
 /// Returns the `files` partition write stats for the caller's single MDT
 /// deltacommit (see [`write_metadata_commit`]).
-pub async fn update_files_partition_entries(
+///
+/// `mode` is how its log is stored.
+pub(crate) async fn update_files_partition_entries(
     data_storage: &Storage,
     instant: &str,
     files: &[(String, String, i64, bool)],
     codec: CompressionCodec,
+    mode: LogPut<'_>,
 ) -> Result<Vec<HoodieWriteStat>> {
     let mut by_partition: BTreeMap<String, Vec<FilesMetadataEntry>> = BTreeMap::new();
     for (partition, file_name, size, is_deleted) in files {
@@ -482,9 +631,13 @@ pub async fn update_files_partition_entries(
     let log_name = format!(".{FILES_FILE_ID}_{instant}.log.1_0-0-0");
     let log_rel = format!("files/{log_name}");
     let log_size = block.len() as i64;
-    data_storage
-        .put_file(&format!("{METADATA_BASE}/{log_rel}"), block)
-        .await?;
+    put_log(
+        data_storage,
+        &format!("{METADATA_BASE}/{log_rel}"),
+        block,
+        mode,
+    )
+    .await?;
     Ok(vec![HoodieWriteStat {
         file_id: Some(FILES_FILE_ID.to_string()),
         path: Some(log_rel),
@@ -518,6 +671,7 @@ pub(crate) struct RecordIndexInserts {
 /// `num_groups` shards, the partition's shard modulus. At most
 /// `max_parallelism` tasks route keys, and at most `max_parallelism` shards
 /// are built at once.
+#[cfg(test)]
 pub async fn update_record_index(
     data_storage: &Storage,
     instant: &str,
@@ -560,6 +714,59 @@ pub(crate) async fn update_record_index_behind(
     max_parallelism: usize,
     codec: CompressionCodec,
     gate: Option<RecordIndexGate>,
+) -> Result<Vec<HoodieWriteStat>> {
+    put_record_index(
+        data_storage,
+        instant,
+        entries,
+        inserts,
+        num_groups,
+        max_parallelism,
+        codec,
+        gate,
+        LogPut::Overwrite,
+    )
+    .await
+}
+
+/// [`update_record_index`] with its logs stored as `log_put` says, for a
+/// table service whose logs another runner of the instant may have stored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_record_index_with(
+    data_storage: &Storage,
+    instant: &str,
+    entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    max_parallelism: usize,
+    codec: CompressionCodec,
+    log_put: LogPut<'_>,
+) -> Result<Vec<HoodieWriteStat>> {
+    put_record_index(
+        data_storage,
+        instant,
+        entries,
+        inserts,
+        num_groups,
+        max_parallelism,
+        codec,
+        None,
+        log_put,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_record_index(
+    data_storage: &Storage,
+    instant: &str,
+    entries: Vec<RecordIndexEntry>,
+    inserts: Vec<RecordIndexInserts>,
+    num_groups: usize,
+    max_parallelism: usize,
+    codec: CompressionCodec,
+    gate: Option<RecordIndexGate>,
+    log_put: LogPut<'_>,
 ) -> Result<Vec<HoodieWriteStat>> {
     if entries.is_empty() && inserts.is_empty() {
         return Ok(Vec::new());
@@ -683,9 +890,13 @@ pub(crate) async fn update_record_index_behind(
                 let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
                 let log_rel = format!("record_index/{log_name}");
                 let log_size = log_bytes.len() as i64;
-                data_storage
-                    .put_file(&format!("{METADATA_BASE}/{log_rel}"), log_bytes)
-                    .await?;
+                put_log(
+                    data_storage,
+                    &format!("{METADATA_BASE}/{log_rel}"),
+                    log_bytes,
+                    log_put,
+                )
+                .await?;
                 Ok(Some(HoodieWriteStat {
                     file_id: Some(file_id),
                     path: Some(log_rel),
@@ -1609,7 +1820,10 @@ fn indexed_columns_for_write(
 /// Returns per-MDT-partition write stats for the caller's single MDT
 /// deltacommit (see [`write_metadata_commit`]), and the index definitions
 /// update the caller puts.
-pub async fn update_column_stats_partitions(
+///
+/// `mode` is how its logs are stored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_column_stats_partitions(
     table: &Table,
     instant: &str,
     updates: &[StatsFileUpdate],
@@ -1617,6 +1831,7 @@ pub async fn update_column_stats_partitions(
     replaced_files: &[String],
     tight_partition_stats: bool,
     codec: CompressionCodec,
+    mode: LogPut<'_>,
 ) -> Result<(
     HashMap<String, Vec<HoodieWriteStat>>,
     Option<IndexDefinitionsUpdate>,
@@ -1691,6 +1906,7 @@ pub async fn update_column_stats_partitions(
             true,
             stats_version,
             codec,
+            mode,
         )
         .await
         .map(Some)
@@ -1722,6 +1938,7 @@ pub async fn update_column_stats_partitions(
             false,
             stats_version,
             codec,
+            mode,
         )
         .await
         .map(Some)
@@ -2694,6 +2911,7 @@ async fn write_stats_log_blocks(
     is_column_stats: bool,
     version: StatsIndexVersion,
     codec: CompressionCodec,
+    mode: LogPut<'_>,
 ) -> Result<Vec<HoodieWriteStat>> {
     let data_storage = table.file_system_view.storage.as_ref();
     let partition_name = partition.partition_name();
@@ -2733,9 +2951,13 @@ async fn write_stats_log_blocks(
         let log_name = format!(".{file_id}_{instant}.log.1_0-0-0");
         let log_rel = format!("{partition_name}/{log_name}");
         let log_size = block.len() as i64;
-        data_storage
-            .put_file(&format!("{METADATA_BASE}/{log_rel}"), block)
-            .await?;
+        put_log(
+            data_storage,
+            &format!("{METADATA_BASE}/{log_rel}"),
+            block,
+            mode,
+        )
+        .await?;
         Ok(HoodieWriteStat {
             file_id: Some(file_id),
             path: Some(log_rel),
@@ -2911,6 +3133,45 @@ pub fn epoch_millis_to_instant_in(millis: i64, timezone: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A create-if-absent log put that finds a log with the very bytes it
+    /// would store takes it as stored, and records it; one with other bytes is
+    /// refused and recorded as nothing.
+    #[tokio::test]
+    async fn test_create_only_log_put_takes_a_log_with_its_bytes_as_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Storage::new_with_base_url(url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+        let created = std::sync::Mutex::new(Vec::new());
+        let path = ".hoodie/metadata/partition_stats/.partition-stats-0000-0_1.log.1_0-0-0";
+        storage.put_file(path, b"same".to_vec()).await.unwrap();
+        put_log(
+            &storage,
+            path,
+            b"same".to_vec(),
+            LogPut::CreateOnly(&created),
+        )
+        .await
+        .unwrap();
+        let error = put_log(
+            &storage,
+            path,
+            b"other".to_vec(),
+            LogPut::CreateOnly(&created),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let created = created.into_inner().unwrap();
+        assert_eq!(
+            created
+                .iter()
+                .map(|log| log.path.as_str())
+                .collect::<Vec<_>>(),
+            [path]
+        );
+        assert_eq!(storage.get_file_data(path).await.unwrap().as_ref(), b"same");
+    }
     use super::*;
     use crate::hfile::HFileWriter;
     use crate::metadata::table::encode::encode_record_index_entry;

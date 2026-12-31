@@ -116,8 +116,8 @@ vendored_schema!(
     "HoodieCommitMetadata.avsc",
     "HoodieCommitMetadata"
 );
-// clusteringPlan is inlined as an empty stub record: our writers never populate
-// it (null branch), and Avro union resolution only inspects the branch in use.
+// HoodieClusteringPlan and the records it nests are inlined (Java keeps each in
+// its own avsc file).
 vendored_schema!(
     hoodie_requested_replace_metadata_schema,
     "HoodieRequestedReplaceMetadata.avsc",

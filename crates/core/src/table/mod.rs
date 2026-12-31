@@ -40,7 +40,10 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::config::table::READABLE_TABLE_VERSIONS;
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, ClusteringOptions, ClusteringResult, CompactionOptions, CompactionResult,
+    Savepoint, UpsertOptions, WriteResult,
+};
 pub use builder::read_table_version;
 pub use history::HistoryEntry;
 pub use validation::is_table_version_readable;
@@ -137,6 +140,9 @@ pub struct Table {
     /// [`crate::write::lock::completed_write_count`] as read before the
     /// timeline listing of the write under way, or `None` outside a write.
     pub(crate) completed_writes_before_listing: Option<u64>,
+    /// [`crate::write::lock::scheduled_clustering_count`] as read before the
+    /// timeline listing of the write under way, or `None` outside a write.
+    pub(crate) scheduled_clusterings_before_listing: Option<u64>,
     /// The [`WriteScope`] of the write verb running on this handle, if any.
     write_scope: std::sync::Weak<()>,
     /// What staged commits on this handle have learned of committed file IDs.
@@ -224,6 +230,7 @@ impl Clone for Table {
             cached_metadata_snapshot: self.cached_metadata_snapshot.clone(),
             cached_metadata_partition_files: self.cached_metadata_partition_files.clone(),
             completed_writes_before_listing: self.completed_writes_before_listing,
+            scheduled_clusterings_before_listing: self.scheduled_clusterings_before_listing,
             write_scope: self.write_scope.clone(),
             committed_file_ids: self.committed_file_ids.clone(),
             heartbeats: self.heartbeats.clone(),
@@ -605,6 +612,21 @@ impl Table {
         (self.write_scope.strong_count() > 0).then(|| self.write_scope.clone())
     }
 
+    /// Fail unless the table service running on this handle still holds its
+    /// `instant`; see [`crate::write::heartbeat::HeartbeatClient::ensure_held`].
+    pub(crate) fn ensure_holds(&self, instant: &str) -> Result<()> {
+        self.heartbeats
+            .ensure_held(instant, self.current_write_scope().as_ref())
+    }
+
+    /// [`crate::write::heartbeat::HeartbeatClient::stop_if_unexpired`] for the
+    /// table service running on this handle.
+    pub(crate) async fn stop_holding(&self, instant: &str) {
+        self.heartbeats
+            .stop_if_unexpired(instant, self.current_write_scope().as_ref())
+            .await;
+    }
+
     /// Run `f` on the reads of the write in progress, or return `None` when
     /// no write is in progress, including one whose verb was dropped.
     fn with_write_reads<R>(&self, f: impl FnOnce(&mut WriteReads) -> R) -> Option<R> {
@@ -738,6 +760,10 @@ impl Table {
             crate::write::lock::completed_write_count(self)
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
+        self.scheduled_clusterings_before_listing = Some(
+            crate::write::lock::scheduled_clustering_count(self)
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
         // What a read cached, or a failed write left, does not serve this
         // write; what the checks below open and list does.
         self.clear_read_caches_for_write();
@@ -825,12 +851,31 @@ impl Table {
     /// a write of this process, whose pending instant is live rather than
     /// crashed; the write's own eager rollback skips compactions the same way.
     pub(crate) async fn reload_timeline_for_compaction(&mut self) -> Result<()> {
-        self.clear_read_caches();
-        self.validate_for_write(async { Ok(()) }).await?;
-        self.completed_writes_before_listing = None;
+        self.validate_for_table_service().await?;
         crate::write::rollback::rollback_pending_compactions(self).await?;
         self.timeline.reload_completed_commits().await?;
         self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// [`Self::reload_timeline_for_write`] for a clustering, which rolls back
+    /// nothing here: like a compaction it may run alongside a write of this
+    /// process, and a pending compaction is another verb's, whose file groups
+    /// the clustering's plan leaves out.
+    pub(crate) async fn reload_timeline_for_clustering(&mut self) -> Result<()> {
+        self.validate_for_table_service().await?;
+        self.timeline.reload_completed_commits().await?;
+        self.clear_read_caches_for_write();
+        Ok(())
+    }
+
+    /// The checks of [`Self::validate_for_write`] for a table service, whose
+    /// completion is not checked against the counts a write takes as it lists.
+    async fn validate_for_table_service(&mut self) -> Result<()> {
+        self.clear_read_caches();
+        self.validate_for_write(async { Ok(()) }).await?;
+        self.completed_writes_before_listing = None;
+        self.scheduled_clusterings_before_listing = None;
         Ok(())
     }
 
@@ -1227,6 +1272,96 @@ impl Table {
     pub async fn compact(&mut self) -> Result<CompactionResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::compact_table(self)).await;
+        self.end_write(result).await
+    }
+
+    /// Schedule a clustering (experimental): plan it as
+    /// [`Self::plan_clustering`] does, under the table lock, and store the plan
+    /// in a `.clustering.requested` instant for any engine to run. Returns the
+    /// instant time, or `None` when nothing is to be clustered and no instant
+    /// is written (Java `scheduleClustering`).
+    ///
+    /// While the clustering is pending, a write that updates, deletes from or
+    /// replaces a file group its plan reads is refused, as in Java.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::plan_clustering`], [`CoreError::Unsupported`] on a table version this crate does not
+    /// write (version 6 included), on a table that does not populate meta
+    /// fields, while the table holds a bootstrap skeleton, and on a merge-on-read
+    /// table when `hoodie.read.file.group.reader.version` is `1`, and
+    /// [`CoreError::WriteConflict`] when another writer took the instant time.
+    pub async fn schedule_clustering(
+        &mut self,
+        options: &ClusteringOptions,
+    ) -> Result<Option<String>> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::schedule_clustering(self, options)).await;
+        self.end_write(result).await
+    }
+
+    /// Cluster the table (experimental), as Java's table service client
+    /// clusters inline: run every pending clustering, oldest first, then
+    /// schedule one with [`Self::schedule_clustering`] and run it. The options
+    /// choose what is scheduled; a pending clustering runs as it was planned.
+    /// A pending
+    /// clustering whose heartbeat is live is running in another handle or
+    /// process and is left to it, and one this build cannot run stays pending.
+    /// As with Java's default conflict resolution strategy, a clustering is not
+    /// checked against commits that completed since it was planned: writers
+    /// into its file groups are refused instead.
+    ///
+    /// [`ClusteringOptions::max_input_bytes`] limits what all of them read
+    /// between them. A pending clustering over what is left of it stays
+    /// pending, with a warning. Groups of small files that do not fit are left
+    /// to the next call. Without `partitions` and sort columns, repeated calls
+    /// come to an end; with either, each call may rewrite the same files again.
+    ///
+    /// Each planned group of small file groups is rewritten into the plan's
+    /// number of new file groups, sorted by the plan's sort columns, and the
+    /// instant completes as a `replacecommit` that replaces the planned file
+    /// groups.
+    ///
+    /// Rows keep their `_hoodie_commit_time`, so incremental reads see no new
+    /// rows from a clustering. Returns the result of the latest clustering it
+    /// completed, whose `requested_time` is `None` when it completed none.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::schedule_clustering`], and of a clustering that
+    /// fails as it runs. A clustering completed before stays completed, and is
+    /// named in a warning.
+    pub async fn cluster(&mut self, options: &ClusteringOptions) -> Result<ClusteringResult> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::cluster_table(self, options)).await;
+        self.end_write(result).await
+    }
+
+    /// Run the pending clustering `instant` from its plan (experimental),
+    /// whichever engine scheduled it, and complete it as a `replacecommit`
+    /// (Java `cluster(instant)`). A clustering a crash left inflight is first
+    /// rolled back by a rollback instant and reverted to requested, keeping
+    /// its plan. `max_input_bytes` is the most bytes of base and log files, as
+    /// stored, that the plan may read; `None` sets no limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CoreError::InvalidValue`] when `instant` is not a pending
+    /// clustering, with [`CoreError::WriteConflict`] when its heartbeat is
+    /// live, as it is while another handle or process runs it. Fails with
+    /// [`CoreError::Unsupported`] as [`Self::schedule_clustering`] does, and,
+    /// before the instant moves to inflight, for a plan of another execution
+    /// strategy, over a bootstrap file, or with a sort column that is nested,
+    /// not a column or ambiguous; with [`CoreError::InvalidValue`] for a plan
+    /// that reads more than `max_input_bytes`; and with [`CoreError::FileGroup`] for a plan naming a file gone
+    /// from storage.
+    pub async fn run_clustering(
+        &mut self,
+        instant: &str,
+        max_input_bytes: Option<u64>,
+    ) -> Result<ClusteringResult> {
+        let _scope = self.begin_write_scope();
+        let result = boxed(crate::write::run_clustering(self, instant, max_input_bytes)).await;
         self.end_write(result).await
     }
 
@@ -2509,14 +2644,18 @@ impl Table {
     /// a read skip log files or return them unmerged must not decide which rows a
     /// write keeps.
     pub(crate) async fn create_file_group_reader_for_write(&self) -> Result<FileGroupReader> {
-        let options = ReadOptions::new()
-            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
-            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine");
         self.create_file_group_reader_with_options(
-            Some(&options),
+            Some(&Self::read_options_for_write()),
             std::iter::empty::<(&str, String)>(),
         )
         .await
+    }
+
+    /// The options of [`Self::create_file_group_reader_for_write`].
+    pub(crate) fn read_options_for_write() -> ReadOptions {
+        ReadOptions::new()
+            .with_hudi_option(HudiReadConfig::UseReadOptimizedMode.as_ref(), "false")
+            .with_hudi_option(CONFIG_MERGE_TYPE, "payload_combine")
     }
 
     /// Carry this table's per-read state onto a freshly built reader.
@@ -3582,9 +3721,8 @@ impl Table {
     /// instant started wrote or replaced a file group it replaces. On a COW
     /// table, a file group such a commit, other than a replacecommit, created
     /// is not replaced and survives; on a MOR table it conflicts, so roll the
-    /// instant back and start again. A replacecommit, or a commit that merges
-    /// into a base file or appends a log, fails while any clustering is
-    /// pending.
+    /// instant back and start again. A commit fails when a pending clustering
+    /// plans a file group it replaces, merges into or appends a log to.
     ///
     /// A refusal caused by another writer is a
     /// [`CoreError::WriteConflict`](crate::error::CoreError::WriteConflict),

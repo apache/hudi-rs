@@ -45,6 +45,7 @@ from hudi._dataset import HudiDataset
 from hudi._internal import (
     READABLE_TABLE_VERSIONS,
     HudiAppendHandle,
+    HudiClusteringResult,
     HudiCompactionResult,
     HudiCoreError,
     HudiCreateHandle,
@@ -76,6 +77,7 @@ from hudi.table.builder import HudiTableBuilder
 __all__ = [
     "READABLE_TABLE_VERSIONS",
     "HudiAppendHandle",
+    "HudiClusteringResult",
     "HudiCompactionResult",
     "HudiCoreError",
     "HudiCreateHandle",

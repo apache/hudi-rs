@@ -518,6 +518,19 @@ pub(super) fn restamp_matched_rows(
     mask: &BooleanArray,
     instant: &str,
 ) -> Result<RecordBatch> {
+    restamp_matched_rows_of_task(batch, mask, instant, 0, 0)
+}
+
+/// [`restamp_matched_rows`] with sequence numbers of the write task
+/// `partition_id`, `{instant}_{partition_id}_{n}`, as each Spark task numbers
+/// the records it writes; `first_row` is the first row's `n`.
+pub(super) fn restamp_matched_rows_of_task(
+    batch: &RecordBatch,
+    mask: &BooleanArray,
+    instant: &str,
+    partition_id: u32,
+    first_row: usize,
+) -> Result<RecordBatch> {
     let schema = batch.schema();
     let (Some((ct_idx, _)), Some((sq_idx, _))) = (
         schema.column_with_name(MetaField::CommitTime.as_ref()),
@@ -531,8 +544,8 @@ pub(super) fn restamp_matched_rows(
     )?);
     let new_sq: ArrayRef = std::sync::Arc::new(crate::write::append::commit_seqnos(
         instant,
-        0,
-        0,
+        partition_id,
+        first_row,
         batch.num_rows(),
     ));
     let mut columns = batch.columns().to_vec();

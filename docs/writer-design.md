@@ -46,6 +46,11 @@ design as implemented in `crates/core/src/write/`.
   locking.
 - Merge-on-read compaction (experimental), on demand or triggered after delta
   commits, and inline compaction of the metadata table (§5.1).
+- Clustering (experimental), on demand: Java's clustering plan, scheduled as a
+  `.clustering.requested` instant and run, with any clustering another engine
+  left pending, to a Java-shaped `.replacecommit` and metadata table update.
+  What a call reads is limited (100 GiB by default), and the groups rewritten
+  at once read at most 2 GiB between them; a larger group runs alone.
 - DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
   table provider, which run `append` and `overwrite`.
 
@@ -53,10 +58,10 @@ design as implemented in `crates/core/src/write/`.
 
 - Write bindings for C++ (the read path covers it; Python has the full write
   API).
-- Clustering and cleaning as *drivers* (hudi-rs interoperates with Spark-run
-  clustering and cleaning, but does not schedule or execute them natively);
-  log compaction; compaction strategies other than "every file slice with log
-  files"; metadata table timeline archival.
+- Cleaning as a *driver* (hudi-rs interoperates with Spark-run cleaning, but
+  does not schedule or execute it natively); clustering strategies other than
+  Java's default; log compaction; compaction strategies other than "every file
+  slice with log files"; metadata table timeline archival.
 - Multi-writer concurrency control beyond in-process locking; bootstrap
   tables; CDC-format writes; `delete_partition`.
 
@@ -203,9 +208,21 @@ rolls back no failed write: it passes over pending writes whose heartbeats it
 found missing or expired, and the other open instants of its own `Table`
 handle, and counts a completed write only at its own instant time
 (`writer-spec.md`, Commit).
-It does not cover table services: a compaction of the table, or of its
-metadata table, keeps no heartbeat and makes no post-fence check, so one run
-by another process can still race a write. A writer killed without cleanup
+Table services make no post-fence check, so one run by another process can
+still race a write, or share its instant time with another action's instant,
+and a compaction of the metadata table keeps no heartbeat.
+A compaction or clustering of the table keeps one, and is refused at completion
+once it expired. A clustering keeps its plan, so another runner can take an
+expired one over at the same instant. Claims, reverts and completions run
+under the table lock and read the heartbeat there, a revert again right before
+it deletes files. The lock spans one process: a runner that stalls past its
+expiry between that read and what follows can still delete, or complete over,
+what a runner in another process stored. A clustering removes, before it
+completes, any base file of its instant it does not commit, and fails if it
+cannot; a runner reads its heartbeat before each file it puts. A put already
+under way when a runner is overtaken and then killed can still land after the
+instant completed: with the metadata table off, readers then return its rows
+twice until the file is deleted by hand. A writer killed without cleanup
 leaves a heartbeat that blocks other writers until it expires. Writers that
 keep no heartbeat (Java in `EAGER` mode, older hudi-rs) are still rolled back
 by, and still roll back, the writers that do.
@@ -244,7 +261,8 @@ its unmerged log blocks (§5.1).
 - Markers use the timeline-server-based **format** without a server (single
   node): `.hoodie/.temp/{instant}/MARKERS{N}` files listing
   `{partition}/{file}.marker.{CREATE|MERGE}` entries, written before any data
-  file.
+  file. `N` is 0, except that each attempt at a clustering takes a number of
+  its own, so a runner another one overtook leaves that one's markers alone.
 - Failed writes are rolled back **eagerly** on the next table load for write.
   A pending write is failed when its heartbeat (§3.2) is missing or expired,
   checked against a second listing, since a write that completed meanwhile has
@@ -308,12 +326,25 @@ blocks of an instant that is active on neither timeline (§3.3).
   instant (Java's default `SparkRejectUpdateStrategy`). The planned group is
   never written; a copy-on-write update or delete by filter learns which
   groups match only as it merges them, so it removes what it wrote to other
-  groups before it fails, and a refused write leaves no instant behind. New inserts skip it when packing small files
+  groups before it fails, and a write refused as it plans leaves no instant
+  behind. New inserts skip it when packing small files
   (`UpsertPartitioner#filterSmallFilesInClustering`), and compaction leaves it
   out (`BaseHoodieCompactionPlanGenerator`). The plans are those of the
-  timeline the write listed when it started: a clustering another writer
-  schedules while the write runs is a concurrent writer, which this check does
-  not cover. Staged commits keep the stricter check of the writer spec.
+  timeline the write listed when it started. When this process scheduled,
+  started or completed a clustering since, whichever process stored its
+  plan, the write checks again under the completion lock: a write into a
+  group a pending plan reads, or that a replacecommit completed since
+  retired, is refused there as a conflicting write, removes its data files
+  and metadata table logs, and leaves its pending instant for the next
+  write's rollback. A clustering another process schedules and runs while
+  the write runs is seen only when the write starts, as in Java, whose
+  single-writer commit runs no conflict check; catching it takes a
+  multi-writer concurrency mode, not yet implemented. Likewise, a write that
+  completes after another process stored a plan but before this process
+  starts running it is not re-checked, and the run then drops its update, as Java's
+  single-writer clustering does.
+  A staged commit checks its file groups against the pending plans under both
+  of its locks (see the writer spec).
 - An upsert whose partition value differs from the indexed location moves
   the record: it is deleted from the old partition and inserted into the new
   one, with either index. Tagging is always global: Java's default index

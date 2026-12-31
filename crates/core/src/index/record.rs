@@ -1458,6 +1458,7 @@ mod tests {
                     false,
                 )],
                 crate::write::metadata::metadata_hfile_codec_for(&writer).unwrap(),
+                crate::write::metadata::LogPut::Overwrite,
             )
             .await
             .unwrap();

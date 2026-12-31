@@ -1204,6 +1204,45 @@ class HudiTable:
                 ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
+    def plan_compaction(
+        self,
+        *,
+        partitions: Optional[List[str]] = None,
+        min_log_files: Optional[int] = None,
+        min_log_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = None,
+    ) -> Optional[str]:
+        """
+        Return the compaction plan of this merge-on-read table now, as JSON,
+        without writing it; ``None`` when there is nothing to compact, or on a table
+        below version 8 while an older write is pending.
+
+        The plan takes every file group with log files that the arguments let
+        through, by log size, largest first. File groups under a pending
+        compaction or clustering are left out. This reloads the table's timeline.
+
+        Parameters:
+            partitions (Optional[List[str]]): Compact only these partitions, by
+                relative path (``""`` on an unpartitioned table); ``None`` means
+                every partition.
+            min_log_files (Optional[int]): Leave out file groups with fewer log
+                files.
+            min_log_bytes (Optional[int]): Leave out file groups whose log files
+                total fewer bytes.
+            max_input_bytes (Optional[int]): The most bytes of base and log files,
+                as stored, that the compaction reads. File groups are taken while
+                they fit; ``None`` sets no limit.
+
+        Returns:
+            Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
+            (``operations``, ``extraMetadata``, ``version``, ``strategy``,
+            ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
+
+        Raises:
+            HudiCoreError: If the table is copy-on-write, no file group to compact fits
+                ``max_input_bytes``, or the timeline or file slices cannot be read.
+        """
+        ...
     def await_compaction(self) -> Optional["HudiCompactionResult"]:
         """
         Wait for a background compaction started by a write of this process under
@@ -1215,6 +1254,141 @@ class HudiTable:
 
         Raises:
             HudiCoreError: If the background compaction failed.
+        """
+        ...
+    def plan_clustering(
+        self,
+        *,
+        sort_columns: Optional[List[str]] = None,
+        partitions: Optional[List[str]] = None,
+        small_file_bytes: Optional[int] = None,
+        target_file_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = 107374182400,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Return the clustering plan of this table now, without writing it; ``None``
+        when no file group is to be clustered.
+
+        The plan rewrites small file groups together, a partition at a time, into
+        files of about ``target_file_bytes``. File groups under a pending compaction
+        or clustering are left out.
+
+        Parameters:
+            sort_columns (Optional[List[str]]): Columns to sort each group's rows by,
+                ascending with nulls first; ``None`` keeps the rows in the order they
+                are read.
+            partitions (Optional[List[str]]): Cluster only these partitions, by relative
+                path (``""`` on an unpartitioned table). ``None`` means the partitions
+                written since the last clustering and those it left out, or every
+                partition without one.
+            small_file_bytes (Optional[int]): Take only file groups whose base file is
+                smaller than this; ``None`` means 300 MiB.
+            target_file_bytes (Optional[int]): The size of the input each new file is
+                written for; ``None`` means 1 GiB.
+            max_input_bytes (Optional[int]): The most bytes of base and log files, as
+                stored, that the clustering reads, by default 100 GiB. ``None`` sets no
+                limit.
+
+        Returns:
+            Optional[Dict[str, Any]]: The plan, with the fields of the
+            ``HoodieClusteringPlan`` Avro record in camelCase: ``inputGroups`` (each with
+            ``slices``, ``numOutputFileGroups`` and ``metrics``), ``strategy``,
+            ``extraMetadata``, ``version``, ``preserveHoodieMetadata`` and
+            ``missingSchedulePartitions``.
+
+        Raises:
+            HudiCoreError: If an argument is invalid, no group of small files fits
+                ``max_input_bytes``, the table cannot be clustered, or the timeline cannot
+                be read.
+        """
+        ...
+    def schedule_clustering(
+        self,
+        *,
+        sort_columns: Optional[List[str]] = None,
+        partitions: Optional[List[str]] = None,
+        small_file_bytes: Optional[int] = None,
+        target_file_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = 107374182400,
+    ) -> Optional[str]:
+        """
+        Schedule a clustering (experimental): plan it as :meth:`plan_clustering`
+        previews it, under the table lock, and store the plan in a
+        ``.clustering.requested`` instant for any engine to run. While it is pending,
+        writes that would change a file group in its plan are refused.
+
+        The keyword arguments are those of :meth:`plan_clustering`.
+
+        Returns:
+            Optional[str]: The clustering instant time, or ``None`` when there is
+            nothing to cluster and no instant is written.
+
+        Raises:
+            HudiCoreError: As :meth:`plan_clustering`, and if the table version is not
+                written by this library or the table does not populate meta fields.
+        """
+        ...
+    def cluster(
+        self,
+        *,
+        sort_columns: Optional[List[str]] = None,
+        partitions: Optional[List[str]] = None,
+        small_file_bytes: Optional[int] = None,
+        target_file_bytes: Optional[int] = None,
+        max_input_bytes: Optional[int] = 107374182400,
+    ) -> "HudiClusteringResult":
+        """
+        Cluster the table (experimental), as Java's table service client clusters
+        inline: run every pending clustering, oldest first, then schedule one with
+        :meth:`schedule_clustering` and run it. A pending clustering whose heartbeat
+        is live runs in another handle or process and is left to it, and one this
+        build cannot run stays pending. As with Java's default, a clustering is not
+        checked against commits since its plan; writes to its file groups are
+        refused instead. Each planned group is rewritten into the plan's number of new file
+        groups, sorted by the plan's sort columns,
+        and the instant completes as a ``replacecommit``. Rows keep their
+        ``_hoodie_commit_time``.
+
+        The keyword arguments are those of :meth:`plan_clustering` and choose what is
+        scheduled; a pending clustering runs as it was planned. ``max_input_bytes``
+        limits what all of them read between them: a pending clustering over what is
+        left of it stays pending, and groups of small files that do not fit are left
+        to the next call. Without ``partitions`` and ``sort_columns``, repeated calls
+        come to an end; with either, each call may rewrite the same files again.
+
+        Returns:
+            HudiClusteringResult: The latest clustering completed; its
+            ``requested_time`` is ``None`` when none was.
+
+        Raises:
+            HudiCoreError: As :meth:`schedule_clustering` raises, or if a clustering fails
+                as it runs. One completed before stays completed.
+        """
+        ...
+    def run_clustering(
+        self, instant: str, *, max_input_bytes: Optional[int] = 107374182400
+    ) -> "HudiClusteringResult":
+        """
+        Run the pending clustering at ``instant`` from its plan (experimental),
+        whichever engine scheduled it, and complete it as a ``replacecommit``. A
+        clustering a crash left inflight is first rolled back and reverted to
+        requested, keeping its plan.
+
+        Parameters:
+            instant (str): The requested time of the pending clustering.
+            max_input_bytes (Optional[int]): The most bytes of base and log files, as
+                stored, that the plan may read, by default 100 GiB. ``None`` sets no
+                limit.
+
+        Returns:
+            HudiClusteringResult: The completed clustering.
+
+        Raises:
+            HudiCoreError: If ``instant`` is not a pending clustering, its heartbeat is
+                live because another handle or process runs it, or its plan cannot run
+                here: its execution strategy is not implemented, a sort column cannot be
+                resolved, a file it names is gone, or it reads more than
+                ``max_input_bytes``.
         """
         ...
     def start_commit(
@@ -1405,6 +1579,26 @@ class HudiWriteResult:
     num_updates: int
     num_inserts: int
     num_deletes: int
+
+@dataclass(init=False)
+class HudiClusteringResult:
+    """
+    Outcome of :meth:`HudiTable.cluster` and :meth:`HudiTable.run_clustering`.
+
+    Attributes:
+        requested_time (Optional[str]): Requested time of the completed clustering,
+            or ``None`` when no clustering was completed.
+        completion_time (Optional[str]): When its ``replacecommit`` completed.
+        num_replaced_file_groups (int): File groups the clustering replaced.
+        num_new_file_groups (int): File groups it wrote.
+        num_writes (int): Rows written to the new file groups.
+    """
+
+    requested_time: Optional[str]
+    completion_time: Optional[str]
+    num_replaced_file_groups: int
+    num_new_file_groups: int
+    num_writes: int
 
 @dataclass(init=False)
 class HudiCompactionResult:

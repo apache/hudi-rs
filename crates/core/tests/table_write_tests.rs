@@ -2806,12 +2806,17 @@ async fn test_cow_shared_file_id_pending_clustering_is_partition_scoped() {
     let reader = apache_avro::Reader::new(bytes.as_slice()).unwrap();
     let mut metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).unwrap();
     let plan = metadata.clustering_plan.as_mut().unwrap();
-    let slice = &mut plan["inputGroups"][0]["slices"][0];
-    slice["fileId"] = serde_json::json!(shared_id);
-    slice["partitionPath"] = serde_json::json!(planned.partition_path);
-    slice["dataFilePath"] = serde_json::json!(
+    let slice = &mut plan.input_groups.as_mut().unwrap()[0]
+        .slices
+        .as_mut()
+        .unwrap()[0];
+    slice.file_id = Some(shared_id.clone());
+    slice.partition_path = Some(planned.partition_path.clone());
+    slice.data_file_path = Some(
         dir.path()
             .join(planned.base_file_relative_path().unwrap().unwrap())
+            .to_string_lossy()
+            .into_owned(),
     );
     assert_eq!(
         metadata.clustering_file_groups().unwrap(),

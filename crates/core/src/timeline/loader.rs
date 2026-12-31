@@ -158,8 +158,9 @@ pub(crate) fn layout_two_active_timeline_dir(hudi_configs: &HudiConfigs) -> Stri
     format!("{HUDI_METADATA_DIR}/{timeline_path}")
 }
 
-/// A listing of a directory taken before the table's layout was known, so the
-/// layout-2 active timeline loader can reuse it instead of listing again.
+/// A listing of an active timeline directory, of either layout, that the
+/// loader reuses instead of listing again. The table builder takes one before
+/// the table's layout is known.
 #[derive(Debug)]
 pub(crate) struct PrelistedTimeline {
     pub(crate) base_url: Arc<Url>,
@@ -485,15 +486,18 @@ impl TimelineLoader {
         Ok(self.storage.list_files(Some(&dir)).await?)
     }
 
-    /// [`Self::list_active_files`], taking the layout-2 listing from `prelisted`
-    /// when it is of this loader's directory on this loader's storage. Any
-    /// other listing is ignored.
+    /// [`Self::list_active_files`], taking the listing from `prelisted` when it
+    /// is of this loader's directory on this loader's storage. Any other
+    /// listing is ignored.
     pub(crate) async fn list_active_files_with(
         &self,
         prelisted: Option<PrelistedTimeline>,
     ) -> Result<Vec<FileMetadata>> {
         if let Some(listing) = prelisted
-            && matches!(self.layout, TimelineLayout::V2Active)
+            && matches!(
+                self.layout,
+                TimelineLayout::V1Active | TimelineLayout::V2Active
+            )
             && listing.dir == self.get_timeline_dir()
             && listing.base_url == self.storage.base_url
         {

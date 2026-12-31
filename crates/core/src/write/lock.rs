@@ -36,8 +36,10 @@
 //! and later keeps a heartbeat, the eager rollback at write start does not
 //! roll back an instant whose heartbeat is live, and each such write checks
 //! the timeline again once its own fencing files are stored (see
-//! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
-//! table, take part in neither.
+//! [`crate::write::WriteFence`]). A table service keeps a heartbeat too (see
+//! [`crate::write::table_service`]), so a compaction running elsewhere is not
+//! rolled back; it is not checked as a writer. Metadata table compactions
+//! take part in neither.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -175,6 +177,22 @@ impl LockProvider for InProcessLockProvider {
 /// own completion when another handle, such as a compaction running beside
 /// it, completed an instant its listing may lack.
 pub(crate) fn completed_write_count(table: &Table) -> Arc<AtomicU64> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+    let base_path = table_base_path(table);
+    let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(base_path).or_default().clone()
+}
+
+/// A count of the clusterings this process has scheduled, started or
+/// completed on the table, moved under the table lock before and after each
+/// requested and completed file is put, and as a run starts. A write reads it
+/// before it lists the timeline, and finds it moved on at its completion when
+/// another handle scheduled a plan its listing may lack, or completed one that
+/// retired a file group it wrote, whichever process stored the plan.
+pub(crate) fn scheduled_clustering_count(table: &Table) -> Arc<AtomicU64> {
     static COUNTS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
     let base_path = table_base_path(table);
     let registry = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));

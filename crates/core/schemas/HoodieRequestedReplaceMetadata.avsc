@@ -30,7 +30,61 @@
        "type":["null", {
           "type":"record",
           "name":"HoodieClusteringPlan",
-          "fields":[]
+          "fields":[
+            {
+              "name":"inputGroups",
+              "type":["null", {
+                "type":"array",
+                "items":{
+                  "type":"record",
+                  "name":"HoodieClusteringGroup",
+                  "fields":[
+                    {
+                      "name":"slices",
+                      "type":["null", {
+                        "type":"array",
+                        "items":{
+                          "type":"record",
+                          "name":"HoodieSliceInfo",
+                          "fields":[
+                            {"name":"dataFilePath", "type":["null","string"], "default": null},
+                            {"name":"deltaFilePaths", "type":["null", {"type":"array", "items":"string"}], "default": null},
+                            {"name":"fileId", "type":["null","string"]},
+                            {"name":"partitionPath", "type":["null","string"], "default": null},
+                            {"name":"bootstrapFilePath", "type":["null", "string"], "default": null},
+                            {"name":"version", "type":["int", "null"], "default": 1}
+                          ]
+                        }
+                      }],
+                      "default": null
+                    },
+                    {"name":"metrics", "type":["null", {"type":"map", "values":"double"}], "default": null},
+                    {"name":"numOutputFileGroups", "type":["int", "null"], "default": 1},
+                    {"name":"extraMetadata", "type":["null", {"type":"map", "values":"string"}], "default": null},
+                    {"name":"version", "type":["int", "null"], "default": 1}
+                  ]
+                }
+              }],
+              "default": null
+            },
+            {
+              "name":"strategy",
+              "type":["null", {
+                "type":"record",
+                "name":"HoodieClusteringStrategy",
+                "fields":[
+                  {"name":"strategyClassName", "type":["null","string"], "default": null},
+                  {"name":"strategyParams", "type":["null", {"type":"map", "values":"string"}], "default": null},
+                  {"name":"version", "type":["int", "null"], "default": 1}
+                ]
+              }],
+              "default": null
+            },
+            {"name":"extraMetadata", "type":["null", {"type":"map", "values":"string"}], "default": null},
+            {"name":"version", "type":["int", "null"], "default": 1},
+            {"name":"preserveHoodieMetadata", "type":["null", "boolean"], "default": null},
+            {"name":"missingSchedulePartitions", "type":["null", {"type":"array", "items":"string"}], "default": null}
+          ]
        }],
        "default": null
     },

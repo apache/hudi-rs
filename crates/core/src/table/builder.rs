@@ -286,6 +286,7 @@ impl TableBuilder {
             cached_metadata_snapshot: Default::default(),
             cached_metadata_partition_files: Default::default(),
             completed_writes_before_listing: None,
+            scheduled_clusterings_before_listing: None,
             write_scope: Default::default(),
             committed_file_ids: Default::default(),
             heartbeats: Default::default(),

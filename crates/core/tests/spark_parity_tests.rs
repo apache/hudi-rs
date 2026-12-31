@@ -29,6 +29,7 @@
 //! an rs-written table with metadata enabled, its native HFile reader parses
 //! the rs-written MDT base files and log blocks.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -37,7 +38,9 @@ use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use hudi_core::config::table::TableTypeValue;
 use hudi_core::index::HoodieKey;
+use hudi_core::metadata::commit::HoodieCommitMetadata;
 use hudi_core::metadata::compaction::{CompactionOperation, CompactionPlan};
+use hudi_core::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use hudi_core::table::{QueryType, ReadOptions, Table};
 use tempfile::tempdir;
 
@@ -1665,6 +1668,274 @@ async fn parity_k_rs_compaction_spark_interop() {
 }
 
 const MDT_COMPACT_EVERY: &str = "hoodie.metadata.compact.max.delta.commits";
+
+/// Pending clusterings on the data timeline, oldest first.
+fn pending_clusterings(path: &Path) -> Vec<String> {
+    let names = timeline_names(path);
+    let mut pending: Vec<String> = names
+        .iter()
+        .filter_map(|name| name.strip_suffix(".clustering.requested"))
+        .filter(|instant| completed_replacecommit(path, instant).is_none())
+        .map(str::to_string)
+        .collect();
+    pending.sort();
+    pending
+}
+
+fn completed_replacecommit(path: &Path, instant: &str) -> Option<PathBuf> {
+    timeline_names(path)
+        .into_iter()
+        .find(|name| name.starts_with(&format!("{instant}_")) && name.ends_with(".replacecommit"))
+        .map(|name| path.join(".hoodie/timeline").join(name))
+}
+
+/// `(partition, file id)` of every slice the clustering plan of `instant` reads.
+fn planned_clustering_groups(path: &Path, instant: &str) -> BTreeSet<(String, String)> {
+    let bytes =
+        std::fs::read(path.join(format!(".hoodie/timeline/{instant}.clustering.requested")))
+            .unwrap();
+    let metadata = HoodieRequestedReplaceMetadata::from_avro_bytes(&bytes).unwrap();
+    metadata
+        .clustering_plan
+        .unwrap()
+        .input_groups
+        .unwrap()
+        .into_iter()
+        .flat_map(|group| group.slices.unwrap())
+        .map(|slice| (slice.partition_path.unwrap(), slice.file_id.unwrap()))
+        .collect()
+}
+
+/// `(partition, file id)` of every group the completed replacecommit of
+/// `instant` replaced.
+fn replaced_clustering_groups(path: &Path, instant: &str) -> BTreeSet<(String, String)> {
+    let completed = completed_replacecommit(path, instant).expect("completed replacecommit");
+    let metadata = HoodieCommitMetadata::from_avro_bytes(&std::fs::read(completed).unwrap())
+        .expect("avro replacecommit");
+    metadata
+        .partition_to_replace_file_ids
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(partition, ids)| ids.into_iter().map(move |id| (partition.clone(), id)))
+        .collect()
+}
+
+/// Clusterings scheduled by one engine and run by the other, on a hudi-rs
+/// table: Spark runs a plan hudi-rs scheduled, hudi-rs refuses an upsert into
+/// a group of a plan Spark scheduled and then runs that plan, and each engine
+/// reads and writes on top of what the other completed.
+#[tokio::test]
+#[ignore = "Spark parity: run via `make parity` (needs SPARK_HOME)"]
+async fn parity_q_clusterings_across_engines() {
+    if !enabled() {
+        return;
+    }
+    let env = spark_env();
+    for (table_type, spark_type) in [
+        (TableTypeValue::CopyOnWrite, "cow"),
+        (TableTypeValue::MergeOnRead, "mor"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let path_str = path.to_string_lossy().to_string();
+        // Every insert opens a new file group, so each partition holds
+        // several small ones to cluster.
+        let no_small_files = [("hoodie.parquet.small.file.limit", "0")];
+        rs_create_with(path, table_type, true, &no_small_files).await;
+        let open = || async {
+            Table::new_with_options(path.to_str().unwrap(), no_small_files)
+                .await
+                .unwrap()
+        };
+        let mut table = open().await;
+        table
+            .append([batch(&[
+                row("a", Some("sf"), 1, 10),
+                row("b", Some("nyc"), 1, 20),
+            ])])
+            .await
+            .unwrap();
+        table
+            .append([batch(&[
+                row("c", Some("sf"), 1, 30),
+                row("d", Some("nyc"), 1, 40),
+            ])])
+            .await
+            .unwrap();
+        table
+            .upsert([batch(&[row("a", Some("sf"), 2, 11)])])
+            .await
+            .unwrap();
+        let mut expected = vec![
+            row("a", Some("sf"), 2, 11),
+            row("b", Some("nyc"), 1, 20),
+            row("c", Some("sf"), 1, 30),
+            row("d", Some("nyc"), 1, 40),
+        ];
+
+        let instant = open()
+            .await
+            .schedule_clustering(&hudi_core::table::ClusteringOptions::default())
+            .await
+            .unwrap()
+            .expect("rs plans a clustering of the small file groups");
+        let planned = planned_clustering_groups(path, &instant);
+        assert_eq!(planned.len(), 4, "{spark_type}: {planned:?}");
+        run_spark(
+            &env,
+            "spark_service.py",
+            &[
+                "--path",
+                &path_str,
+                "--service",
+                "cluster-execute",
+                "--instant",
+                &instant,
+            ],
+        );
+        assert!(
+            pending_clusterings(path).is_empty(),
+            "{spark_type}: spark completed rs's plan"
+        );
+        assert_eq!(
+            replaced_clustering_groups(path, &instant),
+            planned,
+            "{spark_type}: spark replaced the groups rs planned"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "{spark_type}: spark read after it ran rs's plan"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "{spark_type}: rs read after spark ran its plan"
+        );
+
+        open()
+            .await
+            .append([batch(&[row("e", Some("sf"), 1, 50)])])
+            .await
+            .unwrap();
+        expected.push(row("e", Some("sf"), 1, 50));
+        expected.sort();
+        run_spark(
+            &env,
+            "spark_service.py",
+            &[
+                "--path",
+                &path_str,
+                "--service",
+                "cluster-schedule",
+                "--partitions",
+                "part=sf",
+            ],
+        );
+        let pending = pending_clusterings(path);
+        assert_eq!(
+            pending.len(),
+            1,
+            "{spark_type}: spark scheduled one: {pending:?}"
+        );
+        let instant = pending[0].clone();
+        let planned = planned_clustering_groups(path, &instant);
+        assert!(
+            planned.len() >= 2 && planned.iter().all(|(partition, _)| partition == "part=sf"),
+            "{spark_type}: {planned:?}"
+        );
+        let heartbeats = || -> BTreeSet<String> {
+            std::fs::read_dir(path.join(".hoodie/.heartbeat"))
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (timeline_before, heartbeats_before) = (timeline_names(path), heartbeats());
+        let error = open()
+            .await
+            .upsert([batch(&[row("e", Some("sf"), 2, 51)])])
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("pending clustering") && message.contains(&instant),
+            "{spark_type}: {error}"
+        );
+        assert_eq!(
+            timeline_names(path).into_iter().collect::<BTreeSet<_>>(),
+            timeline_before.into_iter().collect::<BTreeSet<_>>(),
+            "{spark_type}: the refused upsert leaves no pending commit"
+        );
+        assert_eq!(
+            heartbeats(),
+            heartbeats_before,
+            "{spark_type}: the refused upsert leaves no heartbeat"
+        );
+        let result = open().await.run_clustering(&instant, None).await.unwrap();
+        assert_eq!(result.requested_time.as_deref(), Some(instant.as_str()));
+        assert!(pending_clusterings(path).is_empty(), "{spark_type}");
+        assert_eq!(
+            replaced_clustering_groups(path, &instant),
+            planned,
+            "{spark_type}: rs replaced the groups spark planned"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "{spark_type}: rs read after it ran spark's plan"
+        );
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "{spark_type}: spark read after rs ran its plan"
+        );
+
+        // Spark must not compact the metadata table inline: with the 1.2.1
+        // Hudi bundle specifically, the write that does fails, on a Spark-only
+        // table too.
+        spark_write_with(
+            &env,
+            path,
+            "upsert",
+            spark_type,
+            true,
+            &[row("b", Some("nyc"), 2, 21), row("f", Some("sf"), 1, 60)],
+            &[
+                "--write-option",
+                "hoodie.metadata.compact.max.delta.commits=1000",
+            ],
+        );
+        open()
+            .await
+            .upsert([batch(&[
+                row("c", Some("sf"), 2, 31),
+                row("e", Some("sf"), 2, 51),
+            ])])
+            .await
+            .unwrap();
+        let expected = vec![
+            row("a", Some("sf"), 2, 11),
+            row("b", Some("nyc"), 2, 21),
+            row("c", Some("sf"), 2, 31),
+            row("d", Some("nyc"), 1, 40),
+            row("e", Some("sf"), 2, 51),
+            row("f", Some("sf"), 1, 60),
+        ];
+        assert_eq!(
+            spark_read(&env, path),
+            expected,
+            "{spark_type}: spark read after both engines wrote"
+        );
+        assert_eq!(
+            rs_read(path).await,
+            expected,
+            "{spark_type}: rs read after both engines wrote"
+        );
+    }
+}
 
 /// Completed compactions on the metadata table's timeline.
 fn metadata_compactions(path: &Path) -> usize {
