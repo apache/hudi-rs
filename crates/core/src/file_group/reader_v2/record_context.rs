@@ -39,7 +39,7 @@ use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delet
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::meta_field::Operation;
-use crate::schema::batch_evolution::{java_double_repr, java_float_repr};
+use crate::schema::batch_evolution::{java_decimal_repr, java_double_repr, java_float_repr};
 use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_parts};
 use crate::util::arrow::{borrowed_nested_column, nested_column, nested_field};
 use arrow_array::{
@@ -88,25 +88,6 @@ enum CustomDeleteMarker<'a> {
     Float32(&'a Float32Array, f32),
     Float64(&'a Float64Array, f64),
     Decimal(&'a Decimal128Array, i128),
-}
-
-/// Java `BigDecimal.toString` of `unscaled * 10^-scale`.
-fn java_decimal_repr(unscaled: i128, scale: i8) -> String {
-    let sign = if unscaled < 0 { "-" } else { "" };
-    let digits = unscaled.unsigned_abs().to_string();
-    let exponent = digits.len() as i32 - 1 - i32::from(scale);
-    if scale < 0 || exponent < -6 {
-        let (first, rest) = digits.split_at(1);
-        let point = if rest.is_empty() { "" } else { "." };
-        return format!("{sign}{first}{point}{rest}E{exponent:+}");
-    }
-    if scale == 0 {
-        return format!("{sign}{digits}");
-    }
-    let scale = scale as usize;
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - scale);
-    format!("{sign}{whole}.{fraction}")
 }
 
 impl<'a> CustomDeleteMarker<'a> {

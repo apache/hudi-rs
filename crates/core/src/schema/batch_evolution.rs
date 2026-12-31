@@ -692,6 +692,25 @@ pub(crate) fn java_float_repr(v: f32) -> String {
     java_repr_finite(v, (1e-3f32..1e7f32).contains(&v.abs()))
 }
 
+/// Java `BigDecimal.toString` of `unscaled * 10^-scale`.
+pub(crate) fn java_decimal_repr(unscaled: i128, scale: i8) -> String {
+    let sign = if unscaled < 0 { "-" } else { "" };
+    let digits = unscaled.unsigned_abs().to_string();
+    let exponent = digits.len() as i32 - 1 - i32::from(scale);
+    if scale < 0 || exponent < -6 {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        return format!("{sign}{first}{point}{rest}E{exponent:+}");
+    }
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let scale = scale as usize;
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{sign}{whole}.{fraction}")
+}
+
 fn float_to_java_string_array(src: &ArrayRef) -> Result<ArrayRef> {
     let out: StringArray = match src.data_type() {
         DataType::Float32 => {
