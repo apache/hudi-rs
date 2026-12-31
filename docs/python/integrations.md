@@ -143,23 +143,29 @@ print(result.to_pydict())
 
 ## Ray
 
-`ray.data.read_hudi` reads through the `hudi` package. It reads in read-optimized mode, from the
-Parquet base files only: a copy-on-write table reads in full, while a merge-on-read table
-returns only the rows in each file group's latest Parquet base file, without the changes still
-in log files (checked with Ray 2.61). Compact a merge-on-read table before reading it with Ray,
-or read it with hudi-rs and pass the Arrow table to `ray.data.from_arrow`.
+`hudi.ray.read_hudi` reads a table into a Ray `Dataset`. Install Ray 2.53 or later with
+`pip install "hudi[ray]"`. It takes the same arguments as `ray.data.read_hudi`. It merges the log
+files of a merge-on-read table. Commits that complete while the read runs are not included.
 
 <!-- docs-test: requires ray -->
 ```python
-import ray
+import hudi.ray
 
-ds = ray.data.read_hudi(base_uri)
+ds = hudi.ray.read_hudi(base_uri)
 print(ds.count())
 ```
 
 ```text
 6
 ```
+
+`filters` returns only the matching rows, as in [other reads](read.md#filter-rows), while
+`ray.data.read_hudi` can return others too. Pass `query_type="incremental"` with
+`hoodie.read.start.timestamp` in `hudi_options` for an [incremental read](incremental-reads.md), or
+`hoodie.read.as.of.timestamp` for [time travel](time-travel.md).
+
+Ray's own `ray.data.read_hudi` also uses the `hudi` package, but reads only the base files of a
+merge-on-read table (checked with Ray 2.61).
 
 ## Daft
 
