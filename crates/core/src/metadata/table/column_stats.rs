@@ -312,7 +312,10 @@ pub(crate) fn column_ranges_from_parquet_metadata(
             // With partition_stats index, the bounds are published and known bounds prevent pruning.
             // Without partition_stats, skip the column stats record to let Spark read the file
             // when querying that column, avoiding false negatives from infinity bounds.
-            if partition_stats_enabled && nan_columns.contains_only_nan(&column_name) && !acc.stats_unavailable {
+            if partition_stats_enabled
+                && nan_columns.contains_only_nan(&column_name)
+                && !acc.stats_unavailable
+            {
                 match type_by_name.get(column_name.as_str()) {
                     Some(DataType::Float32) => {
                         acc.min = Some(ColumnStatValue::Float(f32::INFINITY));

@@ -992,7 +992,6 @@ async fn test_staged_view_schema_is_normalized_for_column_stats_index() {
     }));
 }
 
-
 /// Spark lays out column_stats as log-only MDT file groups (no HFile base).
 /// The partition_stats recompute must still read the survivors' stats from
 /// those logs, or the tight bound it writes drops every earlier file.
