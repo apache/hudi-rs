@@ -1128,7 +1128,8 @@ async fn mor_delete_copies(
 /// partition move (HoodieIndexUtils.mergeForPartitionUpdatesAndDeletionsIfNeeded):
 /// a cross-partition update that loses the event-time merge keeps the old row
 /// in its old partition. Returns the record keys whose incoming rows LOSE
-/// against the located slices (strictly lower ordering; ties move).
+/// against the located slices (strictly lower ordering; ties move). An ordering
+/// column of a type that merge cannot compare is an error.
 pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
@@ -1170,6 +1171,12 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
             ctx.get_ordering_values(&old)?,
             ctx.get_ordering_values(incoming)?,
         ) else {
+            // An absent column leaves nothing to compare. With a type that
+            // `should_keep_newer_ordering` cannot compare, the incoming row
+            // would always win.
+            if has_columns(&old, ordering_fields)? && has_columns(incoming, ordering_fields)? {
+                return Err(invalid_ordering_columns(ordering_fields));
+            }
             continue;
         };
         let (old_delete_markers, new_delete_markers) =
@@ -1190,6 +1197,15 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Eq + std::hash::Hash + 
         }
     }
     Ok(rejected)
+}
+
+fn has_columns(batch: &RecordBatch, fields: &[String]) -> Result<bool> {
+    for field in fields {
+        if nested_column(batch, field)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Merge-on-read delete log blocks encoded and not yet put, and the most held

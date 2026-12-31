@@ -36,9 +36,7 @@ pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec
     };
     let orderings = ctx.get_ordering_values(batch)?;
     if !fields.is_empty() && orderings.is_none() {
-        return Err(CoreError::Write(format!(
-            "invalid event-time ordering columns: {fields:?}"
-        )));
+        return Err(invalid_ordering_columns(fields));
     }
     let mut winners: HashMap<_, _, foldhash::fast::RandomState> =
         HashMap::with_capacity_and_hasher(batch.num_rows(), Default::default());
@@ -57,6 +55,10 @@ pub(super) fn winning_rows(batch: &RecordBatch, fields: &[String]) -> Result<Vec
     let mut rows: Vec<u32> = winners.into_values().map(|row| row as u32).collect();
     rows.sort_unstable();
     Ok(rows)
+}
+
+pub(super) fn invalid_ordering_columns(fields: &[String]) -> CoreError {
+    CoreError::Write(format!("invalid event-time ordering columns: {fields:?}"))
 }
 
 /// Load only the file groups holding rows that match `filter`, with per-row
