@@ -1651,7 +1651,7 @@ pub(crate) async fn complete_updated_write(
                     crate::metadata::replace_commit::HoodieReplaceCommitMetadata::from_avro_bytes(
                         &commit_bytes,
                     )?;
-                transaction::ensure_clustered_schema_unchanged(table, instant, &metadata).await?;
+                transaction::ensure_clustered_schema_unchanged(table, instant).await?;
                 Some(metadata)
             } else {
                 None

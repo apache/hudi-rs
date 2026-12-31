@@ -2640,13 +2640,29 @@ async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_re
 
 /// A commit open since before the clustering adds a column while the
 /// clustering runs. The clustering, requested later, would hide the column from
-/// readers, so it is refused, and the next run of its plan keeps the column.
+/// readers, so it is refused, and the next run of its plan keeps the column. A
+/// commit requested after the clustering, or one that changes no column, does
+/// not refuse it.
 #[tokio::test]
 async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile() {
+    for (opened_before, adds_column) in [(true, true), (false, true), (true, false)] {
+        clusters_beside_a_staged_commit(opened_before, adds_column).await;
+    }
+}
+
+async fn clusters_beside_a_staged_commit(opened_before: bool, adds_column: bool) {
+    let ctx = format!("opened before {opened_before}, adds a column {adds_column}");
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
     let mut writer = Table::new(&uri).await.unwrap();
+    let mut instant = None;
+    if !opened_before {
+        instant = table
+            .schedule_clustering(&ClusteringOptions::default())
+            .await
+            .unwrap();
+    }
     let staged = writer
         .start_commit(WriteOperationType::BulkInsert)
         .await
@@ -2657,17 +2673,21 @@ async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile(
         .iter()
         .map(|field| field.as_ref().clone())
         .collect();
-    fields.push(Field::new("note", DataType::Utf8, true));
+    if adds_column {
+        fields.push(Field::new("note", DataType::Utf8, true));
+    }
     let schema = Arc::new(Schema::new(fields));
     let text = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
-    let evolved = RecordBatch::try_from_iter([
+    let mut columns = vec![
         ("_hoodie_record_key", text("z")),
         ("id", text("z")),
         ("city", text("sf")),
-        ("ts", Arc::new(Int64Array::from(vec![2]))),
-        ("note", text("added")),
-    ])
-    .unwrap();
+        ("ts", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+    ];
+    if adds_column {
+        columns.push(("note", text("added")));
+    }
+    let evolved = RecordBatch::try_from_iter(columns).unwrap();
     let mut handle = CreateHandle::builder(writer.base_url().as_str())
         .with_resolved_options(writer.hudi_options())
         .with_data_schema(schema.clone())
@@ -2681,12 +2701,14 @@ async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile(
     handle.write(&evolved).await.unwrap();
     let status = handle.close().await.unwrap();
 
-    let instant = table
-        .schedule_clustering(&ClusteringOptions::default())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(staged < instant);
+    if opened_before {
+        instant = table
+            .schedule_clustering(&ClusteringOptions::default())
+            .await
+            .unwrap();
+    }
+    let instant = instant.unwrap();
+    assert_eq!(staged < instant, opened_before);
     let store = crate::storage::fault::BeforeRequestStore::before_put(
         Arc::new(object_store::local::LocalFileSystem::new()),
         {
@@ -2705,13 +2727,9 @@ async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile(
         .build()
         .await
         .unwrap();
-    let error = running.run_clustering(&instant, None).await.unwrap_err();
+    let refused = running.run_clustering(&instant, None).await.err();
     assert!(!store.is_armed());
-    assert!(
-        matches!(error, CoreError::WriteConflict { .. }) && error.to_string().contains("note"),
-        "{error}"
-    );
-    assert!(data_files_of(dir.path(), &instant).is_empty());
+    assert_eq!(refused.is_some(), opened_before && adds_column, "{ctx}");
 
     let has_note = |table: &Table| {
         let table = table.clone();
@@ -2724,12 +2742,22 @@ async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile(
                 .sum::<usize>()
         }
     };
+    let notes = usize::from(adds_column);
     let mut table = Table::new(&uri).await.unwrap();
-    assert_eq!(has_note(&table).await, 1);
+    assert_eq!(has_note(&table).await, notes, "{ctx}");
+    let Some(error) = refused else {
+        return;
+    };
+    assert!(
+        matches!(error, CoreError::WriteConflict { .. })
+            && error.to_string().contains("changed the table's schema"),
+        "{error}"
+    );
+    assert!(data_files_of(dir.path(), &instant).is_empty());
     let before = without_files(&snapshot(&table).await);
     table.run_clustering(&instant, None).await.unwrap();
     let table = Table::new(&uri).await.unwrap();
-    assert_eq!(has_note(&table).await, 1);
+    assert_eq!(has_note(&table).await, notes);
     assert_eq!(without_files(&snapshot(&table).await), before);
 }
 

@@ -594,7 +594,7 @@ async fn latest_committed_schema(
     table: &Table,
     timeline: &[FileMetadata],
 ) -> Result<Option<(Instant, arrow_schema::Schema)>> {
-    let mut completed: Vec<Instant> = timeline
+    let completed: Vec<Instant> = timeline
         .iter()
         .filter_map(|file| file.name.parse::<Instant>().ok())
         .filter(|instant| {
@@ -605,6 +605,14 @@ async fn latest_committed_schema(
                 )
         })
         .collect();
+    latest_recorded_schema(table, completed).await
+}
+
+/// [`latest_committed_schema`] among the `completed` commits.
+async fn latest_recorded_schema(
+    table: &Table,
+    mut completed: Vec<Instant>,
+) -> Result<Option<(Instant, arrow_schema::Schema)>> {
     completed.sort();
     for instant in completed.iter().rev() {
         let metadata = table.timeline.get_instant_metadata(instant).await?;
@@ -1551,24 +1559,36 @@ async fn ensure_schema_unchanged(
     Ok(())
 }
 
-/// [`ensure_schema_unchanged`] for the clustering `instant` about to store
-/// `metadata`, under the completion lock. A commit requested before the
-/// clustering that completed while it ran may have added a column; readers take
-/// the schema of the commit requested last, so the clustering's older one would
-/// hide it. The plan stays, and the next run writes the new schema.
-pub(crate) async fn ensure_clustered_schema_unchanged(
-    table: &Table,
-    instant: &str,
-    metadata: &HoodieReplaceCommitMetadata,
-) -> Result<()> {
-    let schema = crate::schema::resolver::resolve_avro_schema_from_commit_metadata(
-        &metadata.to_json_map()?,
-    )?;
-    let schema = crate::schema::resolver::avro_json_to_arrow_schema(
-        &crate::schema::resolver::sanitize_avro_schema_str(&schema),
-    )?;
+/// Refused when a commit requested before the clustering `instant` completed
+/// since `table` loaded its timeline to run it, and changed the table's schema.
+/// Readers take the schema of the commit requested last, so the older one the
+/// clustering read would replace it. The plan stays, and the next run writes
+/// the new schema. Called under the completion lock.
+///
+/// Both schemas are those commits record, so nothing lost in converting one
+/// counts as a change.
+pub(crate) async fn ensure_clustered_schema_unchanged(table: &Table, instant: &str) -> Result<()> {
     let files = timeline_files(table).await?;
-    ensure_schema_unchanged(table, &files, instant, &schema).await
+    let Some((latest, schema)) = latest_committed_schema(table, &files).await? else {
+        return Ok(());
+    };
+    let loaded = &table.timeline.completed_commits;
+    if latest.requested_time.as_str() > instant
+        || loaded
+            .iter()
+            .any(|commit| commit.requested_time == latest.requested_time)
+    {
+        return Ok(());
+    }
+    let read = latest_recorded_schema(table, loaded.clone()).await?;
+    if read.is_some_and(|(_, read)| read == schema) {
+        return Ok(());
+    }
+    Err(CoreError::conflicting_write(format!(
+        "cannot commit {instant}: commit {} completed since it started and changed the table's \
+         schema",
+        latest.requested_time
+    )))
 }
 
 async fn ensure_no_conflict(
