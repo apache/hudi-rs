@@ -891,7 +891,7 @@ pub(crate) fn sort_and_dedup(instants: &mut Vec<Instant>) {
 }
 
 /// The first bytes of an Avro object container file.
-const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
+pub(crate) const AVRO_CONTAINER_MAGIC: &[u8] = b"Obj\x01";
 
 /// The first record of the Avro object container `bytes`, as JSON; an error
 /// when it holds none.

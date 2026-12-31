@@ -25,16 +25,15 @@ use crate::Result;
 use crate::error::CoreError;
 use crate::storage::Storage;
 use crate::timeline::instant::{Action, Instant};
-use crate::timeline::loader::{check_archived_time, first_avro_record_to_json};
+use crate::timeline::loader::{
+    AVRO_CONTAINER_MAGIC, check_archived_time, first_avro_record_to_json,
+};
 use crate::timeline::lsm_tree::{
     HistoryColumns, HistoryRow, LsmFileEntry, files_holding, read_current_history,
     read_history_file,
 };
 use crate::timeline::selector::TimelineSelector;
 use crate::util::concurrency::{TIMELINE_READ_CONCURRENCY, bounded_in_order};
-
-/// The first bytes of an Avro data file.
-const AVRO_FILE_MAGIC: &[u8] = b"Obj\x01";
 
 /// Every instant the current version of the history in `history_dir` holds,
 /// with its action but not its metadata. No history holds none.
@@ -175,11 +174,11 @@ pub(crate) fn layout_two_metadata_json(payload: &[u8], instant: &Instant) -> Res
     if payload.is_empty() {
         return Ok(String::new());
     }
-    if !payload.starts_with(AVRO_FILE_MAGIC) {
+    if !payload.starts_with(AVRO_CONTAINER_MAGIC) {
         return Err(CoreError::Timeline(format!(
-            "The metadata of {} is not an Avro container, so it cannot be read. \
-             Upgrading a table from version 6 with Hudi 1.0.x archives metadata without its \
-             schema",
+            "The metadata of {} is not an Avro container, so it cannot be read. Hudi 1.0.x \
+             archives it that way when it upgrades a table from version 6; otherwise the \
+             archived entry is damaged",
             instant.file_name()
         )));
     }
