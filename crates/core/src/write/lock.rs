@@ -36,8 +36,10 @@
 //! and later keeps a heartbeat, the eager rollback at write start does not
 //! roll back an instant whose heartbeat is live, and each such write checks
 //! the timeline again once its own fencing files are stored (see
-//! [`crate::write::WriteFence`]). Compactions, of the table or of its metadata
-//! table, take part in neither.
+//! [`crate::write::WriteFence`]). A table service keeps a heartbeat too (see
+//! [`crate::write::table_service`]), so a compaction running elsewhere is not
+//! rolled back; it is not checked as a writer. Metadata table compactions
+//! take part in neither.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;

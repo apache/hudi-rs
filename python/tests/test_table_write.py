@@ -18,6 +18,7 @@
 """Tests for the HudiTable write API."""
 
 import datetime
+import json
 import math
 import multiprocessing
 from decimal import Decimal
@@ -33,6 +34,7 @@ from hudi import (
     HudiTable,
     HudiWriteResult,
 )
+from hudi._internal import get_test_table_path
 
 SCHEMA = pa.schema(
     [
@@ -985,6 +987,61 @@ def test_compact_folds_logs_and_keeps_rows(tmp_path):
     nothing = table.compact()
     assert nothing.requested_time is None and nothing.num_file_groups == 0
     assert table.await_compaction() is None
+
+
+def test_plan_compaction_returns_the_plan_as_json():
+    # A Spark-written table: a compaction, then two delta commits into its one
+    # file group. The plan takes their logs, not the ones the compaction folded.
+    path = get_test_table_path("v9_mor_compacted_incremental", "mor_avro")
+    table = HudiTable(path)
+    plan = json.loads(table.plan_compaction())
+    file_id = "71682de1-30cf-46a9-ae33-f473d7b0960c-0"
+    assert plan == {
+        "operations": [
+            {
+                "baseInstantTime": "20260807223529164",
+                "deltaFilePaths": [
+                    f".{file_id}_20260807223530452.log.1_0-22-29",
+                    f".{file_id}_20260807223531562.log.1_0-27-34",
+                ],
+                "dataFilePath": f"{file_id}_0-17-24_20260807223529164.parquet",
+                "fileId": file_id,
+                "partitionPath": "",
+                "metrics": {
+                    "TOTAL_IO_READ_MB": 0.0,
+                    "TOTAL_IO_WRITE_MB": 0.0,
+                    "TOTAL_IO_MB": 0.0,
+                    "TOTAL_LOG_FILES_SIZE": 1826.0,
+                    "TOTAL_LOG_FILES": 2.0,
+                },
+                "bootstrapFilePath": None,
+            }
+        ],
+        "extraMetadata": {},
+        "version": 2,
+        "strategy": None,
+        "preserveHoodieMetadata": False,
+        "missingSchedulePartitions": [],
+    }
+
+
+def test_plan_compaction_takes_what_its_arguments_let_through(tmp_path):
+    table = HudiTable(get_test_table_path("v9_mor_compacted_incremental", "mor_avro"))
+    whole = json.loads(table.plan_compaction())
+    filtered = table.plan_compaction(
+        partitions=[""], min_log_files=2, min_log_bytes=1826
+    )
+    assert json.loads(filtered) == whole
+    assert json.loads(table.plan_compaction(max_input_bytes=1 << 40)) == whole
+    assert table.plan_compaction(partitions=["other"]) is None
+    assert table.plan_compaction(min_log_files=3) is None
+    assert table.plan_compaction(min_log_bytes=1827) is None
+    with pytest.raises(HudiCoreError, match="max_input_bytes 1826"):
+        table.plan_compaction(max_input_bytes=1826)
+    with pytest.raises(TypeError):
+        table.plan_compaction("20991231000000000")
+    with pytest.raises(HudiCoreError, match="MERGE_ON_READ"):
+        new_table(tmp_path).plan_compaction()
 
 
 @pytest.mark.parametrize("codec", [None, "NONE"])

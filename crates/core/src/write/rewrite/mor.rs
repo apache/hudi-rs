@@ -756,7 +756,7 @@ async fn mor_upsert_rows(
         commit_bytes,
         updated,
         &written_paths,
-        None,
+        crate::write::CompletionCheck::Write,
     )
     .await?;
     crate::write::maybe_compact_inline(table).await;
@@ -1110,7 +1110,7 @@ async fn mor_delete_copies(
         commit_bytes,
         updated,
         &written_paths,
-        None,
+        crate::write::CompletionCheck::Write,
     )
     .await?;
     crate::write::maybe_compact_inline(table).await;

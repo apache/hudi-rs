@@ -35,6 +35,7 @@
 pub(crate) mod append;
 pub(crate) mod archival;
 pub(crate) mod clustering;
+mod compaction_plan;
 mod create;
 mod file;
 pub(crate) mod heartbeat;
@@ -52,9 +53,11 @@ pub use variant::AppendOptions;
 pub(crate) mod rollback;
 pub(crate) mod savepoint;
 pub(crate) mod sizing;
+pub(crate) mod table_service;
 pub(crate) mod transaction;
 
 pub(crate) use append::append_batches;
+pub use compaction_plan::CompactionOptions;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
 pub(crate) use keygen::ensure_supported_key_generator;
@@ -447,6 +450,24 @@ pub(crate) async fn fence_timeline_instant_and(
     })
 }
 
+/// The requested instant of `action` at `timestamp`: `{ts}.{action}.requested`.
+pub(crate) fn requested_instant(timestamp: &str, action: &Action) -> Result<Instant> {
+    Instant::from_str(&format!("{timestamp}.{}.requested", action.as_ref()))
+        .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
+}
+
+/// The inflight instant of `action` at `timestamp`. A COW commit's is
+/// `{ts}.inflight`, with no action infix; every other action's is
+/// `{ts}.{action}.inflight`.
+pub(crate) fn inflight_instant(timestamp: &str, action: &Action) -> Result<Instant> {
+    if *action == Action::Commit {
+        Instant::from_str(&format!("{timestamp}.inflight"))
+    } else {
+        Instant::from_str(&format!("{timestamp}.{}.inflight", action.as_ref()))
+    }
+    .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
+}
+
 /// Why [`store_fencing_files`] failed, and whether it had stored the
 /// requested file.
 struct FencingFailure {
@@ -469,16 +490,8 @@ async fn store_fencing_files(
             requested_stored,
         }
     };
-    let requested = Instant::from_str(&format!("{}.{}.requested", timestamp, action.as_ref()))
-        .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
-        .map_err(failed(false))?;
-    let inflight = if action == Action::Commit {
-        Instant::from_str(&format!("{timestamp}.inflight"))
-    } else {
-        Instant::from_str(&format!("{}.{}.inflight", timestamp, action.as_ref()))
-    }
-    .map_err(|e| CoreError::Write(format!("invalid fencing instant: {e}")))
-    .map_err(failed(false))?;
+    let requested = requested_instant(timestamp, &action).map_err(failed(false))?;
+    let inflight = inflight_instant(timestamp, &action).map_err(failed(false))?;
     let requested_path = requested
         .relative_path_with_base(timeline_dir)
         .map_err(failed(false))?;
@@ -526,12 +539,8 @@ pub(crate) async fn delete_fencing_files(
     instant: &str,
     action: Action,
 ) -> Result<()> {
-    let requested = format!("{timeline_dir}/{instant}.{}.requested", action.as_ref());
-    let inflight = if action == Action::Commit {
-        format!("{timeline_dir}/{instant}.inflight")
-    } else {
-        format!("{timeline_dir}/{instant}.{}.inflight", action.as_ref())
-    };
+    let requested = requested_instant(instant, &action)?.relative_path_with_base(timeline_dir)?;
+    let inflight = inflight_instant(instant, &action)?.relative_path_with_base(timeline_dir)?;
     storage.delete_file(&requested).await?;
     storage.delete_file(&inflight).await?;
     Ok(())
@@ -787,7 +796,7 @@ struct OtherWriter {
     same_instant_time: bool,
 }
 
-fn instant_conflict(error: StorageError) -> CoreError {
+pub(crate) fn instant_conflict(error: StorageError) -> CoreError {
     match error {
         StorageError::AlreadyExists(path, _) => CoreError::instant_lost(format!(
             "'{path}' already exists: another writer started the same instant or a failed write left it"
@@ -1288,6 +1297,45 @@ pub(crate) async fn complete_write(
     updates: MetadataTableUpdates,
     written_paths: &[String],
 ) -> Result<CompletedWrite> {
+    complete_write_checked(
+        table,
+        instant,
+        action,
+        commit_bytes,
+        schema,
+        updates,
+        written_paths,
+        CompletionCheck::Write,
+    )
+    .await
+}
+
+/// What [`complete_updated_write`] checks under the lock before the
+/// completed instant is stored.
+#[derive(Clone)]
+pub(crate) enum CompletionCheck<'a> {
+    /// A write verb's instant: [`transaction::ensure_not_rolled_back`].
+    Write,
+    /// A staged commit's, whose markers are direct:
+    /// [`transaction::ensure_committable`], then as for a write.
+    Staged(transaction::StagedCommit<'a>),
+    /// A table service's inflight instant of the given action:
+    /// [`table_service::ensure_still_inflight`].
+    TableService(Action),
+}
+
+/// [`complete_write`] with the completion `check` to run under the lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_write_checked(
+    table: &mut crate::table::Table,
+    instant: &str,
+    action: Action,
+    commit_bytes: Vec<u8>,
+    schema: &arrow_schema::Schema,
+    updates: MetadataTableUpdates,
+    written_paths: &[String],
+    check: CompletionCheck<'_>,
+) -> Result<CompletedWrite> {
     let updated = match update_metadata_table(table, instant, schema, updates).await {
         Ok(updated) => updated,
         Err(error) => {
@@ -1304,7 +1352,7 @@ pub(crate) async fn complete_write(
         commit_bytes,
         updated,
         written_paths,
-        None,
+        check,
     )
     .await
 }
@@ -1443,8 +1491,8 @@ pub(crate) async fn update_metadata_table(
 /// The second half of [`complete_write`], after [`update_metadata_table`]:
 /// the index definitions, then under the lock the metadata delta commit, the
 /// completed data instant and post-commit bookkeeping, then a reload of this
-/// handle's timeline. `staged` is a staged commit's, checked under the
-/// lock before anything completes; its markers are direct.
+/// handle's timeline. `check` says what is checked under the lock before
+/// the completed instant is stored.
 pub(crate) async fn complete_updated_write(
     table: &mut crate::table::Table,
     instant: &str,
@@ -1452,8 +1500,15 @@ pub(crate) async fn complete_updated_write(
     commit_bytes: Vec<u8>,
     updated: UpdatedMetadataTable,
     written_paths: &[String],
-    staged: Option<transaction::StagedCommit<'_>>,
+    check: CompletionCheck<'_>,
 ) -> Result<CompletedWrite> {
+    // The completion task outlives the borrow a staged commit holds, so it
+    // carries only the table service's action.
+    let (staged, table_service_action) = match check {
+        CompletionCheck::Staged(staged) => (Some(staged), None),
+        CompletionCheck::TableService(pending_action) => (None, Some(pending_action)),
+        CompletionCheck::Write => (None, None),
+    };
     let storage = table.file_system_view.storage.clone();
     let UpdatedMetadataTable {
         stats: mdt_stats,
@@ -1471,8 +1526,16 @@ pub(crate) async fn complete_updated_write(
         return Err(error);
     }
     // A write whose heartbeat expired may be rolled back by another writer
-    // already, so it must not complete.
-    table.heartbeats.ensure_not_expired(instant)?;
+    // already, so it must not complete. A table service removes what it wrote
+    // too, under the lock, where rollbacks run.
+    if let Err(expired) = table.heartbeats.ensure_not_expired(instant) {
+        if let Some(pending_action) = &table_service_action {
+            let _lease = lock::lock_provider_for(table).lock().await?;
+            table_service::ensure_still_inflight(table, instant, pending_action, written_paths)
+                .await?;
+        }
+        return Err(expired);
+    }
     let lock = lock::lock_provider_for(table);
     let critical_section = lock.lock().await?;
     let is_staged = staged.is_some();
@@ -1524,13 +1587,26 @@ pub(crate) async fn complete_updated_write(
             } else {
                 None
             };
-            transaction::ensure_not_rolled_back(
-                &task_table,
-                &instant_owned,
-                &action,
-                &written_paths_owned,
-            )
-            .await?;
+            match &table_service_action {
+                Some(pending_action) => {
+                    table_service::ensure_still_inflight(
+                        &task_table,
+                        &instant_owned,
+                        pending_action,
+                        &written_paths_owned,
+                    )
+                    .await?
+                }
+                None => {
+                    transaction::ensure_not_rolled_back(
+                        &task_table,
+                        &instant_owned,
+                        &action,
+                        &written_paths_owned,
+                    )
+                    .await?
+                }
+            }
             let completed =
                 Instant::new_completed(instant_owned.clone(), action, completion.clone())?;
             let commit_relative_path = completed.relative_path_with_base(&timeline_dir)?;
