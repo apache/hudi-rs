@@ -20,7 +20,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array,
+    StringArray, StructArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -6672,6 +6675,82 @@ async fn test_merge_on_read_projection_without_custom_delete_marker_column() {
         .read(&with_marker(projected_v2_options()))
         .await
         .unwrap();
+    assert_projected_to_id_and_value(&projected);
+    assert_eq!(rows_by_id(&projected), expected);
+}
+
+#[tokio::test]
+async fn test_merge_on_read_upsert_honors_decimal_custom_delete_marker() {
+    let decimal = |values: Vec<i128>| {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(5, 2)
+                .unwrap(),
+        )
+    };
+    assert_mor_custom_delete_marker("1.00", decimal(vec![0; 3]), decimal(vec![100, 1])).await;
+}
+
+#[tokio::test]
+async fn test_merge_on_read_upsert_honors_double_custom_delete_marker() {
+    assert_mor_custom_delete_marker(
+        "1.0",
+        Arc::new(Float64Array::from(vec![0.0; 3])),
+        Arc::new(Float64Array::from(vec![1.0, 0.01])),
+    )
+    .await;
+}
+
+/// The marker must still delete the row when the projection omits its column.
+async fn assert_mor_custom_delete_marker(marker: &str, initial: ArrayRef, updates: ArrayRef) {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("removed", initial.data_type().clone(), true),
+    ]));
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .with_option("hoodie.payload.delete.field", "removed")
+        .with_option("hoodie.payload.delete.marker", marker)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                initial,
+            ],
+        )
+        .unwrap()])
+        .await
+        .unwrap();
+    table
+        .upsert([RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                updates,
+            ],
+        )
+        .unwrap()])
+        .await
+        .unwrap();
+
+    let reopened = Table::new(base_uri).await.unwrap();
+    let expected = vec![("b".to_string(), 20), ("c".to_string(), 3)];
+    let full = reopened.read(&ReadOptions::new()).await.unwrap();
+    assert_eq!(rows_by_id(&full), expected);
+
+    let projected = reopened.read(&projected_v2_options()).await.unwrap();
     assert_projected_to_id_and_value(&projected);
     assert_eq!(rows_by_id(&projected), expected);
 }

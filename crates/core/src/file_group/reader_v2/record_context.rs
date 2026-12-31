@@ -39,11 +39,12 @@ use crate::file_group::reader_v2::delete_context::{DeleteContext, built_in_delet
 use crate::keygen::record_key::{construct_record_key, render_key_field};
 use crate::metadata::meta_field::MetaField;
 use crate::metadata::meta_field::Operation;
+use crate::schema::batch_evolution::{java_decimal_repr, java_double_repr, java_float_repr};
 use crate::schema::delete::{TIMESTAMP_MICROS_WRAPPER, delete_timestamp_parts};
 use crate::util::arrow::{borrowed_nested_column, nested_column, nested_field};
 use arrow_array::{
-    Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    UnionArray,
+    Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    ListArray, RecordBatch, StringArray, StructArray, UnionArray,
 };
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use std::collections::HashMap;
@@ -84,6 +85,9 @@ enum CustomDeleteMarker<'a> {
     Boolean(&'a BooleanArray, bool),
     Int32(&'a Int32Array, i32),
     Int64(&'a Int64Array, i64),
+    Float32(&'a Float32Array, f32),
+    Float64(&'a Float64Array, f64),
+    Decimal(&'a Decimal128Array, i128),
 }
 
 impl<'a> CustomDeleteMarker<'a> {
@@ -93,6 +97,31 @@ impl<'a> CustomDeleteMarker<'a> {
         }
         if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
             return marker.parse().ok().map(|b| Self::Boolean(array, b));
+        }
+        // Java compares text, so only the spelling it prints for a value matches.
+        if let Some(array) = array.as_any().downcast_ref::<Float32Array>() {
+            return marker
+                .parse()
+                .ok()
+                .filter(|n| java_float_repr(*n) == marker)
+                .map(|n| Self::Float32(array, n));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<Float64Array>() {
+            return marker
+                .parse()
+                .ok()
+                .filter(|n| java_double_repr(*n) == marker)
+                .map(|n| Self::Float64(array, n));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<Decimal128Array>() {
+            // Without point and exponent, Java's text is the unscaled value.
+            let mantissa = marker.split_once('E').map_or(marker, |(m, _)| m);
+            return mantissa
+                .replace('.', "")
+                .parse()
+                .ok()
+                .filter(|n| java_decimal_repr(*n, array.scale()) == marker)
+                .map(|n| Self::Decimal(array, n));
         }
         // The marker was compared to the integer's decimal string. Reject
         // spellings such as "01" and "+1" before using numeric equality.
@@ -115,6 +144,20 @@ impl<'a> CustomDeleteMarker<'a> {
             Self::Boolean(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            // Bits tell -0.0 from 0.0, but every NaN prints the same.
+            Self::Float32(array, marker) => {
+                array.is_valid(row) && {
+                    let value = array.value(row);
+                    value.to_bits() == marker.to_bits() || (value.is_nan() && marker.is_nan())
+                }
+            }
+            Self::Float64(array, marker) => {
+                array.is_valid(row) && {
+                    let value = array.value(row);
+                    value.to_bits() == marker.to_bits() || (value.is_nan() && marker.is_nan())
+                }
+            }
+            Self::Decimal(array, marker) => array.is_valid(row) && array.value(row) == marker,
         }
     }
 }
@@ -2462,12 +2505,47 @@ mod tests {
     #[test]
     fn test_batch_to_buffered_records_matches_exact_custom_delete_marker() {
         let ctx = RecordContext::default();
-        let columns: [ArrayRef; 3] = [
-            Arc::new(Int32Array::from(vec![Some(3), Some(1), None])),
-            Arc::new(Int64Array::from(vec![Some(3), Some(1), None])),
-            Arc::new(StringArray::from(vec![Some("3"), Some("1"), None])),
+        let decimal = |first, scale| {
+            Decimal128Array::from(vec![Some(first), Some(0), None])
+                .with_precision_and_scale(5, scale)
+                .unwrap()
+        };
+        let threes = [("3", true), ("03", false), ("+3", false)];
+        let columns: [(ArrayRef, [(&str, bool); 3]); 8] = [
+            (
+                Arc::new(Int32Array::from(vec![Some(3), Some(1), None])),
+                threes,
+            ),
+            (
+                Arc::new(Int64Array::from(vec![Some(3), Some(1), None])),
+                threes,
+            ),
+            (
+                Arc::new(StringArray::from(vec![Some("3"), Some("1"), None])),
+                threes,
+            ),
+            (
+                Arc::new(decimal(1, 0)),
+                [("1", true), ("1.0", false), ("01", false)],
+            ),
+            (
+                Arc::new(decimal(100, 2)),
+                [("1.00", true), ("1", false), ("1.0", false)],
+            ),
+            (
+                Arc::new(Float32Array::from(vec![Some(1.0), Some(0.0), None])),
+                [("1.0", true), ("1", false), ("1.00", false)],
+            ),
+            (
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(0.0), None])),
+                [("1.0", true), ("1", false), ("1.00", false)],
+            ),
+            (
+                Arc::new(Float64Array::from(vec![Some(1e10), Some(0.0), None])),
+                [("1.0E10", true), ("10000000000", false), ("1.0E+10", false)],
+            ),
         ];
-        for column in columns {
+        for (column, markers) in columns {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("_hoodie_record_key", DataType::Utf8, false),
                 Field::new("marker", column.data_type().clone(), true),
@@ -2479,7 +2557,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            for (marker, first_is_deleted) in [("3", true), ("03", false), ("+3", false)] {
+            for (marker, first_is_deleted) in markers {
                 let delete_ctx = DeleteContext {
                     custom_delete_marker: Some(("marker".to_string(), marker.to_string())),
                     has_built_in_delete_field: false,
@@ -2493,7 +2571,12 @@ mod tests {
                     .iter()
                     .map(|(_, record)| record.is_delete())
                     .collect();
-                assert_eq!(deleted, [first_is_deleted, false, false]);
+                assert_eq!(
+                    deleted,
+                    [first_is_deleted, false, false],
+                    "{} marker {marker}",
+                    schema.field(1).data_type()
+                );
             }
         }
     }
@@ -2520,6 +2603,133 @@ mod tests {
             let markers = DeleteMarkers::new(&batch, Some(&ctx));
             assert_eq!([0, 1, 2].map(|row| markers.is_delete(row)), expected);
         }
+    }
+
+    /// `BigDecimal.toString` output from the JDK, then spellings it never prints.
+    #[test]
+    fn test_custom_delete_marker_matches_decimal_java_text() {
+        let widest = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+        let i128_max_plus_one = "170141183460469231731687303715884105728";
+        let cases: [(i8, i128, &str, &[&str]); 14] = [
+            (2, -5, "-0.05", &["-.05", "-0.050", "-5E-2"]),
+            (2, 0, "0.00", &["0", "-0.00", "0E-2"]),
+            (2, 12345, "123.45", &["+123.45", "0123.45", "123.450"]),
+            (2, 12345, "123.45", &["12.3.45", "1.2345E2", " 123.45"]),
+            (2, 12345, "123.45", &["", ".", "E", "true"]),
+            (6, 1, "0.000001", &["1E-6"]),
+            (
+                10,
+                -123,
+                "-1.23E-8",
+                &["-0.0000000123", "-1.23e-8", "-1.23E-9"],
+            ),
+            (10, 0, "0E-10", &["0.0000000000", "0"]),
+            (10, 1000, "1.000E-7", &["1E-7"]),
+            (10, 10000, "0.0000010000", &["1.0000E-6"]),
+            (
+                0,
+                widest,
+                "99999999999999999999999999999999999999",
+                &[i128_max_plus_one],
+            ),
+            (
+                38,
+                -widest,
+                "-0.99999999999999999999999999999999999999",
+                &[],
+            ),
+            (38, 1, "1E-38", &[]),
+            (-3, 123, "1.23E+5", &["123000", "1.23E5"]),
+        ];
+        for (scale, unscaled, java_text, other_texts) in cases {
+            let column = Decimal128Array::from(vec![Some(unscaled), Some(42), None])
+                .with_precision_and_scale(38, scale)
+                .unwrap();
+            let matches = |text| {
+                CustomDeleteMarker::new(&column, text).map_or([false; 3], |marker| {
+                    [0, 1, 2].map(|row| marker.matches(row))
+                })
+            };
+            assert_eq!(matches(java_text), [true, false, false], "{java_text}");
+            for text in other_texts {
+                assert_eq!(matches(text), [false; 3], "{text} for {java_text}");
+            }
+        }
+    }
+
+    /// `Float.toString` and `Double.toString` output from the JDK, then spellings
+    /// it never prints.
+    #[test]
+    fn test_custom_delete_marker_matches_float_java_text() {
+        let float = |v: f32| Arc::new(Float32Array::from(vec![Some(v), Some(42.0), None]));
+        let double = |v: f64| Arc::new(Float64Array::from(vec![Some(v), Some(42.0), None]));
+        let cases: [(ArrayRef, &str, &[&str]); 14] = [
+            (float(0.1), "0.1", &["0.10000000149011612", ".1"]),
+            (float(0.0), "0.0", &["-0.0", "0"]),
+            (float(-0.0), "-0.0", &["0.0", "-0"]),
+            (float(f32::NAN), "NaN", &["nan"]),
+            (float(f32::from_bits(0xffc0_0001)), "NaN", &["-NaN"]),
+            (float(f32::INFINITY), "Infinity", &["inf", "1.0E39"]),
+            (double(0.001), "0.001", &["1.0E-3"]),
+            (double(-0.000999), "-9.99E-4", &["-0.000999"]),
+            (
+                double(9999999.0),
+                "9999999.0",
+                &["+9999999.0", "9999999.00"],
+            ),
+            (double(1e7), "1.0E7", &["1.0E+7", "1.0e7", "10000000.0"]),
+            (double(-0.0), "-0.0", &["0.0", "", "true"]),
+            (double(f64::from_bits(0xfff8_0000_0000_0001)), "NaN", &[]),
+            (
+                double(f64::NEG_INFINITY),
+                "-Infinity",
+                &["-inf", "-1.0E309"],
+            ),
+            // JDK 18 and older print 9.999999999999999E22.
+            (double(1e23), "1.0E23", &["9.999999999999999E22"]),
+        ];
+        for (column, java_text, other_texts) in cases {
+            let matches = |text| {
+                CustomDeleteMarker::new(column.as_ref(), text).map_or([false; 3], |marker| {
+                    [0, 1, 2].map(|row| marker.matches(row))
+                })
+            };
+            assert_eq!(matches(java_text), [true, false, false], "{java_text}");
+            for text in other_texts {
+                assert_eq!(matches(text), [false; 3], "{text} for {java_text}");
+            }
+        }
+    }
+
+    /// Rust's shortest digits parse back to the same value but are not Java's.
+    #[test]
+    fn test_custom_delete_marker_rejects_rust_only_float_digits() {
+        let columns: [(ArrayRef, &str, &str); 3] = [
+            (
+                Arc::new(Float32Array::from(vec![f32::from_bits(1)])),
+                "1.4E-45",
+                "1.0E-45",
+            ),
+            (
+                Arc::new(Float64Array::from(vec![f64::from_bits(1)])),
+                "4.9E-324",
+                "5.0E-324",
+            ),
+            (
+                Arc::new(Float64Array::from(vec![f64::from_bits(
+                    0x3ff0_0008_0000_0000,
+                )])),
+                "1.0000076293945312",
+                "1.0000076293945313",
+            ),
+        ];
+        let deleted = columns.each_ref().map(|(column, java_text, rust_text)| {
+            [*java_text, *rust_text].map(|text| {
+                CustomDeleteMarker::new(column.as_ref(), text)
+                    .is_some_and(|marker| marker.matches(0))
+            })
+        });
+        assert_eq!(deleted, [[true, false]; 3]);
     }
 
     /// A projected read's reader schema appends `_hoodie_operation` after the
