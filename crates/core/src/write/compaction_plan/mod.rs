@@ -22,7 +22,8 @@
 //! [`plan_compaction`] is a pure function from a [`CompactionSnapshot`] of the
 //! table and the caller's [`CompactionOptions`] to a `HoodieCompactionPlan` any
 //! engine can run. With default options it is the plan Java's default strategy
-//! (`LogFileSizeBasedCompactionStrategy`) makes of the same file slices. The
+//! (`LogFileSizeBasedCompactionStrategy`) makes of the same file slices, but
+//! for Java's default limit of 500 GB read and written. The
 //! snapshot is built from a table by
 //! [`Table::plan_compaction`](crate::table::Table::plan_compaction).
 
