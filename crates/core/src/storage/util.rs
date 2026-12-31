@@ -76,6 +76,18 @@ pub fn absolute_base_uri(uri: &str) -> String {
     parse_uri(uri).map_or_else(|_| uri.to_string(), |url| url.to_string())
 }
 
+/// The table base URI `uri` as engines that take paths literally name it: a
+/// URL percent-encodes its path, which Hadoop's `Path` and Java's
+/// `StoragePath` do not decode. A plain path is returned as given.
+pub(crate) fn literal_base_uri(uri: &str) -> String {
+    if parse_url(uri).is_err() {
+        return uri.to_string();
+    }
+    percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .map_or_else(|_| uri.to_string(), |decoded| decoded.into_owned())
+}
+
 fn local_directory_url(path: &str) -> Option<Url> {
     let mut folded = PathBuf::new();
     for component in std::path::absolute(path).ok()?.components() {
@@ -220,6 +232,19 @@ mod tests {
         );
         for unchanged in ["/lake/t", "file:///lake/t", "s3://bucket/lake/t", ""] {
             assert_eq!(absolute_base_uri(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn literal_base_uri_decodes_only_urls() {
+        for (uri, expected) in [
+            ("file:///my%20lake/t", "file:///my lake/t"),
+            ("s3://bucket/a%25b/t", "s3://bucket/a%b/t"),
+            ("s3://bucket/lake/t", "s3://bucket/lake/t"),
+            ("s3://bucket/%FF/t", "s3://bucket/%FF/t"),
+            ("/my%20lake/t", "/my%20lake/t"),
+        ] {
+            assert_eq!(literal_base_uri(uri), expected);
         }
     }
 

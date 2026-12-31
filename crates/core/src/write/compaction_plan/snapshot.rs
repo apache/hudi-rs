@@ -25,7 +25,6 @@ use super::{CompactionOptions, CompactionSnapshot, SnapshotInstant, plan_compact
 use crate::Result;
 use crate::config::table::HudiTableConfig;
 use crate::error::CoreError;
-use crate::metadata::clustering::ClusteringPlan;
 use crate::metadata::compaction::CompactionPlan;
 use crate::metadata::replace_commit::HoodieRequestedReplaceMetadata;
 use crate::storage::Storage;
@@ -510,6 +509,39 @@ mod tests {
                 ("2", "commit", true),
                 ("4", "deltacommit", false)
             ]
+        );
+    }
+    /// A pending clustering whose plan names no file groups fails the planning,
+    /// as it fails a write.
+    #[tokio::test]
+    async fn test_plan_compaction_refuses_an_incomplete_clustering_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::MergeOnRead)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["ts"])
+            .create()
+            .await
+            .unwrap();
+        for ts in [1, 2] {
+            table.upsert([batch(&[("a", "sf", ts)])]).await.unwrap();
+        }
+        let plan = crate::metadata::clustering::ClusteringPlan::default();
+        std::fs::write(
+            dir.path()
+                .join(".hoodie/timeline/20990101000000000.clustering.requested"),
+            plan.to_requested_avro_bytes().unwrap(),
+        )
+        .unwrap();
+        let error = table
+            .plan_compaction(&CompactionOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("20990101000000000.clustering"),
+            "{error}"
         );
     }
 }

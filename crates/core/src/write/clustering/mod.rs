@@ -664,8 +664,9 @@ async fn requested_clustering_plan(
 }
 
 impl ClusteringSnapshot {
-    /// What the plan strategy reads of `table`: its latest file slices as the
-    /// handle loaded the timeline, and the pending table services listed now.
+    /// What the plan strategy reads of `table` now. One listing of the active
+    /// timeline gives the latest file slices and the pending table services, so
+    /// a clustering that completed since the handle was opened is seen by both.
     ///
     /// `instant_time` is the instant the plan would be scheduled at, which
     /// bounds the incremental window.
@@ -675,11 +676,21 @@ impl ClusteringSnapshot {
     /// [`CoreError::Unsupported`] for a table with bootstrap skeleton base
     /// files, whose bootstrap sources are not read; otherwise when the file
     /// slices, the timeline or a pending plan cannot be read.
-    pub(crate) async fn from_table(table: &Table, instant_time: &str) -> Result<Self> {
+    pub(crate) async fn from_table(table: &mut Table, instant_time: &str) -> Result<Self> {
         let base_path: String = table
             .hudi_configs
             .get_or_default(HudiTableConfig::BasePath)
             .into();
+        let listing = table.timeline.list_active_timeline().await?;
+        let names: HashSet<String> = listing.files.iter().map(|f| f.name.clone()).collect();
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let pending_instants = timeline_listing(&listing.files).pending;
+        table
+            .timeline
+            .reload_completed_commits_from(Some(listing))
+            .await?;
+        table.clear_read_caches();
+        let table = &*table;
         let file_slices = table.plan_file_slices(&ReadOptions::new()).await?;
         if let Some(skeleton) = file_slices.iter().find(|slice| {
             slice
@@ -694,12 +705,9 @@ impl ClusteringSnapshot {
                 skeleton.partition_path
             )));
         }
-        let listing = table.timeline.list_active_timeline().await?;
-        let names: HashSet<&str> = listing.files.iter().map(|f| f.name.as_str()).collect();
-
         let mut excluded_file_groups = HashSet::new();
         let dir = timeline_dir(table);
-        for pending in timeline_listing(&listing.files).pending {
+        for pending in pending_instants {
             match pending.action.as_str() {
                 "compaction" | "logcompaction" => {
                     let name = format!("{}.{}.requested", pending.timestamp, pending.action);
@@ -758,7 +766,8 @@ impl ClusteringSnapshot {
         };
 
         Ok(Self {
-            base_path,
+            // Readers of the plan take its paths literally.
+            base_path: crate::storage::util::literal_base_uri(&base_path),
             file_slices,
             window_partitions,
             excluded_file_groups,
@@ -876,7 +885,8 @@ impl Table {
     ///
     /// The plan rewrites small file groups together, a partition at a time,
     /// into files of about [`ClusteringOptions::target_file_bytes`]. File
-    /// groups under a pending compaction or clustering are left out.
+    /// groups under a pending compaction or clustering are left out. This
+    /// reloads the table's timeline.
     ///
     /// # Errors
     ///
@@ -893,7 +903,7 @@ impl Table {
     /// # async fn example() -> hudi_core::error::Result<()> {
     /// use hudi_core::table::{ClusteringOptions, Table};
     ///
-    /// let table = Table::new("/tmp/trips").await?;
+    /// let mut table = Table::new("/tmp/trips").await?;
     /// let options = ClusteringOptions {
     ///     sort_columns: vec!["city".to_string()],
     ///     ..Default::default()
@@ -905,7 +915,7 @@ impl Table {
     /// # }
     /// ```
     pub async fn plan_clustering(
-        &self,
+        &mut self,
         options: &ClusteringOptions,
     ) -> Result<Option<ClusteringPlan>> {
         // The instant the plan would be stored at, which bounds the
@@ -920,7 +930,7 @@ impl Table {
 
 /// [`Table::plan_clustering`] for the clustering instant `instant_time`.
 pub(crate) async fn plan_clustering_at(
-    table: &Table,
+    table: &mut Table,
     instant_time: &str,
     options: &ClusteringOptions,
 ) -> Result<Option<ClusteringPlan>> {

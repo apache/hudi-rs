@@ -18,6 +18,7 @@
  */
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use super::*;
 use crate::file_group::base_file::BaseFile;
@@ -149,8 +150,8 @@ async fn assert_plans_match_java(name: &str, limits: Option<(i64, u64, usize)>) 
     let plans = java_plans(&table_path);
     for (timestamp, path, java_plan) in plans.into_iter().rev() {
         std::fs::remove_file(&path).unwrap();
-        let table = Table::new(table_path.to_str().unwrap()).await.unwrap();
-        let snapshot = ClusteringSnapshot::from_table(&table, &timestamp)
+        let mut table = Table::new(table_path.to_str().unwrap()).await.unwrap();
+        let snapshot = ClusteringSnapshot::from_table(&mut table, &timestamp)
             .await
             .unwrap();
         let mut options = ClusteringOptions::default();
@@ -723,7 +724,7 @@ async fn test_plan_clustering_refuses_a_consistent_hashing_index() {
             ("hoodie.index.type", "bucket"),
             ("hoodie.index.bucket.engine", engine),
         ];
-        let table = Table::new_with_options(path.to_str().unwrap(), options)
+        let mut table = Table::new_with_options(path.to_str().unwrap(), options)
             .await
             .unwrap();
         let planned = table.plan_clustering(&ClusteringOptions::default()).await;
@@ -896,4 +897,53 @@ fn test_build_clustering_plan_keeps_java_order_for_equal_keys() {
     let sorted: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
     assert_ne!(java, sorted, "the ids should hash out of file id order");
     assert_eq!(group_file_ids(&plan), vec![java]);
+}
+
+/// A handle opened before another writer replaced a base file plans the files
+/// that are there now, and names them by their literal path when it was opened
+/// by a percent-encoded URL.
+#[tokio::test]
+async fn test_plan_clustering_reads_the_table_as_it_is_now() {
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    let row = |ts: i64| {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
+            ("ts", Arc::new(Int64Array::from(vec![ts])) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("my lake/t");
+    std::fs::create_dir_all(&path).unwrap();
+    let url = url::Url::from_directory_path(&path).unwrap();
+    assert!(url.as_str().contains("my%20lake"));
+    let mut table = Table::create(url.as_str())
+        .with_table_name("t")
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["ts"])
+        .create()
+        .await
+        .unwrap();
+    table.upsert([row(1)]).await.unwrap();
+    let mut stale = Table::new(url.as_str()).await.unwrap();
+    table.upsert([row(2)]).await.unwrap();
+
+    let options = ClusteringOptions {
+        sort_columns: vec!["ts".to_string()],
+        ..Default::default()
+    };
+    let plan = stale.plan_clustering(&options).await.unwrap().unwrap();
+    let groups = plan.input_groups.unwrap();
+    let planned = groups[0].slices.as_ref().unwrap()[0]
+        .data_file_path
+        .clone()
+        .unwrap();
+    let file = Path::new(planned.strip_prefix("file://").unwrap());
+    assert_eq!(file.parent().unwrap(), path);
+    let latest = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(
+        file.file_name().unwrap().to_str().unwrap(),
+        latest[0].base_file.as_ref().unwrap().file_name()
+    );
+    assert!(file.exists());
 }
