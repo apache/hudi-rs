@@ -55,19 +55,43 @@ use hudi::file_group::log_file::summary::LogBlockSummary;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::storage::error::StorageError;
 use hudi::storage::util::{absolute_base_uri, join_path_segments, parse_uri};
-use hudi::table::CompactionResult;
 use hudi::table::builder::TableBuilder;
+use hudi::table::{ClusteringOptions, CompactionOptions, CompactionResult};
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::Timeline;
 use hudi::timeline::instant::Instant;
 use hudi::write::{CommitOptions, StartCommitOptions, WriteOperationType};
 use hudi::{HoodieKey, UpsertOptions, WriteResult};
 use pyo3::exceptions::PyException;
-use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3::{PyErr, PyResult, Python, create_exception, intern, pyclass, pyfunction, pymethods};
 use std::error::Error;
+
+/// The default of the clustering methods' `max_input_bytes`, that of
+/// [`ClusteringOptions`]: 100 GiB.
+const DEFAULT_CLUSTERING_INPUT_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+/// The arguments the clustering methods share, as options.
+fn clustering_options(
+    sort_columns: Option<Vec<String>>,
+    partitions: Option<Vec<String>>,
+    small_file_bytes: Option<u64>,
+    target_file_bytes: Option<u64>,
+    max_input_bytes: Option<u64>,
+) -> ClusteringOptions {
+    let defaults = ClusteringOptions::default();
+    ClusteringOptions {
+        sort_columns: sort_columns.unwrap_or_default(),
+        partitions,
+        small_file_bytes: small_file_bytes.unwrap_or(defaults.small_file_bytes),
+        target_file_bytes: target_file_bytes.unwrap_or(defaults.target_file_bytes),
+        max_input_bytes,
+    }
+}
 
 type RecordBatchBoxStream = BoxStream<'static, HudiResult<RecordBatch>>;
 
@@ -2120,6 +2144,65 @@ impl HudiTable {
         Ok(HudiCompactionResult::from(result))
     }
 
+    /// Return the compaction plan of this merge-on-read table now, as JSON,
+    /// without writing it; ``None`` when there is nothing to compact, or on a table
+    /// below version 8 while an older write is pending.
+    ///
+    /// The plan takes every file group with log files that the arguments let
+    /// through, by log size, largest first. File groups under a pending
+    /// compaction or clustering are left out. This reloads the table's timeline.
+    ///
+    /// Parameters:
+    ///     partitions (Optional[List[str]]): Compact only these partitions, by
+    ///         relative path (``""`` on an unpartitioned table); ``None`` means
+    ///         every partition.
+    ///     min_log_files (Optional[int]): Leave out file groups with fewer log
+    ///         files.
+    ///     min_log_bytes (Optional[int]): Leave out file groups whose log files
+    ///         total fewer bytes.
+    ///     max_input_bytes (Optional[int]): The most bytes of base and log files,
+    ///         as stored, that the compaction reads. File groups are taken while
+    ///         they fit; ``None`` sets no limit.
+    ///
+    /// Returns:
+    ///     Optional[str]: The ``HoodieCompactionPlan`` as JSON, with Java's field names
+    ///     (``operations``, ``extraMetadata``, ``version``, ``strategy``,
+    ///     ``preserveHoodieMetadata``, ``missingSchedulePartitions``).
+    ///
+    /// Raises:
+    ///     HudiCoreError: If the table is copy-on-write, no file group to compact fits
+    ///         ``max_input_bytes``, or the timeline or file slices cannot be read.
+    #[pyo3(signature = (*, partitions=None, min_log_files=None, min_log_bytes=None, max_input_bytes=None))]
+    fn plan_compaction(
+        &mut self,
+        partitions: Option<Vec<String>>,
+        min_log_files: Option<usize>,
+        min_log_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
+        py: Python,
+    ) -> PyResult<Option<String>> {
+        let options = CompactionOptions {
+            partitions,
+            min_log_files,
+            min_log_bytes,
+            max_input_bytes,
+        };
+        py.detach(|| {
+            let plan = rt()
+                .block_on(self.inner.plan_compaction(&options))
+                .map_err(PythonError::from)?;
+            plan.map(|plan| {
+                serde_json::to_string(&plan).map_err(|e| {
+                    PythonError::from(CoreError::CommitMetadata(format!(
+                        "failed to write the compaction plan as JSON: {e}"
+                    )))
+                })
+            })
+            .transpose()
+            .map_err(PyErr::from)
+        })
+    }
+
     /// Wait for a background compaction started by a write of this process under
     /// ``hoodie.datasource.compaction.async.enable`` and return its outcome.
     ///
@@ -2135,6 +2218,73 @@ impl HudiTable {
                 .map_err(PythonError::from)
         })?;
         Ok(result.map(HudiCompactionResult::from))
+    }
+
+    /// Return the clustering plan of this table now, without writing it; ``None``
+    /// when no file group is to be clustered.
+    ///
+    /// The plan rewrites small file groups together, a partition at a time, into
+    /// files of about ``target_file_bytes``. File groups under a pending compaction
+    /// or clustering are left out.
+    ///
+    /// Parameters:
+    ///     sort_columns (Optional[List[str]]): Columns to sort each group's rows by,
+    ///         ascending with nulls first; ``None`` keeps the rows in the order they
+    ///         are read.
+    ///     partitions (Optional[List[str]]): Cluster only these partitions, by relative
+    ///         path (``""`` on an unpartitioned table). ``None`` means the partitions
+    ///         written since the last clustering and those it left out, or every
+    ///         partition without one.
+    ///     small_file_bytes (Optional[int]): Take only file groups whose base file is
+    ///         smaller than this; ``None`` means 300 MiB.
+    ///     target_file_bytes (Optional[int]): The size of the input each new file is
+    ///         written for; ``None`` means 1 GiB.
+    ///     max_input_bytes (Optional[int]): The most bytes of base and log files, as
+    ///         stored, that the clustering reads, by default 100 GiB. ``None`` sets no
+    ///         limit.
+    ///
+    /// Returns:
+    ///     Optional[Dict[str, Any]]: The plan, with the fields of the
+    ///     ``HoodieClusteringPlan`` Avro record in camelCase: ``inputGroups`` (each with
+    ///     ``slices``, ``numOutputFileGroups`` and ``metrics``), ``strategy``,
+    ///     ``extraMetadata``, ``version``, ``preserveHoodieMetadata`` and
+    ///     ``missingSchedulePartitions``.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If an argument is invalid, no group of small files fits
+    ///         ``max_input_bytes``, the table cannot be clustered, or the timeline cannot
+    ///         be read.
+    #[pyo3(signature = (*, sort_columns=None, partitions=None, small_file_bytes=None, target_file_bytes=None, max_input_bytes=Some(DEFAULT_CLUSTERING_INPUT_BYTES)))]
+    fn plan_clustering(
+        &mut self,
+        sort_columns: Option<Vec<String>>,
+        partitions: Option<Vec<String>>,
+        small_file_bytes: Option<u64>,
+        target_file_bytes: Option<u64>,
+        max_input_bytes: Option<u64>,
+        py: Python,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let options = clustering_options(
+            sort_columns,
+            partitions,
+            small_file_bytes,
+            target_file_bytes,
+            max_input_bytes,
+        );
+        let plan = py.detach(|| {
+            rt().block_on(self.inner.plan_clustering(&options))
+                .map_err(PythonError::from)
+        })?;
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        let json = serde_json::to_string(&plan).map_err(|e| {
+            PyRuntimeError::new_err(format!("failed to serialize the clustering plan: {e}"))
+        })?;
+        let loads = py
+            .import(intern!(py, "json"))?
+            .getattr(intern!(py, "loads"))?;
+        Ok(Some(loads.call1((json,))?.unbind()))
     }
 
     /// Start a write whose files are staged by write handles, possibly on other

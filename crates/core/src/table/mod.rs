@@ -40,7 +40,10 @@ pub use crate::config::read_options::{QueryType, ReadOptions};
 pub use crate::config::table::READABLE_TABLE_VERSIONS;
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
-pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use crate::write::{
+    AppendOptions, ClusteringOptions, CompactionOptions, CompactionResult, Savepoint,
+    UpsertOptions, WriteResult,
+};
 pub use builder::read_table_version;
 pub use history::HistoryEntry;
 pub use validation::is_table_version_readable;
