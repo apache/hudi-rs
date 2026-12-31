@@ -861,8 +861,11 @@ pub unsafe extern "C" fn hudi_ffi_merge_handle_open(
 /// table root; a new file group has neither. The other arguments are as for
 /// [`hudi_ffi_create_handle_open`].
 ///
-/// Committing append statuses through [`hudi_ffi_table_commit`] is not yet
-/// implemented: staged commits support copy-on-write tables.
+/// [`hudi_ffi_table_commit`] commits append statuses, along with those of
+/// create handles, on a merge-on-read table. An instant whose operation starts
+/// a replacecommit takes no append statuses. [`hudi_ffi_table_start_commit`]
+/// and the commit fail on a merge-on-read table whose metadata table holds the
+/// `record_index`, `column_stats` or `partition_stats` partition.
 ///
 /// Returns a handle owned by the caller and released with
 /// [`hudi_ffi_free_write_handle`], or null on failure.
