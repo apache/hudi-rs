@@ -1876,6 +1876,82 @@ impl FileGroupReader {
         .await
     }
 
+    /// Read the records stored in the given log files, without merging them.
+    ///
+    /// `log_file_paths` are relative to the table's base path and are read in the
+    /// given order, and the blocks of each file in file order. At most `limit`
+    /// records are returned, or all of them when it is `None`. The limit bounds
+    /// what is returned, not what is decoded: blocks after it are not read, but
+    /// the block it falls in is decoded whole.
+    ///
+    /// This shows what the files hold, not what a query returns: a key that was
+    /// written twice appears twice, and records are returned even if they were
+    /// later deleted or rolled back, or their commit did not complete. Only the
+    /// records of data blocks are returned: the keys of a delete block are not,
+    /// and rollback and corrupt blocks are passed over; [`Self::read_log_blocks`]
+    /// lists them.
+    ///
+    /// Each batch has the columns its block was written with. Batches can differ in
+    /// schema, for example when the table's schema changed between writes, or for
+    /// partial updates, which hold only the updated columns.
+    ///
+    /// All returned records are held in memory, so set a limit for large files.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a file cannot be read, or when a block that is not corrupt
+    /// cannot be parsed.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example() -> hudi_core::error::Result<()> {
+    /// use hudi_core::file_group::reader::FileGroupReader;
+    ///
+    /// let options: [(&str, &str); 0] = [];
+    /// let reader = FileGroupReader::new_with_options("/tmp/trips", options).await?;
+    /// let path = "city=chennai/.f1-0_20250101000000000.log.1_0-1-1";
+    /// for batch in reader.read_log_records([path], Some(10)).await? {
+    ///     println!("{} records", batch.num_rows());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_log_records<I, S>(
+        &self,
+        log_file_paths: I,
+        limit: Option<usize>,
+    ) -> Result<Vec<RecordBatch>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let log_file_paths = owned_paths(log_file_paths);
+        boxed(async move {
+            let mut remaining = limit.unwrap_or(usize::MAX);
+            let mut batches = Vec::new();
+            for path in &log_file_paths {
+                if remaining == 0 {
+                    break;
+                }
+                let mut reader = LogFileReader::new_streaming(
+                    self.hudi_configs.clone(),
+                    self.storage.clone(),
+                    path,
+                )
+                .await?;
+                let read = reader
+                    .read_data_batches(remaining)
+                    .await
+                    .map_err(|e| error_at(path, e))?;
+                remaining -= read.iter().map(RecordBatch::num_rows).sum::<usize>();
+                batches.extend(read);
+            }
+            Ok(batches)
+        })
+        .await
+    }
+
     // =========================================================================
     // Metadata table
     //
@@ -2049,6 +2125,7 @@ mod tests {
     use crate::error::CoreError;
     use crate::file_group::base_file::BaseFile;
     use crate::file_group::file_slice::FileSlice;
+    use crate::file_group::log_file::log_block::BlockMetadataKey;
     use arrow::array::{ArrayRef, Int64Array, StringArray};
     use arrow::record_batch::RecordBatch;
     use arrow_schema::{DataType, Field, Schema};
@@ -2061,7 +2138,10 @@ mod tests {
     /// The directory and file name of a log file that holds one block.
     fn log_file_fixture(name: &str) -> (PathBuf, String) {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let dir = crate_dir.join("tests/data/log_files").join(name);
+        let dir = match name {
+            "hfile" => crate_dir.join("../test/data/metadata_bloom_filters_slice"),
+            _ => crate_dir.join("tests/data/log_files").join(name),
+        };
         let dir = canonicalize(dir).unwrap();
         let file = std::fs::read_dir(&dir)
             .unwrap()
@@ -2076,6 +2156,11 @@ mod tests {
         std::fs::read(dir.join(file)).unwrap()
     }
 
+    fn replace_once(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        [&bytes[..at], to, &bytes[at + from.len()..]].concat()
+    }
+
     fn reader_at(dir: &std::path::Path) -> FileGroupReader {
         FileGroupReader::new_with_resolved_options(
             Url::from_directory_path(dir).unwrap().as_str(),
@@ -2088,6 +2173,233 @@ mod tests {
             empty_options(),
         )
         .unwrap()
+    }
+
+    fn row_counts(batches: &[RecordBatch]) -> Vec<usize> {
+        batches.iter().map(RecordBatch::num_rows).collect()
+    }
+
+    /// Every data block format decodes to the rows it stores.
+    #[tokio::test]
+    async fn test_read_log_records_returns_the_rows_of_each_data_format() -> Result<()> {
+        for (name, key_column) in [
+            ("valid_log_avro_data", "_hoodie_record_key"),
+            ("valid_log_parquet_data", "_hoodie_record_key"),
+            ("hfile", "key"),
+        ] {
+            let (dir, file) = log_file_fixture(name);
+            let reader = reader_at(&dir);
+            let expected = reader.read_log_blocks(&file).await?[0]
+                .record_count
+                .unwrap();
+
+            let batches = reader.read_log_records([&file], None).await?;
+
+            assert!(expected > 0, "{name}");
+            assert_eq!(row_counts(&batches).iter().sum::<usize>() as u64, expected);
+            for batch in &batches {
+                let keys = batch.column_by_name(key_column).unwrap();
+                let keys = keys.as_any().downcast_ref::<StringArray>().unwrap();
+                assert!(keys.iter().all(|k| k.is_some_and(|k| !k.is_empty())));
+            }
+        }
+        Ok(())
+    }
+
+    /// A CDC block has the layout of an Avro data block, and is read like one.
+    #[tokio::test]
+    async fn test_read_log_records_returns_the_rows_of_a_cdc_block() -> Result<()> {
+        let avro = log_file_bytes("valid_log_avro_data");
+        let mut cdc = avro.clone();
+        // The block type follows the magic, the length and the format version.
+        cdc[18..22].copy_from_slice(&6u32.to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("avro.log"), avro).unwrap();
+        std::fs::write(dir.path().join("cdc.log"), cdc).unwrap();
+        let reader = reader_at(dir.path());
+
+        let blocks = reader.read_log_blocks("cdc.log").await?;
+        assert_eq!(blocks[0].block_type.java_name(), "CDC_DATA_BLOCK");
+        assert_eq!(
+            reader.read_log_records(["cdc.log"], None).await?,
+            reader.read_log_records(["avro.log"], None).await?
+        );
+        Ok(())
+    }
+
+    /// A partial update holds only the updated columns, and stays that way.
+    #[tokio::test]
+    async fn test_read_log_records_keeps_the_columns_of_a_partial_update() -> Result<()> {
+        use crate::table::Table;
+        use hudi_test::QuickstartTripsTable;
+
+        let path = QuickstartTripsTable::MorLayoutPartialUpdate.path_to_mor_avro();
+        let table = Table::new(&path).await?;
+        let file_slice = table.get_file_slices(&ReadOptions::new()).await?.remove(0);
+        let log_paths = file_slice
+            .log_files
+            .iter()
+            .map(|log_file| file_slice.log_file_relative_path(log_file))
+            .collect::<Result<Vec<_>>>()?;
+        let reader = reader_at(std::path::Path::new(&path));
+
+        let blocks = reader.read_log_blocks(&log_paths[0]).await?;
+        assert_eq!(
+            blocks[0].header.get(&BlockMetadataKey::IsPartial).unwrap(),
+            "true"
+        );
+        let batches = reader.read_log_records(&log_paths, None).await?;
+
+        assert_eq!(row_counts(&batches), [2]);
+        let table_columns = table.get_schema_with_meta_fields().await?.fields().len();
+        assert!(batches[0].num_columns() < table_columns);
+        Ok(())
+    }
+
+    /// A record is returned although a later block rolls its commit back, and
+    /// the blocks without records do not end the read.
+    #[tokio::test]
+    async fn test_read_log_records_passes_over_blocks_without_records() -> Result<()> {
+        let avro = log_file_bytes("valid_log_avro_data");
+        let mut bytes = avro.clone();
+        bytes.extend(log_file_bytes("valid_log_delete"));
+        // The rollback targets the commit that wrote the Avro block.
+        let rollback = log_file_bytes("valid_log_rollback");
+        bytes.extend(replace_once(
+            &rollback,
+            b"20250126040826878",
+            b"20250316025828811",
+        ));
+        bytes.extend(&avro[..avro.len() / 2]);
+        bytes.extend(log_file_bytes("hfile"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mixed.log"), bytes).unwrap();
+        let reader = reader_at(dir.path());
+        let blocks = reader.read_log_blocks("mixed.log").await?;
+        assert!(blocks[0].instant_time().is_some());
+        assert_eq!(blocks[2].target_instant_time(), blocks[0].instant_time());
+        let types: Vec<_> = blocks.iter().map(|b| b.block_type.java_name()).collect();
+        assert_eq!(
+            types,
+            [
+                "AVRO_DATA_BLOCK",
+                "DELETE_BLOCK",
+                "COMMAND_BLOCK",
+                "CORRUPT_BLOCK",
+                "HFILE_DATA_BLOCK"
+            ]
+        );
+
+        let batches = reader.read_log_records(["mixed.log"], None).await?;
+
+        let mut expected = Vec::new();
+        for name in ["valid_log_avro_data", "hfile"] {
+            let (dir, file) = log_file_fixture(name);
+            expected.extend(reader_at(&dir).read_log_records([file], None).await?);
+        }
+        assert_eq!(batches, expected);
+        assert_ne!(batches[0].schema(), batches.last().unwrap().schema());
+        Ok(())
+    }
+
+    /// The limit spans files and blocks, and a file past it is not opened.
+    #[tokio::test]
+    async fn test_read_log_records_stops_at_the_limit() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = log_file_bytes("hfile");
+        std::fs::write(dir.path().join("1.log"), &bytes).unwrap();
+        std::fs::write(dir.path().join("2.log"), &bytes).unwrap();
+        let reader = reader_at(dir.path());
+        let all = reader.read_log_records(["1.log", "2.log"], None).await?;
+        let rows = all[0].num_rows();
+        assert!(rows > 1);
+        assert_eq!(row_counts(&all), [rows, rows]);
+
+        for (limit, expected) in [
+            (0, vec![]),
+            (1, vec![1]),
+            (rows, vec![rows]),
+            (rows + 1, vec![rows, 1]),
+            (rows * 3, vec![rows, rows]),
+        ] {
+            let batches = reader
+                .read_log_records(["1.log", "2.log"], Some(limit))
+                .await?;
+            assert_eq!(row_counts(&batches), expected, "limit {limit}");
+        }
+        let first = reader
+            .read_log_records(["1.log", "missing.log"], Some(1))
+            .await?;
+        assert_eq!(first, [all[0].slice(0, 1)]);
+        Ok(())
+    }
+
+    /// A block decodes to several batches, and the limit can end on the edge of one.
+    #[tokio::test]
+    async fn test_read_log_records_limits_a_block_of_several_batches() -> Result<()> {
+        use crate::file_group::log_file::log_format::MAGIC;
+
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..2000));
+        let rows = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        let mut content = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut content, rows.schema(), None).unwrap();
+        writer.write(&rows).unwrap();
+        writer.close().unwrap();
+        // Format version, block type (Parquet), no header entries.
+        let mut block = [1u32, 5, 0].map(u32::to_be_bytes).concat();
+        block.extend((content.len() as u64).to_be_bytes());
+        block.extend(content);
+        block.extend(0u32.to_be_bytes());
+        let length = block.len() as u64 + 8;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(length.to_be_bytes());
+        bytes.extend(block);
+        bytes.extend((length + MAGIC.len() as u64).to_be_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large.log"), bytes).unwrap();
+        let reader = reader_at(dir.path());
+
+        for (limit, expected) in [
+            (None, vec![1024, 976]),
+            (Some(1000), vec![1000]),
+            (Some(1024), vec![1024]),
+            (Some(1025), vec![1024, 1]),
+        ] {
+            let batches = reader.read_log_records(["large.log"], limit).await?;
+            assert_eq!(row_counts(&batches), expected, "limit {limit:?}");
+            let read = arrow::compute::concat_batches(&rows.schema(), &batches).unwrap();
+            assert_eq!(read, rows.slice(0, read.num_rows()));
+        }
+        Ok(())
+    }
+
+    /// A block that cannot be decoded is an error that says where it is, unless
+    /// the limit is reached before it.
+    #[tokio::test]
+    async fn test_read_log_records_reports_a_block_it_cannot_decode() -> Result<()> {
+        let good = log_file_bytes("valid_log_avro_data");
+        let mut bytes = good.clone();
+        let mut undecodable = good.clone();
+        // The last such field is the version of the block's content.
+        let version_at = good.windows(4).rposition(|w| w == [0, 0, 0, 3]).unwrap();
+        undecodable[version_at + 3] = 9;
+        bytes.extend(undecodable);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
+        let reader = reader_at(dir.path());
+
+        let err = reader
+            .read_log_records(["bad.log"], None)
+            .await
+            .unwrap_err();
+        let place = format!("bad.log: block at offset {}: ", good.len());
+        assert!(matches!(err, CoreError::LogBlockError(_)), "got: {err:?}");
+        assert!(err.to_string().starts_with(&place), "got: {err}");
+
+        let batches = reader.read_log_records(["bad.log"], Some(1)).await?;
+        assert_eq!(row_counts(&batches), [1]);
+        Ok(())
     }
 
     /// A block whose records cannot be counted is an error that says where it is.
@@ -2117,8 +2429,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("bad.log"), bytes).unwrap();
         let reader = reader_at(dir.path());
-        let err = reader.read_log_blocks("bad.log").await.unwrap_err();
-        assert!(err.to_string().contains("Command block has"), "got: {err}");
+        for err in [
+            reader.read_log_blocks("bad.log").await.unwrap_err(),
+            reader
+                .read_log_records(["bad.log"], None)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("Command block has"), "got: {err}");
+        }
     }
 
     /// A filtered slice read reaches the parquet reader: with two rows per
@@ -4784,7 +5103,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_read_file_slice_from_paths_default_version_matches_version_one() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -4920,7 +5239,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_reads_base_only_slices_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -4959,7 +5278,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_reads_read_optimized_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         assert!(!slices.is_empty(), "fixture must have a file slice to read");
 
@@ -4985,7 +5304,7 @@ mod file_group_reader_version_tests {
     #[tokio::test]
     async fn test_custom_merge_mode_merging_read_errors_end_to_end() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = crate::table::Table::new(base_url.path()).await?;
+        let table = crate::table::Table::new(base_url.as_str()).await?;
         let slices = table.get_file_slices(&ReadOptions::new()).await?;
         let slice = slices
             .iter()
