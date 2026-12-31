@@ -1352,15 +1352,16 @@ class HudiTable:
         scheduled; a pending clustering runs as it was planned. ``max_input_bytes``
         limits what all of them read between them: a pending clustering over what is
         left of it stays pending, and groups of small files that do not fit are left
-        to the next call. On a large table, call it until ``requested_time`` is
-        ``None``.
+        to the next call. Without ``partitions`` and ``sort_columns``, repeated calls
+        come to an end; with either, each call may rewrite the same files again.
 
         Returns:
             HudiClusteringResult: The latest clustering completed; its
             ``requested_time`` is ``None`` when none was.
 
         Raises:
-            HudiCoreError: As :meth:`schedule_clustering` raises.
+            HudiCoreError: As :meth:`schedule_clustering` raises, or if a clustering fails
+                as it runs. One completed before stays completed.
         """
         ...
     def run_clustering(

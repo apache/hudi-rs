@@ -1314,7 +1314,8 @@ impl Table {
     /// [`ClusteringOptions::max_input_bytes`] limits what all of them read
     /// between them. A pending clustering over what is left of it stays
     /// pending, with a warning. Groups of small files that do not fit are left
-    /// to the next call, so on a large table call it until it completes none.
+    /// to the next call. Without `partitions` and sort columns, repeated calls
+    /// come to an end; with either, each call may rewrite the same files again.
     ///
     /// Each planned group of small file groups is rewritten into the plan's
     /// number of new file groups, sorted by the plan's sort columns, and the
@@ -1327,7 +1328,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::schedule_clustering`].
+    /// The errors of [`Self::schedule_clustering`], and of a clustering that
+    /// fails as it runs. A clustering completed before stays completed, and is
+    /// named in a warning.
     pub async fn cluster(&mut self, options: &ClusteringOptions) -> Result<ClusteringResult> {
         let _scope = self.begin_write_scope();
         let result = boxed(crate::write::cluster_table(self, options)).await;

@@ -1335,6 +1335,20 @@ async fn test_cluster_limits_what_pending_and_new_plans_read() {
         };
         let pending = table.schedule_clustering(&only_sf).await.unwrap().unwrap();
         let planned: u64 = planned_group_bytes(dir.path(), &pending).into_iter().sum();
+        let other: u64 = table
+            .get_file_slices(&ReadOptions::new())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|slice| slice.partition_path == "city=ny")
+            .map(|slice| slice.total_size_bytes())
+            .sum();
+        // Within the limit below, so only what the pending plan read keeps the
+        // other partition out.
+        assert!(
+            (1..=planned).contains(&other),
+            "{ctx}: {other} of {planned}"
+        );
         let timeline = timeline_names(dir.path());
 
         let error = table
@@ -1384,6 +1398,136 @@ async fn test_cluster_limits_what_pending_and_new_plans_read() {
             ClusteringResult::default(),
             "{ctx}"
         );
+    }
+}
+
+/// Of two pending plans, `cluster` runs the first and leaves the one that no
+/// longer fits as it is, also when a crash left it inflight, for a later call.
+#[tokio::test]
+async fn test_cluster_leaves_a_pending_plan_over_what_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let mut pending = Vec::new();
+    for city in ["city=sf", "city=ny"] {
+        let options = ClusteringOptions {
+            partitions: Some(vec![city.to_string()]),
+            ..Default::default()
+        };
+        pending.push(table.schedule_clustering(&options).await.unwrap().unwrap());
+    }
+    let inflight = format!("{}.clustering.inflight", pending[1]);
+    std::fs::write(dir.path().join(".hoodie/timeline").join(&inflight), "").unwrap();
+    let limit = planned_group_bytes(dir.path(), &pending[0])
+        .into_iter()
+        .sum();
+    let limited = ClusteringOptions {
+        max_input_bytes: Some(limit),
+        ..Default::default()
+    };
+    let result = table.cluster(&limited).await.unwrap();
+    assert_eq!(result.requested_time.as_ref(), Some(&pending[0]));
+    let names = timeline_names(dir.path());
+    let kept: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with(&pending[1]))
+        .collect();
+    assert_eq!(
+        kept,
+        [&inflight, &format!("{}.clustering.requested", pending[1])]
+    );
+    assert!(
+        !names.iter().any(|name| name.ends_with(".rollback")),
+        "{names:?}"
+    );
+    assert!(
+        !dir.path()
+            .join(crate::write::heartbeat::heartbeat_path(&pending[1]))
+            .exists()
+    );
+
+    let result = table.cluster(&limited).await.unwrap();
+    assert_eq!(result.requested_time.as_ref(), Some(&pending[1]));
+}
+
+/// Tasks run together only while their weights fit the budget, whatever the
+/// parallelism.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_run_within_budget_bounds_what_runs_at_once() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    for (weight, at_once) in [(1, 4), (2, 2), (3, 1), (4, 1)] {
+        let (running, most) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let tasks = (0..6)
+            .map(|index| {
+                let (running, most) = (running.clone(), most.clone());
+                let task = async move {
+                    most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    running.fetch_sub(1, SeqCst);
+                    Ok(index)
+                };
+                (
+                    weight,
+                    Box::pin(task) as futures::future::BoxFuture<'static, Result<i32>>,
+                )
+            })
+            .collect();
+        let results = super::cluster::run_within_budget(tasks, 4, 8).await;
+        let results: Vec<i32> = results.into_iter().map(Result::unwrap).collect();
+        assert_eq!(results, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(most.load(SeqCst), at_once, "weight {weight}");
+    }
+}
+
+/// A group's rows come out in order across its slices' batches and in bounded
+/// chunks, sorted with nulls first or as they were read.
+#[test]
+fn test_rows_in_order_chunks_a_group_across_its_batches() {
+    use super::cluster::{CHUNK_ROWS, rows_in_order, sort_order};
+    let part = |values: Vec<Option<String>>| {
+        RecordBatch::try_from_iter_with_nullable([(
+            "id",
+            Arc::new(StringArray::from(values)) as ArrayRef,
+            true,
+        )])
+        .unwrap()
+    };
+    let key = |i: usize| Some(format!("{i:06}"));
+    let odd: Vec<_> = (0..CHUNK_ROWS).rev().map(|i| key(2 * i + 1)).collect();
+    let mut even: Vec<_> = (0..CHUNK_ROWS).map(|i| key(2 * i)).collect();
+    even.push(None);
+    let read: Vec<_> = odd.iter().chain(&even).cloned().collect();
+    let batches = [part(odd), part(even)];
+    let mut sorted = read.clone();
+    sorted.sort();
+
+    for (columns, expected) in [(vec!["id".to_string()], sorted), (vec![], read)] {
+        let order = sort_order(&batches, &columns).unwrap();
+        for (start, len) in [(0, expected.len()), (5, CHUNK_ROWS + 7), (3, 1), (4, 0)] {
+            let chunks = rows_in_order(&batches, order.as_ref(), start, len).unwrap();
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| (1..=CHUNK_ROWS).contains(&chunk.num_rows()))
+            );
+            let rows: Vec<Option<String>> = chunks
+                .iter()
+                .flat_map(|chunk| {
+                    let ids = chunk
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    ids.iter()
+                        .map(|id| id.map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                expected[start..start + len],
+                "{columns:?} {start} {len}"
+            );
+        }
     }
 }
 
@@ -1614,6 +1758,78 @@ async fn test_cluster_skips_a_plan_it_cannot_run_and_runs_the_next() {
             "{case}: {names:?}"
         );
     }
+}
+
+/// A runner whose heartbeat is live cannot complete a clustering another
+/// process rolled back while it wrote: it is refused at completion, leaves no
+/// file, and the plan stays requested for the next run.
+#[tokio::test]
+async fn test_run_clustering_rolled_back_elsewhere_is_refused_at_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = clusterable(
+        dir.path(),
+        TableTypeValue::CopyOnWrite,
+        &[("hoodie.metadata.enable", "false")],
+    )
+    .await;
+    let before = without_files(&snapshot(&table).await);
+    let options = ClusteringOptions {
+        partitions: Some(vec!["city=sf".to_string()]),
+        ..Default::default()
+    };
+    let instant = table.schedule_clustering(&options).await.unwrap().unwrap();
+    let store = crate::storage::fault::BeforeRequestStore::before_put(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        {
+            let instant = instant.clone();
+            // The only data file, after which the runner completes.
+            move |location| location.as_ref().ends_with(&format!("_{instant}.parquet"))
+        },
+        Box::pin({
+            let (instant, uri) = (instant.clone(), uri.clone());
+            async move {
+                // The other process reads the heartbeat as expired, as one
+                // with another clock does; the runner's own never lapses.
+                let heartbeat =
+                    Path::new(&uri).join(crate::write::heartbeat::heartbeat_path(&instant));
+                let live = std::fs::read(&heartbeat).unwrap();
+                std::fs::remove_file(&heartbeat).unwrap();
+                let other = Table::new(&uri).await.unwrap();
+                crate::write::rollback::claim_pending_clustering(&other, &instant)
+                    .await
+                    .unwrap();
+                crate::write::rollback::revert_clustering_to_requested(&other, &instant)
+                    .await
+                    .unwrap();
+                other.stop_holding(&instant).await;
+                std::fs::write(&heartbeat, live).unwrap();
+            }
+        }),
+    );
+    let mut stalled = crate::table::builder::TableBuilder::from_base_uri(&uri)
+        .with_object_store(store.clone())
+        .build()
+        .await
+        .unwrap();
+    let error = stalled.run_clustering(&instant, None).await.unwrap_err();
+    assert!(!store.is_armed());
+    assert!(matches!(error, CoreError::WriteConflict { .. }), "{error}");
+    let names = timeline_names(dir.path());
+    assert!(
+        !names.iter().any(|name| name.ends_with(".replacecommit")),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&format!("{instant}.clustering.requested")),
+        "{names:?}"
+    );
+    assert!(data_files_of(dir.path(), &instant).is_empty());
+
+    let mut table = Table::new(&uri).await.unwrap();
+    assert_eq!(without_files(&snapshot(&table).await), before);
+    table.run_clustering(&instant, None).await.unwrap();
+    assert_eq!(without_files(&snapshot(&table).await), before);
 }
 
 /// A runner that reaches completion after another runner took its

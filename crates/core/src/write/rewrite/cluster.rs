@@ -143,9 +143,22 @@ pub(crate) async fn cluster_table(
     ensure_clusterable(table)?;
     table.reload_timeline_for_clustering().await?;
     check_options(table, options).await?;
-    crate::write::rollback::resume_orphaned_clustering_rollbacks(table).await?;
     let mut result = ClusteringResult::default();
-    let mut options = options.clone();
+    let outcome = cluster_pending_then_new(table, options.clone(), &mut result).await;
+    if let (Err(_), Some(completed)) = (&outcome, &result.requested_time) {
+        log::warn!("clustering {completed} completed before a later one failed");
+    }
+    outcome.map(|()| result)
+}
+
+/// The body of [`cluster_table`]; `result` is that of the latest clustering
+/// completed, also when a later one fails.
+async fn cluster_pending_then_new(
+    table: &mut Table,
+    mut options: ClusteringOptions,
+    result: &mut ClusteringResult,
+) -> Result<()> {
+    crate::write::rollback::resume_orphaned_clustering_rollbacks(table).await?;
     // The listing only orders the candidates: each is claimed again before it
     // runs, since another runner may take one meanwhile.
     for instant in crate::write::rollback::pending_clusterings(table).await? {
@@ -153,7 +166,7 @@ pub(crate) async fn cluster_table(
         if let Some((ran, input_bytes)) =
             run_pending(table, &instant, Claim::Pending, limit, true).await?
         {
-            result = ran;
+            *result = ran;
             options.max_input_bytes = limit.map(|limit| limit.saturating_sub(input_bytes));
         }
     }
@@ -168,9 +181,9 @@ pub(crate) async fn cluster_table(
     if let Some(instant) = scheduled
         && let Some((ran, _)) = run_pending(table, &instant, Claim::Scheduled, None, true).await?
     {
-        result = ran;
+        *result = ran;
     }
-    Ok(result)
+    Ok(())
 }
 
 /// [`Table::run_clustering`].
@@ -327,9 +340,8 @@ async fn planned_groups(
                 .collect()
         })
         .unwrap_or_default();
-    let sort_columns = resolve_sort_columns(table, &sort_columns)
-        .await
-        .map_err(refusal)?;
+    let context = format!("clustering {instant} cannot run");
+    let sort_columns = resolve_sort_columns(table, &sort_columns, &context).await?;
     let storage = table.file_system_view.storage.clone();
     let mut sizes: HashMap<String, HashMap<String, u64>> = HashMap::new();
     let mut groups = Vec::new();
@@ -386,21 +398,27 @@ async fn planned_groups(
     })
 }
 
-/// The table's columns that `columns` name, or why one of them names none.
+/// The table's columns that `columns` name.
+///
+/// # Errors
+///
+/// [`CoreError::Unsupported`], starting with `context`, for one that names no
+/// single top-level column; and errors reading the table's schema.
 pub(crate) async fn resolve_sort_columns(
     table: &Table,
     columns: &[String],
-) -> std::result::Result<Vec<String>, String> {
+    context: &str,
+) -> Result<Vec<String>> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    let schema = table
-        .data_schema_for_read()
-        .await
-        .map_err(|e| format!("the table's schema cannot be read: {e}"))?;
+    let schema = table.data_schema_for_read().await?;
     columns
         .iter()
-        .map(|column| resolve_sort_column(&schema, column))
+        .map(|column| {
+            resolve_sort_column(&schema, column)
+                .map_err(|reason| CoreError::Unsupported(format!("{context}: {reason}")))
+        })
         .collect()
 }
 
@@ -617,7 +635,6 @@ async fn execute_clustering(
 
     let mut replaced_paths = Vec::new();
     let mut partition_to_replace_file_ids: HashMap<String, Vec<String>> = HashMap::new();
-    let admitted = std::sync::Arc::new(tokio::sync::Semaphore::new(GROUP_BUDGET_KIB as usize));
     let mut tasks = Vec::with_capacity(groups.len());
     for (group, files) in groups.into_iter().zip(outputs) {
         for slice in &group.slices {
@@ -631,20 +648,11 @@ async fn execute_clustering(
             }
         }
         let weight = group_weight(group.input_bytes());
-        let admitted = admitted.clone();
-        let rewrite = rewrite_group_task(ctx.clone(), group, files);
-        tasks.push(Box::pin(async move {
-            let _admitted = admitted
-                .acquire_many_owned(weight)
-                .await
-                .map_err(|e| CoreError::Write(format!("clustering group not admitted: {e}")))?;
-            rewrite.await
-        })
-            as futures::future::BoxFuture<'static, Result<Vec<WrittenFile>>>);
+        tasks.push((weight, rewrite_group_task(ctx.clone(), group, files)));
     }
     let num_replaced_file_groups = partition_to_replace_file_ids.values().map(Vec::len).sum();
-    let results =
-        crate::write::run_write_tasks(tasks, crate::write::write_task_parallelism(table)).await;
+    let parallelism = crate::write::write_task_parallelism(table);
+    let results = run_within_budget(tasks, GROUP_BUDGET_KIB, parallelism).await;
 
     let mut written = Vec::new();
     let mut failure = None;
@@ -798,6 +806,30 @@ pub(super) fn group_weight(input_bytes: u64) -> u32 {
         .clamp(1, u64::from(GROUP_BUDGET_KIB)) as u32
 }
 
+/// Run `tasks`, at most `parallelism` at once, those running at once weighing
+/// at most `budget` between them. Results come back in input order.
+pub(super) async fn run_within_budget<T: Send + 'static>(
+    tasks: Vec<(u32, futures::future::BoxFuture<'static, Result<T>>)>,
+    budget: u32,
+    parallelism: usize,
+) -> Vec<Result<T>> {
+    let admitted = std::sync::Arc::new(tokio::sync::Semaphore::new(budget as usize));
+    let tasks = tasks
+        .into_iter()
+        .map(|(weight, task)| {
+            let admitted = admitted.clone();
+            Box::pin(async move {
+                let _admitted = admitted
+                    .acquire_many_owned(weight)
+                    .await
+                    .map_err(|e| CoreError::Write(format!("clustering group not admitted: {e}")))?;
+                task.await
+            }) as futures::future::BoxFuture<'static, Result<T>>
+        })
+        .collect();
+    crate::write::run_write_tasks(tasks, parallelism).await
+}
+
 /// Rewrite one group: read each of its slices merged, as the file group
 /// reader serves a snapshot, sort the rows by the sort columns, and write them
 /// in contiguous runs over the group's output files, as Java sorts then
@@ -822,8 +854,6 @@ fn rewrite_group_task(
             return Ok(Vec::new());
         };
         let schema = first.schema();
-        // The slices' batches go once concatenated, and the concatenation
-        // once sorted, so a group is held about twice at its peak.
         let aligned = batches
             .into_iter()
             .map(|batch| {
@@ -836,33 +866,36 @@ fn rewrite_group_task(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = concat_batches(&schema, &aligned)?;
-        drop(aligned);
-        let rows = sort_rows(rows, &ctx.sort_columns)?;
-        let total = rows.num_rows();
+        let order = sort_order(&aligned, &ctx.sort_columns)?;
+        let total: usize = aligned.iter().map(RecordBatch::num_rows).sum();
         let per_file = total.div_ceil(files.len());
         let mut written = Vec::new();
         for (index, file) in files.into_iter().enumerate() {
-            let offset = index * per_file;
-            if offset >= total {
+            let start = index * per_file;
+            if start >= total {
                 break;
             }
-            let chunk = rows.slice(offset, per_file.min(total - offset));
-            // Numbered per output file, as each Spark task numbers what it
-            // writes: `{instant}_{task}_{n}`.
-            let chunk = match &ctx.restamp {
-                Some(instant) => {
-                    let all = BooleanArray::from(vec![true; chunk.num_rows()]);
-                    restamp_matched_rows_of_task(&chunk, &all, instant, file.task)?
-                }
-                None => chunk,
-            };
-            let chunk = restamp_file_name(&chunk, &file.name)?;
-            let num_rows = chunk.num_rows();
+            let num_rows = per_file.min(total - start);
+            let mut chunks = Vec::with_capacity(num_rows.div_ceil(CHUNK_ROWS));
+            let mut first_row = 0;
+            for chunk in rows_in_order(&aligned, order.as_ref(), start, num_rows)? {
+                let rows = chunk.num_rows();
+                // Numbered per output file, as each Spark task numbers what it
+                // writes: `{instant}_{task}_{n}`.
+                let chunk = match &ctx.restamp {
+                    Some(instant) => {
+                        let all = BooleanArray::from(vec![true; rows]);
+                        restamp_matched_rows_of_task(&chunk, &all, instant, file.task, first_row)?
+                    }
+                    None => chunk,
+                };
+                chunks.push(restamp_file_name(&chunk, &file.name)?);
+                first_row += rows;
+            }
             let encoded = crate::write::file::encode_parquet(
                 ctx.props.clone(),
                 ctx.bloom,
-                vec![chunk],
+                chunks,
                 ctx.collect_ranges,
             )
             .await?;
@@ -891,23 +924,43 @@ fn rewrite_group_task(
     })
 }
 
-/// `rows` ordered by `columns`, ascending with nulls first as Spark sorts;
-/// unchanged without sort columns.
-fn sort_rows(rows: RecordBatch, columns: &[String]) -> Result<RecordBatch> {
-    if columns.is_empty() || rows.num_rows() < 2 {
-        return Ok(rows);
+/// The most rows in one batch of a group's output. A group's rows are never in
+/// one batch: its strings can pass the 2 GiB one array holds.
+pub(super) const CHUNK_ROWS: usize = 8 * 1024;
+
+/// The order of the rows of `batches`, counted through all of them, by
+/// `columns`, ascending with nulls first as Spark sorts; `None`, the order they
+/// are in, without sort columns.
+pub(super) fn sort_order(
+    batches: &[RecordBatch],
+    columns: &[String],
+) -> Result<Option<arrow::array::UInt32Array>> {
+    if columns.is_empty() {
+        return Ok(None);
     }
     let sort_columns = columns
         .iter()
         .map(|column| {
-            // Resolved against the table's columns before the run started.
-            let values = rows.column_by_name(column).ok_or_else(|| {
-                CoreError::Schema(format!(
-                    "clustering sort column '{column}' is not a column of the rows read"
-                ))
-            })?;
+            let parts = batches
+                .iter()
+                .map(|batch| {
+                    // Resolved against the table's columns before the run started.
+                    let values = batch.column_by_name(column).ok_or_else(|| {
+                        CoreError::Schema(format!(
+                            "clustering sort column '{column}' is not a column of the rows read"
+                        ))
+                    })?;
+                    // Offsets of 64 bits, as the column is in one array here.
+                    Ok(match values.data_type() {
+                        DataType::Utf8 => arrow::compute::cast(values, &DataType::LargeUtf8)?,
+                        DataType::Binary => arrow::compute::cast(values, &DataType::LargeBinary)?,
+                        _ => values.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let parts: Vec<&dyn arrow::array::Array> = parts.iter().map(AsRef::as_ref).collect();
             Ok(arrow::compute::SortColumn {
-                values: values.clone(),
+                values: arrow::compute::concat(&parts)?,
                 options: Some(arrow::compute::SortOptions {
                     descending: false,
                     nulls_first: true,
@@ -915,6 +968,54 @@ fn sort_rows(rows: RecordBatch, columns: &[String]) -> Result<RecordBatch> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let indices = arrow::compute::lexsort_to_indices(&sort_columns, None)?;
-    Ok(arrow::compute::take_record_batch(&rows, &indices)?)
+    Ok(Some(arrow::compute::lexsort_to_indices(
+        &sort_columns,
+        None,
+    )?))
+}
+
+/// Rows `start..start + len` of `batches` in `order`, in batches of at most
+/// [`CHUNK_ROWS`].
+pub(super) fn rows_in_order(
+    batches: &[RecordBatch],
+    order: Option<&arrow::array::UInt32Array>,
+    start: usize,
+    len: usize,
+) -> Result<Vec<RecordBatch>> {
+    // The first row of each batch, counted through all of them.
+    let firsts: Vec<usize> = batches
+        .iter()
+        .scan(0, |next, batch| {
+            let first = *next;
+            *next += batch.num_rows();
+            Some(first)
+        })
+        .collect();
+    let locate = |row: usize| {
+        let batch = firsts.partition_point(|first| *first <= row) - 1;
+        (batch, row - firsts[batch])
+    };
+    let end = start + len;
+    let mut chunks = Vec::new();
+    let mut next = start;
+    while next < end {
+        let most = CHUNK_ROWS.min(end - next);
+        let chunk = match order {
+            Some(order) => {
+                let refs: Vec<&RecordBatch> = batches.iter().collect();
+                let rows: Vec<(usize, usize)> = order.values()[next..next + most]
+                    .iter()
+                    .map(|row| locate(*row as usize))
+                    .collect();
+                arrow_select::interleave::interleave_record_batch(&refs, &rows)?
+            }
+            None => {
+                let (batch, row) = locate(next);
+                batches[batch].slice(row, most.min(batches[batch].num_rows() - row))
+            }
+        };
+        next += chunk.num_rows();
+        chunks.push(chunk);
+    }
+    Ok(chunks)
 }

@@ -49,6 +49,8 @@ design as implemented in `crates/core/src/write/`.
 - Clustering (experimental), on demand: Java's clustering plan, scheduled as a
   `.clustering.requested` instant and run, with any clustering another engine
   left pending, to a Java-shaped `.replacecommit` and metadata table update.
+  What a call reads is limited (100 GiB by default), and the groups rewritten
+  at once read at most 2 GiB between them.
 - DataFusion `INSERT INTO` and `INSERT OVERWRITE` through the `hudi-datafusion`
   table provider, which run `append` and `overwrite`.
 

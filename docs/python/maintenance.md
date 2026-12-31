@@ -137,12 +137,11 @@ retires the planned file groups. Rows keep their commit time, so clustering adds
 schedules one and runs it.
 
 ```python
-instant = table.schedule_clustering(sort_columns=["city", "ts"])
+instant = table.schedule_clustering(sort_columns=["uuid"])
 result = table.run_clustering(instant)
 print(result.num_replaced_file_groups, result.num_new_file_groups)
 
-while table.cluster(max_input_bytes=20 * 1024**3).requested_time:
-    pass
+table.cluster(max_input_bytes=20 * 1024**3)
 ```
 
 `plan_clustering()`, `schedule_clustering()` and `cluster()` take the same keyword arguments:
@@ -155,19 +154,23 @@ while table.cluster(max_input_bytes=20 * 1024**3).requested_time:
 | `target_file_bytes` | 1 GiB | Size of the input each new file is written for |
 | `max_input_bytes` | 100 GiB | The most stored bytes one clustering reads; `None` sets no limit |
 
-A clustering takes the groups that fit `max_input_bytes` and records the partitions of the rest,
-which the next clustering takes up. If none fits, it fails before writing anything. The table's
-`hoodie.clustering.*` configs are not applied; a warning names the ones that are set.
+When not everything fits `max_input_bytes`, a clustering takes the groups that do and records the
+partitions of the rest, which the next one takes up, so calling `cluster()` again gets to the
+rest until there is nothing left to merge. If there is, and no group of it fits, the call fails
+before writing anything. With `partitions` or `sort_columns` set, each call may rewrite the same
+files again. `cluster()` counts the pending plans it runs against `max_input_bytes` too, and
+leaves one that does not fit pending. `run_clustering()` takes `max_input_bytes` as well and
+refuses a plan that reads more.
 
-`cluster()` counts the pending plans it runs against `max_input_bytes` too, and leaves one that
-does not fit pending. `run_clustering()` takes `max_input_bytes` as well and refuses a plan that
-reads more.
+The table's `hoodie.clustering.*` and `hoodie.layout.optimize.strategy` configs are not applied;
+a warning names the ones that are set. Rows are always sorted linearly, also for a plan Spark
+scheduled on a table set to another layout.
 
 A clustering that crashed is rolled back and run again from its plan once its heartbeat
 expires. A commit another process makes to one of the planned file groups after the plan was made,
 such as by a write that started before it, does not stop the clustering, which drops that commit's
 change, as Spark's does with a single writer. Only the default sort-and-size execution strategy is
-implemented, with linear sort order; a plan of another strategy is refused and stays pending
+implemented; a plan of another strategy is refused and stays pending
 for Spark. Each output group is written as one Parquet file, where Spark rolls over to a new
 file at its target file size.
 

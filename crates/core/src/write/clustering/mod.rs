@@ -136,9 +136,8 @@ pub(crate) async fn check_options(table: &Table, clustering: &ClusteringOptions)
     check_configs(table)?;
     // A table without commits has no schema, and nothing to cluster.
     if !table.timeline.completed_commits.is_empty() {
-        crate::write::resolve_sort_columns(table, &clustering.sort_columns)
-            .await
-            .map_err(|reason| CoreError::Unsupported(format!("cannot cluster: {reason}")))?;
+        crate::write::resolve_sort_columns(table, &clustering.sort_columns, "cannot cluster")
+            .await?;
     }
     Ok(())
 }
