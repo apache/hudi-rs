@@ -6145,6 +6145,36 @@ async fn test_upsert_warns_when_record_index_update_partition_path_is_false() {
             "did not expect warning with record index inactive (mdt={metadata_enabled}), got {warnings:?}"
         );
     }
+
+    // Explicit false on an unpartitioned table (even with active record index): silent.
+    let unpart_dir = tempdir().unwrap();
+    let unpart_uri = unpart_dir.path().to_str().unwrap();
+    let mut unpartitioned = Table::create(unpart_uri)
+        .with_table_name("trips_unpartitioned")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    unpartitioned
+        .append([batch(vec![("id1", 1)])])
+        .await
+        .unwrap();
+
+    let mut reopened = Table::new_with_options(unpart_uri, [(KEY, "false")])
+        .await
+        .unwrap();
+    assert!(
+        reopened.is_metadata_table_enabled()
+            && hudi_core::index::is_record_index_enabled(&reopened),
+        "expected active record index on unpartitioned table"
+    );
+    collector.clear();
+    reopened.upsert([batch(vec![("id1", 2)])]).await.unwrap();
+    let warnings = collector.snapshot();
+    assert!(
+        !warnings.iter().any(|w| w.contains(KEY)),
+        "did not expect warning on unpartitioned table, got {warnings:?}"
+    );
 }
 
 /// An upsert on an EVENT_TIME_ORDERING table without meta fields is refused
