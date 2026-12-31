@@ -61,6 +61,9 @@ datafusion = [
     # same major as the Rust workspace's datafusion dependency.
     "datafusion>=55.0.0,<56",
 ]
+ray = [
+    "ray[data]>=2.53.0",
+]
 
 [tool.maturin]
 module-name = "hudi._internal"
@@ -88,6 +91,12 @@ lint.isort.known-first-party = ["hudi"]
 files = "hudi/*.py"
 exclude = "^tests"
 strict = true
+
+[[tool.mypy.overrides]]
+# The lint environment does not install Ray.
+module = "ray.*"
+follow_imports = "skip"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 addopts = "--doctest-modules"

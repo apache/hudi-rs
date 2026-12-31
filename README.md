@@ -896,7 +896,7 @@ ctx.sql("SELECT max(fare), city from trips group by city order by 1 desc").show(
 Hudi is also integrated with
 
 - [Daft](https://docs.daft.ai/en/stable/connectors/hudi/)
-- [Ray](https://docs.ray.io/en/latest/data/api/doc/ray.data.read_hudi.html#ray.data.read_hudi)
+- [Ray](./docs/python/integrations.md#ray), with `hudi.ray.read_hudi`
 
 ### Work with cloud storage
 

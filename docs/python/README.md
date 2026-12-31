@@ -24,7 +24,7 @@ hudi-rs (`pip install hudi` / `cargo add hudi`) reads and writes Apache Hudi tab
 This guide is organized by task: each page covers one operation, with code that runs as shown
 and the output it prints. The Python blocks run in CI, which checks their output
 ([`python/tests/test_docs_snippets.py`](../../python/tests/test_docs_snippets.py)); blocks that
-need cloud credentials, a download, or a package CI does not install (Ray, Daft) are not run
+need cloud credentials, a download, or a package CI does not install (Daft) are not run
 there. The API reference is the
 docstrings in [`python/hudi/_internal.pyi`](../../python/hudi/_internal.pyi).
 
@@ -36,7 +36,7 @@ pip install hudi
 
 Python 3.10 or later. The write API is in the `hudi` package since 0.6.0 (November 2026); 0.5
 and earlier only read. `pip install "hudi[datafusion]"` adds the `datafusion` package for SQL
-queries.
+queries, and `pip install "hudi[ray]"` adds Ray Data for `hudi.ray`.
 
 ## Quick start
 
