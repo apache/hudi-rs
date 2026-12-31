@@ -19,7 +19,10 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -34,6 +37,7 @@ use crate::table::Table;
 use crate::timeline::instant::{Action, Instant};
 use crate::timeline::selector::InstantRange;
 use crate::write::append::{generate_instant_time, timeline_dir};
+use crate::write::rewrite::rows::string_column;
 
 const URI: &str = "memory://bucket/table";
 const FIRST: &str = "20261201000000001";
@@ -101,6 +105,88 @@ fn create(store: &Arc<InMemory>, instant: &str) -> WriteHandleBuilder<CreateHand
         .with_resolved_options(OPTIONS)
 }
 
+#[test]
+fn test_staged_string_array_supports_arrow_string_representations() -> Result<()> {
+    let utf8 = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+    )])?;
+    assert!(staged_string_array(&utf8, "_hoodie_record_key").is_err());
+
+    let large = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(LargeStringArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&large, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let view = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(StringViewArray::from(vec![Some("a"), Some("b")])) as ArrayRef,
+    )])?;
+    assert_eq!(
+        staged_string_array(&view, "_hoodie_record_key")?
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+
+    let missing = RecordBatch::try_from_iter([(
+        "other",
+        Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&missing, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("is missing")
+    );
+
+    let unsupported = RecordBatch::try_from_iter([(
+        "_hoodie_record_key",
+        Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+    )])?;
+    assert!(
+        staged_string_array(&unsupported, "_hoodie_record_key")
+            .unwrap_err()
+            .to_string()
+            .contains("Utf8, LargeUtf8, or Utf8View")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_handle_refuses_unrelated_input_type_cast() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut handle = create(&store, FIRST).build()?;
+    let rows = RecordBatch::try_from_iter([
+        (
+            "_hoodie_record_key",
+            Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+        ),
+        ("value", Arc::new(Float64Array::from(vec![1.7])) as ArrayRef),
+        ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+        (
+            "_hoodie_is_deleted",
+            Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+        ),
+    ])?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("input column 'value' has type Float64, expected Int64"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
+    Ok(())
+}
+
 fn merge(store: &Arc<InMemory>, input: &str) -> WriteHandleBuilder<MergeHandle> {
     group(MergeHandle::builder(URI), store)
         .with_instant_time(SECOND)
@@ -120,6 +206,43 @@ async fn read_base(store: &InMemory, relative: &str) -> Result<RecordBatch> {
     let schema = arrow_array::RecordBatchReader::schema(&reader);
     let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
+}
+
+#[tokio::test]
+async fn test_create_handle_ignores_null_typed_metadata() -> Result<()> {
+    for label in [
+        Arc::new(StringArray::from(vec!["hello"])) as ArrayRef,
+        Arc::new(StringViewArray::from(vec!["hello"])) as ArrayRef,
+    ] {
+        let store = Arc::new(InMemory::new());
+        let mut handle = create(&store, FIRST)
+            .with_data_schema(schema_with(Field::new("label", DataType::Utf8, false)))
+            .build()?;
+        let path = handle.path().to_owned();
+        let rows = RecordBatch::try_from_iter([
+            (
+                "_hoodie_record_key",
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ),
+            ("value", Arc::new(Int64Array::from(vec![10])) as ArrayRef),
+            ("time", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+            ("label", label),
+            (
+                "_hoodie_commit_time",
+                Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
+            ),
+        ])?;
+        handle.write(&rows).await?;
+        handle.close().await?;
+
+        let saved = read_base(&store, &path).await?;
+        assert_eq!(string_column(&saved, "label")?.value(0), "hello");
+        assert_eq!(
+            string_column(&saved, "_hoodie_commit_time")?.value(0),
+            FIRST
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1614,7 +1737,6 @@ fn test_build_refuses_schemas_a_table_cannot_store() {
             variant_field("c"),
             Some("Variant writes require table version 9"),
         ),
-        ("9", column(DataType::Utf8View), None),
         ("9", column(DataType::UInt8), None),
         ("9", column(DataType::UInt16), None),
         ("9", column(DataType::UInt32), None),
@@ -1763,6 +1885,97 @@ async fn test_handle_rejects_invalid_variant_and_stages_nothing() -> Result<()> 
         .map_err(crate::storage::error::StorageError::from)?;
         assert!(staged.is_empty(), "{data_type}: {staged:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_refuses_shredded_variant_before_cast() -> Result<()> {
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let target = DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into());
+    let shredded = parquet::variant::shred_variant(&logical, &target)?;
+    let shredded_field = shredded.field("v");
+    let variant_values: ArrayRef = Arc::new(shredded.into_inner());
+
+    let store = Arc::new(InMemory::new());
+    let schema = schema_with(variant_field("v"));
+    let mut handle = create(&store, FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(shredded_field));
+    let mut columns = base.columns().to_vec();
+    columns.push(variant_values);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    let error = handle.write(&rows).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("supply logical unshredded Variant values"),
+        "{error}"
+    );
+    assert!(handle.close().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_accepts_variant_data_matching_declared_type_without_extension() -> Result<()> {
+    use arrow_array::StructArray;
+
+    let json: ArrayRef = Arc::new(StringArray::from(vec![r#"{"x":7,"keep":1}"#]));
+    let logical = parquet::variant::json_to_variant(&json)?;
+    let variant_schema = Field::new(
+        "v",
+        DataType::Struct(
+            vec![
+                Field::new("value", DataType::Binary, true),
+                Field::new("metadata", DataType::Binary, true),
+            ]
+            .into(),
+        ),
+        false,
+    )
+    .with_extension_type(parquet::variant::VariantType);
+    let array: ArrayRef = Arc::new(StructArray::try_new(
+        match variant_schema.data_type() {
+            DataType::Struct(fields) => fields.clone(),
+            _ => unreachable!(),
+        },
+        vec![
+            arrow::compute::cast(logical.value_column(), &DataType::Binary)?,
+            arrow::compute::cast(logical.metadata_column(), &DataType::Binary)?,
+        ],
+        None,
+    )?);
+    let schema = schema_with(variant_schema.clone());
+    let mut handle = create(&Arc::new(InMemory::new()), FIRST)
+        .with_data_schema(schema.clone())
+        .build()?;
+    let base = batch(&["a"], &[Some(10)], &[Some(5)], &[false]).project(&[0, 1, 2])?;
+    let mut fields = vec![Arc::new(Field::new(
+        "_hoodie_record_key",
+        DataType::Utf8,
+        false,
+    ))];
+    fields.extend(schema.fields()[..2].iter().cloned());
+    fields.push(Arc::new(Field::new(
+        "v",
+        variant_schema.data_type().clone(),
+        false,
+    )));
+    let mut columns = base.columns().to_vec();
+    columns.push(array);
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+
+    handle.write(&rows).await?;
+    handle.close().await?;
     Ok(())
 }
 

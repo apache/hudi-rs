@@ -21,6 +21,8 @@
 //! groups the index locates, with inserts written to new base file groups.
 
 use super::*;
+use crate::file_group::reader_v2::record_context::RecordContext;
+use crate::file_group::reader_v2::record_merger::should_keep_newer_ordering;
 use std::sync::Arc;
 
 pub(super) struct MorFileLocation {
@@ -188,7 +190,7 @@ async fn mor_upsert_rows(
     // Merge-before-move (Java parity, see the COW path): a cross-partition
     // update that loses the event-time merge is appended to the OLD group as
     // a plain update; the reader-side merge keeps the old row.
-    let mut moved_candidates: HashMap<String, Vec<String>> = HashMap::new();
+    let mut moved_candidates: HashMap<String, Vec<HoodieKey>> = HashMap::new();
     let mut mor_slice_by_file_id: HashMap<String, crate::file_group::file_slice::FileSlice> =
         HashMap::new();
     for slice in table.plan_file_slices(&ReadOptions::new()).await? {
@@ -205,7 +207,10 @@ async fn mor_upsert_rows(
             moved_candidates
                 .entry(location.file_id.clone())
                 .or_default()
-                .push(key.clone());
+                .push(HoodieKey {
+                    record_key: key.clone(),
+                    partition_path: location.partition_path.clone(),
+                });
         }
     }
     let rejected_moves = moved_keys_rejected_by_event_time(
@@ -238,7 +243,9 @@ async fn mor_upsert_rows(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(index as u32);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
                 if delete_markers[index] {
                     in_place_deletes
                         .entry(location.file_id.clone())
@@ -266,7 +273,9 @@ async fn mor_upsert_rows(
                     .entry((location.partition_path.clone(), location.file_id.clone()))
                     .or_default()
                     .push(doomed);
-                updates += 1;
+                if !delete_markers[index] {
+                    updates += 1;
+                }
             }
             None if delete_markers[index] => {}
             None => {
@@ -289,6 +298,7 @@ async fn mor_upsert_rows(
     )
     .await?;
     in_place_index_deletes.retain(|(row, _)| !stale_deletes.contains(row));
+    let delete_count = index_deletes.len() + in_place_index_deletes.len();
     if let Some(row_groups) = row_groups
         && instant_time_millis.is_some()
         && !in_place_index_deletes.is_empty()
@@ -457,7 +467,7 @@ async fn mor_upsert_rows(
             path: Some(log_file),
             base_file: Some(String::new()),
             log_files: Some(vec![log_name]),
-            num_writes: Some(moved.len() as i64),
+            num_writes: Some(0),
             num_deletes: Some(moved.len() as i64),
             total_write_bytes: Some(size),
             file_size_in_bytes: Some(size),
@@ -534,6 +544,7 @@ async fn mor_upsert_rows(
         base_basename: String,
         base_instant: String,
         update_count: usize,
+        delete_marker_count: usize,
         prepared: Vec<RecordBatch>,
     }
     let mut log_plans: Vec<LogTaskPlan> = Vec::new();
@@ -560,6 +571,10 @@ async fn mor_upsert_rows(
             .iter()
             .map(|row| &tagged_keys[*row as usize])
             .collect();
+        let delete_marker_count = update_rows
+            .iter()
+            .filter(|row| delete_markers[**row as usize])
+            .count();
         // Java's append handle stamps log records with the file group id.
         let prepared = vec![prepare_batch_for_write_with_keys(
             &table.hudi_configs,
@@ -576,6 +591,7 @@ async fn mor_upsert_rows(
             base_basename,
             base_instant,
             update_count: update_rows.len(),
+            delete_marker_count,
             prepared,
         });
     }
@@ -717,9 +733,14 @@ async fn mor_upsert_rows(
                     base_file: Some(plan.base_basename.clone()),
                     log_files: Some(vec![plan.log_name.clone()]),
                     prev_commit: Some(plan.base_instant.clone()),
-                    num_writes: Some(total),
-                    num_update_writes: Some(plan.update_count as i64),
+                    num_writes: Some(
+                        (plan.update_count as i64 - plan.delete_marker_count as i64).max(0),
+                    ),
+                    num_update_writes: Some(
+                        (plan.update_count as i64 - plan.delete_marker_count as i64).max(0),
+                    ),
                     num_inserts: Some(0),
+                    num_deletes: Some(plan.delete_marker_count as i64),
                     total_write_bytes: Some(output.size),
                     file_size_in_bytes: Some(output.size),
                     total_log_records: Some(total),
@@ -773,10 +794,10 @@ async fn mor_upsert_rows(
     Ok(WriteResult {
         requested_time: Some(instant),
         completion_time: completed.completion_time,
-        num_writes: incoming.num_rows(),
+        num_writes: updates + inserts,
         num_updates: updates,
         num_inserts: inserts,
-        num_deletes: 0,
+        num_deletes: delete_count,
     })
 }
 
@@ -1082,7 +1103,7 @@ async fn mor_delete_copies(
                 base_file: Some(base_basename),
                 log_files: Some(vec![log_name]),
                 prev_commit: Some(location.base_instant.clone()),
-                num_writes: Some(keys.len() as i64),
+                num_writes: Some(0),
                 num_deletes: Some(keys.len() as i64),
                 total_write_bytes: Some(size),
                 file_size_in_bytes: Some(size),
@@ -1173,7 +1194,7 @@ async fn mor_delete_copies(
 pub(super) async fn moved_keys_rejected_by_event_time<K: Clone + Eq + std::hash::Hash + Sync>(
     table: &Table,
     incoming: &RecordBatch,
-    moved: &HashMap<K, Vec<String>>, // group -> record keys moved from it
+    moved: &HashMap<K, Vec<HoodieKey>>, // group -> record keys moved from it
     slices: &HashMap<K, crate::file_group::file_slice::FileSlice>,
     ordering_fields: &[String],
 ) -> Result<HashSet<String>> {
@@ -1192,8 +1213,8 @@ pub(super) async fn moved_keys_rejected_by_event_time<K: Clone + Eq + std::hash:
             let rows_by_key = moved_keys
                 .iter()
                 .filter_map(|key| {
-                    let row = incoming_row_by_key.get(key.as_str())?;
-                    Some((key.clone(), vec![*row]))
+                    let row = incoming_row_by_key.get(key.record_key.as_str())?;
+                    Some((key.record_key.clone(), vec![*row]))
                 })
                 .collect();
             (group.clone(), rows_by_key)
@@ -1219,12 +1240,9 @@ async fn rows_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
     ordering_fields: &[String],
 ) -> Result<HashSet<usize>> {
     let mut rejected = HashSet::new();
-    if rows_by_group.is_empty() {
+    if rows_by_group.is_empty() || ordering_fields.is_empty() {
         return Ok(rejected);
     }
-    let Some(ordering_field) = ordering_fields.first() else {
-        return Ok(rejected);
-    };
     let reader = table.create_file_group_reader_for_write().await?;
     for (group, rows_by_key) in rows_by_group {
         let Some(slice) = slices.get(group) else {
@@ -1235,25 +1253,28 @@ async fn rows_rejected_by_event_time<K: Eq + std::hash::Hash + Sync>(
             continue;
         }
         let old_keys = keys(&old, MetaField::RecordKey.as_ref())?;
+        let ctx = RecordContext {
+            ordering_field_names: ordering_fields.to_vec(),
+            ..Default::default()
+        };
         let (Some(old_ordering), Some(new_ordering)) = (
-            nested_column(&old, ordering_field)?,
-            nested_column(incoming, ordering_field)?,
+            ctx.get_ordering_values(&old)?,
+            ctx.get_ordering_values(incoming)?,
         ) else {
             continue;
         };
-        let cmp = arrow_ord::ord::make_comparator(
-            new_ordering.as_ref(),
-            old_ordering.as_ref(),
-            arrow_schema::SortOptions::default(),
-        )?;
+        let (old_delete_markers, new_delete_markers) =
+            (delete_marker_rows(&old), delete_marker_rows(incoming));
         for (old_row, old_key) in old_keys.iter().enumerate() {
             let Some(new_rows) = rows_by_key.get(old_key) else {
                 continue;
             };
-            if new_rows
-                .iter()
-                .all(|&new_row| cmp(new_row, old_row) == std::cmp::Ordering::Less)
-            {
+            if new_rows.iter().all(|&new_row| {
+                !should_keep_newer_ordering(
+                    (old_delete_markers[old_row], old_ordering[old_row].as_ref()),
+                    (new_delete_markers[new_row], new_ordering[new_row].as_ref()),
+                )
+            }) {
                 rejected.extend(new_rows);
             }
         }

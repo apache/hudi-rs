@@ -17,7 +17,7 @@
 
 # Pinned so every run measures against the same library versions.
 duckdb==2.0.0
-pyarrow==26.0.0
+pyarrow==26.0.1
 numpy==2.5.4
 psutil==7.2.2
 # Runs benchmark/upsert/tests; same pin as python/pyproject.toml.

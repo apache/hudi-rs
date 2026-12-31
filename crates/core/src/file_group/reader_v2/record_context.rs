@@ -81,6 +81,7 @@ struct DeleteMarkers<'a> {
 
 enum CustomDeleteMarker<'a> {
     String(&'a StringArray, &'a str),
+    Boolean(&'a BooleanArray, bool),
     Int32(&'a Int32Array, i32),
     Int64(&'a Int64Array, i64),
 }
@@ -89,6 +90,9 @@ impl<'a> CustomDeleteMarker<'a> {
     fn new(array: &'a dyn Array, marker: &'a str) -> Option<Self> {
         if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
             return Some(Self::String(array, marker));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
+            return marker.parse().ok().map(|b| Self::Boolean(array, b));
         }
         // The marker was compared to the integer's decimal string. Reject
         // spellings such as "01" and "+1" before using numeric equality.
@@ -108,6 +112,7 @@ impl<'a> CustomDeleteMarker<'a> {
     fn matches(&self, row: usize) -> bool {
         match *self {
             Self::String(array, marker) => array.is_valid(row) && array.value(row) == marker,
+            Self::Boolean(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int32(array, marker) => array.is_valid(row) && array.value(row) == marker,
             Self::Int64(array, marker) => array.is_valid(row) && array.value(row) == marker,
         }
@@ -2490,6 +2495,30 @@ mod tests {
                     .collect();
                 assert_eq!(deleted, [first_is_deleted, false, false]);
             }
+        }
+    }
+
+    #[test]
+    fn test_custom_delete_marker_matches_boolean_column() {
+        let batch = RecordBatch::try_from_iter([(
+            "deleted",
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])) as ArrayRef,
+        )])
+        .unwrap();
+        for (marker, expected) in [
+            ("true", [true, false, false]),
+            ("false", [false, true, false]),
+            ("True", [false; 3]),
+            ("1", [false; 3]),
+        ] {
+            let ctx = DeleteContext {
+                custom_delete_marker: Some(("deleted".to_string(), marker.to_string())),
+                has_built_in_delete_field: false,
+                hoodie_operation_pos: None,
+                reader_schema: batch.schema(),
+            };
+            let markers = DeleteMarkers::new(&batch, Some(&ctx));
+            assert_eq!([0, 1, 2].map(|row| markers.is_delete(row)), expected);
         }
     }
 
