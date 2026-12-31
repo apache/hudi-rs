@@ -386,8 +386,10 @@ pub(super) fn keys(batch: &RecordBatch, field: &str) -> Result<Vec<String>> {
 /// Deduplicate a write batch by record key.
 ///
 /// The row with the highest value across `ordering_fields` wins (ties: later
-/// occurrence), matching Java precombine; with no ordering fields the last
-/// occurrence wins.
+/// occurrence), and null is below every value. A delete marker without an
+/// ordering value has no place in that order: it applies to the rows before it
+/// and gives way to the rows after it, as it does against stored rows. With no
+/// ordering fields the last occurrence wins.
 pub(super) fn deduplicate_last_by_key<'a>(
     batch: &RecordBatch,
     keys: impl Iterator<Item = &'a str>,
@@ -423,6 +425,20 @@ fn winner_rows<'a>(
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let markers = delete_marker_rows(batch);
+    let ctx = RecordContext {
+        ordering_field_names: ordering_fields.to_vec(),
+        ..Default::default()
+    };
+    let orderings = ctx.ordering_accessor(batch)?;
+    let is_unordered_delete = |row: usize| {
+        markers[row]
+            && match orderings.value_at(row) {
+                Some(ordering) => ordering.is_default(),
+                // Also a type the comparators order but `OrderingValue` does not.
+                None => columns.iter().flatten().all(|column| column.is_null(row)),
+            }
+    };
     let mut winners: HashMap<&str, u32> = HashMap::with_capacity(batch.num_rows());
     for (index, key) in keys.enumerate() {
         let index = index as u32;
@@ -432,12 +448,14 @@ fn winner_rows<'a>(
             }
             std::collections::hash_map::Entry::Occupied(mut winner) => {
                 let existing = *winner.get();
-                let keep_new = comparators
-                    .iter()
-                    .map(|cmp| cmp(index as usize, existing as usize))
-                    .find(|ordering| *ordering != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Greater)
-                    != std::cmp::Ordering::Less;
+                let keep_new = is_unordered_delete(existing as usize)
+                    || is_unordered_delete(index as usize)
+                    || comparators
+                        .iter()
+                        .map(|cmp| cmp(index as usize, existing as usize))
+                        .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+                        .unwrap_or(std::cmp::Ordering::Greater)
+                        != std::cmp::Ordering::Less;
                 if keep_new {
                     winner.insert(index);
                 }
@@ -640,7 +658,7 @@ pub(super) async fn resolve_partial_moves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Int64Array;
+    use arrow::array::{BinaryArray, Decimal128Array, Float64Array, Int32Array, Int64Array};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -717,6 +735,76 @@ mod tests {
                 // Both stored e rows stay; the later stored a wins over both.
                 assert_eq!(selected, vec![0, 5, 6, 8, 9, 11, 13]);
             }
+        }
+    }
+
+    /// Among live rows null is the lowest ordering value whatever the column
+    /// type, and only a delete marker without an ordering value skips the
+    /// comparison. An `Int32` 0 counts as no value for a delete marker, as it
+    /// does against stored rows.
+    #[test]
+    fn test_winner_rows_orders_null_by_row_kind() {
+        let low_high_null: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![Some(-5), Some(10), None])),
+            Arc::new(Int64Array::from(vec![Some(-5), Some(10), None])),
+            Arc::new(Float64Array::from(vec![Some(-5.0), Some(10.0), None])),
+            Arc::new(Decimal128Array::from(vec![Some(-5), Some(10), None])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            Arc::new(BinaryArray::from(vec![Some(&b"a"[..]), Some(b"b"), None])),
+        ];
+        const LOW: u32 = 0;
+        const HIGH: u32 = 1;
+        const NULL: u32 = 2;
+        // The ordering value and delete marker of two rows of one key, and the
+        // position of the one that stays.
+        let cases = [
+            ([(LOW, false), (NULL, false)], 0),
+            ([(NULL, false), (LOW, false)], 1),
+            ([(NULL, false), (NULL, false)], 1),
+            ([(HIGH, false), (LOW, false)], 0),
+            ([(LOW, false), (HIGH, false)], 1),
+            ([(HIGH, false), (NULL, true)], 1),
+            ([(NULL, true), (LOW, false)], 1),
+            ([(NULL, true), (NULL, false)], 1),
+            ([(HIGH, false), (LOW, true)], 0),
+            ([(LOW, true), (NULL, false)], 0),
+            ([(NULL, false), (LOW, true)], 1),
+        ];
+        let winner = |values: &ArrayRef, versions: [(u32, bool); 2]| {
+            let indices = UInt32Array::from_iter_values(versions.map(|version| version.0));
+            let batch = RecordBatch::try_from_iter_with_nullable([
+                ("ts", take(values, &indices, None).unwrap(), true),
+                (
+                    "_hoodie_is_deleted",
+                    Arc::new(BooleanArray::from(versions.map(|v| v.1).to_vec())) as ArrayRef,
+                    true,
+                ),
+            ])
+            .unwrap();
+            winner_rows(&batch, ["k", "k"].into_iter(), &["ts".to_string()]).unwrap()
+        };
+        for values in &low_high_null {
+            for (versions, expected) in cases {
+                assert_eq!(
+                    winner(values, versions),
+                    Some(vec![expected]),
+                    "{:?}: {versions:?}",
+                    values.data_type()
+                );
+            }
+        }
+
+        let high_zero_null: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), Some(0), None]));
+        for (versions, expected) in [
+            ([(0, false), (1, true)], 1),
+            ([(0, false), (1, false)], 0),
+            ([(1, false), (2, false)], 0),
+        ] {
+            assert_eq!(
+                winner(&high_zero_null, versions),
+                Some(vec![expected]),
+                "zero: {versions:?}"
+            );
         }
     }
 }
