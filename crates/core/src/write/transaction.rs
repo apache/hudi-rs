@@ -1118,6 +1118,21 @@ pub(crate) async fn ensure_written_groups_not_clustering(
     commit_bytes: &[u8],
     written_paths: &[String],
 ) -> Result<()> {
+    // The plans pending when the write listed the timeline were checked as it
+    // planned; only a clustering this process scheduled, started or completed
+    // since can add one. A plan another process stores meanwhile is not looked for, as Java's
+    // single-writer commit runs no conflict check: the lock provider is
+    // in-process, and catching it takes a multi-writer concurrency mode.
+    let scheduled_since = table
+        .scheduled_clusterings_before_listing
+        .is_none_or(|before| {
+            crate::write::lock::scheduled_clustering_count(table)
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != before
+        });
+    if !scheduled_since {
+        return Ok(());
+    }
     let layout_two = crate::write::append::is_layout_two(table);
     let decode = || -> Result<_> {
         Ok(if *action == Action::ReplaceCommit {
@@ -1161,20 +1176,7 @@ pub(crate) async fn ensure_written_groups_not_clustering(
             .flatten()
             .flat_map(|(partition, ids)| ids.into_iter().map(move |id| (partition.clone(), id))),
     );
-    // The plans pending when the write listed the timeline were checked as it
-    // planned; only a clustering this process scheduled, started or completed
-    // since can add one. A plan another process stores meanwhile is not looked
-    // for, as Java's single-writer commit runs no conflict check: the lock
-    // provider is in-process, and catching it takes a multi-writer concurrency
-    // mode.
-    let scheduled_since = table
-        .scheduled_clusterings_before_listing
-        .is_none_or(|before| {
-            crate::write::lock::scheduled_clustering_count(table)
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != before
-        });
-    if touched.is_empty() || !scheduled_since {
+    if touched.is_empty() {
         return Ok(());
     }
     let files = timeline_files(table).await?;

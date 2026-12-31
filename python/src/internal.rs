@@ -2256,7 +2256,7 @@ impl HudiTable {
     ///         be read.
     #[pyo3(signature = (*, sort_columns=None, partitions=None, small_file_bytes=None, target_file_bytes=None, max_input_bytes=Some(DEFAULT_CLUSTERING_INPUT_BYTES)))]
     fn plan_clustering(
-        &self,
+        &mut self,
         sort_columns: Option<Vec<String>>,
         partitions: Option<Vec<String>>,
         small_file_bytes: Option<u64>,
