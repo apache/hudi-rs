@@ -22,8 +22,8 @@
 //!
 //! [`build_clustering_plan`] is a pure function from what the strategy reads
 //! of a table, a [`ClusteringSnapshot`], and the caller's [`ClusteringOptions`]
-//! to a plan. With the options Java's configs would give, it is the plan Java
-//! schedules.
+//! to a plan. While everything fits the size limit, it is the plan Java
+//! schedules with the configs the options stand for.
 //! [`ClusteringSnapshot::from_table`] gathers that from a table.
 //! [`Table::schedule_clustering`] stores the plan on the timeline.
 //!
@@ -84,8 +84,8 @@ pub struct ClusteringOptions {
     /// unpartitioned table). `None` means the partitions written since the
     /// last clustering and those it left out, or every partition without one.
     pub partitions: Option<Vec<String>>,
-    /// Take only file groups whose base file is smaller than this. Defaults to
-    /// 300 MiB.
+    /// Take only file groups whose base file is smaller than this, or that have
+    /// only log files. Defaults to 300 MiB.
     pub small_file_bytes: u64,
     /// The size of the input each new file is written for. Defaults to 1 GiB.
     pub target_file_bytes: u64,
@@ -403,9 +403,11 @@ impl PackedGroup<'_> {
             .sum()
     }
 
-    /// Whether rewriting the group unsorted would only copy one base file.
-    fn copies_one_file(&self) -> bool {
-        self.slices.len() == 1 && self.num_outputs == 1 && !self.slices[0].has_log_file()
+    /// Whether rewriting the group unsorted leaves fewer files: logs merged
+    /// into base files, or fewer base files than before.
+    fn reduces_files(&self) -> bool {
+        self.slices.iter().any(|slice| slice.has_log_file())
+            || (self.num_outputs as usize) < self.slices.len()
     }
 
     fn to_plan(&self, base_path: &str) -> ClusteringGroup {
@@ -426,11 +428,13 @@ impl PackedGroup<'_> {
 
 /// One partition's groups: its slices, largest base file first, packed until
 /// the next one would take a group past `max_group_bytes` (Java
-/// `buildClusteringGroupsForPartition`).
+/// `buildClusteringGroupsForPartition`), or past `max_input_bytes` counting
+/// the files on storage, logs included.
 fn pack_partition<'a>(
     partition: &'a str,
     mut slices: Vec<&'a FileSlice>,
     max_group_bytes: i64,
+    max_input_bytes: u64,
     target_file_bytes: i64,
 ) -> Vec<PackedGroup<'a>> {
     // Stable, as Java's sort is: ties keep their input order.
@@ -438,6 +442,7 @@ fn pack_partition<'a>(
     let mut groups = Vec::new();
     let mut current: Vec<&FileSlice> = Vec::new();
     let mut size_so_far = 0i64;
+    let mut input_so_far = 0u64;
     let mut close = |slices: Vec<&'a FileSlice>, size: i64| {
         groups.push(PackedGroup {
             partition,
@@ -447,12 +452,16 @@ fn pack_partition<'a>(
     };
     for slice in slices {
         let size = counted_size(slice);
-        if size_so_far + size > max_group_bytes && !current.is_empty() {
+        let input = slice.total_size_bytes();
+        if !current.is_empty()
+            && (size_so_far + size > max_group_bytes || input_so_far + input > max_input_bytes)
+        {
             close(std::mem::take(&mut current), size_so_far);
-            size_so_far = 0;
+            (size_so_far, input_so_far) = (0, 0);
         }
         current.push(slice);
         size_so_far += size;
+        input_so_far += input;
     }
     if !current.is_empty() {
         close(current, size_so_far);
@@ -460,47 +469,37 @@ fn pack_partition<'a>(
     groups
 }
 
-/// The groups that fit `max_input_bytes`, in order, and the partitions of
-/// those that do not.
+/// The groups `pack` makes that fit `max_input_bytes`, in order, and the
+/// partitions of those that do not. `pack` takes the most bytes on storage a
+/// group may read.
 ///
-/// When some do not fit, a group whose rewrite would only copy one file is
-/// left out too: it would use up the limit and be planned again by the next
-/// clustering, so repeated calls would not get to the rest.
-///
-/// When every partition has only such a group, nothing is taken: there is
-/// nothing to gain.
+/// When not everything fits, an unsorted group whose rewrite would not leave
+/// fewer files is left out too: its output would be planned again by the next
+/// clustering, so repeated calls would not come to an end. When there is no
+/// other group, nothing is taken.
 ///
 /// # Errors
 ///
 /// [`CoreError::InvalidValue`] when there is something to gain and no group
 /// fits.
 fn fit_groups<'a>(
-    groups: Vec<PackedGroup<'a>>,
+    pack: impl Fn(u64) -> Vec<PackedGroup<'a>>,
     max_input_bytes: Option<u64>,
     sorted: bool,
 ) -> Result<(Vec<PackedGroup<'a>>, BTreeSet<String>)> {
-    let Some(limit) = max_input_bytes else {
-        return Ok((groups, BTreeSet::new()));
-    };
+    let groups = pack(u64::MAX);
     let total: u64 = groups.iter().map(PackedGroup::input_bytes).sum();
-    if total <= limit {
-        return Ok((groups, BTreeSet::new()));
-    }
-    // Two groups of one partition may be small files the limit kept apart.
-    let worthwhile = sorted
-        || groups.iter().any(|group| !group.copies_one_file())
-        || groups
-            .windows(2)
-            .any(|pair| pair[0].partition == pair[1].partition);
-    if !worthwhile {
-        return Ok((Vec::new(), BTreeSet::new()));
+    let limit = max_input_bytes.unwrap_or(u64::MAX);
+    if total <= limit || !(sorted || groups.iter().any(PackedGroup::reduces_files)) {
+        let taken = if total <= limit { groups } else { Vec::new() };
+        return Ok((taken, BTreeSet::new()));
     }
     let mut remaining = limit;
     let mut left_out = BTreeSet::new();
     let mut taken = Vec::new();
-    for group in groups {
+    for group in pack(limit) {
         let bytes = group.input_bytes();
-        if bytes <= remaining && (sorted || !group.copies_one_file()) {
+        if bytes <= remaining && (sorted || group.reduces_files()) {
             remaining -= bytes;
             taken.push(group);
         } else {
@@ -538,8 +537,6 @@ pub(crate) fn build_clustering_plan(
     let signed = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
     let small_file_bytes = signed(options.small_file_bytes);
     let target_file_bytes = signed(options.target_file_bytes);
-    // A group larger than the limit could never be taken.
-    let max_group_bytes = max_group_bytes.min(options.max_input_bytes.map_or(i64::MAX, signed));
 
     let base_path = snapshot.base_path.trim_end_matches('/');
     let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -593,18 +590,23 @@ pub(crate) fn build_clustering_plan(
         slices.sort_by_key(|slice| position.get(slice.file_id()).copied());
     }
 
-    let mut groups = Vec::new();
-    for partition in partitions {
-        let slices = by_partition.remove(partition.as_str()).unwrap_or_default();
-        groups.extend(pack_partition(
-            partition,
-            slices,
-            max_group_bytes,
-            target_file_bytes,
-        ));
-    }
+    let pack = |max_input_bytes: u64| -> Vec<PackedGroup<'_>> {
+        partitions
+            .iter()
+            .filter_map(|partition| by_partition.get(partition.as_str()).map(|s| (partition, s)))
+            .flat_map(|(partition, slices)| {
+                pack_partition(
+                    partition,
+                    slices.clone(),
+                    max_group_bytes,
+                    max_input_bytes,
+                    target_file_bytes,
+                )
+            })
+            .collect()
+    };
     let (groups, left_out) = fit_groups(
-        groups,
+        pack,
         options.max_input_bytes,
         !options.sort_columns.is_empty(),
     )?;

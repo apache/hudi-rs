@@ -185,7 +185,8 @@ impl CompactionSnapshot {
 
 impl Table {
     /// The compaction plan of this merge-on-read table now, without writing
-    /// it; `None` when there is nothing to compact.
+    /// it; `None` when there is nothing to compact, or on a table below version
+    /// 8 while an older write is pending.
     ///
     /// The plan takes every file group with log files that `options` lets
     /// through, by log size, largest first, and leaves out the file groups
