@@ -1551,6 +1551,26 @@ async fn ensure_schema_unchanged(
     Ok(())
 }
 
+/// [`ensure_schema_unchanged`] for the clustering `instant` about to store
+/// `metadata`, under the completion lock. A commit requested before the
+/// clustering that completed while it ran may have added a column; readers take
+/// the schema of the commit requested last, so the clustering's older one would
+/// hide it. The plan stays, and the next run writes the new schema.
+pub(crate) async fn ensure_clustered_schema_unchanged(
+    table: &Table,
+    instant: &str,
+    metadata: &HoodieReplaceCommitMetadata,
+) -> Result<()> {
+    let schema = crate::schema::resolver::resolve_avro_schema_from_commit_metadata(
+        &metadata.to_json_map()?,
+    )?;
+    let schema = crate::schema::resolver::avro_json_to_arrow_schema(
+        &crate::schema::resolver::sanitize_avro_schema_str(&schema),
+    )?;
+    let files = timeline_files(table).await?;
+    ensure_schema_unchanged(table, &files, instant, &schema).await
+}
+
 async fn ensure_no_conflict(
     table: &Table,
     timeline: &[FileMetadata],

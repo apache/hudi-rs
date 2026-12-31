@@ -1646,6 +1646,16 @@ pub(crate) async fn complete_updated_write(
         // below would hand it to readers. Under the lock, so no refused
         // runner's cleanup runs meanwhile.
         let removed = async {
+            let clustered = if is_clustering {
+                let metadata =
+                    crate::metadata::replace_commit::HoodieReplaceCommitMetadata::from_avro_bytes(
+                        &commit_bytes,
+                    )?;
+                transaction::ensure_clustered_schema_unchanged(table, instant, &metadata).await?;
+                Some(metadata)
+            } else {
+                None
+            };
             if table.is_metadata_table_enabled() {
                 let named: std::collections::HashSet<String> = mdt_stats
                     .values()
@@ -1654,13 +1664,10 @@ pub(crate) async fn complete_updated_write(
                     .collect();
                 rollback::remove_unnamed_metadata_logs(storage.as_ref(), instant, &named).await?;
             }
-            if is_clustering {
+            if let Some(metadata) = clustered {
                 // Every planned group is replaced, so these are all the
                 // partitions any run of the plan writes. Layout 2 only.
-                let partitions: Vec<String> =
-                    crate::metadata::replace_commit::HoodieReplaceCommitMetadata::from_avro_bytes(
-                        &commit_bytes,
-                    )?
+                let partitions: Vec<String> = metadata
                     .partition_to_replace_file_ids
                     .unwrap_or_default()
                     .into_keys()

@@ -326,7 +326,12 @@ pub(crate) async fn revert_clustering_to_requested(table: &Table, instant: &str)
 /// them: nothing runs that clustering again, so nothing else would finish what
 /// the rollback started. One whose target completed is left, with a warning,
 /// for the engine that scheduled it.
+///
+/// It lists and resumes under the table lock, so of two handles that find the
+/// same rollback one finishes it and the other finds it completed.
 pub(crate) async fn resume_orphaned_clustering_rollbacks(table: &Table) -> Result<()> {
+    table.heartbeats.settle_all().await;
+    let _critical_section = crate::write::lock::lock_provider_for(table).lock().await?;
     let storage = table.file_system_view.storage.clone();
     let timeline = timeline_dir(table);
     let listing = list_timeline(storage.as_ref(), &timeline).await?;

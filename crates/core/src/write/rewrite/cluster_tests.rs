@@ -2638,6 +2638,101 @@ async fn test_schedule_clustering_refuses_reader_version_one_only_on_merge_on_re
     assert_eq!(timeline_names(dir.path()), before);
 }
 
+/// A commit open since before the clustering adds a column while the
+/// clustering runs. The clustering, requested later, would hide the column from
+/// readers, so it is refused, and the next run of its plan keeps the column.
+#[tokio::test]
+async fn test_run_clustering_refused_when_a_commit_changed_the_schema_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let mut table = clusterable(dir.path(), TableTypeValue::CopyOnWrite, &[]).await;
+    let mut writer = Table::new(&uri).await.unwrap();
+    let staged = writer
+        .start_commit(WriteOperationType::BulkInsert)
+        .await
+        .unwrap();
+    let mut fields: Vec<Field> = batch(&[])
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(Field::new("note", DataType::Utf8, true));
+    let schema = Arc::new(Schema::new(fields));
+    let text = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
+    let evolved = RecordBatch::try_from_iter([
+        ("_hoodie_record_key", text("z")),
+        ("id", text("z")),
+        ("city", text("sf")),
+        ("ts", Arc::new(Int64Array::from(vec![2]))),
+        ("note", text("added")),
+    ])
+    .unwrap();
+    let mut handle = CreateHandle::builder(writer.base_url().as_str())
+        .with_resolved_options(writer.hudi_options())
+        .with_data_schema(schema.clone())
+        .with_instant_time(&staged)
+        .with_partition_path("city=sf")
+        .with_file_id("evolved")
+        .with_write_token("0-1-0")
+        .with_task_partition_id(0)
+        .build()
+        .unwrap();
+    handle.write(&evolved).await.unwrap();
+    let status = handle.close().await.unwrap();
+
+    let instant = table
+        .schedule_clustering(&ClusteringOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(staged < instant);
+    let store = crate::storage::fault::BeforeRequestStore::before_put(
+        Arc::new(object_store::local::LocalFileSystem::new()),
+        {
+            let instant = instant.clone();
+            move |location| location.as_ref().ends_with(&format!("_{instant}.parquet"))
+        },
+        Box::pin(async move {
+            writer
+                .commit(&staged, vec![status], &schema, &CommitOptions::default())
+                .await
+                .unwrap();
+        }),
+    );
+    let mut running = crate::table::builder::TableBuilder::from_base_uri(&uri)
+        .with_object_store(store.clone())
+        .build()
+        .await
+        .unwrap();
+    let error = running.run_clustering(&instant, None).await.unwrap_err();
+    assert!(!store.is_armed());
+    assert!(
+        matches!(error, CoreError::WriteConflict { .. }) && error.to_string().contains("note"),
+        "{error}"
+    );
+    assert!(data_files_of(dir.path(), &instant).is_empty());
+
+    let has_note = |table: &Table| {
+        let table = table.clone();
+        async move {
+            let batches = table.read(&ReadOptions::new()).await.unwrap();
+            batches
+                .iter()
+                .filter_map(|batch| batch.column_by_name("note"))
+                .map(|notes| notes.len() - notes.null_count())
+                .sum::<usize>()
+        }
+    };
+    let mut table = Table::new(&uri).await.unwrap();
+    assert_eq!(has_note(&table).await, 1);
+    let before = without_files(&snapshot(&table).await);
+    table.run_clustering(&instant, None).await.unwrap();
+    let table = Table::new(&uri).await.unwrap();
+    assert_eq!(has_note(&table).await, 1);
+    assert_eq!(without_files(&snapshot(&table).await), before);
+}
+
 /// A copy-on-write table clusters with either file group reader version, over
 /// files written before and after a column was added.
 #[tokio::test]

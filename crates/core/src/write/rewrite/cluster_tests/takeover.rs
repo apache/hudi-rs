@@ -1277,6 +1277,32 @@ async fn test_cluster_finishes_the_rollback_of_a_planless_clustering_interrupted
     finishes_the_rollback_without_a_plan(&["requested"], Some(put_fails)).await;
 }
 
+/// Two handles that both find such a rollback complete it once.
+#[tokio::test]
+async fn test_two_handles_finish_the_rollback_of_a_planless_clustering_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, crashed) = crashed_clustering(dir.path(), CrashPoint::DataFile, &[]).await;
+    let files = data_files_of(dir.path(), &crashed);
+    leave_pending_rollback(dir.path(), &crashed, &files).await;
+    let timeline = dir.path().join(".hoodie/timeline");
+    for state in ["inflight", "requested"] {
+        std::fs::remove_file(timeline.join(format!("{crashed}.clustering.{state}"))).unwrap();
+    }
+    let uri = dir.path().to_str().unwrap();
+    let (one, two) = (
+        Table::new(uri).await.unwrap(),
+        Table::new(uri).await.unwrap(),
+    );
+    let (one, two) = tokio::join!(
+        crate::write::rollback::resume_orphaned_clustering_rollbacks(&one),
+        crate::write::rollback::resume_orphaned_clustering_rollbacks(&two)
+    );
+    one.unwrap();
+    two.unwrap();
+    assert_eq!(completed_rollbacks_of(dir.path(), &crashed), 1);
+    assert!(data_files_of(dir.path(), &crashed).is_empty());
+}
+
 async fn finishes_the_rollback_without_a_plan(
     deleted: &[&str],
     interrupting: Option<Arc<dyn object_store::ObjectStore>>,
