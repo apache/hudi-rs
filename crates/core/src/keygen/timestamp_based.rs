@@ -116,15 +116,16 @@ impl ScalarTimeUnit {
         }
     }
 
-    fn to_millis(&self, value: i64) -> i64 {
+    /// Returns `None` when the value does not fit in milliseconds.
+    fn to_millis(&self, value: i64) -> Option<i64> {
         match self {
-            Self::Nanoseconds => value / 1_000_000,
-            Self::Microseconds => value / 1_000,
-            Self::Milliseconds => value,
-            Self::Seconds => value * 1_000,
-            Self::Minutes => value * 60_000,
-            Self::Hours => value * 3_600_000,
-            Self::Days => value * 86_400_000,
+            Self::Nanoseconds => Some(value / 1_000_000),
+            Self::Microseconds => Some(value / 1_000),
+            Self::Milliseconds => Some(value),
+            Self::Seconds => value.checked_mul(1_000),
+            Self::Minutes => value.checked_mul(60_000),
+            Self::Hours => value.checked_mul(3_600_000),
+            Self::Days => value.checked_mul(86_400_000),
         }
     }
 }
@@ -389,13 +390,13 @@ impl TimestampBasedKeyGenerator {
                         "Scalar time unit not configured for SCALAR type".to_string(),
                     ))
                 })?;
-                let millis = unit.to_millis(scalar_val);
-
-                DateTime::from_timestamp_millis(millis).ok_or_else(|| {
-                    CoreError::TimestampParsingError(format!(
-                        "Invalid scalar timestamp: {scalar_val}"
-                    ))
-                })
+                unit.to_millis(scalar_val)
+                    .and_then(DateTime::from_timestamp_millis)
+                    .ok_or_else(|| {
+                        CoreError::TimestampParsingError(format!(
+                            "Invalid scalar timestamp: {scalar_val}"
+                        ))
+                    })
             }
             TimestampType::DateString | TimestampType::Mixed => {
                 let chrono_format = self.input_format.as_deref().ok_or_else(|| {
@@ -565,6 +566,8 @@ impl DateField {
 
     fn format<T: Datelike + Timelike>(self, dt: &T) -> String {
         match self {
+            // Joda pads the digits and then puts the sign in front of them.
+            Self::Year if dt.year() < 0 => format!("-{:04}", dt.year().unsigned_abs()),
             Self::Year => format!("{:04}", dt.year()),
             Self::Month => format!("{:02}", dt.month()),
             Self::Day => format!("{:02}", dt.day()),
@@ -859,26 +862,32 @@ mod tests {
         // Every unit resolves 2024-01-25T00:00:00Z to the same millisecond instant.
         assert_eq!(
             ScalarTimeUnit::Nanoseconds.to_millis(1_706_140_800_000_000_000),
-            1_706_140_800_000
+            Some(1_706_140_800_000)
         );
         assert_eq!(
             ScalarTimeUnit::Microseconds.to_millis(1_706_140_800_000_000),
-            1_706_140_800_000
+            Some(1_706_140_800_000)
         );
         assert_eq!(
             ScalarTimeUnit::Milliseconds.to_millis(1_706_140_800_000),
-            1_706_140_800_000
+            Some(1_706_140_800_000)
         );
         assert_eq!(
             ScalarTimeUnit::Seconds.to_millis(1_706_140_800),
-            1_706_140_800_000
+            Some(1_706_140_800_000)
         );
         assert_eq!(
             ScalarTimeUnit::Minutes.to_millis(28_435_680),
-            1_706_140_800_000
+            Some(1_706_140_800_000)
         );
-        assert_eq!(ScalarTimeUnit::Hours.to_millis(473_928), 1_706_140_800_000);
-        assert_eq!(ScalarTimeUnit::Days.to_millis(19_747), 1_706_140_800_000);
+        assert_eq!(
+            ScalarTimeUnit::Hours.to_millis(473_928),
+            Some(1_706_140_800_000)
+        );
+        assert_eq!(
+            ScalarTimeUnit::Days.to_millis(19_747),
+            Some(1_706_140_800_000)
+        );
     }
 
     #[test]
@@ -1491,6 +1500,54 @@ mod tests {
                     assert_eq!(transformed[0].field, "_hoodie_partition_path");
                     assert_eq!(transformed[0].values, vec![utc_path], "{literal}");
                 }
+            }
+        }
+    }
+
+    /// The writer pads the digits of a year before 0000 and puts the sign in front of them.
+    #[test]
+    fn test_transform_filter_pads_a_negative_year_like_joda() {
+        let keygen = TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+            ("hoodie.table.partition.fields", "ts"),
+            (
+                "hoodie.keygen.timebased.timestamp.type",
+                "EPOCHMICROSECONDS",
+            ),
+            ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ("hoodie.keygen.timebased.timezone", "America/New_York"),
+            ("hoodie.datasource.write.hive_style_partitioning", "true"),
+        ]))
+        .unwrap();
+        // 0000-01-01T00:00:00Z
+        let filter = Filter {
+            field: "ts".to_string(),
+            operator: ExprOperator::Eq,
+            values: vec!["-62167219200000000".to_string()],
+        };
+        let transformed = keygen.transform_filter(&filter).unwrap();
+        assert_eq!(transformed[0].values, vec!["ts=-0001-12-31"]);
+    }
+
+    /// A scalar too large for milliseconds is an error, not a wrapped value that names an
+    /// unrelated partition.
+    #[test]
+    fn test_scalar_literal_overflow_fails() {
+        for unit in ["SECONDS", "MINUTES", "HOURS", "DAYS"] {
+            let keygen = TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                ("hoodie.keygen.timebased.timestamp.type", "SCALAR"),
+                ("hoodie.keygen.timebased.timestamp.scalar.time.unit", unit),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+            ]))
+            .unwrap();
+            for literal in [i64::MAX, i64::MIN] {
+                let err = keygen
+                    .parse_filter_literal(&literal.to_string())
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CoreError::TimestampParsingError(_)),
+                    "{unit} {literal}: {err}"
+                );
             }
         }
     }
