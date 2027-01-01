@@ -27,7 +27,8 @@ use crate::expr::filter::{Filter, SchemableFilter};
 use crate::keygen::timestamp_based::TimestampBasedKeyGenerator;
 use crate::keygen::{DEFAULT_PARTITION_PATH, KeyGeneratorFilterTransformer};
 
-use arrow_array::{ArrayRef, Scalar};
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, Datum, Scalar};
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::config::table::HudiTableConfig::{KeyGeneratorClass, KeyGeneratorType, PartitionFields};
@@ -97,6 +98,33 @@ pub fn is_table_partitioned(hudi_configs: &HudiConfigs) -> Result<bool> {
     Ok(has_partition_fields && !uses_non_partitioned_key_gen && !uses_non_partitioned_type)
 }
 
+/// A filter bound to the partition schema.
+#[derive(Debug, Clone)]
+struct BoundFilter {
+    filter: SchemableFilter,
+    /// Whether the key generator rendered the filter's value from a filter on its source
+    /// field, rather than the caller naming a partition path.
+    is_rendered: bool,
+}
+
+impl BoundFilter {
+    /// Whether a rendered lower bound keeps `path` for its later year, which a text
+    /// comparison gets wrong: `ts=10000-01-01` sorts below `ts=2024-03-01`.
+    ///
+    /// The bound's year has four digits and every other field has a fixed width, so only a
+    /// year of more digits makes a path longer. A year before 0000 does too, through its
+    /// sign; keeping that partition costs pruning, not rows.
+    fn keeps_longer_path(&self, path: &Scalar<ArrayRef>) -> bool {
+        let text_len = |value: &Scalar<ArrayRef>| {
+            let text = value.get().0.as_string_opt::<i32>()?;
+            Some(text.value(0).len())
+        };
+        self.is_rendered
+            && self.filter.operator == ExprOperator::Gte
+            && text_len(path) > text_len(&self.filter.values[0])
+    }
+}
+
 /// A partition pruner that filters partitions based on the partition path and its filters.
 #[derive(Debug, Clone)]
 pub struct PartitionPruner {
@@ -104,7 +132,7 @@ pub struct PartitionPruner {
     is_hive_style: bool,
     is_url_encoded: bool,
     is_partitioned: bool,
-    and_filters: Vec<SchemableFilter>,
+    and_filters: Vec<BoundFilter>,
     /// Filters that reached the pruner but could not be bound to the partition schema, and
     /// so prune nothing. Retained so a caller can tell "no partition matches your
     /// predicate" apart from "your predicate was discarded and every partition was
@@ -148,6 +176,12 @@ impl PartitionPruner {
             );
         }
 
+        // Set the caller's own partition path filters aside, so that every partition path
+        // filter left after the transformation is one the key generator rendered.
+        let is_path_filter = |filter: &Filter| filter.field == MetaField::PartitionPath.as_ref();
+        let (path_filters, prunable): (Vec<Filter>, Vec<Filter>) =
+            prunable.into_iter().partition(is_path_filter);
+
         // Transform filters based on key generator configuration
         let (transformed_filters, keygen_unavailable) =
             Self::transform_filters_for_keygen(&prunable, partition_schema, hudi_configs)?;
@@ -157,10 +191,14 @@ impl PartitionPruner {
         // silently disappears when its key generator could not rewrite it. Dropping it
         // quietly then reads as a successful unfiltered scan, so record every drop.
         let mut unapplied_filters = deferred;
-        let mut and_filters: Vec<SchemableFilter> = Vec::new();
-        for filter in &transformed_filters {
+        let mut and_filters: Vec<BoundFilter> = Vec::new();
+        let rendered = transformed_filters.iter().map(|f| (f, is_path_filter(f)));
+        for (filter, is_rendered) in path_filters.iter().map(|f| (f, false)).chain(rendered) {
             match SchemableFilter::try_from((filter.clone(), partition_schema)) {
-                Ok(bound) => and_filters.push(bound),
+                Ok(filter) => and_filters.push(BoundFilter {
+                    filter,
+                    is_rendered,
+                }),
                 Err(e) => {
                     log::debug!(
                         "Filter on `{}` does not apply to the partition schema ({e}); \
@@ -247,8 +285,10 @@ impl PartitionPruner {
             Err(_) => return true, // Include the partition regardless of parsing error
         };
 
-        self.and_filters.iter().all(|filter| {
+        self.and_filters.iter().all(|bound| {
+            let filter = &bound.filter;
             match segments.get(filter.field.name()) {
+                Some(Some(path)) if bound.keeps_longer_path(path) => true,
                 Some(Some(segment_value)) => {
                     match filter.apply_comparison(segment_value) {
                         Ok(scalar) => scalar.value(0),
@@ -1311,6 +1351,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A year past 9999 makes the path longer, and as text it sorts below four-digit years.
+    /// A lower bound must still keep it: an "end of 9999" row in `Asia/Tokyo` is written to
+    /// `ts=10000-01-01`.
+    #[test]
+    fn lower_bound_keeps_partitions_past_year_9999() {
+        for (timezone, url_encoded, output_format, later, earlier) in [
+            (
+                "Asia/Tokyo",
+                "false",
+                "yyyy-MM-dd",
+                "ts=10000-01-01",
+                "ts=2024-02-29",
+            ),
+            (
+                "UTC",
+                "true",
+                "yyyy/MM/dd",
+                "ts=10000%2F01%2F01",
+                "ts=2024%2F02%2F29",
+            ),
+        ] {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.table.keygenerator.class",
+                    "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+                ),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", output_format),
+                ("hoodie.keygen.timebased.timezone", timezone),
+                ("hoodie.datasource.write.hive_style_partitioning", "true"),
+                (
+                    "hoodie.datasource.write.partitionpath.urlencode",
+                    url_encoded,
+                ),
+            ]);
+            for literal in ["2024-03-01T00:00:00Z", "1709251200000000"] {
+                for operator in [ExprOperator::Gt, ExprOperator::Gte] {
+                    let pruner = PartitionPruner::new(
+                        &[ts_filter(operator, literal)],
+                        &partition_path_schema(),
+                        &configs,
+                    )
+                    .unwrap();
+                    assert!(pruner.should_include(later), "{operator:?} {literal}");
+                    assert!(!pruner.should_include(earlier), "{operator:?} {literal}");
+                }
+            }
+        }
+    }
+
+    /// A filter the caller puts on `_hoodie_partition_path` itself is a plain text
+    /// comparison, whatever the length of the path.
+    #[test]
+    fn partition_path_filter_compares_text() {
+        let filter = Filter {
+            field: MetaField::PartitionPath.as_ref().to_string(),
+            operator: ExprOperator::Gte,
+            values: vec!["ts=2024".to_string()],
+        };
+        let pruner = PartitionPruner::new(
+            &[filter],
+            &partition_path_schema(),
+            &hive_style_ts_configs("yyyy-MM-dd"),
+        )
+        .unwrap();
+        assert!(pruner.should_include("ts=2024-03-01"));
+        assert!(!pruner.should_include("ts=2023-12-31"));
     }
 
     #[test]
