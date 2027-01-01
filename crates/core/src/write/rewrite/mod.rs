@@ -340,7 +340,6 @@ pub async fn upsert_batches(
         hoodie_keys_for_batch(&table.hudi_configs, &deduplicated, None)?
     };
     let incoming = deduplicated;
-    let delete_markers = delete_marker_rows(&incoming);
     // Small-file packing (Java UpsertPartitioner.assignInserts): assign insert
     // rows to existing small file groups first; chosen groups join the read
     // set so their rows are preserved through the rewrite.
@@ -360,6 +359,41 @@ pub async fn upsert_batches(
         fencing,
     )
     .await?;
+    let mut slice_by_group: HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice> =
+        HashMap::new();
+    for (partition, slices) in &slices_by_partition {
+        for slice in slices {
+            slice_by_group.insert(
+                (partition.clone(), slice.file_id().to_string()),
+                slice.clone(),
+            );
+        }
+    }
+    // The custom marker deletes only when the write sets its column, or the key
+    // has no live stored row. A partial update that leaves the column out
+    // updates the stored row, as Spark's `MERGE INTO` setting other columns does.
+    let custom_marker =
+        crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+            table.hudi_configs.raw_options(),
+        )?;
+    let sets_marker = match (&options.update_columns, &custom_marker) {
+        (Some(columns), Some((field, _))) => columns.contains(field),
+        _ => true,
+    };
+    let delete_markers: Vec<bool> = delete_marker_rows(&incoming)
+        .into_iter()
+        .zip(custom_delete_marker_rows(&incoming, custom_marker.as_ref()))
+        .zip(&incoming_hoodie_keys)
+        .map(|((built_in, custom), hoodie_key)| {
+            let is_stored = || {
+                locations
+                    .get(hoodie_key)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|location| slice_by_group.contains_key(&file_group_key(location)))
+            };
+            built_in || (custom && (sets_marker || !is_stored()))
+        })
+        .collect();
     let mut insert_rows_by_partition: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, hoodie_key) in incoming_hoodie_keys.iter().enumerate() {
         if !delete_markers[index] && locations.get(hoodie_key).and_then(Option::as_ref).is_none() {
@@ -404,19 +438,6 @@ pub async fn upsert_batches(
             cursor += count;
         }
     }
-    // MergeHandle model: route each input row to its target file group, then
-    // per-group workers read+merge+write. The driver only holds the input and
-    // plan metadata.
-    let mut slice_by_group: HashMap<FileGroupKey, crate::file_group::file_slice::FileSlice> =
-        HashMap::new();
-    for (partition, slices) in &slices_by_partition {
-        for slice in slices {
-            slice_by_group.insert(
-                (partition.clone(), slice.file_id().to_string()),
-                slice.clone(),
-            );
-        }
-    }
     // Every stored copy the input updates, deletes or moves, by the partition
     // and file id the index located it at. Inserts never reach a planned
     // group: packing skipped them.
@@ -434,6 +455,9 @@ pub async fn upsert_batches(
     )
     .await?;
 
+    // MergeHandle model: route each input row to its target file group, then
+    // per-group workers read+merge+write. The driver only holds the input and
+    // plan metadata.
     let mut updates = 0usize;
     let mut inserts = 0usize;
     let mut rows_by_group: HashMap<FileGroupKey, Vec<u32>> = HashMap::new();
@@ -584,6 +608,10 @@ pub async fn upsert_batches(
             slice,
             op: GroupOp::Upsert {
                 incoming: take_batch(&incoming, &rows)?,
+                delete_markers: rows
+                    .iter()
+                    .map(|&row| delete_markers[row as usize])
+                    .collect(),
                 partial_columns: options.update_columns.clone(),
                 evictions,
                 by_event_time: !ordering_fields.is_empty(),

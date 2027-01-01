@@ -388,6 +388,8 @@ pub(super) enum GroupOp {
     /// `evictions` are rows leaving this group for another partition.
     Upsert {
         incoming: RecordBatch,
+        /// Whether each `incoming` row is a delete.
+        delete_markers: Vec<bool>,
         partial_columns: Option<Vec<String>>,
         /// Keys evicted from this group, classified by why they are removed.
         evictions: std::sync::Arc<HashMap<String, EvictionKind>>,
@@ -608,8 +610,14 @@ impl MergePlan {
         ctx: MergeCtx,
         old: RecordBatch,
     ) -> Result<(MergeOutput, Option<Vec<RecordBatch>>)> {
-        let key_field = MetaField::RecordKey.as_ref();
         let configs = ctx.hudi_configs.as_ref();
+        // Rows carrying the table's custom delete marker are deletes, as in Java's
+        // merge handle and in this crate's merge-on-read reads.
+        let custom_marker =
+            crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+                configs.raw_options(),
+            )?;
+        let custom_marker = custom_marker.as_ref();
         let mut rli_deletes = Vec::new();
         let mut marker_deletes = 0usize;
         let mut evicted_marker_deletes = 0usize;
@@ -618,6 +626,7 @@ impl MergePlan {
         let (merged, matched) = match self.op {
             GroupOp::Upsert {
                 incoming,
+                delete_markers: incoming_markers,
                 partial_columns,
                 evictions,
                 by_event_time,
@@ -678,13 +687,15 @@ impl MergePlan {
                 let mut kept_incoming: Vec<u32> = if by_event_time && !matched_old.is_empty() {
                     // Only the touched stored rows and the incoming rows go
                     // through the merger; a stored row that wins stays in place.
-                    let candidates = concat_batches(
-                        &old.schema(),
-                        [&take_batch(&old, &matched_old)?, &incoming],
-                    )?;
+                    let stored = take_batch(&old, &matched_old)?;
+                    let candidates = concat_batches(&old.schema(), [&stored, &incoming])?;
+                    // Only incoming rows count the custom marker as a delete:
+                    // stored rows are kept as they are, as the reader returns them.
+                    let mut markers = delete_marker_rows(&stored);
+                    markers.extend(&incoming_markers);
                     let mut kept_incoming = Vec::with_capacity(incoming.num_rows());
                     let fields = event_time_ordering_fields(&ctx.hudi_configs)?;
-                    for winner in winning_rows(&candidates, &fields)? {
+                    for winner in winning_rows_with_markers(&candidates, &fields, &markers)? {
                         match matched_old.get(winner as usize) {
                             Some(&index) => keep_old[index as usize] = true,
                             None => kept_incoming.push(winner - matched_old.len() as u32),
@@ -696,7 +707,7 @@ impl MergePlan {
                 };
                 // A losing upsert or a delete of a missing key contributes
                 // nothing to the file's write counts.
-                let markers = delete_marker_rows(&incoming);
+                let markers = &incoming_markers;
                 kept_incoming.retain(|&index| {
                     let row = index as usize;
                     !markers[row] || matched_keys.contains(incoming_keys.value(row))
@@ -768,8 +779,13 @@ impl MergePlan {
                 };
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
-                // written as they are.
-                let delete_markers = delete_marker_rows(&written);
+                // written as they are. Markers come from the incoming rows, not
+                // the written ones: a partial update that leaves the marker
+                // column out keeps the stored value, which is not a delete.
+                let delete_markers: Vec<bool> = kept_incoming
+                    .iter()
+                    .map(|&index| incoming_markers[index as usize])
+                    .collect();
                 let written = if delete_markers.contains(&true) {
                     let written_keys = row_record_keys(configs, &written)?;
                     let written_partitions =
@@ -877,18 +893,23 @@ impl MergePlan {
                 }
                 let updated = restamp_matched_rows(&updated, &mask, &ctx.instant)?;
                 // Setting the delete marker deletes the row, as an upsert does.
-                let delete_markers = delete_marker_rows(&updated);
+                let delete_markers = delete_marker_rows_with_marker(&updated, custom_marker);
                 let doomed: Vec<bool> = (0..updated.num_rows())
                     .map(|row| delete_markers[row] && mask.is_valid(row) && mask.value(row))
                     .collect();
                 let updated = if doomed.contains(&true) {
-                    let updated_keys = keys(&updated, key_field)?;
-                    let partitions = string_values(&updated, MetaField::PartitionPath.as_ref())?;
+                    // Read like the upsert path, so a table without
+                    // populated meta fields takes its keys from the key fields.
+                    let updated_keys = row_record_keys(configs, &updated)?;
+                    let partitions = row_partition_paths(configs, &updated, &self.partition)?;
                     let mut survivors = Vec::with_capacity(updated.num_rows());
                     for (row, doomed) in doomed.into_iter().enumerate() {
                         if doomed {
                             marker_deletes += 1;
-                            rli_deletes.push((updated_keys[row].clone(), partitions[row].clone()));
+                            rli_deletes.push((
+                                updated_keys.value(row).to_string(),
+                                partitions.value(row).to_string(),
+                            ));
                         } else {
                             survivors.push(row as u32);
                         }

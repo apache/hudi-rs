@@ -7434,3 +7434,352 @@ async fn test_upsert_warns_on_non_global_index_type() {
         "did not expect warning for GLOBAL_SIMPLE, got {global_warnings:?}"
     );
 }
+
+/// A copy-on-write upsert deletes the rows that carry the table's custom delete
+/// marker (`hoodie.payload.delete.field` / `hoodie.payload.delete.marker`), as a
+/// merge-on-read upsert does: a marked row of a stored key removes it, and a
+/// marked row of a new key writes nothing. With event-time ordering, a marked
+/// row that loses to the stored row leaves it in place.
+#[tokio::test]
+async fn test_copy_on_write_upsert_honors_custom_delete_marker() {
+    for ordered in [false, true] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut builder = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D");
+        if ordered {
+            builder = builder.with_ordering_fields(["event_time"]);
+        }
+        let mut table = builder.create().await.unwrap();
+        table
+            .append([ordered_op_batch(vec![
+                ("a", 1, 100, "I"),
+                ("b", 2, 100, "I"),
+                ("c", 3, 100, "I"),
+            ])])
+            .await
+            .unwrap();
+        table
+            .upsert([ordered_op_batch(vec![
+                ("a", 10, 150, "D"),
+                ("b", 20, 150, "U"),
+                ("c", 30, 50, "D"),
+                ("d", 40, 150, "D"),
+            ])])
+            .await
+            .unwrap();
+
+        // With event-time ordering, the delete of `c` is older than its stored row.
+        let expected = if ordered {
+            vec![("b".to_string(), 20), ("c".to_string(), 3)]
+        } else {
+            vec![("b".to_string(), 20)]
+        };
+        let reopened = Table::new(base_uri).await.unwrap();
+        let rows = reopened.read(&ReadOptions::new()).await.unwrap();
+        assert_eq!(rows_by_id(&rows), expected, "ordered: {ordered}");
+    }
+}
+
+/// Rows stored before the table had a custom delete marker are kept as they
+/// are by a copy-on-write upsert, even when they hold the marker's value: only
+/// an incoming row that carries it is a delete.
+#[tokio::test]
+async fn test_copy_on_write_upsert_keeps_stored_rows_holding_the_custom_marker() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "D"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let mut table = Table::new_with_options(
+        base_uri,
+        [
+            ("hoodie.payload.delete.field", "op"),
+            ("hoodie.payload.delete.marker", "D"),
+        ],
+    )
+    .await
+    .unwrap();
+    // The update of `a` is older than its stored row, so the stored row wins.
+    table
+        .upsert([ordered_op_batch(vec![
+            ("a", 10, 50, "U"),
+            ("b", 20, 150, "U"),
+        ])])
+        .await
+        .unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 1), ("b".to_string(), 20)]
+    );
+}
+
+/// A partial copy-on-write upsert reads the custom delete marker from the
+/// incoming row: a stored row that holds the marker's value and an incoming row
+/// that leaves the marker column out of `update_columns` is an update, not a
+/// delete.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_reads_custom_marker_from_incoming_row() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(true)
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "D"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let mut table = Table::new_with_options(
+        base_uri,
+        [
+            ("hoodie.payload.delete.field", "op"),
+            ("hoodie.payload.delete.marker", "D"),
+        ],
+    )
+    .await
+    .unwrap();
+    table
+        .upsert_with(
+            [ordered_op_batch(vec![("a", 10, 150, "U")])],
+            UpsertOptions {
+                update_columns: Some(vec!["value".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&rows),
+        vec![("a".to_string(), 10), ("b".to_string(), 2)]
+    );
+}
+
+/// `Table::update` that sets the custom delete marker deletes the row on a
+/// copy-on-write table without populated meta fields, taking the keys from the
+/// record key fields.
+#[tokio::test]
+async fn test_copy_on_write_update_setting_custom_marker_without_meta_fields() {
+    let dir = tempdir().unwrap();
+    let base_uri = dir.path().to_str().unwrap();
+    let mut table = Table::create(base_uri)
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::CopyOnWrite)
+        .with_record_key_fields(["id"])
+        .with_populates_meta_fields(false)
+        .with_option("hoodie.payload.delete.field", "op")
+        .with_option("hoodie.payload.delete.marker", "D")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![
+            ("a", 1, 100, "I"),
+            ("b", 2, 100, "I"),
+        ])])
+        .await
+        .unwrap();
+
+    let set_marker = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("op", DataType::Utf8, false)])),
+        vec![Arc::new(StringArray::from(vec!["D"]))],
+    )
+    .unwrap();
+    table.update("id = 'a'", set_marker).await.unwrap();
+
+    let rows = Table::new(base_uri)
+        .await
+        .unwrap()
+        .read(&ReadOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(rows_by_id(&rows), vec![("b".to_string(), 2)]);
+}
+
+/// In a partial copy-on-write upsert, an incoming custom delete marker deletes
+/// a stored row only when `update_columns` holds the marker column. Otherwise
+/// the row is updated, as Spark's `MERGE INTO` that sets only the value does.
+/// A marked row of a key with no stored row writes nothing either way.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_counts_custom_marker_only_when_updated() {
+    for (update_columns, expected) in [
+        (
+            vec!["value"],
+            vec![("a".to_string(), 10), ("b".to_string(), 2)],
+        ),
+        (vec!["value", "op"], vec![("b".to_string(), 2)]),
+    ] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([ordered_op_batch(vec![
+                ("a", 1, 100, "I"),
+                ("b", 2, 100, "I"),
+            ])])
+            .await
+            .unwrap();
+        let result = table
+            .upsert_with(
+                [ordered_op_batch(vec![
+                    ("a", 10, 150, "D"),
+                    ("c", 30, 150, "D"),
+                ])],
+                UpsertOptions {
+                    update_columns: Some(update_columns.iter().map(|c| c.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let sets_marker = update_columns.contains(&"op");
+        assert_eq!(result.num_updates, usize::from(!sets_marker));
+
+        let rows = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(rows_by_id(&rows), expected, "{update_columns:?}");
+    }
+}
+
+/// The same holds when the partial upsert moves the row to another partition:
+/// without the marker column in `update_columns` the row moves and keeps its
+/// stored `op`, with it the row is deleted from its old partition.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_custom_marker_on_a_partition_move() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(&str, i64, &str, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    for (update_columns, expected) in [
+        (
+            vec!["value", "city"],
+            vec![("a", 10, "I", "ny"), ("b", 2, "I", "sf")],
+        ),
+        (vec!["value", "city", "op"], vec![("b", 2, "I", "sf")]),
+    ] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", 1, "I", "sf"), ("b", 2, "I", "sf")])])
+            .await
+            .unwrap();
+        let result = table
+            .upsert_with(
+                [batch(&[("a", 10, "D", "ny")])],
+                UpsertOptions {
+                    update_columns: Some(update_columns.iter().map(|c| c.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let sets_marker = update_columns.contains(&"op");
+        assert_eq!(result.num_updates, usize::from(!sets_marker));
+
+        let batches = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let text = |name: &str| {
+                let column = batch.column_by_name(name).unwrap();
+                column.as_any().downcast_ref::<StringArray>().unwrap()
+            };
+            let values = batch.column_by_name("value").unwrap();
+            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    text("id").value(row),
+                    values.value(row),
+                    text("op").value(row),
+                    text("city").value(row),
+                ));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, expected, "{update_columns:?}");
+    }
+}
