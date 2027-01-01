@@ -151,10 +151,12 @@ impl TableBuilder {
     /// per-reader storage overrides then do not change where I/O goes.
     ///
     /// The base URI may use any scheme, including one `object_store` does not
-    /// recognise. For each object, `store` receives the object URL's path as
-    /// `ObjPath::from_url_path(url.path())` gives it, that is the full URL path
-    /// without its leading `/`: `a/b/.hoodie/hoodie.properties` for a table at
-    /// `s3://bucket/a/b`, and `container/t/...` for a path-style URL such as
+    /// recognise. On Windows the scheme needs two or more characters, because
+    /// one letter and a colon start a local path. For each object, `store`
+    /// receives the object URL's path as `ObjPath::from_url_path(url.path())`
+    /// gives it, that is the full URL path without its leading `/`:
+    /// `a/b/.hoodie/hoodie.properties` for a table at `s3://bucket/a/b`, and
+    /// `container/t/...` for a path-style URL such as
     /// `https://acct.blob.core.windows.net/container/t`. `hudi-defaults.conf`
     /// (under `HUDI_CONF_DIR`, or `/etc/hudi/conf`) is a local file, so opening
     /// the table reads it from the local filesystem, not through `store`.
@@ -353,6 +355,70 @@ pub fn resolve_storage_env_vars(storage_options: &mut HashMap<String, String>) {
 /// skips (`.crc` files, subdirectories).
 const LIST_SINGLE_PAGE_FILES: usize = 500;
 
+/// Reads `hoodie.table.version` from the table's `.hoodie/hoodie.properties`, without opening
+/// the table.
+///
+/// Opening a table whose version is not in
+/// [`READABLE_TABLE_VERSIONS`](crate::table::READABLE_TABLE_VERSIONS) fails (unless config
+/// validation is skipped), so this is how a caller learns the version of such a table and
+/// decides before opening it. `options` are resolved as [`Table::new_with_options`] resolves
+/// them, so storage options (credentials, endpoints) apply; a `hoodie.table.version` among
+/// them is ignored, since only the table's own properties say what it is.
+///
+/// ```no_run
+/// use hudi_core::table::{Table, is_table_version_readable, read_table_version};
+///
+/// # async fn run() -> hudi_core::error::Result<()> {
+/// let base_uri = "s3://bucket/table";
+/// let version = read_table_version(base_uri, [("aws_region", "us-west-2")]).await?;
+/// if is_table_version_readable(version) {
+///     let _table = Table::new_with_options(base_uri, [("aws_region", "us-west-2")]).await?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Fails with [`CoreError::TableNotFound`] when there is no `hoodie.properties` (as
+/// [`Table::new`] does), and otherwise when it cannot be read or parsed, or holds no valid
+/// `hoodie.table.version`.
+pub async fn read_table_version<I, K, V>(base_uri: &str, options: I) -> Result<isize>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let mut resolver = OptionResolver::new_with_options(base_uri, options);
+    let storage = resolver.resolve_storage(None)?;
+    let (bytes, _) = read_table_properties_file(&storage).await?;
+    let table_properties = parse_properties(&bytes)?;
+    let version = HudiConfigs::new(table_properties).get(HudiTableConfig::TableVersion)?;
+    Ok(version.into())
+}
+
+/// The bytes and last-modified time of `.hoodie/hoodie.properties`, failing with
+/// [`CoreError::TableNotFound`] when the file is missing.
+async fn read_table_properties_file(storage: &Storage) -> Result<(bytes::Bytes, DateTime<Utc>)> {
+    match storage
+        .get_file_data_and_last_modified(".hoodie/hoodie.properties")
+        .await
+    {
+        Ok(found) => Ok(found),
+        // A backup without the file is a table-config update in progress,
+        // not a missing table.
+        Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
+            if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
+        {
+            Err(CoreError::TableNotFound(format!(
+                "no Hudi table at '{}': {e}",
+                storage.base_url
+            )))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl OptionResolver {
     /// Create a new [OptionResolver] with the given base URI.
     pub fn new(base_uri: &str) -> Self {
@@ -386,7 +452,7 @@ impl OptionResolver {
     /// Resolve all options by combining the ones from hoodie.properties, user-provided options,
     /// env vars, and global Hudi configs. The precedence order is as follows:
     ///
-    /// 1. hoodie.properties
+    /// 1. hoodie.properties, except a base path stored there, which is ignored
     /// 2. User-provided options
     ///    - Explicit Hudi options provided by the user
     ///    - Generic options provided by the user
@@ -531,23 +597,7 @@ impl OptionResolver {
         storage: Arc<Storage>,
         conflict_check: ConflictCheck,
     ) -> Result<DateTime<Utc>> {
-        let (bytes, last_modified) = match storage
-            .get_file_data_and_last_modified(".hoodie/hoodie.properties")
-            .await
-        {
-            Ok(found) => found,
-            // A backup without the file is a table-config update in progress,
-            // not a missing table.
-            Err(e @ StorageError::ObjectStoreError(object_store::Error::NotFound { .. }))
-                if !storage.exists(".hoodie/hoodie.properties.backup").await? =>
-            {
-                return Err(CoreError::TableNotFound(format!(
-                    "no Hudi table at '{}': {e}",
-                    storage.base_url
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (bytes, last_modified) = read_table_properties_file(&storage).await?;
         let table_properties = parse_properties(&bytes)?;
         Self::merge_table_properties(options, table_properties, conflict_check)?;
         Ok(last_modified)
@@ -555,9 +605,13 @@ impl OptionResolver {
 
     fn merge_table_properties(
         options: &mut HashMap<String, String>,
-        table_properties: HashMap<String, String>,
+        mut table_properties: HashMap<String, String>,
         conflict_check: ConflictCheck,
     ) -> Result<()> {
+        // The path the caller opened is the base path. A stored one would send
+        // every later read and write to whatever table it names.
+        table_properties.remove(HudiTableConfig::BasePath.as_ref());
+
         if conflict_check == ConflictCheck::Enforce {
             Self::validate_no_conflicts_with_table_properties(options, &table_properties)?;
         }
@@ -914,7 +968,12 @@ mod tests {
 
     #[test]
     fn test_builder_resolve_user_provided_options_should_apply_precedence_order() {
-        let mut builder = TableBuilder::from_base_uri("/tmp/hudi_data")
+        let (base_uri, expected_base_path) = if cfg!(windows) {
+            (r"C:\tmp\hudi_data", "file:///C:/tmp/hudi_data")
+        } else {
+            ("/tmp/hudi_data", "/tmp/hudi_data")
+        };
+        let mut builder = TableBuilder::from_base_uri(base_uri)
             .with_hudi_option("hoodie.option1", "value1")
             .with_option("hoodie.option2", "'value2")
             .with_hudi_options([
@@ -937,7 +996,10 @@ mod tests {
         resolver.resolve_user_provided_options();
 
         assert_eq!(resolver.hudi_options.len(), 4);
-        assert_eq!(resolver.hudi_options["hoodie.base.path"], "/tmp/hudi_data");
+        assert_eq!(
+            resolver.hudi_options["hoodie.base.path"],
+            expected_base_path
+        );
         assert_eq!(resolver.hudi_options["hoodie.option1"], "value1-2");
         assert_eq!(resolver.hudi_options["hoodie.option2"], "value2-1");
         assert_eq!(resolver.hudi_options["hoodie.option3"], "value3");
@@ -1103,13 +1165,20 @@ mod tests {
 
     #[test]
     fn test_merge_skip_lets_table_properties_win_without_error() {
-        let mut options = map(&[("hoodie.table.type", "MERGE_ON_READ")]);
-        let table_properties = map(&[("hoodie.table.type", "COPY_ON_WRITE")]);
+        let mut options = map(&[
+            ("hoodie.table.type", "MERGE_ON_READ"),
+            ("hoodie.base.path", "/opened"),
+        ]);
+        let table_properties = map(&[
+            ("hoodie.table.type", "COPY_ON_WRITE"),
+            ("hoodie.base.path", "/stored"),
+        ]);
 
         OptionResolver::merge_table_properties(&mut options, table_properties, ConflictCheck::Skip)
             .unwrap();
 
         assert_eq!(options["hoodie.table.type"], "COPY_ON_WRITE");
+        assert_eq!(options["hoodie.base.path"], "/opened");
     }
 
     #[test]
@@ -1202,7 +1271,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_rejects_option_conflicting_with_table_properties() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "MERGE_ON_READ");
 
         let Err(err) = builder.build().await else {
@@ -1217,7 +1286,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_accepts_option_matching_table_properties() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "COPY_ON_WRITE");
 
         assert!(builder.build().await.is_ok(), "first build");
@@ -1230,7 +1299,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_with_resolved_options_skips_conflict_check() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let mut builder = TableBuilder::from_base_uri(base_url.path())
+        let mut builder = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option("hoodie.table.type", "MERGE_ON_READ");
 
         assert!(builder.build_with_resolved_options().await.is_ok());
@@ -1243,12 +1312,12 @@ mod tests {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let ordering_key = HudiTableConfig::OrderingFields.as_ref();
 
-        let mut same = TableBuilder::from_base_uri(base_url.path())
+        let mut same = TableBuilder::from_base_uri(base_url.as_str())
             .with_hudi_option(ordering_key, "longField");
         assert!(same.build().await.is_ok());
 
-        let mut different =
-            TableBuilder::from_base_uri(base_url.path()).with_hudi_option(ordering_key, "intField");
+        let mut different = TableBuilder::from_base_uri(base_url.as_str())
+            .with_hudi_option(ordering_key, "intField");
         assert!(different.build().await.is_err());
     }
 
@@ -1414,7 +1483,7 @@ mod tests {
     /// A private copy of `table` whose `hoodie.properties` the store stamped a
     /// day ago and whose timeline files it stamped since, as on a table that has
     /// committed after its properties last changed.
-    fn table_with_settled_properties(table: hudi_test::SampleTable) -> String {
+    fn table_with_settled_properties(table: hudi_test::SampleTable) -> hudi_test::FreshTable {
         let base_uri = table.path_to_cow_fresh();
         let hoodie = PathBuf::from(&base_uri).join(".hoodie");
         let now = std::time::SystemTime::now();

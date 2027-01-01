@@ -57,10 +57,7 @@ pub(crate) mod transaction;
 pub(crate) use append::append_batches;
 pub use create::TableCreateBuilder;
 pub use file::{EncodedFile, ParquetFileWriter, ParquetFileWriterBuilder};
-pub(crate) use keygen::{
-    complex_keygen_validation_enabled, ensure_complex_keygen_validated,
-    ensure_supported_key_generator,
-};
+pub(crate) use keygen::ensure_supported_key_generator;
 pub use lock::{InProcessLockProvider, LockLease, LockProvider};
 pub use operation::WriteOperationType;
 pub use rewrite::handles::{
@@ -1604,7 +1601,8 @@ pub(crate) async fn complete_updated_write(
             log::warn!("post-commit bookkeeping for {instant} failed: {error}");
         }
         // Under the lock: a compaction instant minted here sorts above every
-        // metadata log block written so far and below every one written later.
+        // metadata log block this process wrote so far and below every one it
+        // writes later.
         if !(listed_at_start && metadata_compaction::metadata_compaction_not_due(table))
             && let Err(error) =
                 metadata_compaction::compact_metadata_table_if_needed(table, codec).await
@@ -1657,8 +1655,9 @@ pub struct WriteResult {
     /// row; merge-on-read writes one tombstone per record key the index locates
     /// and counts those keys, so the count matches the rows a later scan removes
     /// while the index is accurate. A filter or key list matching no row makes
-    /// no commit and reports zero. Upserts count their `_hoodie_is_deleted`
-    /// markers on copy-on-write; on merge-on-read they report zero until #1027.
+    /// no commit and reports zero. Upserts count `_hoodie_is_deleted` markers
+    /// that remove existing rows on both table types; markers for missing keys
+    /// or rows that lose event-time ordering are not counted.
     pub num_deletes: usize,
 }
 
@@ -2042,6 +2041,56 @@ mod tests {
         assert_eq!(normalize_write_batch(&normalized, 9).unwrap(), normalized);
         let ids = batch.project(&[0]).unwrap();
         assert_eq!(normalize_write_batch(&ids, 9).unwrap(), ids);
+    }
+
+    #[test]
+    fn test_normalize_write_batch_canonicalizes_view_and_large_string_binary_types() {
+        use arrow_array::{
+            Array, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, RecordBatch,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8View, false),
+            Field::new("large_string", DataType::LargeUtf8, false),
+            Field::new("binary_view", DataType::BinaryView, false),
+            Field::new("large_binary", DataType::LargeBinary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::StringViewArray::from(vec!["key"])),
+                Arc::new(LargeStringArray::from(vec!["text"])),
+                Arc::new(BinaryViewArray::from(vec![b"view".as_slice()])),
+                Arc::new(LargeBinaryArray::from(vec![b"large".as_slice()])),
+            ],
+        )
+        .unwrap();
+
+        let normalized = normalize_write_batch(&batch, 9).unwrap();
+        assert_eq!(normalized.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(normalized.schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(normalized.schema().field(2).data_type(), &DataType::Binary);
+        assert_eq!(normalized.schema().field(3).data_type(), &DataType::Binary);
+        assert_eq!(
+            normalized
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .value(0),
+            "key"
+        );
+        assert_eq!(
+            normalized
+                .column(2)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(0),
+            b"view"
+        );
     }
 
     /// CPU-bound tasks run on the runtime's workers, not the awaiting thread,

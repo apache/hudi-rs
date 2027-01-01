@@ -41,9 +41,12 @@ use crate::metadata::rollback::{
 use crate::storage::Storage;
 use crate::storage::file_metadata::FileMetadata;
 use crate::table::Table;
+use crate::util::concurrency::bounded_in_order;
 use crate::write::append::{generate_instant_time, timeline_dir};
 use crate::write::heartbeat::{HeartbeatSettings, heartbeat_age, heartbeat_path};
 use crate::write::markers::{delete_marker_dir, parse_marker_name, read_markers};
+
+use super::metadata::MAX_CONCURRENT_LISTS;
 
 const METADATA_BASE: &str = ".hoodie/metadata";
 
@@ -660,6 +663,9 @@ async fn rollback_instant(
     resumed: Option<PendingRollback>,
 ) -> Result<()> {
     let start_time = std::time::Instant::now();
+    if table.is_metadata_table_enabled() {
+        ensure_metadata_rollback_allowed(storage, failed_ts).await?;
+    }
 
     // Persist the plan before deleting anything, so a rollback interrupted
     // midway is resumed from the same plan and instant.
@@ -706,18 +712,18 @@ async fn rollback_instant(
             (rollback_ts, plan)
         }
     };
-    let target = plan
-        .instant_to_rollback
-        .clone()
-        .unwrap_or(HoodieInstantInfo {
-            commit_time: failed_ts.to_string(),
-            action: "commit".to_string(),
-        });
+    let target = plan.instant_to_rollback.unwrap_or(HoodieInstantInfo {
+        commit_time: failed_ts.to_string(),
+        action: "commit".to_string(),
+    });
 
     let base = table.base_url();
     let mut partition_meta: HashMap<String, HoodieRollbackPartitionMetadata> = HashMap::new();
     let mut total_deleted = 0i32;
-    for request in plan.rollback_requests.iter().flatten() {
+    // Validate the whole plan before deleting anything. A later request can
+    // contain an unsupported log block or a path outside the table.
+    let mut paths = Vec::new();
+    for request in plan.rollback_requests.into_iter().flatten() {
         if request
             .log_blocks_to_be_deleted
             .as_ref()
@@ -728,16 +734,8 @@ async fn rollback_instant(
                  version 8+ does not use"
             )));
         }
-        for file in &request.files_to_be_deleted {
-            let relative = relative_to_base(&base, file)?;
-            // A surviving file must fail the rollback (Java `RollbackHelper.deleteFiles`):
-            // completing it unfences the instant, and once archival passes the
-            // instant the file reads as committed.
-            if let Err(error) = storage.delete_file(&relative).await
-                && storage.exists(&relative).await.unwrap_or(true)
-            {
-                return Err(error.into());
-            }
+        for file in request.files_to_be_deleted {
+            paths.push(relative_to_base(&base, &file)?);
             let meta = partition_meta
                 .entry(request.partition_path.clone())
                 .or_insert_with(|| HoodieRollbackPartitionMetadata {
@@ -745,9 +743,12 @@ async fn rollback_instant(
                     ..Default::default()
                 });
             total_deleted += 1;
-            meta.success_delete_files.push(file.clone());
+            meta.success_delete_files.push(file);
         }
     }
+    // A surviving file must fail the rollback before the instant is unfenced.
+    // Otherwise it can appear committed once archival passes the instant.
+    storage.delete_files(paths).await?;
 
     // Remove what the crashed write left in the MDT. Required: once the failed
     // instant's fencing files are gone, the valid-instants fence would start
@@ -805,6 +806,62 @@ async fn rollback_instant(
     Ok(())
 }
 
+/// The file names on the MDT's active timeline, none when it has no timeline.
+async fn mdt_timeline_names(storage: &Storage) -> Result<Vec<String>> {
+    let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
+    match storage.list_files(Some(&mdt_timeline)).await {
+        Ok(files) => Ok(files.into_iter().map(|file| file.name).collect()),
+        Err(crate::storage::error::StorageError::ObjectStoreError(
+            object_store::Error::NotFound { .. },
+        )) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse to roll back `failed_ts` once the latest MDT compaction folded its
+/// completed MDT deltacommit in (Java
+/// `HoodieBackedTableMetadataWriter.validateRollback`). Deleting the
+/// deltacommit would leave the compacted base file listing the failed write's
+/// files, which read as committed once archival passes the instant.
+pub(crate) async fn ensure_metadata_rollback_allowed(
+    storage: &Storage,
+    failed_ts: &str,
+) -> Result<()> {
+    refuse_rollback_folded_into_compaction(&mdt_timeline_names(storage).await?, failed_ts)
+}
+
+fn refuse_rollback_folded_into_compaction(
+    timeline_names: &[String],
+    failed_ts: &str,
+) -> Result<()> {
+    let completed = |name: &str, action: &str| -> Option<(String, String)> {
+        let (requested, completion) = name.strip_suffix(action)?.split_once('_')?;
+        Some((requested.to_string(), completion.to_string()))
+    };
+    let Some(completion) = timeline_names
+        .iter()
+        .filter_map(|name| completed(name, ".deltacommit"))
+        .find(|(requested, _)| requested == failed_ts)
+        .map(|(_, completion)| completion)
+    else {
+        return Ok(());
+    };
+    let Some(compaction) = crate::write::archival::latest_completed_compaction(
+        timeline_names.iter().map(String::as_str),
+    ) else {
+        return Ok(());
+    };
+    if completion <= compaction {
+        return Err(CoreError::Write(format!(
+            "cannot roll back {failed_ts}: its metadata table deltacommit completed at \
+             {completion}, so the latest metadata table compaction {compaction} includes it; \
+             restore the table with Spark to an instant before {failed_ts}, as hudi-rs has no \
+             restore yet"
+        )));
+    }
+    Ok(())
+}
+
 /// Delete what a failed data instant wrote to the MDT: its instant-named log
 /// files in every MDT partition, then its MDT timeline files. The log files
 /// are written while the MDT instant is fenced, and a write can fail with
@@ -814,46 +871,45 @@ async fn rollback_instant(
 /// shared.)
 pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &str) -> Result<()> {
     let mdt_timeline = format!("{METADATA_BASE}/.hoodie/timeline");
-    let timeline_files = match storage.list_files(Some(&mdt_timeline)).await {
-        Ok(files) => files,
-        Err(crate::storage::error::StorageError::ObjectStoreError(
-            object_store::Error::NotFound { .. },
-        )) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mdt_instant_files: Vec<String> = timeline_files
+    let timeline_names = mdt_timeline_names(storage).await?;
+    refuse_rollback_folded_into_compaction(&timeline_names, failed_ts)?;
+    let mdt_instant_files: Vec<String> = timeline_names
         .into_iter()
-        .map(|file| file.name)
         .filter(|name| {
             name.starts_with(&format!("{failed_ts}_")) || name.starts_with(&format!("{failed_ts}."))
         })
         .collect();
-    let partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
+    let mut partitions = match storage.list_dirs(Some(METADATA_BASE)).await {
         Ok(partitions) => partitions,
         Err(crate::storage::error::StorageError::ObjectStoreError(
             object_store::Error::NotFound { .. },
         )) => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    for partition in partitions {
-        if partition == ".hoodie" {
-            continue;
-        }
+    // Collect matching paths across all partitions before deleting any logs.
+    let log_pattern = &format!("_{failed_ts}.log.");
+    partitions.retain(|partition| partition != ".hoodie");
+    let logs = bounded_in_order(&partitions, MAX_CONCURRENT_LISTS, |partition| async move {
         let dir = format!("{METADATA_BASE}/{partition}");
         let files = match storage.list_files(Some(&dir)).await {
             Ok(files) => files,
             Err(crate::storage::error::StorageError::ObjectStoreError(
                 object_store::Error::NotFound { .. },
-            )) => continue,
+            )) => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
-        for file in files {
-            // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
-            if file.name.contains(&format!("_{failed_ts}.log.")) {
-                storage.delete_file(&format!("{dir}/{}", file.name)).await?;
-            }
-        }
-    }
+        // MDT log files embed the data instant: `.{fileId}_{ts}.log.N_...`.
+        Ok(files
+            .into_iter()
+            .filter(|file| file.name.contains(log_pattern))
+            .map(|file| format!("{dir}/{}", file.name))
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    // Keep the MDT instant files in place for retry if any log deletion fails.
+    storage
+        .delete_files(logs.into_iter().flatten().collect())
+        .await?;
     for name in mdt_instant_files {
         storage
             .delete_file(&format!("{mdt_timeline}/{name}"))
@@ -864,7 +920,44 @@ pub(crate) async fn rollback_orphan_mdt_writes(storage: &Storage, failed_ts: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{action_from_fencing_name, relative_to_base};
+    use super::{
+        action_from_fencing_name, refuse_rollback_folded_into_compaction, relative_to_base,
+    };
+
+    /// A completed MDT deltacommit is refused once a compaction requested at or
+    /// after its completion folded it in, and allowed otherwise.
+    #[test]
+    fn test_rollback_refused_once_the_latest_mdt_compaction_includes_it() {
+        // Instant `n` of a timeline whose instants are one millisecond apart.
+        let t = |n: u32| format!("2026010100000{n:04}");
+        let refuse = |names: &[String], failed: u32| {
+            refuse_rollback_folded_into_compaction(names, &t(failed))
+        };
+        let completed = |requested: u32, completion: u32, action: &str| {
+            format!("{}_{}.{action}", t(requested), t(completion))
+        };
+
+        let folded = vec![completed(2, 3, "deltacommit"), completed(4, 5, "commit")];
+        let error = refuse(&folded, 2).unwrap_err();
+        assert!(
+            error.to_string().contains("restore the table with Spark"),
+            "{error}"
+        );
+        let at_request = vec![completed(2, 4, "deltacommit"), completed(4, 5, "commit")];
+        assert!(refuse(&at_request, 2).is_err());
+
+        // Completed after the compaction was requested: not in its base file.
+        let after = vec![completed(2, 5, "deltacommit"), completed(4, 6, "commit")];
+        assert!(refuse(&after, 2).is_ok());
+        // Not completed, or no compaction: nothing was folded in.
+        let pending = vec![
+            format!("{}.deltacommit.inflight", t(2)),
+            completed(4, 5, "commit"),
+        ];
+        assert!(refuse(&pending, 2).is_ok());
+        let uncompacted = vec![completed(2, 3, "deltacommit")];
+        assert!(refuse(&uncompacted, 2).is_ok());
+    }
 
     /// Plan paths written by either engine resolve to the same table-relative
     /// path, whatever scheme spelling the writer used.
@@ -931,11 +1024,13 @@ mod tests {
         ] {
             assert_eq!(relative_to_base(&base, path).unwrap(), relative);
         }
-        let spaced = url::Url::from_directory_path("/tmp/my t").unwrap();
-        assert_eq!(
-            relative_to_base(&spaced, "file:/tmp/my t/f.parquet").unwrap(),
-            "f.parquet"
-        );
+        let (spaced_dir, spaced_file) = if cfg!(windows) {
+            (r"C:\tmp\my t", "file:/C:/tmp/my t/f.parquet")
+        } else {
+            ("/tmp/my t", "file:/tmp/my t/f.parquet")
+        };
+        let spaced = url::Url::from_directory_path(spaced_dir).unwrap();
+        assert_eq!(relative_to_base(&spaced, spaced_file).unwrap(), "f.parquet");
         let s3 = url::Url::parse("s3://bucket/t").unwrap();
         assert!(relative_to_base(&s3, "s3a://other-bucket/t/f.parquet").is_err());
         assert!(relative_to_base(&s3, "s3a://bucket/t/f.parquet").is_ok());
@@ -990,6 +1085,59 @@ mod lifecycle_tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_rollback_validates_all_requests_before_deleting_files() {
+        use super::{HoodieRollbackPlan, HoodieRollbackRequest, PendingRollback, rollback_instant};
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let storage = &table.file_system_view.storage;
+        let path = "first.parquet";
+        storage.put_file(path, vec![1]).await.unwrap();
+        for invalid in [
+            HoodieRollbackRequest {
+                log_blocks_to_be_deleted: Some([("file.log".to_string(), 1)].into()),
+                ..Default::default()
+            },
+            HoodieRollbackRequest {
+                files_to_be_deleted: vec!["file:///outside-table/second.parquet".to_string()],
+                ..Default::default()
+            },
+        ] {
+            let first = HoodieRollbackRequest {
+                files_to_be_deleted: vec![path.to_string()],
+                ..Default::default()
+            };
+            let resumed = PendingRollback {
+                timestamp: "30000101000000001".to_string(),
+                inflight: true,
+                plan: HoodieRollbackPlan {
+                    rollback_requests: Some(vec![first, invalid]),
+                    ..Default::default()
+                },
+            };
+            let error = rollback_instant(
+                &table,
+                storage,
+                ".hoodie/timeline",
+                "30000101000000000",
+                None,
+                Some(resumed),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, crate::error::CoreError::Unsupported(_)),
+                "{error}"
+            );
+            assert!(storage.exists(path).await.unwrap());
+        }
     }
 
     /// Fabricated crashed write (fencing + markers + partial file + orphan MDT

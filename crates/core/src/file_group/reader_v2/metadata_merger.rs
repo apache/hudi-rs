@@ -1165,7 +1165,7 @@ mod tests {
             ] {
                 let mut pairs = vec![
                     ("hoodie.compaction.payload.class", METADATA_PAYLOAD_CLASS),
-                    (strategy_key, "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5"),
+                    (strategy_key, "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5"), // gitleaks:allow
                 ];
                 pairs.extend(version.map(|v| ("hoodie.table.version", v)));
                 assert_eq!(

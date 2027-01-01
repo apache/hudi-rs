@@ -37,10 +37,13 @@ pub mod partition;
 pub(crate) mod validation;
 
 pub use crate::config::read_options::{QueryType, ReadOptions};
+pub use crate::config::table::READABLE_TABLE_VERSIONS;
 pub use crate::index::{HoodieKey, SimpleIndex};
 pub use crate::write::TableCreateBuilder;
 pub use crate::write::{AppendOptions, CompactionResult, Savepoint, UpsertOptions, WriteResult};
+pub use builder::read_table_version;
 pub use history::HistoryEntry;
+pub use validation::is_table_version_readable;
 
 use crate::Result;
 use crate::config::ConfigParser;
@@ -53,6 +56,7 @@ use crate::error::CoreError;
 use crate::expr::filter::{Filter, validate_fields_against_schemas};
 use crate::expr::variant::VariantScan;
 use crate::file_group::base_file::BaseFile;
+use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::file_group::file_slice::FileSlice;
 use crate::file_group::reader::FileGroupReader;
 use crate::file_group::reader_v2::reader_context::{CONFIG_MERGE_TYPE, CompletionGateInputs};
@@ -75,7 +79,8 @@ use crate::table::builder::TableBuilder;
 use crate::table::file_pruner::FilePruner;
 use crate::table::fs_view::FileSystemView;
 use crate::table::partition::{PartitionPruner, is_table_partitioned, project_partition_schema};
-use crate::timeline::instant::Instant;
+use crate::timeline::instant::{Instant, instant_time_sort_key, previous_instant_time};
+use crate::timeline::selector::lower_bound;
 use crate::timeline::util::format_timestamp;
 use crate::timeline::view::TimelineView;
 use crate::timeline::{EARLIEST_START_TIMESTAMP, Timeline};
@@ -244,22 +249,8 @@ impl Clone for Table {
 /// integer decrement. Zero and unparseable values are returned unchanged, which
 /// keeps the bound no narrower than it was.
 fn instant_time_minus_one(instant_time: &str) -> String {
-    // Round-tripping is what tells a date-formatted instant from an epoch-millis
-    // one: both parse, only the former renders back to itself.
-    const FORMATS: [&str; 2] = ["%Y%m%d%H%M%S%3f", "%Y%m%d%H%M%S"];
-    if let Ok(dt) = crate::timeline::instant::Instant::parse_datetime(instant_time, "UTC") {
-        for format in FORMATS {
-            if dt.format(format).to_string() == instant_time
-                && let Some(stepped) = dt.checked_sub_signed(chrono::TimeDelta::milliseconds(1))
-            {
-                let rendered = stepped.format(format).to_string();
-                // A step that changes the string's width would change how it
-                // sorts; leave those to the integer path.
-                if rendered.len() == instant_time.len() {
-                    return rendered;
-                }
-            }
-        }
+    if let Some(previous) = previous_instant_time(instant_time) {
+        return previous;
     }
     match instant_time.parse::<u64>() {
         Ok(0) | Err(_) => instant_time.to_string(),
@@ -878,8 +869,9 @@ impl Table {
         crate::write::lock::ensure_supported_concurrency(&self.hudi_configs)?;
         crate::write::heartbeat::HeartbeatSettings::from_configs(&self.hudi_configs)?;
         crate::write::ensure_writable_table_version(self)?;
-        crate::write::ensure_complex_keygen_validated(&self.hudi_configs)?;
+        crate::keygen::ensure_complex_keygen_validated(&self.hudi_configs)?;
         crate::index::record_index_lookup_concurrency(&self.hudi_configs)?;
+        crate::index::warn_non_global_index_type(&self.hudi_configs);
         crate::write::archival::validated_keep_range(&self.hudi_configs)?;
         crate::write::metadata::metadata_hfile_codec_for(self)?;
         crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
@@ -965,13 +957,11 @@ impl Table {
 
         self.cached_estimator
             .get_or_try_init(|| async {
-                let storage = &self.file_system_view.storage;
-                match recorded_size {
-                    Some(size) => {
-                        FileStatsEstimator::from_parquet_footer_of_size(storage, &path, size).await
-                    }
-                    None => FileStatsEstimator::from_parquet_footer(storage, &path).await,
-                }
+                let (parquet_meta, file_size) =
+                    ParquetBaseFileReader::new(self.file_system_view.storage.clone())
+                        .fetch_metadata_with_size_fallback(&path, recorded_size)
+                        .await?;
+                Ok::<_, CoreError>(FileStatsEstimator::from_metadata(&parquet_meta, file_size))
             })
             .await
             .map(Some)
@@ -1152,6 +1142,9 @@ impl Table {
     /// Fails with [`CoreError::Write`] on a filter that is not one comparison: its field must be
     /// one token, and its value one literal, a quoted string or a token without spaces or
     /// symbols. So `AND` and `OR` are refused outside a quoted value.
+    ///
+    /// On a merge-on-read table, fails with [`CoreError::Unsupported`] when the filter is not
+    /// routed through [`Self::delete_keys`] and `hoodie.read.file.group.reader.version` is `1`.
     pub async fn delete(&mut self, filter: &str) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1257,7 +1250,7 @@ impl Table {
     /// The completed savepoints on the timeline this handle listed, oldest
     /// commit first, whichever engine wrote them.
     pub async fn savepoints(&self) -> Result<Vec<Savepoint>> {
-        crate::write::savepoint::list_savepoints(self).await
+        boxed(crate::write::savepoint::list_savepoints(self)).await
     }
 
     /// UPDATE: set columns from a single-row batch on rows matching `filter`.
@@ -1269,7 +1262,9 @@ impl Table {
     ///
     /// # Errors
     ///
-    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses.
+    /// Fails with [`CoreError::Write`] on a filter that [`Self::delete`] refuses, and with
+    /// [`CoreError::Unsupported`] on a merge-on-read table when
+    /// `hoodie.read.file.group.reader.version` is `1`.
     pub async fn update(&mut self, filter: &str, updates: RecordBatch) -> Result<WriteResult> {
         let filter = parse_write_filter(filter)?;
         ensure_record_key_list_parsable(&self.hudi_configs, &filter)?;
@@ -1433,7 +1428,7 @@ impl Table {
         let time_travel = options.query_type()? == QueryType::Snapshot
             && (options.as_of_timestamp().is_some() || options.as_of_version.is_some());
         let schema_instants = if time_travel {
-            self.schema_instants(&self.prepare_reader_options(options).await?)?
+            self.schema_instants(&boxed(self.prepare_reader_options(options)).await?)?
         } else {
             Vec::new()
         };
@@ -2654,6 +2649,8 @@ impl Table {
                     crate::file_group::incremental::require_commit_metadata(&self.hudi_configs)?;
                     return Ok(options);
                 };
+                self.refuse_window_predating_active_timeline(&options, &start, &end)
+                    .await?;
                 self.resolve_incremental_window(options, &start, &end)
             }
         }
@@ -2895,38 +2892,122 @@ impl Table {
             .await
     }
 
-    /// Warn when an incremental window reaches below the active timeline.
+    /// Refuse an incremental window that reaches below the active timeline.
     ///
     /// Archived instants are not read (see
     /// [`TimelineLoader::load_archived_instants`](crate::timeline::loader::TimelineLoader::load_archived_instants)),
     /// so a window whose start predates the archival boundary can only ever
     /// report the commits still in the active timeline. Java's
-    /// `IncrementalQueryAnalyzer` falls back to the archived timeline for exactly
-    /// this case. Until that is implemented, say so — a range query silently
-    /// returning fewer commits than the range contains is the failure mode a
-    /// downstream consumer cannot detect for itself.
-    fn warn_if_window_predates_active_timeline(&self, start: &str) {
-        if let Some(message) = self.window_predates_active_timeline(start) {
-            log::warn!("{message}");
+    /// `IncrementalQueryAnalyzer` reads the archived timeline for this case, and
+    /// its Spark relations fall back to a full table scan. Until either is
+    /// implemented, a read of a table with archived commits fails rather than
+    /// return fewer commits than its window holds, which a downstream consumer
+    /// cannot detect for itself. The error names the ways out: a snapshot read
+    /// followed by incremental reads from the latest completion time, and on
+    /// timeline layout 2 a window that starts at the boundary, which reads the
+    /// active commits unless an archived instant completed inside it
+    /// (see [`Self::refuse_window_an_archived_instant_completed_in`]).
+    ///
+    /// The boundary is the earliest active instant's requested time, and the
+    /// completion times of archived commits are not read here, so a window that starts
+    /// at or after the last archived commit's completion is refused too, although
+    /// it misses nothing. So is any window starting before the active timeline of
+    /// a table version 6 table whose archive holds only clean or rollback
+    /// instants, which Java archives on their own schedule.
+    async fn refuse_window_predating_active_timeline(
+        &self,
+        options: &ReadOptions,
+        start: &str,
+        end: &str,
+    ) -> Result<()> {
+        // An empty window misses nothing, wherever it lies. It is judged as the
+        // selector bounds it: a start at or below the earliest instant time means
+        // from the beginning, and layout 2 compares completion times as strings.
+        if let Some(start) = lower_bound(Some(start)) {
+            let empty = if self.timeline.is_layout_two() {
+                start >= end
+            } else {
+                instant_time_sort_key(start) >= instant_time_sort_key(end)
+            };
+            if empty {
+                return Ok(());
+            }
         }
+        let Some(boundary) = self.window_predates_active_timeline(start) else {
+            return self
+                .refuse_window_an_archived_instant_completed_in(start, end)
+                .await;
+        };
+        // A start below the first active instant misses nothing on a table that
+        // never archived: an unbounded window starts below every instant.
+        if !self.timeline.has_archived_instants().await? {
+            return Ok(());
+        }
+        let window = match options.start_timestamp() {
+            Some(_) => format!("incremental read starts at '{start}', before"),
+            None => "incremental read has no start, so it reaches before".to_string(),
+        };
+        // The start is exclusive. On layout 1 it bounds requested times, so a
+        // window starting at the boundary would leave out the commit there.
+        let active_only = if self.timeline.is_layout_two() {
+            format!(
+                "; to read only the active commits, start the window at '{boundary}', which is \
+                 also refused if an archived instant completed inside that window"
+            )
+        } else {
+            String::new()
+        };
+        Err(CoreError::Unsupported(format!(
+            "{window} the active timeline begins at '{boundary}', and archived commits are not \
+             read, so the window may be missing changes. To read the whole table, take a \
+             snapshot read and continue incrementally from the table's latest completion \
+             time{active_only}"
+        )))
     }
 
-    /// The warning [`Self::warn_if_window_predates_active_timeline`] emits, or
-    /// `None` when the window is wholly inside the active timeline.
-    ///
-    /// Split out from the logging so the condition can be asserted: a warning
-    /// that stops firing is indistinguishable from one that never did, and this
-    /// is the only thing telling a caller their range came back short.
-    fn window_predates_active_timeline(&self, start: &str) -> Option<String> {
+    /// Refuse a window starting at or after the active timeline's boundary that
+    /// an archived instant completed in. On layout 2 the window bounds completion
+    /// times while the boundary is a requested time, and an instant requested
+    /// before every active one can complete after some of them, as a delta
+    /// commit can complete after a compaction requested later. The archive is
+    /// read only on this path, and only on a layout 2 table that has one. Only
+    /// an archived instant that can add rows counts: a compaction, log
+    /// compaction, clean, rollback, savepoint, restore or indexing loses
+    /// nothing for the window (see `lsm_tree::adds_rows`). As in Java, an
+    /// instant that ran for over a day may be missed.
+    async fn refuse_window_an_archived_instant_completed_in(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> Result<()> {
+        let Some((requested, completed)) = self
+            .timeline
+            .archived_instant_completed_in(start, end)
+            .await?
+        else {
+            return Ok(());
+        };
+        Err(CoreError::Unsupported(format!(
+            "incremental read from '{start}' to '{end}' covers the archived instant \
+             '{requested}', which completed at '{completed}', and archived commits are not \
+             read, so the window may be missing changes. To read the whole table, take a \
+             snapshot read and continue incrementally from the table's latest completion time"
+        )))
+    }
+
+    /// The earliest active instant when a window starting at `start` reaches
+    /// below it, or `None` when the window is wholly inside the active timeline.
+    fn window_predates_active_timeline(&self, start: &str) -> Option<&str> {
         let boundary = self.timeline.earliest_active_instant.as_deref()?;
-        // Instant times are compared as strings, the way Hudi compares them.
-        (start < boundary).then(|| {
-            format!(
-                "incremental read starts at '{start}', before the active timeline begins at \
-                 '{boundary}'; commits archived below that point are not read, so this window \
-                 reports fewer changes than it covers"
-            )
-        })
+        // Instant times are compared as strings, the way Hudi compares them. On
+        // layout 1 the window bounds requested times, which the selector compares
+        // with a seconds-only time read as its first millisecond.
+        let predates = if self.timeline.is_layout_two() {
+            start < boundary
+        } else {
+            instant_time_sort_key(start) < instant_time_sort_key(boundary)
+        };
+        predates.then_some(boundary)
     }
 
     /// Read records, dispatching on `options.query_type`.
@@ -2943,7 +3024,8 @@ impl Table {
     /// # Errors
     ///
     /// Returns [`CoreError::Unsupported`] when the read reaches a file slice whose base file is
-    /// still a METADATA_ONLY bootstrap skeleton.
+    /// still a METADATA_ONLY bootstrap skeleton, or when an incremental window reaches
+    /// archived commits (see [`ReadOptions::with_start_timestamp`]).
     /// Returns [`CoreError::MetadataTable`] when this is a metadata table opened as a table;
     /// read its partitions with [`Self::read_metadata_table_partition_arrow`] on the data table.
     pub async fn read(&self, options: &ReadOptions) -> Result<Vec<RecordBatch>> {
@@ -3003,7 +3085,6 @@ impl Table {
         else {
             return Ok(Vec::new());
         };
-        self.warn_if_window_predates_active_timeline(start);
         let base_file_only = self.is_base_file_only(prepared)?;
         let file_slices = self
             .get_file_slices_between_inner(
@@ -3467,14 +3548,20 @@ impl Table {
     /// markers after. The operation is the one passed to
     /// [`Self::start_commit`]. Fails, leaving the instant inflight, unless it
     /// is inflight, its inflight file records an operation, and no pending
-    /// rollback targets it; and fails if a status belongs to another instant,
+    /// rollback targets it; fails with [`CoreError::Schema`] if the table's
+    /// files cannot be read as `schema`: a column of the latest recorded
+    /// schema dropped, or changed to a type other than an Avro promotion, or a
+    /// new column that is not nullable (Java's `HoodieTable#validateSchema`
+    /// with `hoodie.avro.schema.validate`; by default Java refuses only the
+    /// dropped column); and fails if a status belongs to another instant,
     /// if a file group's statuses do not chain in flush order, if two different statuses name
     /// one file, if a file group was merged from a base file other than its
     /// latest completed one or was retired by a replacecommit, if a new
     /// file group's ID already has a committed base or log file, or, with a
     /// record index, if a record key is inserted into two file groups. A
-    /// repeated status counts once. A commit on a COW table updates the
-    /// metadata table's `record_index`, `column_stats` and `partition_stats`
+    /// repeated status counts once. A column the latest recorded schema declares
+    /// nullable is recorded nullable, as older files may hold nulls there. A
+    /// commit on a COW table updates the metadata table's `record_index`, `column_stats` and `partition_stats`
     /// partitions as the write verbs update them; a replacecommit, or any
     /// commit on a MOR table, fails before any side effect when the metadata
     /// table holds one of them.
@@ -4118,20 +4205,18 @@ mod tests {
         Ok(())
     }
 
-    /// The only thing telling a caller their incremental range came back short.
+    /// The condition an incremental read is refused on.
     ///
     /// Archived commits are not enumerated unless
     /// `hoodie.internal.timeline.archived.enabled` is set, so a window reaching
-    /// below the active timeline reports fewer changes than it covers. That is
-    /// silent except for this warning — and a warning nothing asserts is one
-    /// that can stop firing without anyone noticing.
+    /// below the active timeline would report fewer changes than it covers.
     ///
     /// Both directions are asserted: a window inside the active timeline must
-    /// stay quiet, or the warning would be noise a caller learns to ignore.
+    /// pass, or every incremental read of an archived table would fail.
     #[tokio::test]
     async fn test_window_predating_the_active_timeline_is_reported() -> Result<()> {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
 
         let boundary = hudi_table
             .timeline
@@ -4141,12 +4226,10 @@ mod tests {
 
         // A start below the boundary: the window covers commits that are no
         // longer enumerable.
-        let message = hudi_table
-            .window_predates_active_timeline("00000000000000")
-            .expect("a start below the active timeline must be reported");
-        assert!(
-            message.contains("00000000000000") && message.contains(&boundary),
-            "the warning must name both the requested start and the boundary, got: {message}"
+        assert_eq!(
+            hudi_table.window_predates_active_timeline("00000000000000"),
+            Some(boundary.as_str()),
+            "a start below the active timeline must be reported with the boundary"
         );
 
         // The boundary itself, and anything after it, is wholly inside the
@@ -4163,9 +4246,351 @@ mod tests {
         let after = format!("{boundary}9");
         assert!(
             hudi_table.window_predates_active_timeline(&after).is_none(),
-            "a window inside the active timeline must not warn"
+            "a window inside the active timeline must not be refused"
+        );
+
+        // A seconds-only start names the boundary's first millisecond, as the
+        // selector reads it, so it is not before a boundary at that millisecond.
+        let mut at_a_whole_second = hudi_table.clone();
+        at_a_whole_second.timeline.earliest_active_instant = Some("20261225120000000".to_string());
+        assert!(
+            at_a_whole_second
+                .window_predates_active_timeline("20261225120000")
+                .is_none()
+        );
+        assert!(
+            at_a_whole_second
+                .window_predates_active_timeline("20261225115959")
+                .is_some()
         );
         Ok(())
+    }
+
+    /// An archived instant that adds no rows to an incremental window does not
+    /// refuse it: a compaction or log compaction (a `commit` or `deltacommit`
+    /// whose plan the history holds), a clean or a rollback. An archived data
+    /// write completing in the same window still does.
+    #[tokio::test]
+    async fn test_window_an_archived_table_service_completed_in_is_read() {
+        use crate::timeline::lsm_tree::tests::history_file_with_actions;
+        use arrow_array::{Int64Array, StringArray};
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut completed = Vec::new();
+        for id in ["a", "b", "c"] {
+            let result = table.upsert([batch(id)]).await.unwrap();
+            completed.push(result.completion_time.unwrap());
+        }
+        let before = |instant: &str, millis: i64| {
+            const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+            (chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap()
+                - chrono::TimeDelta::milliseconds(millis))
+            .format(FORMAT)
+            .to_string()
+        };
+        let boundary = Table::new(base_uri)
+            .await
+            .unwrap()
+            .timeline
+            .earliest_active_instant
+            .clone()
+            .unwrap();
+        let history = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history).unwrap();
+        // Each archived instant is requested before the boundary and completes
+        // inside the window that starts at the first commit's completion.
+        let publish = |version: usize, rows: &[(String, &str, Option<&[u8]>)]| {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(requested, action, plan)| {
+                    (
+                        requested.as_str(),
+                        Some(completed[1].as_str()),
+                        *action,
+                        *plan,
+                    )
+                })
+                .collect();
+            let name = format!("{}_{}_0.parquet", rows[0].0, rows[rows.len() - 1].0);
+            let bytes = history_file_with_actions(&rows);
+            std::fs::write(history.join(&name), &bytes).unwrap();
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                format!(
+                    r#"{{"files":[{{"fileName":"{name}","fileLen":{}}}]}}"#,
+                    bytes.len()
+                ),
+            )
+            .unwrap();
+            std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+        };
+        let plan: Option<&[u8]> = Some(b"plan");
+        let table_services = vec![
+            (before(&boundary, 5), "commit", plan),
+            (before(&boundary, 4), "deltacommit", plan),
+            (before(&boundary, 3), "clean", plan),
+            (before(&boundary, 2), "rollback", None),
+        ];
+        publish(1, &table_services);
+        let window = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(&completed[0]);
+        let rows =
+            |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let table = Table::new(base_uri).await.unwrap();
+        assert!(completed[0] >= boundary);
+        assert_eq!(rows(table.read(&window).await.unwrap()), 2);
+        // An empty window misses nothing, even before the active timeline.
+        let long_before = before(&boundary, 10_000);
+        let empty = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(&long_before)
+            .with_end_timestamp(&long_before);
+        assert_eq!(rows(table.read(&empty).await.unwrap()), 0);
+        // No start means from the beginning, so a window up to a bootstrap
+        // instant time, which sorts below every other, is not empty.
+        let from_the_beginning = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_end_timestamp("00000000000002");
+        assert!(matches!(
+            table.read(&from_the_beginning).await.unwrap_err(),
+            CoreError::Unsupported(_)
+        ));
+
+        let data_write = before(&boundary, 1);
+        let mut with_data_write = table_services;
+        with_data_write.push((data_write.clone(), "deltacommit", None));
+        publish(2, &with_data_write);
+        let err = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&window)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&data_write)),
+            "{err}"
+        );
+    }
+
+    /// An archived commit is requested before the earliest active instant
+    /// (unless the table was archived beyond a savepoint), but on layout 2 can
+    /// complete after it, so a window starting at or after the boundary can
+    /// still reach it. A handle reads the history once per timeline
+    /// listing, however many windows it checks.
+    #[tokio::test]
+    async fn test_window_an_archived_commit_completed_in_is_refused() {
+        use crate::storage::counting::CountingObjectStore;
+        use crate::timeline::lsm_tree::tests::history_file;
+        use arrow_array::{Int64Array, StringArray};
+        use object_store::local::LocalFileSystem;
+
+        let batch = |id: &str| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(Int64Array::from(vec![1])),
+                ],
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let mut completed = Vec::new();
+        for id in ["a", "b", "c"] {
+            let result = table.upsert([batch(id)]).await.unwrap();
+            completed.push(result.completion_time.unwrap());
+        }
+        // Requested just before the first active commit; one completed after it,
+        // one after every active commit.
+        let before = |instant: &str, millis: i64| {
+            const FORMAT: &str = "%Y%m%d%H%M%S%3f";
+            (chrono::NaiveDateTime::parse_from_str(instant, FORMAT).unwrap()
+                - chrono::TimeDelta::milliseconds(millis))
+            .format(FORMAT)
+            .to_string()
+        };
+        let boundary = Table::new(base_uri)
+            .await
+            .unwrap()
+            .timeline
+            .earliest_active_instant
+            .clone()
+            .unwrap();
+        let (requested, late) = (before(&boundary, 2), before(&boundary, 1));
+        let history = dir.path().join(".hoodie/timeline/history");
+        std::fs::create_dir_all(&history).unwrap();
+        let publish = |version: usize, files: &[(String, Vec<u8>)]| {
+            // Named by the manifest but absent: a file of instants requested over
+            // a day before the boundary must not be read.
+            let mut entries = vec![
+                r#"{"fileName":"00000000000000001_00000000000000002_0.parquet","fileLen":100}"#
+                    .to_string(),
+            ];
+            for (name, bytes) in files {
+                std::fs::write(history.join(name), bytes).unwrap();
+                entries.push(format!(
+                    r#"{{"fileName":"{name}","fileLen":{}}}"#,
+                    bytes.len()
+                ));
+            }
+            std::fs::write(
+                history.join(format!("manifest_{version}")),
+                format!(r#"{{"files":[{}]}}"#, entries.join(",")),
+            )
+            .unwrap();
+            std::fs::write(history.join("_version_"), version.to_string()).unwrap();
+        };
+        let first_file = (
+            format!("{requested}_{late}_0.parquet"),
+            history_file(&[
+                (&requested, Some(&completed[1])),
+                (&late, Some("99991231235959999")),
+            ]),
+        );
+        publish(1, std::slice::from_ref(&first_file));
+
+        let (store, counts) = CountingObjectStore::new(Arc::new(LocalFileSystem::new()));
+        let mut table = TableBuilder::from_base_uri(base_uri)
+            .with_object_store(store)
+            .build()
+            .await
+            .unwrap();
+        // Listings of the archive folder, reads of `_version_` and reads of the
+        // manifests.
+        let lookups = || {
+            (
+                counts
+                    .listed_prefixes()
+                    .iter()
+                    .filter(|prefix| prefix.ends_with("timeline/history"))
+                    .count(),
+                counts.requests_to("history/_version_").1,
+                counts.requests_to("history/manifest_1").1
+                    + counts.requests_to("history/manifest_2").1,
+            )
+        };
+        let file_reads = || counts.requests_to(&first_file.0).1;
+        assert!(completed[0] >= boundary);
+        let window_from = |start: &str| {
+            ReadOptions::new()
+                .with_query_type(QueryType::Incremental)
+                .with_start_timestamp(start)
+        };
+        let rows =
+            |batches: Vec<RecordBatch>| batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(lookups(), (0, 0, 0));
+        let err = table.read(&window_from(&completed[0])).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message)
+                if message.contains(&requested) && message.contains(&completed[1])),
+            "{err}"
+        );
+        assert_eq!(lookups(), (1, 1, 1));
+        let read_once = file_reads();
+        assert!(read_once > 0);
+
+        // The archived commit completed at the start, so the window leaves it out.
+        let after_archived = window_from(&completed[1]);
+        assert_eq!(rows(table.read(&after_archived).await.unwrap()), 1);
+        // The other completed after the window ends, at the latest completion.
+        let up_to_date = window_from(&completed[2]);
+        assert_eq!(rows(table.read(&up_to_date).await.unwrap()), 0);
+        // A caller that plans slices and builds a reader checks the window twice.
+        table.get_file_slices(&after_archived).await.unwrap();
+        table
+            .create_file_group_reader_with_options(Some(&after_archived), empty_options())
+            .await
+            .unwrap();
+        // None of them, nor a clone of the handle, read the history again.
+        table.clone().read(&after_archived).await.unwrap();
+        assert_eq!((lookups(), file_reads()), ((1, 1, 1), read_once));
+
+        // A write reloads the timeline, and the next window reads the history as
+        // it is then.
+        let archived_since = before(&boundary, 3 * 60 * 60 * 1000);
+        publish(
+            2,
+            &[
+                first_file.clone(),
+                (
+                    format!("{archived_since}_{archived_since}_0.parquet"),
+                    history_file(&[(&archived_since, Some(&completed[2]))]),
+                ),
+            ],
+        );
+        table.upsert([batch("d")]).await.unwrap();
+        let before_read = lookups();
+        let err = table.read(&after_archived).await.unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unsupported(message) if message.contains(&archived_since)),
+            "{err}"
+        );
+        let (lists, versions, manifests) = lookups();
+        assert_eq!(
+            (lists, versions, manifests),
+            (before_read.0 + 1, before_read.1 + 1, before_read.2 + 1)
+        );
+
+        // With an unreadable manifest, a lookup that reads the history fails,
+        // which shows the two that pass read nothing: an empty window, and one
+        // starting over a day after the boundary.
+        let table = Table::new(base_uri).await.unwrap();
+        let manifest = std::fs::read(history.join("manifest_2")).unwrap();
+        std::fs::write(history.join("manifest_2"), "not a manifest").unwrap();
+        let lookup = |after: &str, up_to: &str| {
+            let (after, up_to) = (after.to_string(), up_to.to_string());
+            let timeline = &table.timeline;
+            async move { timeline.archived_instant_completed_in(&after, &up_to).await }
+        };
+        assert!(lookup(&completed[0], &completed[2]).await.is_err());
+        assert_eq!(lookup(&completed[2], &completed[2]).await.unwrap(), None);
+        assert_eq!(
+            lookup("20991231000000000", "20991231000000001")
+                .await
+                .unwrap(),
+            None
+        );
+        // The failure is not kept. A window starting 25 hours after the boundary
+        // needs only instants from an hour before it, yet what it reads serves
+        // the earlier window too.
+        std::fs::write(history.join("manifest_2"), manifest).unwrap();
+        let day_later = before(&boundary, -25 * 60 * 60 * 1000);
+        assert_eq!(lookup(&day_later, "99991231235959998").await.unwrap(), None);
+        assert_eq!(
+            lookup(&completed[1], &completed[2]).await.unwrap(),
+            Some((archived_since, completed[2].clone()))
+        );
     }
 
     mod test_parse_write_filter {
@@ -4397,7 +4822,7 @@ mod tests {
             .collect();
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let unbounded = Table::new(base_url.path()).await.unwrap();
+        let unbounded = Table::new(base_url.as_str()).await.unwrap();
         let cores = std::thread::available_parallelism().unwrap().get();
         assert_eq!(
             unbounded.bounded_read_concurrency(&slices),
@@ -4411,7 +4836,7 @@ mod tests {
             "the metadata read keeps the config's own default"
         );
         let configured = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "3")],
         )
         .await
@@ -4429,7 +4854,7 @@ mod tests {
 
         // Each slice estimates at 66 MiB + 4 x 8 MiB = 98 MiB, so 128 MiB admits one.
         let bounded = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [("hoodie.read.scan.max.memory.size", "134217728")],
         )
         .await
@@ -4464,7 +4889,7 @@ mod tests {
         // single-slice table this test cannot tell "read every slice" from "read
         // the first", and a `.take(1)` mutation passes it.
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let eager = Table::new(base_url.path())
+        let eager = Table::new(base_url.as_str())
             .await?
             .read(&ReadOptions::new())
             .await?;
@@ -4476,7 +4901,7 @@ mod tests {
 
         for ceiling in ["1", "8"] {
             let table = Table::new_with_options(
-                base_url.path(),
+                base_url.as_str(),
                 [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), ceiling)],
             )
             .await?;
@@ -4502,7 +4927,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenHivestyleNoMetafields.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await?;
+        let table = Table::new(base_url.as_str()).await?;
         let names = |schema: &Schema| -> Vec<String> {
             schema.fields().iter().map(|f| f.name().clone()).collect()
         };
@@ -4533,7 +4958,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_get_hudi_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let hudi_options = hudi_table.hudi_options();
         for (k, v) in hudi_options.iter() {
             assert!(k.starts_with("hoodie."));
@@ -4544,7 +4969,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_get_storage_options() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let cloud_prefixes: HashSet<_> = Storage::CLOUD_STORAGE_PREFIXES
             .iter()
@@ -4569,7 +4994,7 @@ mod tests {
     #[tokio::test]
     async fn test_hudi_table_storage_options_accessor_and_is_mor() {
         let cow_base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let cow_table = Table::new(cow_base_url.path()).await.unwrap();
+        let cow_table = Table::new(cow_base_url.as_str()).await.unwrap();
         assert_eq!(
             cow_table.storage_options(),
             cow_table.storage_options.as_ref().clone()
@@ -4578,7 +5003,7 @@ mod tests {
 
         let mor_base_url =
             SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let mor_table = Table::new(mor_base_url.path()).await.unwrap();
+        let mor_table = Table::new(mor_base_url.as_str()).await.unwrap();
         assert!(mor_table.is_mor());
     }
 
@@ -4589,7 +5014,7 @@ mod tests {
         use std::sync::Arc;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let runtime_env = Arc::new(RuntimeEnv::default());
         hudi_table.register_storage(runtime_env);
     }
@@ -4611,7 +5036,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_schema_from_empty_table_resolves_to_table_create_schema() {
         for base_url in SampleTable::V6Empty.urls() {
-            let hudi_table = Table::new(base_url.path()).await.unwrap();
+            let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
             // Validate the Arrow schema without meta fields
             let schema = hudi_table.get_schema().await;
@@ -4652,7 +5077,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_schema() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let original_field_names = [
             "id",
             "name",
@@ -4697,7 +5122,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_partition_schema() {
         let base_url = SampleTable::V6TimebasedkeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await;
         assert!(schema.is_ok());
         let schema = schema.unwrap();
@@ -4710,7 +5135,7 @@ mod tests {
         // The returned partition schema must follow the partition.fields config order,
         // which also matches the on-disk partition path order: byteField=.../shortField=...
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let schema = hudi_table.get_partition_schema().await.unwrap();
         assert_arrow_field_names_eq!(schema, ["byteField", "shortField"]);
     }
@@ -5085,7 +5510,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_file_slice() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let batches = hudi_table
             .create_file_group_reader_with_options(None, empty_options())
             .await
@@ -5157,7 +5582,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_snapshot_and_as_of() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let latest_timestamp = hudi_table.timeline.get_latest_commit_time().unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
@@ -5180,7 +5605,7 @@ mod tests {
         use futures::{StreamExt, TryStreamExt};
 
         let base_url = SampleTable::V6Empty.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let snapshot_batches = hudi_table.read(&ReadOptions::new()).await.unwrap();
         assert!(snapshot_batches.is_empty());
@@ -5213,7 +5638,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new()
             .with_filters([("byteField", ">=", "10")])?
             .with_projection(["id"])
@@ -5244,7 +5669,7 @@ mod tests {
         use hudi_test::QuickstartTripsTable;
 
         let base_url = QuickstartTripsTable::MorUncommittedLogV6.url_to_mor_avro();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let stream = hudi_table.read_stream(&ReadOptions::new()).await.unwrap();
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -5283,7 +5708,7 @@ mod tests {
         use futures::StreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new().with_filters([("byteField", "=", "999")])?;
 
         let mut stream = hudi_table.read_stream(&options).await.unwrap();
@@ -5294,7 +5719,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_with_incremental_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let batches = hudi_table
             .read(
                 &ReadOptions::new()
@@ -5309,7 +5734,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_dispatches_on_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         // Default: Snapshot.
         let snapshot = hudi_table.read(&ReadOptions::new()).await.unwrap();
@@ -5337,7 +5762,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_read_stream_errors_on_incremental() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let result = hudi_table
             .read_stream(&ReadOptions::new().with_query_type(QueryType::Incremental))
             .await;
@@ -5353,7 +5778,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_slices_dispatches_on_query_type() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         let snapshot_slices = hudi_table
             .get_file_slices(&ReadOptions::new())
@@ -5376,7 +5801,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new().with_filters([("byteField", ">=", "20")])?;
 
         let mut eager = hudi_table.get_file_slices(&options).await?;
@@ -5441,7 +5866,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         assert!(hudi_table.is_metadata_table_enabled());
 
         let mut eager = hudi_table.get_file_slices(&ReadOptions::new()).await?;
@@ -5502,7 +5927,7 @@ mod tests {
         use futures::TryStreamExt;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await?;
+        let hudi_table = Table::new(base_url.as_str()).await?;
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
             .with_start_timestamp(EARLIEST_START_TIMESTAMP);
@@ -5523,7 +5948,7 @@ mod tests {
         // malformed value must surface as `TimestampParsingError` rather than
         // silently being treated as "latest" or sliced into a no-op result.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options = ReadOptions::new().with_as_of_timestamp("not-a-timestamp");
 
         let snapshot_err = hudi_table.read(&options).await.unwrap_err();
@@ -5548,7 +5973,7 @@ mod tests {
         // mutating the table. Here we set the per-read StartTimestamp
         // via hudi_options on a snapshot read; the read should still succeed.
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let options =
             ReadOptions::new().with_hudi_option(HudiReadConfig::StartTimestamp.as_ref(), "0");
         let batches = hudi_table.read(&options).await.unwrap();
@@ -5561,7 +5986,7 @@ mod tests {
         // returns different slice sets. Splitter behavior is covered by
         // util::collection::split_into_chunks tests.
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
 
         // before replacecommit
         let second_latest_timestamp = "20250121000656060";
@@ -5599,7 +6024,7 @@ mod tests {
     async fn hudi_table_get_file_slices_as_of_timestamps() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
 
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(&ReadOptions::new())
             .await
@@ -5613,7 +6038,7 @@ mod tests {
         );
 
         // as of the latest timestamp
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(&ReadOptions::new().with_as_of_timestamp("20240418173551906"))
             .await
@@ -5627,7 +6052,7 @@ mod tests {
         );
 
         // as of just smaller than the latest timestamp
-        let hudi_table = Table::new_with_options(base_url.path(), empty_options())
+        let hudi_table = Table::new_with_options(base_url.as_str(), empty_options())
             .await
             .unwrap();
         let file_slices = hudi_table
@@ -5643,7 +6068,7 @@ mod tests {
         );
 
         // as of non-exist old timestamp
-        let hudi_table = Table::new_with_options(base_url.path(), empty_options())
+        let hudi_table = Table::new_with_options(base_url.as_str(), empty_options())
             .await
             .unwrap();
         let file_slices = hudi_table
@@ -5662,7 +6087,7 @@ mod tests {
     #[tokio::test]
     async fn empty_hudi_table_get_file_slices_incremental() {
         let base_url = SampleTable::V6Empty.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let file_slices = hudi_table
             .get_file_slices(
                 &ReadOptions::new()
@@ -5677,7 +6102,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_slices_incremental() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         let mut file_slices = hudi_table
             .get_file_slices(
                 &ReadOptions::new()
@@ -5755,7 +6180,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_paths_for_simple_keygen_non_hive_style() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         assert_eq!(hudi_table.timeline.completed_commits.len(), 2);
 
         let partition_filters = &[];
@@ -5801,7 +6226,7 @@ mod tests {
     #[tokio::test]
     async fn hudi_table_get_file_paths_for_complex_keygen_hive_style() {
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
-        let hudi_table = Table::new(base_url.path()).await.unwrap();
+        let hudi_table = Table::new(base_url.as_str()).await.unwrap();
         assert_eq!(hudi_table.timeline.completed_commits.len(), 2);
 
         let partition_filters = &[];
@@ -5852,7 +6277,7 @@ mod tests {
     async fn test_get_or_init_estimator_returns_none_for_non_parquet_format() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [
                 (BaseFileFormat.as_ref(), BaseFileFormatValue::HFile.as_ref()),
                 (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -5867,7 +6292,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_or_init_estimator_retries_after_early_timestamp_without_sample() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         // No completed commits at or before this timestamp, so no sample file can be found.
         let early_ts = "19700101000000";
@@ -5886,7 +6311,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_single_file_estimates_exact_num_records() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
         assert_eq!(file_slices.len(), 1);
@@ -6186,7 +6611,7 @@ mod tests {
 
         let base_url = SampleTable::V6ComplexkeygenHivestyle.url_to_cow();
 
-        let unbounded = Table::new(base_url.path()).await.unwrap();
+        let unbounded = Table::new(base_url.as_str()).await.unwrap();
         let expected = unbounded
             .read(&ReadOptions::new())
             .await
@@ -6198,7 +6623,7 @@ mod tests {
 
         // A ceiling of one serialises the reads and must not change the answer.
         let serial = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "1")],
         )
         .await
@@ -6219,7 +6644,7 @@ mod tests {
         // A ceiling of zero would stall the fan-out forever. It never reaches it:
         // the value is rejected when the read resolves its options.
         let zero = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::FileSliceReadConcurrency.as_ref(), "0")],
         )
         .await
@@ -6320,7 +6745,7 @@ mod tests {
         use hudi_test::SampleTable;
 
         let base_url = SampleTable::V6Nonpartitioned.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let inputs = table.timeline.completion_gate_inputs();
         assert!(
@@ -6753,7 +7178,7 @@ mod tests {
         use crate::config::read::HudiReadConfig;
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [(HudiReadConfig::AsOfTimestamp.as_ref(), "20240101000000000")],
         )
         .await
@@ -6787,7 +7212,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_with_sample_mdt_table() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let stats = table.compute_table_stats(None).await;
@@ -6804,7 +7229,7 @@ mod tests {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.base_file_column_stats_configured().unwrap());
         let schema = table.get_schema_with_meta_fields().await.unwrap();
         let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -6820,7 +7245,7 @@ mod tests {
         let mut bounds_checked = 0;
         for (slice, columns) in slices.iter().zip(&stats) {
             let path = slice.base_file_relative_path().unwrap().unwrap();
-            let file = std::fs::File::open(PathBuf::from(base_url.path()).join(&path)).unwrap();
+            let file = std::fs::File::open(base_url.to_file_path().unwrap().join(&path)).unwrap();
             let reader = ParquetRecordBatchReaderBuilder::try_new(file)
                 .unwrap()
                 .build()
@@ -6873,7 +7298,7 @@ mod tests {
     #[tokio::test]
     async fn test_base_file_column_stats_of_a_repeated_slice() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let slice = table.get_file_slices(&ReadOptions::new()).await.unwrap()[0].clone();
         let single = table
             .base_file_column_stats(std::slice::from_ref(&slice))
@@ -6902,7 +7327,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_base_file_column_stats_is_none_without_the_column_stats_partition() {
-        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().as_str())
             .await
             .unwrap();
         let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -6918,7 +7343,7 @@ mod tests {
     #[tokio::test]
     async fn test_base_file_column_stats_of_no_slices_is_empty() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let stats = table.base_file_column_stats(&[]).await.unwrap();
         assert_eq!(stats.map(|stats| stats.len()), Some(0));
     }
@@ -7138,7 +7563,7 @@ mod tests {
     /// column is looked up.
     #[tokio::test]
     async fn test_column_stats_lookup_columns_without_an_index_definition_is_none() {
-        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().path())
+        let table = Table::new(SampleTable::V6Nonpartitioned.url_to_cow().as_str())
             .await
             .unwrap();
         let schema = table.get_schema_with_meta_fields().await.unwrap();
@@ -7155,7 +7580,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_estimates_rows_per_base_file() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         let (estimated_rows, _) = table.compute_table_stats(None).await.unwrap();
 
         let partition_schema = table.get_partition_schema().await.unwrap();
@@ -7193,7 +7618,7 @@ mod tests {
     async fn test_compute_table_stats_returns_none_when_base_file_extension_does_not_match() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
         let table = Table::new_with_options(
-            base_url.path(),
+            base_url.as_str(),
             [
                 (BaseFileFormat.as_ref(), BaseFileFormatValue::HFile.as_ref()),
                 (HudiInternalConfig::SkipConfigValidation.as_ref(), "true"),
@@ -7208,7 +7633,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_without_mdt() {
         let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(!table.is_metadata_table_enabled());
 
         let stats = table.compute_table_stats(None).await;
@@ -7218,7 +7643,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_table_stats_returns_none_for_incremental() {
         let base_url = SampleTable::V6SimplekeygenNonhivestyleOverwritetable.url_to_mor_parquet();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
 
         let options = ReadOptions::new()
             .with_query_type(QueryType::Incremental)
@@ -7232,7 +7657,7 @@ mod tests {
     #[tokio::test]
     async fn test_clone_table_with_mdt() {
         let base_url = SampleTable::V9TxnsNonpartMeta.url_to_mor_avro();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let cloned = table.clone();
@@ -7254,9 +7679,10 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_falls_back_to_storage_when_metadata_table_init_fails() {
         let base_url = SampleTable::V9TxnsSimpleNometa.url_to_cow();
-        let table = Table::new_with_options(base_url.path(), [("hoodie.metadata.enable", "true")])
-            .await
-            .unwrap();
+        let table =
+            Table::new_with_options(base_url.as_str(), [("hoodie.metadata.enable", "true")])
+                .await
+                .unwrap();
         assert!(table.is_metadata_table_enabled());
 
         let file_slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
@@ -7266,7 +7692,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_file_slices_with_mdt() {
         let base_url = SampleTable::V9TxnsSimpleMeta.url_to_cow();
-        let table = Table::new(base_url.path()).await.unwrap();
+        let table = Table::new(base_url.as_str()).await.unwrap();
         assert!(table.is_metadata_table_enabled());
 
         // This exercises the MDT code path in get_file_slices_inner:
@@ -7780,7 +8206,7 @@ mod tests {
     }
 
     fn local_path(table: &Table, relative_path: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(table.base_url().path()).join(relative_path)
+        table.base_url().to_file_path().unwrap().join(relative_path)
     }
 
     async fn drain(
@@ -8011,12 +8437,13 @@ mod tests {
     async fn a_read_fetches_the_latest_commit_metadata_once() -> Result<()> {
         use crate::storage::recording::record_storage_requests;
 
-        for base_uri in [
-            SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh(),
-            SampleTable::V9TxnsSimpleMeta.path_to_mor_avro(),
-        ] {
+        // Keep the fresh extraction alive for the whole loop; a bare temporary
+        // would be dropped before its directory is read.
+        let cow_fresh = SampleTable::V9TxnsSimpleMeta.path_to_cow_fresh();
+        let mor_cached = SampleTable::V9TxnsSimpleMeta.path_to_mor_avro();
+        for base_uri in [cow_fresh.as_str(), mor_cached.as_str()] {
             let recording = record_storage_requests(std::time::Duration::ZERO, false);
-            let table = Table::new(&base_uri).await?;
+            let table = Table::new(base_uri).await?;
             let batches = table.read(&ReadOptions::new()).await?;
             let requests = recording.log.requests();
             drop(recording);
@@ -8662,7 +9089,10 @@ mod tests {
             (SampleTable::V9LanceTxnsSimple, ("txn_ts", ">=", "0")),
         ] {
             let recording = record_storage_requests(std::time::Duration::from_millis(50), false);
-            let table = Table::new(&sample.path_to_cow_fresh()).await?;
+            // Keep the fresh extraction alive for this iteration; a bare
+            // temporary would delete its directory before the table is planned.
+            let fresh = sample.path_to_cow_fresh();
+            let table = Table::new(fresh.as_str()).await?;
             let options = ReadOptions::new().with_filters([filter])?;
             let plan_start = std::time::Instant::now();
             let file_slices = table.get_file_slices(&options).await?;

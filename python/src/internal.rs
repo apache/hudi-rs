@@ -101,7 +101,8 @@ create_exception!(
     HudiUnsupportedError,
     HudiCoreError,
     "The table, config or operation is valid Hudi but not supported here, such as an\n\
-     upsert with ``update_columns`` on a merge-on-read table."
+     upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose\n\
+     window reaches archived commits."
 );
 create_exception!(
     hudi._internal,
@@ -123,8 +124,8 @@ create_exception!(
      do not recommit it: finish a pending rollback with ``rollback`` and write again\n\
      under a new instant.\n\
      ``\"conflicting_write\"``: the instant is still the caller's, but another\n\
-     writer's commit changed a file group it writes, so roll it back and write again\n\
-     against the table's current state, or give up."
+     writer's commit changed a file group it writes or the table's schema, so roll it\n\
+     back and write again against the table's current state, or give up."
 );
 create_exception!(
     hudi._internal,
@@ -438,6 +439,17 @@ impl HudiReadOptions {
     /// :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
     /// the commits after a given write. On earlier table versions it bounds the requested
     /// time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+    ///
+    /// Archived commits are not read, so on a table with archived commits a window that
+    /// starts before the active timeline, or has no start, raises
+    /// :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+    /// version 8 and later, a window starting there reads the active commits, but a window
+    /// starting there or later is refused when an archived commit that wrote rows completed
+    /// inside it (an archived compaction, clean or rollback does not count).
+    /// As in Java, the lookup assumes that no instant runs for more than about a day, so
+    /// one that ran for longer may be missed without an error. To read the
+    /// whole table, take a snapshot read and start the next incremental read at the
+    /// :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
     fn with_start_timestamp(&self, timestamp: &str) -> Self {
         Self {
             inner: self.inner.clone().with_start_timestamp(timestamp),
@@ -506,7 +518,7 @@ impl HudiReadOptions {
 
     // ---- typed accessors (read from hudi_options) ----
 
-    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type.
+    /// The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type. Raises ``HudiUnsupportedError`` if the options hold ``hoodie.datasource.query.type``, ``hoodie.datasource.read.begin.instanttime`` or ``hoodie.datasource.read.end.instanttime``.
     fn query_type(&self) -> PyResult<HudiQueryType> {
         self.inner
             .query_type()
@@ -910,6 +922,47 @@ impl HudiFileGroupReader {
                 .map_err(PythonError::from)
         })?;
         Ok(blocks.into_iter().map(HudiLogBlock::from).collect())
+    }
+
+    /// Read the records stored in the given log files, without merging them.
+    ///
+    /// This shows what the files hold, not what a query returns: a key that was written
+    /// twice appears twice, and records are returned even if they were later deleted or
+    /// rolled back, or their commit did not complete. Only the records of data blocks are
+    /// returned: the keys of a delete block are not, and rollback and corrupt blocks are
+    /// passed over; :meth:`read_log_blocks` lists them.
+    ///
+    /// Parameters:
+    ///     log_file_paths (List[str]): The paths of the log files, relative to the table's
+    ///         base path. They are read in the given order.
+    ///     limit (Optional[int]): The most records to return. ``None`` returns all of them,
+    ///         held in memory, so set a limit for large files. The limit bounds what is
+    ///         returned, not what is decoded: blocks after it are not read, but the block
+    ///         it falls in is decoded whole.
+    ///
+    /// Returns:
+    ///     List[pyarrow.RecordBatch]: The records in file order. Each batch has the columns
+    ///         its block was written with. Batches can differ in schema, for example when
+    ///         the table's schema changed between writes, or for partial updates, which
+    ///         hold only the updated columns.
+    ///
+    /// Raises:
+    ///     HudiCoreError: If a file cannot be read, or a block that is not corrupt cannot
+    ///         be parsed.
+    #[pyo3(signature = (log_file_paths, limit=None))]
+    fn read_log_records(
+        &self,
+        log_file_paths: Vec<String>,
+        limit: Option<usize>,
+        py: Python,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        py.detach(|| {
+            rt().block_on(self.inner.read_log_records(log_file_paths, limit))
+                .map_err(PythonError::from)
+        })?
+        .iter()
+        .map(|batch| batch.to_pyarrow(py).map(|b| b.unbind()))
+        .collect()
     }
 
     /// Whether this reader targets a metadata table (base path ends with ``.hoodie/metadata``).
@@ -1907,6 +1960,8 @@ impl HudiTable {
     ///         batches (such as an empty ``pyarrow.Table``).
     ///     HudiCoreError: For batch input that does not match the table schema or does not
     ///         hold exactly one row.
+    ///     HudiUnsupportedError: On a merge-on-read table, when
+    ///         ``hoodie.read.file.group.reader.version`` is ``1``.
     fn update(
         &mut self,
         predicate: &str,
@@ -1946,6 +2001,10 @@ impl HudiTable {
     ///
     /// Returns:
     ///     HudiWriteResult: No commit is created when nothing matches.
+    ///
+    /// Raises:
+    ///     HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+    ///         by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
     fn delete(&mut self, predicate: &str, py: Python) -> PyResult<HudiWriteResult> {
         let result = py.detach(|| {
             rt().block_on(self.inner.delete(predicate))
@@ -2472,10 +2531,9 @@ pub(crate) fn to_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> 
         .collect()
 }
 
-/// Rewrite a batch into types the writer accepts: drop the columns pandas
-/// adds for an unnamed index, and cast view and large string, binary and
-/// list types (Polars exports `Utf8View`, pandas exports `LargeUtf8`) and
-/// dictionaries to their plain forms at any nesting depth.
+/// Rewrite a batch into forms the writer requires: drop pandas' unnamed index
+/// columns, and cast timestamp, list and dictionary types at any nesting depth.
+/// String/binary view and large-offset types are passed through for core to handle.
 ///
 /// Errors are plain strings so the function runs without an interpreter.
 fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch, String> {
@@ -2603,8 +2661,6 @@ fn writable_field(field: &FieldRef) -> Option<FieldRef> {
 
 fn writable_type(dt: &DataType) -> Option<DataType> {
     match dt {
-        DataType::Utf8View | DataType::LargeUtf8 => Some(DataType::Utf8),
-        DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),
         DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
             Some(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
         }
@@ -3175,6 +3231,53 @@ pub fn build_hudi_table(
     Ok(HudiTable { inner })
 }
 
+/// Reads ``hoodie.table.version`` from the table's ``.hoodie/hoodie.properties`` without
+/// opening the table, so it works on a table whose version hudi-rs cannot open.
+///
+/// Parameters:
+///     base_uri (str): location of a hudi table.
+///     options (Optional[Dict[str, str]]): storage options, as :class:`HudiTable` takes them.
+///         A ``hoodie.table.version`` among them is ignored.
+///
+/// Returns:
+///     int: The table version.
+///
+/// Raises:
+///     HudiTableNotFoundError: If no table exists at ``base_uri``.
+///     HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
+#[cfg(not(tarpaulin_include))]
+#[pyfunction]
+#[pyo3(signature = (base_uri, options=None))]
+pub fn read_table_version(
+    py: Python,
+    base_uri: String,
+    options: Option<HashMap<String, String>>,
+) -> PyResult<isize> {
+    py.detach(|| {
+        rt().block_on(hudi::table::read_table_version(
+            &base_uri,
+            options.unwrap_or_default(),
+        ))
+        .map_err(PythonError::from)
+    })
+    .map_err(PyErr::from)
+}
+
+/// Whether hudi-rs reads tables of the given version; see :data:`READABLE_TABLE_VERSIONS`.
+/// A readable table is not necessarily writable: writes other than appends need table
+/// version 8 or 9.
+///
+/// Parameters:
+///     version (int): a ``hoodie.table.version``, as :func:`read_table_version` returns it.
+///
+/// Returns:
+///     bool: ``True`` for a version in :data:`READABLE_TABLE_VERSIONS`.
+#[cfg(not(tarpaulin_include))]
+#[pyfunction]
+pub fn is_table_version_readable(version: isize) -> bool {
+    hudi::table::is_table_version_readable(version)
+}
+
 #[cfg(not(tarpaulin_include))]
 #[pyfunction]
 pub fn _config_keys() -> HashMap<String, Vec<(String, String)>> {
@@ -3266,8 +3369,9 @@ mod tests {
         runtime_for_process, to_core_filters, writable_field, writable_type,
     };
     use arrow::array::{
-        Array, ArrayRef, DictionaryArray, Int8Array, Int64Array, LargeListArray, LargeStringArray,
-        ListArray, StringArray, StructArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+        Array, ArrayRef, BinaryArray, DictionaryArray, Int8Array, Int64Array, LargeBinaryArray,
+        LargeListArray, LargeStringArray, ListArray, StringArray, StructArray,
+        TimestampMicrosecondArray, TimestampNanosecondArray,
     };
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
@@ -3453,9 +3557,9 @@ mod tests {
             panic!("expected list, got {}", children[0].data_type());
         };
         assert_eq!(item.name(), "item");
-        assert_eq!(item.data_type(), &DataType::Utf8);
+        assert_eq!(item.data_type(), &DataType::Utf8View);
         assert_eq!(item.metadata(), &metadata);
-        assert_eq!(children[1].data_type(), &DataType::Utf8);
+        assert_eq!(children[1].data_type(), &DataType::LargeUtf8);
         assert_eq!(children[2].data_type(), &DataType::Int64);
 
         let plain = Arc::new(Field::new(
@@ -3479,8 +3583,10 @@ mod tests {
     fn writable_type_maps_leaf_types() {
         let utc: Option<Arc<str>> = Some("UTC".into());
         for (from, to) in [
-            (DataType::LargeBinary, Some(DataType::Binary)),
-            (DataType::BinaryView, Some(DataType::Binary)),
+            (DataType::LargeUtf8, None),
+            (DataType::Utf8View, None),
+            (DataType::LargeBinary, None),
+            (DataType::BinaryView, None),
             (
                 DataType::Timestamp(TimeUnit::Nanosecond, utc.clone()),
                 Some(DataType::Timestamp(TimeUnit::Microsecond, utc.clone())),
@@ -3591,6 +3697,23 @@ mod tests {
         let input = batch(
             vec![
                 ("id", Arc::new(StringArray::from(vec!["a"]))),
+                (
+                    "view_string",
+                    arrow::compute::cast(&StringArray::from(vec!["view"]), &DataType::Utf8View)
+                        .unwrap(),
+                ),
+                (
+                    "view_binary",
+                    arrow::compute::cast(
+                        &BinaryArray::from(vec![Some(&b"view"[..])]),
+                        &DataType::BinaryView,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "large_binary",
+                    Arc::new(LargeBinaryArray::from(vec![Some(&b"large"[..])])),
+                ),
                 ("__index_level_0__", Arc::new(Int64Array::from(vec![0]))),
             ],
             false,
@@ -3618,7 +3741,7 @@ mod tests {
             .map(|f| f.name().clone())
             .collect();
         assert_eq!(names, ["id", "ts"]);
-        assert_eq!(output.column(0).data_type(), &DataType::Utf8);
+        assert_eq!(output.column(0).data_type(), &DataType::LargeUtf8);
         let DataType::List(item) = output.column(1).data_type() else {
             panic!("expected list, got {}", output.column(1).data_type());
         };

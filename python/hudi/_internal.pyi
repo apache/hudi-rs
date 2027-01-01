@@ -93,7 +93,8 @@ class HudiSchemaMismatchError(HudiCoreError):
 class HudiUnsupportedError(HudiCoreError):
     """
     The table, config or operation is valid Hudi but not supported here, such as an
-    upsert with ``update_columns`` on a merge-on-read table.
+    upsert with ``update_columns`` on a merge-on-read table, or an incremental read whose
+    window reaches archived commits.
     """
 
 class HudiWriteConflictError(HudiCoreError):
@@ -114,8 +115,8 @@ class HudiWriteConflictError(HudiCoreError):
     do not recommit it: finish a pending rollback with ``rollback`` and write again
     under a new instant.
     ``"conflicting_write"``: the instant is still the caller's, but another
-    writer's commit changed a file group it writes, so roll it back and write again
-    against the table's current state, or give up.
+    writer's commit changed a file group it writes or the table's schema, so roll it
+    back and write again against the table's current state, or give up.
     """
 
     reason: Literal["instant_lost", "conflicting_write"]
@@ -250,6 +251,17 @@ class HudiReadOptions:
         :attr:`HudiWriteResult.completion_time` rather than its ``requested_time`` to read
         the commits after a given write. On earlier table versions it bounds the requested
         time. Accepts the same formats as :meth:`with_as_of_timestamp`.
+
+        Archived commits are not read, so on a table with archived commits a window that
+        starts before the active timeline, or has no start, raises
+        :class:`HudiUnsupportedError` naming where the active timeline begins. On table
+        version 8 and later, a window starting there reads the active commits, but a window
+        starting there or later is refused when an archived commit that wrote rows completed
+        inside it (an archived compaction, clean or rollback does not count).
+        As in Java, the lookup assumes that no instant runs for more than about a day, so
+        one that ran for longer may be missed without an error. To read the
+        whole table, take a snapshot read and start the next incremental read at the
+        :meth:`HudiTimeline.get_latest_completion_time` of the same handle's timeline.
         """
         ...
     def with_end_timestamp(self, timestamp: str) -> "HudiReadOptions":
@@ -293,7 +305,7 @@ class HudiReadOptions:
 
     # Typed accessors read from hudi_options.
     def query_type(self) -> HudiQueryType:
-        """The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type."""
+        """The query type, ``HudiQueryType.Snapshot`` if unset. Raises ``HudiCoreError`` if the stored value is not a recognized query type. Raises ``HudiUnsupportedError`` if the options hold ``hoodie.datasource.query.type``, ``hoodie.datasource.read.begin.instanttime`` or ``hoodie.datasource.read.end.instanttime``."""
         ...
     def as_of_timestamp(self) -> Optional[str]:
         """The snapshot (time-travel) timestamp as stored, or ``None`` if unset."""
@@ -422,6 +434,38 @@ class HudiFileGroupReader:
 
         Raises:
             HudiCoreError: If the file cannot be read, or a block that is not corrupt cannot
+                be parsed.
+        """
+        ...
+
+    def read_log_records(
+        self, log_file_paths: List[str], limit: Optional[int] = None
+    ) -> List["pyarrow.RecordBatch"]:
+        """
+        Read the records stored in the given log files, without merging them.
+
+        This shows what the files hold, not what a query returns: a key that was written
+        twice appears twice, and records are returned even if they were later deleted or
+        rolled back, or their commit did not complete. Only the records of data blocks are
+        returned: the keys of a delete block are not, and rollback and corrupt blocks are
+        passed over; :meth:`read_log_blocks` lists them.
+
+        Parameters:
+            log_file_paths (List[str]): The paths of the log files, relative to the table's
+                base path. They are read in the given order.
+            limit (Optional[int]): The most records to return. ``None`` returns all of them,
+                held in memory, so set a limit for large files. The limit bounds what is
+                returned, not what is decoded: blocks after it are not read, but the block
+                it falls in is decoded whole.
+
+        Returns:
+            List[pyarrow.RecordBatch]: The records in file order. Each batch has the columns
+                its block was written with. Batches can differ in schema, for example when
+                the table's schema changed between writes, or for partial updates, which
+                hold only the updated columns.
+
+        Raises:
+            HudiCoreError: If a file cannot be read, or a block that is not corrupt cannot
                 be parsed.
         """
         ...
@@ -1060,6 +1104,8 @@ class HudiTable:
                 batches (such as an empty ``pyarrow.Table``).
             HudiCoreError: For batch input that does not match the table schema or does not
                 hold exactly one row.
+            HudiUnsupportedError: On a merge-on-read table, when
+                ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete(self, predicate: str) -> "HudiWriteResult":
@@ -1073,6 +1119,10 @@ class HudiTable:
 
         Returns:
             HudiWriteResult: No commit is created when nothing matches.
+
+        Raises:
+            HudiUnsupportedError: On a merge-on-read table, when the predicate is not looked up
+                by record key and ``hoodie.read.file.group.reader.version`` is ``1``.
         """
         ...
     def delete_keys(self, keys: List[Union[str, Tuple[str, str]]]) -> "HudiWriteResult":
@@ -1801,6 +1851,48 @@ class HudiTimeline:
             pyarrow.Schema: The schema of the latest commit.
         """
         ...
+
+READABLE_TABLE_VERSIONS: Tuple[int, ...]
+"""
+The table versions (``hoodie.table.version``) hudi-rs reads: 6 (written by Hudi 0.14 and 0.15),
+8 (Hudi 1.0) and 9 (Hudi 1.1). Opening a table of any other version raises
+:class:`HudiCoreError`, unless config validation is skipped with
+``hoodie.internal.skip.config.validation``. Writes other than appends need table version
+8 or 9.
+"""
+
+def read_table_version(base_uri: str, options: Optional[Dict[str, str]] = None) -> int:
+    """
+    Reads ``hoodie.table.version`` from the table's ``.hoodie/hoodie.properties`` without
+    opening the table, so it works on a table whose version hudi-rs cannot open.
+
+    Parameters:
+        base_uri (str): location of a hudi table.
+        options (Optional[Dict[str, str]]): storage options, as :class:`HudiTable` takes them.
+            A ``hoodie.table.version`` among them is ignored.
+
+    Returns:
+        int: The table version.
+
+    Raises:
+        HudiTableNotFoundError: If no table exists at ``base_uri``.
+        HudiCoreError: If ``hoodie.properties`` cannot be read or holds no valid table version.
+    """
+    ...
+
+def is_table_version_readable(version: int) -> bool:
+    """
+    Whether hudi-rs reads tables of the given version; see :data:`READABLE_TABLE_VERSIONS`.
+    A readable table is not necessarily writable: writes other than appends need table
+    version 8 or 9.
+
+    Parameters:
+        version (int): a ``hoodie.table.version``, as :func:`read_table_version` returns it.
+
+    Returns:
+        bool: ``True`` for a version in :data:`READABLE_TABLE_VERSIONS`.
+    """
+    ...
 
 def build_hudi_table(
     base_uri: str,

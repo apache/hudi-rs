@@ -125,7 +125,7 @@ A table whose schema has a boolean `_hoodie_is_deleted` column treats an input r
   refused as a schema change.
 - A delete marker with a lower ordering value than the stored row is dropped, like any other
   older row.
-- The result counts a deleted row in `num_updates`.
+- Delete markers are counted in `num_deletes`, not `num_updates`.
 
 ```python
 events = HudiTable.create(f"{base}/events", record_key="uuid", ordering_fields="ts")
@@ -137,7 +137,7 @@ show(events)
 ```
 
 ```text
-1 1 1
+1 0 1
 [{'uuid': 'b', 'ts': 1}, {'uuid': 'c', 'ts': 2}]
 ```
 

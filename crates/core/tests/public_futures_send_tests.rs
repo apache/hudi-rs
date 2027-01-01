@@ -146,6 +146,7 @@ fn read_futures_are_send(table: &Table, reader: &FileGroupReader, slice: &FileSl
     assert_send(table.get_read_schema(&options));
     assert_send(table.get_partition_schema());
     assert_send(table.get_history(None));
+    assert_send(table.savepoints());
     assert_send(table.get_file_slices(&options));
     assert_send(table.get_file_slices_stream(&options));
     assert_send(table.create_file_group_reader_with_options(Some(&options), [("k", "v")]));
@@ -157,6 +158,7 @@ fn read_futures_are_send(table: &Table, reader: &FileGroupReader, slice: &FileSl
     assert_send(table.base_file_column_stats(&[]));
     assert_send(reader.read_file_slice(slice, &options));
     assert_send(reader.read_log_blocks("a"));
+    assert_send(reader.read_log_records(["a"], None));
     assert_send(reader.read_file_slice_from_paths("a", ["b"], &options));
     assert_send(reader.read_file_slice_stream(slice, &options));
     assert_send(reader.read_file_slice_from_paths_stream("a", ["b"], &options));
