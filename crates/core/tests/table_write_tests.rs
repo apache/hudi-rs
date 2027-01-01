@@ -7669,7 +7669,7 @@ async fn test_copy_on_write_partial_upsert_counts_custom_marker_only_when_update
             ])])
             .await
             .unwrap();
-        table
+        let result = table
             .upsert_with(
                 [ordered_op_batch(vec![
                     ("a", 10, 150, "D"),
@@ -7683,6 +7683,9 @@ async fn test_copy_on_write_partial_upsert_counts_custom_marker_only_when_update
             .await
             .unwrap();
 
+        let sets_marker = update_columns.contains(&"op");
+        assert_eq!(result.num_updates, usize::from(!sets_marker));
+
         let rows = Table::new(base_uri)
             .await
             .unwrap()
@@ -7690,5 +7693,93 @@ async fn test_copy_on_write_partial_upsert_counts_custom_marker_only_when_update
             .await
             .unwrap();
         assert_eq!(rows_by_id(&rows), expected, "{update_columns:?}");
+    }
+}
+
+/// The same holds when the partial upsert moves the row to another partition:
+/// without the marker column in `update_columns` the row moves and keeps its
+/// stored `op`, with it the row is deleted from its old partition.
+#[tokio::test]
+async fn test_copy_on_write_partial_upsert_custom_marker_on_a_partition_move() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+        Field::new("city", DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(&str, i64, &str, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    for (update_columns, expected) in [
+        (
+            vec!["value", "city"],
+            vec![("a", 10, "I", "ny"), ("b", 2, "I", "sf")],
+        ),
+        (vec!["value", "city", "op"], vec![("b", 2, "I", "sf")]),
+    ] {
+        let dir = tempdir().unwrap();
+        let base_uri = dir.path().to_str().unwrap();
+        let mut table = Table::create(base_uri)
+            .with_table_name("t")
+            .with_table_type(TableTypeValue::CopyOnWrite)
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_populates_meta_fields(true)
+            .with_option("hoodie.payload.delete.field", "op")
+            .with_option("hoodie.payload.delete.marker", "D")
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([batch(&[("a", 1, "I", "sf"), ("b", 2, "I", "sf")])])
+            .await
+            .unwrap();
+        let result = table
+            .upsert_with(
+                [batch(&[("a", 10, "D", "ny")])],
+                UpsertOptions {
+                    update_columns: Some(update_columns.iter().map(|c| c.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let sets_marker = update_columns.contains(&"op");
+        assert_eq!(result.num_updates, usize::from(!sets_marker));
+
+        let batches = Table::new(base_uri)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let text = |name: &str| {
+                let column = batch.column_by_name(name).unwrap();
+                column.as_any().downcast_ref::<StringArray>().unwrap()
+            };
+            let values = batch.column_by_name("value").unwrap();
+            let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    text("id").value(row),
+                    values.value(row),
+                    text("op").value(row),
+                    text("city").value(row),
+                ));
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, expected, "{update_columns:?}");
     }
 }

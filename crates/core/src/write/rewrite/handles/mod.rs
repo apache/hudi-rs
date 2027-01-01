@@ -37,7 +37,7 @@ use arrow_select::filter::filter_record_batch;
 
 use self::ordering::delete_block;
 use super::cow::{GroupOp, MergeCtx, MergePlan};
-use super::rows::{delete_marker_rows, take_batch, winning_rows};
+use super::rows::{delete_marker_rows, delete_marker_rows_with_marker, take_batch, winning_rows};
 use crate::Result;
 use crate::config::HudiConfigs;
 use crate::config::table::HudiTableConfig::TableVersion;
@@ -728,6 +728,11 @@ impl MergeHandle {
         let out_name = staged.file_name.clone();
         let (output, merged) = tokio::task::spawn_blocking(move || {
             let incoming = take_batch(&incoming, &winning_rows(&incoming, &ordering)?)?;
+            let custom_marker =
+                crate::file_group::reader_v2::delete_context::DeleteContext::get_custom_delete_marker(
+                    ctx.hudi_configs.raw_options(),
+                )?;
+            let delete_markers = delete_marker_rows_with_marker(&incoming, custom_marker.as_ref());
             let plan = MergePlan {
                 partition: slice.partition_path.clone(),
                 file_id: base.file_id.clone(),
@@ -735,6 +740,7 @@ impl MergeHandle {
                 slice,
                 op: GroupOp::Upsert {
                     incoming,
+                    delete_markers,
                     partial_columns: None,
                     evictions: Arc::new(HashMap::new()),
                     by_event_time: !ordering.is_empty(),

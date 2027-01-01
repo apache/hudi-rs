@@ -388,6 +388,8 @@ pub(super) enum GroupOp {
     /// `evictions` are rows leaving this group for another partition.
     Upsert {
         incoming: RecordBatch,
+        /// Whether each `incoming` row is a delete.
+        delete_markers: Vec<bool>,
         partial_columns: Option<Vec<String>>,
         /// Keys evicted from this group, classified by why they are removed.
         evictions: std::sync::Arc<HashMap<String, EvictionKind>>,
@@ -624,6 +626,7 @@ impl MergePlan {
         let (merged, matched) = match self.op {
             GroupOp::Upsert {
                 incoming,
+                delete_markers: incoming_markers,
                 partial_columns,
                 evictions,
                 by_event_time,
@@ -676,30 +679,6 @@ impl MergePlan {
                 let matched_keys: HashSet<&str> = matched_old
                     .iter()
                     .map(|&index| old_keys.value(index as usize))
-                    .collect();
-                // An incoming row's custom marker deletes only when the write
-                // sets the marker column, or the key has no stored row. A
-                // partial update that leaves the marker column out of its
-                // columns updates the stored row, as Spark's `MERGE INTO`
-                // that sets only other columns does.
-                let marker_in_update = match (&partial_columns, custom_marker) {
-                    (Some(columns), Some((field, _))) => columns.iter().any(|c| c == field),
-                    _ => true,
-                };
-                let incoming_custom: Vec<bool> =
-                    custom_delete_marker_rows(&incoming, custom_marker)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(row, marked)| {
-                            marked
-                                && (marker_in_update
-                                    || !matched_keys.contains(incoming_keys.value(row)))
-                        })
-                        .collect();
-                let incoming_markers: Vec<bool> = delete_marker_rows(&incoming)
-                    .into_iter()
-                    .zip(&incoming_custom)
-                    .map(|(built_in, &custom)| built_in || custom)
                     .collect();
                 let mut keep_old = vec![true; old.num_rows()];
                 for &index in &matched_old {
@@ -800,15 +779,12 @@ impl MergePlan {
                 };
                 // A winning incoming delete marker removes the row (Java
                 // merge handle: `combineRecord.isDelete`); stored rows are
-                // written as they are. The custom marker is read from the
-                // incoming row, not the written one: a partial update that
-                // leaves the marker column out keeps the stored value, which
-                // must not turn the update into a delete.
-                let written_built_in = delete_marker_rows(&written);
+                // written as they are. Markers come from the incoming rows, not
+                // the written ones: a partial update that leaves the marker
+                // column out keeps the stored value, which is not a delete.
                 let delete_markers: Vec<bool> = kept_incoming
                     .iter()
-                    .enumerate()
-                    .map(|(row, &index)| written_built_in[row] || incoming_custom[index as usize])
+                    .map(|&index| incoming_markers[index as usize])
                     .collect();
                 let written = if delete_markers.contains(&true) {
                     let written_keys = row_record_keys(configs, &written)?;
