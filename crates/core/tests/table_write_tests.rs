@@ -948,6 +948,7 @@ async fn test_partial_upsert_preserves_duplicate_key_partitions() {
     for (updates, expected_b) in [
         (vec![("a", "la", 30)], "2"),
         (vec![("a", "la", 30), ("b", "sf", 40)], "40"),
+        (vec![("a", "la", 30), ("b", "sf", 1)], "2"),
     ] {
         let dir = tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
