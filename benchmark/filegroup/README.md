@@ -156,3 +156,12 @@ python3 benchmark/filegroup/compare.py baseline.json candidate.json [more.json .
 
 Prints median wall, peak RSS and the other per-iteration metrics for each file,
 with a percent delta against the first (baseline) file. Stdlib only.
+
+## HFile read strategy sweep
+
+`hfile-sweep` compares whole-file and ranged reads, for seeks and scans, over a
+directory of `.hfile` files:
+
+```shell
+HFILE_SWEEP_DIR=/path/to/hfiles cargo run --release -p fg-bench --bin hfile-sweep
+```

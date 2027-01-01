@@ -1179,10 +1179,9 @@ mod tests {
         assert!(chennai.total_size() > 0);
     }
 
-    /// An HFile block inside a Hudi log file. Framing mirrors `memory_bench`'s
-    /// `build_block`, with the block type set to HFile and the content being the
-    /// HFile's own bytes rather than length-prefixed Avro data. Built here rather
-    /// than committed, so the framing the tests below depend on stays readable.
+    /// An HFile block inside a Hudi log file, with the content being the HFile's
+    /// own bytes. Built here rather than committed, so the framing the tests below
+    /// depend on stays readable.
     fn hfile_log_block(hfile: &[u8], schema: &str, instant: &str) -> Vec<u8> {
         const MAGIC: &[u8] = b"#HUDI#";
         let mut header = Vec::new();

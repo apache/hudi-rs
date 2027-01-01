@@ -570,6 +570,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-mod memory_bench;
