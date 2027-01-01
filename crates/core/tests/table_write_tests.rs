@@ -943,6 +943,71 @@ fn zoned_batch(rows: &[(&str, &str, &str, i64, i64)]) -> RecordBatch {
     .unwrap()
 }
 
+#[tokio::test]
+async fn test_partial_upsert_preserves_duplicate_key_partitions() {
+    for (updates, expected_b) in [
+        (vec![("a", "la", 30)], "2"),
+        (vec![("a", "la", 30), ("b", "sf", 40)], "40"),
+        (vec![("a", "la", 30), ("b", "sf", 1)], "2"),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut table = Table::create(path)
+            .with_table_name("trips")
+            .with_record_key_fields(["id"])
+            .with_partition_fields(["city"])
+            .with_ordering_fields(["value"])
+            .create()
+            .await
+            .unwrap();
+        table
+            .append([partitioned_batch(vec![
+                ("a", "sf", 1),
+                ("a", "nyc", 20),
+                ("b", "nyc", 2),
+            ])])
+            .await
+            .unwrap();
+        table
+            .upsert_with(
+                [partitioned_batch(updates)],
+                UpsertOptions {
+                    update_columns: Some(vec!["value".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let batches = Table::new(path)
+            .await
+            .unwrap()
+            .read(&ReadOptions::new())
+            .await
+            .unwrap();
+        let mut actual = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                actual.push(
+                    ["id", "city", "value", "_hoodie_partition_path"].map(|name| {
+                        let column = batch.column_by_name(name).unwrap();
+                        arrow::util::display::array_value_to_string(column.as_ref(), row).unwrap()
+                    }),
+                );
+            }
+        }
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                ["a", "nyc", "20", "city=nyc"],
+                ["a", "sf", "30", "city=sf"],
+                ["b", "nyc", expected_b, "city=nyc"],
+            ]
+        );
+    }
+}
+
 /// A partial upsert merges with the stored row before routing: the merged
 /// partition decides whether the row moves, and a moved row keeps the
 /// stored values of the columns it does not update.
