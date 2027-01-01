@@ -515,6 +515,14 @@ impl TimestampBasedKeyGenerator {
                 .all(|(rank, expected)| *rank == expected)
             && ranks.len() <= usize::from(DateField::Year.significance())
     }
+
+    /// Whether the instant's year, in the output timezone, is written with four digits.
+    ///
+    /// Paths of any other year do not sort chronologically as text: `10000-01-01` is below
+    /// `2024-03-01`. An "end of 9999" bound reaches year 10000 in a zone east of UTC.
+    fn has_four_digit_year(&self, dt: &DateTime<Utc>) -> bool {
+        (0..=9999).contains(&dt.with_timezone(&self.output_timezone).year())
+    }
 }
 
 /// One piece of an `output.dateformat` pattern.
@@ -759,7 +767,11 @@ impl KeyGeneratorFilterTransformer for TimestampBasedKeyGenerator {
                     // Not safe for string comparison; skip pruning
                     return Ok(vec![filter.clone()]);
                 }
-                let path = path_for(filter.single_value()?)?;
+                let dt = self.parse_filter_literal(filter.single_value()?)?;
+                if !self.has_four_digit_year(&dt) {
+                    return Ok(vec![filter.clone()]);
+                }
+                let path = self.render_partition_path(tokens, &dt);
                 // Widen Gt→Gte and Lt→Lte for safe partition boundary approximation
                 let op = match filter.operator {
                     ExprOperator::Gt => ExprOperator::Gte,
@@ -1429,6 +1441,58 @@ mod tests {
         let transformed = keygen.transform_filter(&filter).unwrap();
         assert_eq!(transformed.len(), 1);
         assert_eq!(transformed[0].operator, ExprOperator::Eq);
+    }
+
+    /// A range bound whose year does not have four digits in the output timezone does not
+    /// sort against the other partition paths, so it is kept unchanged.
+    #[test]
+    fn test_transform_filter_range_needs_a_four_digit_year() {
+        let make_keygen = |timezone: &str| {
+            TimestampBasedKeyGenerator::from_configs(&HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+                ("hoodie.keygen.timebased.timezone", timezone),
+                ("hoodie.datasource.write.hive_style_partitioning", "true"),
+            ]))
+            .unwrap()
+        };
+        // Each instant is spelled as a datetime and as epoch microseconds.
+        for (literals, utc_path, other_timezone) in [
+            (
+                ["9999-12-31T23:59:59Z", "253402300799000000"],
+                "ts=9999-12-31",
+                "Asia/Tokyo",
+            ),
+            (
+                ["0000-01-01T00:00:00Z", "-62167219200000000"],
+                "ts=0000-01-01",
+                "America/New_York",
+            ),
+        ] {
+            for literal in literals {
+                for operator in [
+                    ExprOperator::Gt,
+                    ExprOperator::Gte,
+                    ExprOperator::Lt,
+                    ExprOperator::Lte,
+                ] {
+                    let filter = Filter {
+                        field: "ts".to_string(),
+                        operator,
+                        values: vec![literal.to_string()],
+                    };
+                    assert_kept_unchanged(&make_keygen(other_timezone), &filter);
+
+                    let transformed = make_keygen("UTC").transform_filter(&filter).unwrap();
+                    assert_eq!(transformed[0].field, "_hoodie_partition_path");
+                    assert_eq!(transformed[0].values, vec![utc_path], "{literal}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1279,6 +1279,40 @@ mod tests {
         }
     }
 
+    /// "End of 9999" is a common way to say "no end". In a zone east of UTC it falls in year
+    /// 10000, whose path sorts below every four-digit year, so it must not prune.
+    #[test]
+    fn end_of_year_9999_bound_keeps_earlier_partitions() {
+        for timezone in ["UTC", "Asia/Tokyo"] {
+            let configs = HudiConfigs::new([
+                ("hoodie.table.partition.fields", "ts"),
+                (
+                    "hoodie.table.keygenerator.class",
+                    "org.apache.hudi.keygen.TimestampBasedKeyGenerator",
+                ),
+                (
+                    "hoodie.keygen.timebased.timestamp.type",
+                    "EPOCHMICROSECONDS",
+                ),
+                ("hoodie.keygen.timebased.output.dateformat", "yyyy-MM-dd"),
+                ("hoodie.keygen.timebased.timezone", timezone),
+                ("hoodie.datasource.write.hive_style_partitioning", "true"),
+            ]);
+            for literal in ["9999-12-31T23:59:59Z", "253402300799000000"] {
+                let pruner = PartitionPruner::new(
+                    &[ts_filter(ExprOperator::Lte, literal)],
+                    &partition_path_schema(),
+                    &configs,
+                )
+                .unwrap();
+                assert!(
+                    pruner.should_include("ts=2024-03-01"),
+                    "{literal} in {timezone}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn day_granularity_range_selects_only_days_in_range() {
         let pruner = PartitionPruner::new(
