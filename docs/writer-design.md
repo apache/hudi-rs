@@ -299,6 +299,10 @@ blocks of an instant that is active on neither timeline (§3.3).
 - **Record-level index (RLI)** in the MDT (10 shards, Java-compatible key
   hashing) is written and used for tagging by default.
 - **SimpleIndex** (scan-based) is the fallback when RLI is unavailable.
+  On a MOR table that merges by event time it also locates a key that its
+  partition's log files delete with an ordering value, so a row older than the
+  delete is appended beside it and stays deleted. A key deleted without one
+  (`delete_keys`), or whose delete was compacted away, is inserted again.
 - Locations found by the index are validated against the live file-system
   view, so records moved by clustering land in their new file groups.
 - A file group that a pending clustering plan reads takes no write, because

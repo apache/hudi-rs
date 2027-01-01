@@ -4820,6 +4820,164 @@ async fn test_mor_moved_delete_marker_uses_reader_ordering_defaults() {
     }
 }
 
+/// A merge-on-read table ordered by `value` and partitioned by `city`, whose keys the simple index
+/// looks up.
+async fn ordered_mor_table_without_record_index(dir: &std::path::Path) -> Table {
+    Table::create(dir.to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .with_ordering_fields(["value"])
+        .with_record_index_enabled(false)
+        .create()
+        .await
+        .unwrap()
+}
+
+/// A row that arrives after its delete is merged with it: an older row stays deleted and a newer
+/// one comes back, both in the file group holding the delete.
+#[tokio::test]
+async fn test_mor_upsert_after_a_delete_marker_is_ordered_against_it() {
+    let dir = tempdir().unwrap();
+    let mut table = ordered_mor_table_without_record_index(dir.path()).await;
+    let mut upserted = Vec::new();
+    table
+        .append([flagged_batch(vec![
+            ("a", "sf", 1, false),
+            ("b", "sf", 1, false),
+        ])])
+        .await
+        .unwrap();
+    for (value, deleted) in [
+        (10, true),
+        (5, false),
+        // A second delete removes no row, yet outranks the row after it.
+        (20, true),
+        (15, false),
+        (30, false),
+    ] {
+        let result = table
+            .upsert([flagged_batch(vec![("a", "sf", value, deleted)])])
+            .await
+            .unwrap();
+        upserted.push((
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            (result.num_inserts, result.num_updates, result.num_deletes),
+        ));
+    }
+    let b = ("b".to_string(), 1);
+    assert_eq!(
+        upserted,
+        vec![
+            (vec![b.clone()], (0, 0, 1)),
+            (vec![b.clone()], (1, 0, 0)),
+            (vec![b.clone()], (0, 0, 0)),
+            (vec![b.clone()], (1, 0, 0)),
+            (vec![("a".to_string(), 30), b], (1, 0, 0)),
+        ]
+    );
+    let slices = table.get_file_slices(&ReadOptions::new()).await.unwrap();
+    assert_eq!(slices.len(), 1);
+}
+
+/// A custom delete marker orders later rows as `_hoodie_is_deleted` does, also when the read
+/// leaves out the marker and ordering columns, and once a compaction has merged the two.
+#[tokio::test]
+async fn test_mor_upsert_older_than_a_custom_delete_marker_stays_deleted() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("t")
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .with_record_key_fields(["id"])
+        .with_ordering_fields(["event_time"])
+        .with_record_index_enabled(false)
+        .with_option("hoodie.payload.delete.field", "op")
+        .with_option("hoodie.payload.delete.marker", "D")
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([ordered_op_batch(vec![("a", 1, 1, "I"), ("b", 2, 1, "I")])])
+        .await
+        .unwrap();
+    for row in [Some(("a", 10, 10, "D")), Some(("a", 5, 5, "U")), None] {
+        match row {
+            Some(row) => {
+                table.upsert([ordered_op_batch(vec![row])]).await.unwrap();
+            }
+            None => assert_eq!(table.compact().await.unwrap().num_file_groups, 1),
+        }
+        for options in [
+            ReadOptions::new(),
+            ReadOptions::new().with_projection(["id", "value"]),
+        ] {
+            assert_eq!(
+                rows_by_id(&table.read(&options).await.unwrap()),
+                vec![("b".to_string(), 2)],
+                "{row:?}"
+            );
+        }
+    }
+}
+
+/// A delete by key has no ordering value, so any later row replaces it. An upsert ordered before
+/// the deleted row is returned as written, not outranked by the deleted row in the base file.
+#[tokio::test]
+async fn test_mor_upsert_after_a_delete_by_key_ignores_the_deleted_row() {
+    let dir = tempdir().unwrap();
+    let mut table = ordered_mor_table_without_record_index(dir.path()).await;
+    table
+        .append([flagged_batch(vec![("a", "sf", 100, false)])])
+        .await
+        .unwrap();
+    table
+        .delete_keys([HoodieKey {
+            record_key: "a".to_string(),
+            partition_path: String::new(),
+        }])
+        .await
+        .unwrap();
+    table
+        .upsert([flagged_batch(vec![("a", "sf", 5, false)])])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+        vec![("a".to_string(), 5)]
+    );
+}
+
+/// A partition the row left keeps the delete it had there. The stored row is still the one an
+/// upsert moves, and once that is deleted too, its delete is the one later rows are ordered
+/// against, not the older one in the same partition.
+#[tokio::test]
+async fn test_mor_upsert_after_a_delete_follows_the_row_across_partitions() {
+    let dir = tempdir().unwrap();
+    let mut table = ordered_mor_table_without_record_index(dir.path()).await;
+    table
+        .append([flagged_batch(vec![("a", "sf", 1, false)])])
+        .await
+        .unwrap();
+    for (city, value, deleted, expected) in [
+        ("sf", 10, true, vec![]),
+        ("nyc", 20, false, vec![("a".to_string(), 20)]),
+        ("sf", 30, false, vec![("a".to_string(), 30)]),
+        ("sf", 40, true, vec![]),
+        ("sf", 35, false, vec![]),
+    ] {
+        table
+            .upsert([flagged_batch(vec![("a", city, value, deleted)])])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
+            expected,
+            "{city} {value}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_upsert_in_place_delete_marker_counts_only_as_delete_in_write_stats() {
     for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {

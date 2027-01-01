@@ -79,6 +79,7 @@ impl HoodieIndex for RecordIndex {
                         })
                         .clone(),
                     partition_path: entry.partition_path.clone(),
+                    is_deleted: false,
                 });
                 (key.clone(), location)
             })

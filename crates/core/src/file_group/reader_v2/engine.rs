@@ -30,11 +30,11 @@ use crate::file_group::base_file::parquet::ParquetBaseFileReader;
 use crate::file_group::base_file::reader::{
     BaseFileReadOptions, BaseFileReader, create_base_file_reader,
 };
-use crate::file_group::reader_v2::buffer::BufferType;
 use crate::file_group::reader_v2::buffer::loader::{
     DefaultFileGroupRecordBufferLoader, FileGroupRecordBufferLoader,
 };
 use crate::file_group::reader_v2::buffer::record_positions::ROW_INDEX_TEMPORARY_COLUMN_NAME;
+use crate::file_group::reader_v2::buffer::{BufferType, HoodieFileGroupRecordBuffer};
 use crate::file_group::reader_v2::buffered_record_converter::BufferedRecordConverter;
 use crate::file_group::reader_v2::input_split::InputSplit;
 use crate::file_group::reader_v2::iterator_mode::IteratorMode;
@@ -637,6 +637,24 @@ impl HoodieFileGroupReader {
         // `read_stats()`-based callers (fg-bench, tests, reader_v1) observe them.
         self.drain_stream_stats();
         Ok(batch)
+    }
+
+    /// Scan the log files into a key-based buffer, without reading the base file.
+    pub(crate) async fn scan_logs_by_key(
+        &mut self,
+    ) -> Result<Box<dyn HoodieFileGroupRecordBuffer>> {
+        let scanned = self
+            .record_buffer_loader
+            .get_record_buffer(
+                self.reader_context.clone(),
+                self.storage.clone(),
+                &self.input_split,
+                // Not this reader's own parameters, which can ask for a merge by position.
+                &ReaderParameters::default(),
+                &mut self.read_stats,
+            )
+            .await?;
+        Ok(scanned.record_buffer)
     }
 
     async fn open_unmerged(

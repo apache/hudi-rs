@@ -125,10 +125,10 @@ pub(crate) async fn read_file_slice_stream(
     Ok((reader.open_stream().await?, projected))
 }
 
-/// Assemble the reader both entry points use, so the eager and streaming reads
-/// cannot resolve their context, split or parameters differently.
+/// Assemble the reader every entry point uses, so the eager and streaming reads
+/// and the log scan cannot resolve their context, split or parameters differently.
 #[allow(clippy::too_many_arguments)]
-fn build_reader(
+pub(crate) fn build_reader(
     hudi_configs: Arc<HudiConfigs>,
     storage: Arc<Storage>,
     base_file_path: &str,

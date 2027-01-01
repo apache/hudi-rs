@@ -45,7 +45,7 @@ fn is_default_ordering(ordering_value: Option<&OrderingValue>) -> bool {
 
 /// Mirrors Java `BufferedRecord.isCommitTimeOrderingDelete`: a DELETE carrying
 /// the default ordering value. Such deletes win unconditionally (natural order).
-fn is_commit_time_ordering_delete(record: &BufferedRecord) -> bool {
+pub(super) fn is_commit_time_ordering_delete(record: &BufferedRecord) -> bool {
     record.is_delete() && is_default_ordering(record.ordering_value.as_ref())
 }
 

@@ -180,6 +180,15 @@ pub trait HoodieFileGroupRecordBuffer: Send + std::fmt::Debug {
         UpdateStats::default()
     }
 
+    /// Whether the scanned log files delete `key` with an ordering value. Only the key-based
+    /// buffer holds every log record by its key.
+    fn deletes_by_ordering(&self, key: &str) -> Result<bool> {
+        Err(crate::error::CoreError::Unsupported(format!(
+            "a {:?} buffer cannot look up record key '{key}'",
+            self.get_buffer_type()
+        )))
+    }
+
     /// Returns the underlying records map.
     fn get_log_records(&self) -> &MergeMap;
 

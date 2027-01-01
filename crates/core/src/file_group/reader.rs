@@ -998,6 +998,47 @@ impl FileGroupReader {
         .await
     }
 
+    /// For each of `keys`, whether the slice's log files delete it with an ordering value.
+    ///
+    /// Such a delete outranks a later row ordered before it, so a writer has to put the key's
+    /// next row in this file group. A delete without an ordering value yields to any later row.
+    pub(crate) async fn deleted_by_ordering(
+        &self,
+        file_slice: &FileSlice,
+        keys: &[&str],
+    ) -> Result<Vec<bool>> {
+        let base_file_path = file_slice.base_file_relative_path()?.unwrap_or_default();
+        let log_file_paths = file_slice
+            .log_files
+            .iter()
+            .map(|log_file| file_slice.log_file_relative_path(log_file))
+            .collect::<Result<Vec<String>>>()?;
+        let options = ReadOptions::new().with_projection([MetaField::RecordKey.as_ref()]);
+        let data_schema = self
+            .resolved_data_schema(&base_file_path, &log_file_paths)
+            .await?;
+        let requested_schema = self.v2_requested_schema(&options, &data_schema)?;
+        let buffer = crate::file_group::reader_v2::adapter::build_reader(
+            self.v2_reader_configs(&options)?,
+            self.storage.clone(),
+            &base_file_path,
+            None,
+            log_file_paths,
+            file_slice.partition_path.clone(),
+            None,
+            Some(data_schema),
+            requested_schema,
+            self.completion_gate_inputs.clone(),
+            None,
+            Default::default(),
+        )?
+        .scan_logs_by_key()
+        .await?;
+        keys.iter()
+            .map(|key| buffer.deletes_by_ordering(key))
+            .collect()
+    }
+
     /// Which merge implementation serves this read.
     ///
     /// A metadata table is always served by version 1 whatever the setting

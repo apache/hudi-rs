@@ -70,6 +70,9 @@ pub struct RecordLocation {
     pub instant_time: String,
     /// The partition holding the file group.
     pub partition_path: String,
+    /// Whether the file group's log files delete the record, with an ordering value that a new
+    /// row has to be merged with: append it to this file group. Only the simple index sets it.
+    pub is_deleted: bool,
 }
 
 /// A file group holding stored copies of requested keys: the positions, in the requested keys,
@@ -135,7 +138,10 @@ pub trait HoodieIndex {
     /// for a key the table does not hold. Both indexes look a key up by its
     /// record key in every partition. The simple index resolves a key stored in
     /// several partitions to the copy in the key's own partition, or with no
-    /// copy there to a copy in another partition. The record index is global
+    /// copy there to a copy in another partition. With no copy at all, it
+    /// returns the file group in the key's own partition whose log files delete
+    /// the key with an ordering value, as [`RecordLocation::is_deleted`], on a
+    /// table that merges by event time. The record index is global
     /// and holds one location per record key, which it returns whatever
     /// partition the key names.
     async fn tag_location(
@@ -264,7 +270,8 @@ pub fn for_table(table: &Table) -> TableIndex {
 /// This is the index the table's writes tag keys with. A writer that routes
 /// rows to the write handles itself looks keys up the same way, all keys of a
 /// commit in one [`HoodieIndex::tag_location`] call: the simple index reads
-/// every latest file slice once per call, and the record index reads only the
+/// every latest file slice once per call, and again the log files of a
+/// partition with keys it did not find, and the record index reads only the
 /// shards the keys hash to.
 ///
 /// # Example
