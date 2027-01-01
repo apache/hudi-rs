@@ -61,6 +61,45 @@ impl FromStr for QueryType {
     }
 }
 
+/// Config value for [`HudiReadConfig::TimelineHolesResolutionPolicy`].
+///
+/// Controls how incremental reads on timeline layout v1 (table version 6) handle
+/// a hollow commit — an incomplete (requested or inflight) commit that precedes
+/// a later completed commit. On timeline layout v2 (table version 8 and later),
+/// incremental windows bound completion times so this policy has no effect.
+///
+/// Canonical strings are `FAIL` (default) and `BLOCK`; [`FromStr`] accepts
+/// case-insensitive forms. `USE_TRANSITION_TIME` is not yet implemented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, AsRefStr)]
+pub enum TimelineHolesResolutionPolicy {
+    /// Fail the incremental read when a hollow commit exists on the timeline.
+    #[default]
+    #[strum(serialize = "FAIL")]
+    Fail,
+    /// Block the incremental read before the earliest hollow commit, returning
+    /// only completed commits strictly before it.
+    #[strum(serialize = "BLOCK")]
+    Block,
+}
+
+impl Display for TimelineHolesResolutionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_ref())
+    }
+}
+
+impl FromStr for TimelineHolesResolutionPolicy {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "FAIL" => Ok(Self::Fail),
+            "BLOCK" => Ok(Self::Block),
+            _ => Err(InvalidValue(s.to_string())),
+        }
+    }
+}
+
 /// Configurations for reading Hudi tables.
 ///
 /// **Example**
@@ -110,6 +149,11 @@ pub enum HudiReadConfig {
     /// Defaults to the greatest completion time among completed commits, i.e.
     /// everything committed so far.
     EndTimestamp,
+
+    /// Policy for resolving timeline holes during incremental reads on timeline
+    /// layout v1 (table version 6). Accepted values: `FAIL` (default), `BLOCK`.
+    /// See [`TimelineHolesResolutionPolicy`].
+    TimelineHolesResolutionPolicy,
 
     /// Number of input partitions to read the data in parallel.
     ///
@@ -233,7 +277,8 @@ impl HudiReadConfig {
             | Self::ScanMaxMemorySize
             | Self::FileGroupReaderVersion
             | Self::MergeUseRecordPositions
-            | Self::UseSecondaryIndex => ReadConfigScope::TableOrRead,
+            | Self::UseSecondaryIndex
+            | Self::TimelineHolesResolutionPolicy => ReadConfigScope::TableOrRead,
         }
     }
 
@@ -266,6 +311,7 @@ impl HudiReadConfig {
             // its own spelling would ignore what the writer was told.
             Self::MergeUseRecordPositions => "hoodie.merge.use.record.positions",
             Self::UseSecondaryIndex => "hoodie.read.use.secondary.index",
+            Self::TimelineHolesResolutionPolicy => "hoodie.read.timeline.holes.resolution.policy",
         }
     }
 }
@@ -355,6 +401,11 @@ impl ConfigParser for HudiReadConfig {
             HudiReadConfig::UseSecondaryIndex => Some(HudiConfigValue::Boolean(false)),
             HudiReadConfig::StreamBatchSize => Some(HudiConfigValue::UInteger(1024usize)),
             HudiReadConfig::FileSliceReadConcurrency => Some(HudiConfigValue::UInteger(4usize)),
+            HudiReadConfig::TimelineHolesResolutionPolicy => Some(HudiConfigValue::String(
+                TimelineHolesResolutionPolicy::default()
+                    .as_ref()
+                    .to_string(),
+            )),
             _ => None,
         }
     }
@@ -368,6 +419,9 @@ impl ConfigParser for HudiReadConfig {
         match self {
             Self::QueryType => get_result
                 .and_then(QueryType::from_str)
+                .map(|v| HudiConfigValue::String(v.as_ref().to_string())),
+            Self::TimelineHolesResolutionPolicy => get_result
+                .and_then(TimelineHolesResolutionPolicy::from_str)
                 .map(|v| HudiConfigValue::String(v.as_ref().to_string())),
             Self::AsOfTimestamp => get_result.map(|v| HudiConfigValue::String(v.to_string())),
             Self::StartTimestamp => get_result.map(|v| HudiConfigValue::String(v.to_string())),
@@ -581,5 +635,55 @@ mod tests {
             format!("{}", HudiReadConfig::QueryType),
             "hoodie.read.query.type"
         );
+        assert_eq!(
+            format!("{}", HudiReadConfig::TimelineHolesResolutionPolicy),
+            "hoodie.read.timeline.holes.resolution.policy"
+        );
+        assert_eq!(format!("{}", TimelineHolesResolutionPolicy::Fail), "FAIL");
+        assert_eq!(format!("{}", TimelineHolesResolutionPolicy::Block), "BLOCK");
+    }
+
+    #[test]
+    fn timeline_holes_resolution_policy_parses_and_defaults() {
+        let empty = HashMap::new();
+        let default_val: String = HudiReadConfig::TimelineHolesResolutionPolicy
+            .parse_value_or_default(&empty)
+            .into();
+        assert_eq!(default_val, "FAIL");
+
+        for (raw, expected) in [
+            ("FAIL", "FAIL"),
+            ("fail", "FAIL"),
+            ("BLOCK", "BLOCK"),
+            ("block", "BLOCK"),
+            (" Block ", "BLOCK"),
+        ] {
+            let options = HashMap::from([(
+                HudiReadConfig::TimelineHolesResolutionPolicy
+                    .as_ref()
+                    .to_string(),
+                raw.to_string(),
+            )]);
+            let actual: String = HudiReadConfig::TimelineHolesResolutionPolicy
+                .parse_value(&options)
+                .unwrap()
+                .into();
+            assert_eq!(actual, expected);
+        }
+
+        for invalid in ["USE_TRANSITION_TIME", "bogus", ""] {
+            let options = HashMap::from([(
+                HudiReadConfig::TimelineHolesResolutionPolicy
+                    .as_ref()
+                    .to_string(),
+                invalid.to_string(),
+            )]);
+            assert!(matches!(
+                HudiReadConfig::TimelineHolesResolutionPolicy
+                    .parse_value(&options)
+                    .unwrap_err(),
+                InvalidValue(_)
+            ));
+        }
     }
 }

@@ -45,7 +45,7 @@ use crate::schema::resolver::{
 use crate::statistics::estimator::FileStatsEstimator;
 use crate::storage::Storage;
 use crate::timeline::builder::TimelineBuilder;
-use crate::timeline::instant::{Action, State};
+use crate::timeline::instant::{Action, State, instant_time_sort_key};
 use crate::timeline::loader::{PrelistedTimeline, TimelineLoader};
 use crate::timeline::log_placement::{LogPlacementCache, LogPlacementReader};
 use crate::timeline::selector::TimelineSelector;
@@ -427,6 +427,28 @@ impl Timeline {
             .chain(&self.pending_compactions)
             .map(String::as_str)
             .min()
+    }
+
+    /// The earliest pending commit (`commit`, `deltacommit`, or `replacecommit`,
+    /// excluding pending clusterings) that precedes at least one completed
+    /// commit, or `None` when no such hollow commit exists.
+    ///
+    /// Mirrors Java's `TimelineUtils.handleHollowCommitIfNeeded` detection on
+    /// timeline layout v1 (table version 6). A pending commit after the latest
+    /// completed commit is not a hole and returns `None`.
+    pub(crate) fn earliest_hollow_commit(&self) -> Option<&str> {
+        let first_pending = self
+            .pending_instants
+            .iter()
+            .filter(|ts| !self.listed.pending_clusterings.iter().any(|c| c == *ts))
+            .min_by(|a, b| instant_time_sort_key(a).cmp(&instant_time_sort_key(b)))
+            .map(String::as_str)?;
+        let first_pending_key = instant_time_sort_key(first_pending);
+        let has_completed_after = self
+            .completed_commits
+            .iter()
+            .any(|commit| instant_time_sort_key(&commit.requested_time) > first_pending_key);
+        has_completed_after.then_some(first_pending)
     }
 
     /// The inputs the log-block scan needs to tell a committed instant from one
@@ -1917,5 +1939,58 @@ mod tests {
         let view = derived.create_view_as_of(second).await.unwrap();
         assert!(view.is_committed(archived));
         assert!(!view.is_committed(first));
+    }
+
+    #[tokio::test]
+    async fn test_earliest_hollow_commit_detection() {
+        let base_url = SampleTable::V6Nonpartitioned.url_to_cow();
+        let mut timeline = create_test_timeline(base_url).await;
+        let instant = |timestamp: &str, action: Action, state: State| Instant {
+            requested_time: timestamp.to_string(),
+            completion_time: None,
+            action,
+            state,
+            epoch_millis: 0,
+        };
+
+        // No pending commits -> no hole.
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::Commit, State::Completed),
+            instant("20240102000000000", Action::Commit, State::Completed),
+        ]);
+        assert_eq!(timeline.earliest_hollow_commit(), None);
+
+        // Latest pending commit (after all completed) -> not a hole.
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::Commit, State::Completed),
+            instant("20240102000000000", Action::Commit, State::Completed),
+            instant("20240103000000000", Action::Commit, State::Inflight),
+        ]);
+        assert_eq!(timeline.earliest_hollow_commit(), None);
+
+        // Pending compaction between completed commits -> not a commit hole.
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::DeltaCommit, State::Completed),
+            instant("20240102000000000", Action::Compaction, State::Inflight),
+            instant("20240103000000000", Action::DeltaCommit, State::Completed),
+        ]);
+        assert_eq!(timeline.earliest_hollow_commit(), None);
+
+        // Multiple pending commits before completed commits -> returns earliest hole.
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::Commit, State::Completed),
+            instant("20240102000000000", Action::Commit, State::Requested),
+            instant("20240103000000000", Action::Commit, State::Completed),
+            instant("20240104000000000", Action::Commit, State::Inflight),
+            instant("20240105000000000", Action::Commit, State::Completed),
+        ]);
+        assert_eq!(timeline.earliest_hollow_commit(), Some("20240102000000000"));
+
+        // Pending commit before the first completed commit -> hole at earliest pending.
+        timeline.set_active_instants(vec![
+            instant("20240101000000000", Action::Commit, State::Inflight),
+            instant("20240102000000000", Action::Commit, State::Completed),
+        ]);
+        assert_eq!(timeline.earliest_hollow_commit(), Some("20240101000000000"));
     }
 }

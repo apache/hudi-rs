@@ -49,7 +49,7 @@ use crate::Result;
 use crate::config::ConfigParser;
 use crate::config::HudiConfigs;
 use crate::config::internal::HudiInternalConfig;
-use crate::config::read::HudiReadConfig;
+use crate::config::read::{HudiReadConfig, TimelineHolesResolutionPolicy};
 use crate::config::table::HudiTableConfig::PartitionFields;
 use crate::config::table::{BaseFileFormatValue, HudiTableConfig, TableTypeValue};
 use crate::error::CoreError;
@@ -1351,6 +1351,29 @@ impl Table {
         Ok(self.hudi_configs.get_or_default(config).into())
     }
 
+    /// Resolve the timeline holes resolution policy for an incremental read.
+    /// Per-read `options.hudi_options` override table-level configs; invalid
+    /// values fail rather than falling back to the default.
+    fn timeline_holes_resolution_policy(
+        &self,
+        options: &ReadOptions,
+    ) -> Result<TimelineHolesResolutionPolicy> {
+        let config = HudiReadConfig::TimelineHolesResolutionPolicy;
+        if let Some(raw) = options.hudi_options.get(config.as_ref()) {
+            return Ok(raw.parse::<TimelineHolesResolutionPolicy>()?);
+        }
+        let value: String = self
+            .hudi_configs
+            .try_get(config)?
+            .map(String::from)
+            .unwrap_or_else(|| {
+                TimelineHolesResolutionPolicy::default()
+                    .as_ref()
+                    .to_string()
+            });
+        Ok(value.parse::<TimelineHolesResolutionPolicy>()?)
+    }
+
     fn is_base_file_only(&self, options: &ReadOptions) -> crate::Result<bool> {
         Ok(!self.is_mor() || options.is_read_optimized()?)
     }
@@ -2642,6 +2665,7 @@ impl Table {
                 }
             }
             QueryType::Incremental => {
+                let holes_policy = self.timeline_holes_resolution_policy(&options)?;
                 // `_hoodie_commit_time` is the only record of which rows of a
                 // rewritten file a commit changed. Java's `IncrementalRelationV1/V2`
                 // and the MOR relations refuse it for the same reason.
@@ -2651,7 +2675,7 @@ impl Table {
                 };
                 self.refuse_window_predating_active_timeline(&options, &start, &end)
                     .await?;
-                self.resolve_incremental_window(options, &start, &end)
+                self.resolve_incremental_window(options, &start, &end, holes_policy)
             }
         }
     }
@@ -2682,10 +2706,44 @@ impl Table {
         options: ReadOptions,
         start: &str,
         end: &str,
+        holes_policy: TimelineHolesResolutionPolicy,
     ) -> Result<ReadOptions> {
-        let admitted = self
+        // Timeline holes resolution applies only to timeline layout v1 (table
+        // version 6), matching Spark's `IncrementalRelationV1`. Layout v2
+        // (table version 8+) bounds completion times, so a commit that
+        // finishes late falls into a later window without leaving a hole.
+        let hollow_cutoff = if !self.timeline.is_layout_two() {
+            if let Some(hollow_ts) = self.timeline.earliest_hollow_commit() {
+                let key = HudiReadConfig::TimelineHolesResolutionPolicy.as_ref();
+                match holes_policy {
+                    TimelineHolesResolutionPolicy::Fail => {
+                        return Err(CoreError::Timeline(format!(
+                            "Found hollow commit '{hollow_ts}' before a completed commit. \
+                             Set '{key}=BLOCK' to read completed commits before '{hollow_ts}'."
+                        )));
+                    }
+                    TimelineHolesResolutionPolicy::Block => {
+                        log::warn!(
+                            "Found hollow commit '{hollow_ts}' with '{key}=BLOCK'; \
+                             no data will be returned at or after '{hollow_ts}' until it completes."
+                        );
+                        Some(hollow_ts)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut admitted = self
             .timeline
             .get_completed_commits_in_range(Some(start), Some(end))?;
+        if let Some(hollow_ts) = hollow_cutoff {
+            let hollow_key = instant_time_sort_key(hollow_ts);
+            admitted.retain(|instant| instant_time_sort_key(&instant.requested_time) < hollow_key);
+        }
 
         let mut prepared = options
             .clone()
@@ -2698,11 +2756,15 @@ impl Table {
                 .iter()
                 .map(|instant| instant.requested_time.as_str()),
         )?;
+        let window_end = match (hollow_cutoff, admitted.last()) {
+            (Some(_), Some(last)) => last.requested_time.as_str(),
+            _ => end,
+        };
         prepared.hudi_options.insert(
             HudiInternalConfig::IncrementalWindowEnd
                 .as_ref()
                 .to_string(),
-            end.to_string(),
+            window_end.to_string(),
         );
         if let (Some(first), Some(last)) = (admitted.first(), admitted.last()) {
             // The start bound is exclusive, so step below the earliest admitted
@@ -2717,6 +2779,16 @@ impl Table {
                 HudiReadConfig::EndTimestamp.as_ref().to_string(),
                 last.requested_time.clone(),
             );
+        } else if hollow_cutoff.is_some() {
+            // Blocked before the hollow commit with no completed commits left
+            // in the window: clear bounds so slice planners return empty
+            // instead of planning commits past the hole.
+            prepared
+                .hudi_options
+                .remove(HudiReadConfig::StartTimestamp.as_ref());
+            prepared
+                .hudi_options
+                .remove(HudiReadConfig::EndTimestamp.as_ref());
         }
         Ok(prepared)
     }
@@ -9409,6 +9481,314 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_read_v6_hollow_commit_fail_and_block() -> Result<()> {
+        let path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let baseline = Table::new(&path).await?;
+        assert!(
+            !baseline.timeline.is_layout_two(),
+            "fixture must use timeline layout v1"
+        );
+        let commits = &baseline.timeline.completed_commits;
+        assert!(
+            commits.len() >= 2,
+            "fixture must have at least two completed commits"
+        );
+        let c0 = commits[0].requested_time.clone();
+        let c1 = commits[1].requested_time.clone();
+
+        // Baseline rows from only the first commit vs full incremental window.
+        let first_only_rows: usize = baseline
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_end_timestamp(&c0),
+            )
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        let full_rows: usize = baseline
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(first_only_rows > 0 && full_rows > first_only_rows);
+
+        // Insert a non-latest inflight commit strictly between c0 and c1.
+        let hollow_ts = instant_time_minus_one(&c1);
+        assert!(hollow_ts.as_str() > c0.as_str() && hollow_ts.as_str() < c1.as_str());
+        std::fs::write(
+            PathBuf::from(&path)
+                .join(".hoodie")
+                .join(format!("{hollow_ts}.commit.inflight")),
+            b"",
+        )
+        .unwrap();
+
+        let table = Table::new(&path).await?;
+
+        // Default policy (FAIL) must fail rather than reading past the hollow commit.
+        let err = table
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await
+            .expect_err("default FAIL policy must reject non-latest inflight commit");
+        assert!(
+            matches!(err, CoreError::Timeline(_))
+                && err.to_string().contains(&hollow_ts)
+                && err
+                    .to_string()
+                    .contains("hoodie.read.timeline.holes.resolution.policy"),
+            "unexpected error: {err}"
+        );
+
+        // BLOCK must return only commits strictly before the hollow commit.
+        let blocked_rows: usize = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_hudi_option("hoodie.read.timeline.holes.resolution.policy", "BLOCK"),
+            )
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(blocked_rows, first_only_rows);
+
+        // BLOCK with start at c0 leaves no commits strictly before the hollow commit.
+        let after_c0_opts = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_start_timestamp(&c0)
+            .with_hudi_option(
+                HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                "BLOCK",
+            );
+        assert!(table.read(&after_c0_opts).await?.is_empty());
+        assert!(table.get_file_slices(&after_c0_opts).await?.is_empty());
+        {
+            use futures::TryStreamExt;
+            let streamed: Vec<_> = table
+                .get_file_slices_stream(&after_c0_opts)
+                .await?
+                .try_collect()
+                .await?;
+            assert!(streamed.is_empty());
+        }
+
+        // Table-level BLOCK succeeds, and per-read FAIL overrides it.
+        let block_table = TableBuilder::from_base_uri(&path)
+            .with_hudi_option(
+                HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                "BLOCK",
+            )
+            .build()
+            .await?;
+        let table_level_rows: usize = block_table
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(table_level_rows, first_only_rows);
+
+        let override_err = block_table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_hudi_option(
+                        HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                        "FAIL",
+                    ),
+            )
+            .await
+            .expect_err("per-read FAIL must override table-level BLOCK");
+        assert!(matches!(override_err, CoreError::Timeline(_)));
+
+        // Invalid policy fails with Config error (per-read and table-level).
+        let invalid_err = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_hudi_option(
+                        HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                        "USE_TRANSITION_TIME",
+                    ),
+            )
+            .await
+            .expect_err("unsupported policy must error");
+        assert!(matches!(invalid_err, CoreError::Config(_)));
+
+        let invalid_table = TableBuilder::from_base_uri(&path)
+            .with_hudi_option(
+                HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                "BOGUS",
+            )
+            .build()
+            .await?;
+        let invalid_table_err = invalid_table
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await
+            .expect_err("invalid table-level policy must error");
+        assert!(matches!(invalid_table_err, CoreError::Config(_)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_read_v6_hollow_commit_before_first_completed_and_latest_inflight()
+    -> Result<()> {
+        // 1. Latest inflight commit (after all completed commits) is NOT a hole.
+        let latest_path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let baseline = Table::new(&latest_path).await?;
+        let full_rows: usize = baseline
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(full_rows > 0);
+        std::fs::write(
+            PathBuf::from(&latest_path)
+                .join(".hoodie")
+                .join("20990101000000000.commit.inflight"),
+            b"",
+        )
+        .unwrap();
+        let latest_table = Table::new(&latest_path).await?;
+        let rows: usize = latest_table
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, full_rows);
+
+        // 2. Non-latest pending compaction is NOT a commit hole.
+        let compaction_path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let c1 = baseline.timeline.completed_commits[1]
+            .requested_time
+            .clone();
+        let compaction_ts = instant_time_minus_one(&c1);
+        std::fs::write(
+            PathBuf::from(&compaction_path)
+                .join(".hoodie")
+                .join(format!("{compaction_ts}.compaction.inflight")),
+            b"",
+        )
+        .unwrap();
+        let compaction_table = Table::new(&compaction_path).await?;
+        let compaction_rows: usize = compaction_table
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(compaction_rows, full_rows);
+
+        // 3. Pending requested commit before the very first completed commit:
+        //    FAIL errors and BLOCK returns empty rows and empty file slices.
+        let earliest_path = SampleTable::V6Nonpartitioned.path_to_cow_fresh();
+        let c0 = baseline.timeline.completed_commits[0]
+            .requested_time
+            .clone();
+        let before_c0 = instant_time_minus_one(&c0);
+        std::fs::write(
+            PathBuf::from(&earliest_path)
+                .join(".hoodie")
+                .join(format!("{before_c0}.commit.requested")),
+            b"",
+        )
+        .unwrap();
+        let earliest_table = Table::new(&earliest_path).await?;
+        assert!(matches!(
+            earliest_table
+                .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+                .await
+                .unwrap_err(),
+            CoreError::Timeline(_)
+        ));
+        let block_opts = ReadOptions::new()
+            .with_query_type(QueryType::Incremental)
+            .with_hudi_option(
+                HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                "BLOCK",
+            );
+        assert!(earliest_table.read(&block_opts).await?.is_empty());
+        assert!(
+            earliest_table
+                .get_file_slices(&block_opts)
+                .await?
+                .is_empty()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_incremental_read_layout_v2_ignores_hollow_commit_policy() -> Result<()> {
+        let path = SampleTable::V9TxnsNonpartMeta.path_to_cow_fresh();
+        let baseline = Table::new(&path).await?;
+        assert!(
+            baseline.timeline.is_layout_two(),
+            "fixture must use timeline layout v2"
+        );
+        let commits = &baseline.timeline.completed_commits;
+        assert!(commits.len() >= 2);
+        let c1 = commits[1].requested_time.clone();
+        let full_rows: usize = baseline
+            .read(&ReadOptions::new().with_query_type(QueryType::Incremental))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(full_rows > 0);
+
+        // Place a non-latest inflight commit in `.hoodie/timeline/` (layout v2).
+        let inflight_ts = instant_time_minus_one(&c1);
+        std::fs::write(
+            PathBuf::from(&path)
+                .join(".hoodie")
+                .join("timeline")
+                .join(format!("{inflight_ts}.commit.inflight")),
+            b"",
+        )
+        .unwrap();
+
+        let table = Table::new(&path).await?;
+        // Default FAIL and explicit BLOCK are both no-ops on layout v2.
+        for policy in [None, Some("FAIL"), Some("BLOCK")] {
+            let mut opts = ReadOptions::new().with_query_type(QueryType::Incremental);
+            if let Some(p) = policy {
+                opts = opts
+                    .with_hudi_option(HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(), p);
+            }
+            let rows: usize = table
+                .read(&opts)
+                .await?
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(rows, full_rows, "policy={policy:?}");
+        }
+
+        // Invalid policy value still fails fast on layout v2.
+        let err = table
+            .read(
+                &ReadOptions::new()
+                    .with_query_type(QueryType::Incremental)
+                    .with_hudi_option(
+                        HudiReadConfig::TimelineHolesResolutionPolicy.as_ref(),
+                        "BOGUS",
+                    ),
+            )
+            .await
+            .expect_err("invalid policy must still error on layout v2");
+        assert!(matches!(err, CoreError::Config(_)));
+
         Ok(())
     }
 }
