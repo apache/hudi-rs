@@ -124,6 +124,14 @@ pub(super) async fn rewrite(
         .map(|group| crate::write::markers::Marker::create(&group.partition, &group.out_name))
         .collect();
     crate::write::markers::write_markers(storage.as_ref(), instant, &planned_markers).await?;
+    // Bounded, and done before any data file is put (#1444).
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        groups.iter().map(|group| group.partition.clone()),
+        instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
 
     // Phase 1 (sequential): slice + prepare each group.
     let mut group_prepared: Vec<(usize, Vec<RecordBatch>, String)> = Vec::new();
@@ -136,8 +144,8 @@ pub(super) async fn rewrite(
         for row in &group.rows {
             row_group_file_ids.insert(*row, group.file_id.clone());
         }
-        crate::write::ensure_partition_metadata(storage.as_ref(), &group.partition, instant)
-            .await?;
+        // crate::write::ensure_partition_metadata(storage.as_ref(), &group.partition, instant)
+        //     .await?;
         let prepared = prepare_batches_for_write(
             &table.hudi_configs,
             std::slice::from_ref(&partition_batch),
@@ -1039,15 +1047,16 @@ pub(super) async fn commit_merge_plans(
         instant.to_string(),
         planned_markers,
     );
-    for partition in plans
-        .iter()
-        .map(|p| p.partition.clone())
-        .chain(new_groups.iter().map(|g| g.partition.clone()))
-        .collect::<HashSet<_>>()
-    {
-        crate::write::ensure_partition_metadata(storage.as_ref(), &partition, instant).await?;
-    }
-
+    crate::write::ensure_partition_metadata_bulk(
+        storage.as_ref(),
+        plans
+            .iter()
+            .map(|p| p.partition.clone())
+            .chain(new_groups.iter().map(|g| g.partition.clone())),
+        instant,
+        crate::write::write_task_parallelism(table),
+    )
+    .await?;
     // All file work on one bounded pool: merge workers + new-group encoders.
     let mut tasks: Vec<futures::future::BoxFuture<'static, Result<MergeOutput>>> = Vec::new();
     let mut plan_meta = Vec::with_capacity(plans.len());

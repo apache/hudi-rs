@@ -1222,7 +1222,7 @@ async fn test_partitioned_copy_on_write_upsert_requests() {
         ]),
         "{report}"
     );
-    assert_eq!(serial_round_trips(&requests), 18, "{report}");
+    assert_eq!(serial_round_trips(&requests), 17, "{report}");
 }
 
 /// The requests of a staged commit of `files` files, spread over
@@ -1668,4 +1668,49 @@ async fn test_pending_clustering_plan_requests() {
         *expected.entry("GET timeline".to_string()).or_default() += 1;
         assert_eq!(with.1, expected, "mor={mor}\n{}\n{}", without.0, with.0);
     }
+}
+/// The partition metadata checks of a copy-on-write upsert run together, and
+/// finish before the first data file is put (#1444).
+#[tokio::test]
+async fn test_cow_upsert_round_trips_before_data_do_not_grow_with_partitions() {
+    let mut depths = Vec::new();
+    for partitions in [2, 10] {
+        let ((), requests) = requests_on(
+            async |dir| partitioned_written_table(dir, TableTypeValue::CopyOnWrite).await,
+            async |table: &mut Table| {
+                // One insert into each of `partitions` new partitions.
+                let cities: Vec<String> = (0..partitions).map(|i| format!("p{i}")).collect();
+                let cities: Vec<&str> = cities.iter().map(String::as_str).collect();
+                let batch = batch_in(&ids(1000..1000 + partitions), 3, &cities);
+                table.upsert([batch]).await.unwrap();
+            },
+        )
+        .await;
+        let report = report("cow upsert", &requests);
+        let is_metadata = |r: &Request| r.path.ends_with(".hoodie_partition_metadata");
+        // `target` calls the partition metadata file a data file too.
+        let first_data_put = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Put && target(&r.path) == "data file")
+            .filter(|r| !is_metadata(r))
+            .map(|r| r.start)
+            .min()
+            .unwrap();
+        let metadata_puts: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.kind == RequestKind::Put && is_metadata(r))
+            .collect();
+        assert_eq!(metadata_puts.len(), partitions, "{report}");
+        assert!(
+            metadata_puts.iter().all(|r| r.end <= first_data_put),
+            "{report}"
+        );
+        let before: Vec<Request> = requests
+            .iter()
+            .filter(|r| r.end <= first_data_put)
+            .cloned()
+            .collect();
+        depths.push(serial_round_trips(&before));
+    }
+    assert_eq!(depths[0], depths[1]);
 }
