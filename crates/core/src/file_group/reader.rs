@@ -1015,12 +1015,9 @@ impl FileGroupReader {
             .collect::<Result<Vec<String>>>()?;
         let options = ReadOptions::new().with_projection([MetaField::RecordKey.as_ref()]);
         let data_schema = self
-            .v2_slice_schema(&base_file_path, &log_file_paths, &options)
+            .resolved_data_schema(&base_file_path, &log_file_paths)
             .await?;
-        let requested_schema = match &data_schema {
-            Some(schema) => self.v2_requested_schema(&options, schema)?,
-            None => None,
-        };
+        let requested_schema = self.v2_requested_schema(&options, &data_schema)?;
         let buffer = crate::file_group::reader_v2::adapter::build_reader(
             self.v2_reader_configs(&options)?,
             self.storage.clone(),
@@ -1029,7 +1026,7 @@ impl FileGroupReader {
             log_file_paths,
             file_slice.partition_path.clone(),
             None,
-            data_schema,
+            Some(data_schema),
             requested_schema,
             self.completion_gate_inputs.clone(),
             None,
