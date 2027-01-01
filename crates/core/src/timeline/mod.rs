@@ -940,17 +940,21 @@ impl Timeline {
             Some(timestamp),
         )?;
         let instants = selector.select(self)?;
-        let replaced_file_groups =
-            bounded_in_order(&instants, TIMELINE_READ_CONCURRENCY, |instant| async {
-                let metadata = self.get_instant_metadata(instant).await?;
-                replaced_file_groups_from_replace_commit(&metadata)
-            })
-            .await?;
-
         let mut file_groups: HashSet<FileGroup> = HashSet::new();
-        for replaced in replaced_file_groups {
-            file_groups.extend(replaced);
+
+        for chunk in instants.chunks(TIMELINE_READ_CONCURRENCY) {
+            let replaced_file_groups =
+                bounded_in_order(chunk, TIMELINE_READ_CONCURRENCY, |instant| async {
+                    let metadata = self.get_instant_metadata(instant).await?;
+                    replaced_file_groups_from_replace_commit(&metadata)
+                })
+                .await?;
+
+            for replaced in replaced_file_groups {
+                file_groups.extend(replaced);
+            }
         }
+
         Ok(file_groups)
     }
 
@@ -1073,47 +1077,49 @@ impl Timeline {
             &self.hudi_configs,
         );
 
-        let contributions = bounded_in_order(&commits, TIMELINE_READ_CONCURRENCY, |commit| async {
-            let metadata = self.get_instant_metadata(commit).await?;
-
-            let contribution = file_groups_from_commit_metadata_with_estimator(
-                &metadata,
-                &completion_time_view,
-                estimator,
-            )?;
-
-            let replaced = if commit.is_replacecommit() {
-                Some(replaced_file_groups_from_replace_commit(&metadata)?)
-            } else {
-                None
-            };
-
-            Ok((contribution, replaced))
-        })
-        .await?;
-
         let mut file_groups: HashSet<FileGroup> = HashSet::new();
         let mut replaced_file_groups: HashSet<FileGroup> = HashSet::new();
 
-        for (contribution, replaced) in contributions {
-            file_groups.merge(contribution.file_groups)?;
+        for chunk in commits.chunks(TIMELINE_READ_CONCURRENCY) {
+            let contributions =
+                bounded_in_order(chunk, TIMELINE_READ_CONCURRENCY, |commit| async {
+                    let metadata = self.get_instant_metadata(commit).await?;
 
-            // A delta commit that only appends names no base file, so it
-            // contributes no slice — but the file group it touched still
-            // changed in the range, and the caller reads it as of the range's
-            // end. Carry the identity alone.
-            for unattached in contribution.unattached_log_files {
-                let touched = FileGroup::new(unattached.file_id, unattached.partition);
-                if !file_groups.contains(&touched) {
-                    file_groups.insert(touched);
+                    let contribution = file_groups_from_commit_metadata_with_estimator(
+                        &metadata,
+                        &completion_time_view,
+                        estimator,
+                    )?;
+
+                    let replaced = if commit.is_replacecommit() {
+                        Some(replaced_file_groups_from_replace_commit(&metadata)?)
+                    } else {
+                        None
+                    };
+
+                    Ok((contribution, replaced))
+                })
+                .await?;
+
+            for (contribution, replaced) in contributions {
+                file_groups.merge(contribution.file_groups)?;
+
+                // A delta commit that only appends names no base file, so it
+                // contributes no slice — but the file group it touched still
+                // changed in the range, and the caller reads it as of the range's
+                // end. Carry the identity alone.
+                for unattached in contribution.unattached_log_files {
+                    let touched = FileGroup::new(unattached.file_id, unattached.partition);
+                    if !file_groups.contains(&touched) {
+                        file_groups.insert(touched);
+                    }
+                }
+
+                if let Some(replaced) = replaced {
+                    replaced_file_groups.extend(replaced);
                 }
             }
-
-            if let Some(replaced) = replaced {
-                replaced_file_groups.extend(replaced);
-            }
         }
-
         Ok(file_groups
             .difference(&replaced_file_groups)
             .cloned()
