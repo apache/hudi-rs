@@ -67,7 +67,7 @@ apache-avro-derive = { version = "0.21" }
 datafusion = { version = "55.2", default-features = false }
 datafusion-expr = { version = "55.2" }
 datafusion-common = { version = "55.2" }
-datafusion-physical-expr = { version = "55.2" }
+datafusion-physical-expr = { version = "56.1" }
 datafusion-ffi = { version = "55.2" }
 
 # serde
