@@ -22,7 +22,7 @@ use arrow::array::{
 };
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::TimestampNanosecondType;
-use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::pyarrow::{FromPyArrow, IntoPyArrow, Table as ArrowTable, ToPyArrow};
@@ -1969,11 +1969,17 @@ impl HudiTable {
         py: Python,
     ) -> PyResult<HudiWriteResult> {
         let updates = if let Ok(dict) = updates.cast::<PyDict>() {
-            let schema = py.detach(|| {
-                rt().block_on(self.inner.get_schema())
-                    .map_err(PythonError::from)
+            let schema = py.detach(|| match rt().block_on(self.inner.get_schema()) {
+                Err(CoreError::SchemaNotFound(_))
+                    if self.inner.get_timeline().get_latest_commit_time().is_err() =>
+                {
+                    // Not an early return: `update` rereads the timeline, which may hold
+                    // another writer's commit by now.
+                    Ok(None)
+                }
+                schema => schema.map(Some).map_err(PythonError::from),
             })?;
-            one_row_batch_from_dict(py, &schema, dict)?
+            one_row_batch_from_dict(py, schema.as_ref(), dict)?
         } else {
             let batches = to_batches(updates)?;
             let Some(first) = batches.first() else {
@@ -2735,11 +2741,12 @@ fn collect_stream(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 }
 
 /// Build the one-row `SET` batch for `update`, typing each value by the
-/// table schema so that e.g. a Python int lands in a float64 column.
+/// table schema so that e.g. a Python int lands in a float64 column. Without a
+/// schema, on a table with no commit yet, pyarrow infers the types.
 #[cfg(not(tarpaulin_include))]
 fn one_row_batch_from_dict(
     py: Python,
-    schema: &Schema,
+    schema: Option<&Schema>,
     updates: &Bound<'_, PyDict>,
 ) -> PyResult<RecordBatch> {
     if updates.is_empty() {
@@ -2757,10 +2764,21 @@ fn one_row_batch_from_dict(
                 key.repr().map(|r| r.to_string()).unwrap_or_default()
             ))
         })?;
-        let field = schema.field_with_name(&name).map_err(|_| {
-            PyValueError::new_err(format!("update column '{name}' is not in the table schema"))
-        })?;
         let value = unwrap_scalars(&value, &pa.getattr(intern!(py, "Scalar"))?)?;
+        let field = if let Some(schema) = schema {
+            schema.field_with_name(&name).cloned().map_err(|_| {
+                PyValueError::new_err(format!("update column '{name}' is not in the table schema"))
+            })?
+        } else {
+            let array = pa.call_method1(intern!(py, "array"), (PyList::new(py, [&value])?,))?;
+            let inferred = array.getattr(intern!(py, "type"))?;
+            let data_type = match DataType::from_pyarrow_bound(&inferred)? {
+                // The writer refuses the null type, which is all a `None` gives.
+                DataType::Null => DataType::Utf8,
+                data_type => data_type,
+            };
+            Field::new(&name, data_type, true)
+        };
         let kwargs = PyDict::new(py);
         kwargs.set_item(intern!(py, "type"), field.data_type().to_pyarrow(py)?)?;
         let array = pa
@@ -2794,7 +2812,7 @@ fn one_row_batch_from_dict(
             )));
         }
         columns.push(make_array(ArrayData::from_pyarrow_bound(&array)?));
-        fields.push(field.clone());
+        fields.push(field);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
         .map_err(|e| PyValueError::new_err(format!("invalid `updates`: {e}")))

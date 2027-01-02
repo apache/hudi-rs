@@ -444,6 +444,27 @@ def test_update_no_match_creates_no_commit(tmp_path):
     assert len(table.get_timeline().get_completed_commits()) == commits
 
 
+@pytest.mark.parametrize("table_type", ["cow", "mor"])
+def test_update_and_delete_before_first_commit(tmp_path, table_type):
+    path = str(tmp_path / "trips")
+    table = HudiTable.create(path, record_key="id", table_type=table_type)
+    for res in (
+        table.delete("fare > 1"),
+        table.update("fare > 1", {"fare": 2.0}),
+        table.update("fare > 1", {"fare": None}),
+        table.update("fare > 1", pa.record_batch({"fare": [2.0]})),
+    ):
+        assert (res.requested_time, res.num_writes) == (None, 0)
+    with pytest.raises(ValueError, match="at least one column"):
+        table.update("fare > 1", {})
+    with pytest.raises(HudiCoreError, match="cannot SET"):
+        table.update("fare > 1", {"id": "t1"})
+
+    # A handle opened before another one's first commit still updates its rows.
+    HudiTable(path).append(pa.table({"id": ["t1"], "fare": [3.0]}))
+    assert table.update("fare > 1", {"fare": 2.0}).num_updates == 1
+
+
 def test_update_rejects_bad_set(tmp_path):
     table = new_table(tmp_path)
     with pytest.raises(

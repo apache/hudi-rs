@@ -746,7 +746,11 @@ pub async fn delete_filter(table: &mut Table, filter: Filter) -> Result<WriteRes
     ensure_rewrite_supported(table)?;
     // The columns a read returns: a table that does not populate meta fields has
     // no `_hoodie_*` column to match.
-    let schema = table.data_schema_for_read().await?;
+    let schema = table.get_read_schema(&ReadOptions::new()).await?;
+    if schema.fields().is_empty() {
+        // No commit and no create schema yet, so there is no row to match.
+        return Ok(WriteResult::default());
+    }
     validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
     let clustering = std::sync::Arc::new(PendingClustering::of_listed(table).await?);
     let instant = request_rewrite_instant(table, "DELETE", RewriteKind::Commit).await?;
@@ -799,10 +803,12 @@ pub async fn update_filter(
         return mor_update_filter(table, filter, updates).await;
     }
     ensure_rewrite_supported(table)?;
-    validate_fields_against_schemas(
-        std::slice::from_ref(&filter),
-        [&table.data_schema_for_read().await?],
-    )?;
+    let schema = table.get_read_schema(&ReadOptions::new()).await?;
+    if schema.fields().is_empty() {
+        // No commit and no create schema yet, so there is no row to match.
+        return Ok(WriteResult::default());
+    }
+    validate_fields_against_schemas(std::slice::from_ref(&filter), [&schema])?;
     let schema = table.get_schema_with_meta_fields().await?;
     let meta: HashSet<&str> = MetaField::field_names_with_operation()
         .into_iter()
