@@ -69,15 +69,18 @@ pub fn parse_data_for_options(data: &Bytes, split_chars: &str) -> Result<HashMap
             continue;
         }
         let mut parts = trimmed_line.splitn(2, |c| split_chars.contains(c));
-        let key = parts
-            .next()
-            .ok_or(ParseLine(format!(
-                "Missing key in config line: {trimmed_line}"
-            )))?
-            .trim()
-            .to_owned();
-        let value = parts.next().unwrap_or("").trim().to_owned();
-        options.insert(key, value);
+        let raw_key = parts.next().ok_or(ParseLine(format!(
+            "Missing key in config line: {trimmed_line}"
+        )))?;
+        let key = raw_key.trim().to_owned();
+        let mut value = parts.next().unwrap_or("").trim();
+        // In `key = value` the space splits first, but `=` is still the separator, as in Java.
+        if split_chars.contains('=')
+            && trimmed_line[raw_key.len()..].starts_with(char::is_whitespace)
+        {
+            value = value.strip_prefix('=').map_or(value, str::trim_start);
+        }
+        options.insert(key, value.to_owned());
     }
 
     Ok(options)
@@ -219,5 +222,30 @@ mod tests {
             result["hoodie.keygen.timebased.input.dateformat"],
             r"yyyy-MM-dd'T'HH\:mm\:ss"
         );
+    }
+
+    #[test]
+    fn test_parse_data_spaces_around_equals() {
+        let data = Bytes::from(
+            "a = 1\n\
+             b\t=\t2\n\
+             c =3\n\
+             d= 4\n\
+             e 5\n\
+             f ==6\n\
+             g =",
+        );
+        let result = parse_data_for_options(&data, " \t=").unwrap();
+        let expected = [
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+            ("d", "4"),
+            ("e", "5"),
+            ("f", "=6"),
+            ("g", ""),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        assert_eq!(result, HashMap::from(expected));
     }
 }
