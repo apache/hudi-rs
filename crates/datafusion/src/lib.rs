@@ -1620,8 +1620,12 @@ impl HudiTableFactory {
             })
             .collect();
 
-        // options from the command take precedence
-        options.extend(cmd.options.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // options from the command take precedence; the SQL planner adds `format.` to keys
+        // without a dot, such as the storage option `aws_region`
+        options.extend(cmd.options.iter().map(|(k, v)| {
+            let key = k.strip_prefix("format.").unwrap_or(k);
+            (key.to_string(), v.clone())
+        }));
 
         Ok(options)
     }
@@ -3328,6 +3332,44 @@ mod tests {
                 "session setting {setting}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_create_external_table_passes_options_under_their_own_keys() {
+        let factory: Arc<dyn TableProviderFactory> = Arc::new(HudiTableFactory::new());
+        let state = datafusion::execution::session_state::SessionStateBuilder::new()
+            .with_default_features()
+            .with_table_factories(HashMap::from([("HUDI".to_string(), factory)]))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE t STORED AS HUDI LOCATION '{}' OPTIONS (\
+             'aws_region' 'region-from-options', \
+             'hoodie.read.input.partitions' '3', \
+             '{SCHEMA_FORCE_VIEW_TYPES}' 'false')",
+            V6Nonpartitioned.path_to_cow()
+        ))
+        .await
+        .unwrap();
+
+        let provider = ctx.table_provider("t").await.unwrap();
+        let snapshot = provider
+            .downcast_ref::<HudiDataSource>()
+            .unwrap()
+            .snapshot();
+        assert_eq!(
+            snapshot
+                .table
+                .storage_options()
+                .get("aws_region")
+                .map(String::as_str),
+            Some("region-from-options")
+        );
+        assert_eq!(snapshot.get_input_partitions(), 3);
+        assert_eq!(
+            snapshot.schema.field_with_name("name").unwrap().data_type(),
+            &DataType::Utf8
+        );
     }
 
     /// Every column reads the same values with view types on and off, on the
