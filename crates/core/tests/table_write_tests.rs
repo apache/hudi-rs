@@ -3314,6 +3314,55 @@ async fn test_update_zero_matches_is_noop() {
     );
 }
 
+/// Before its first commit a table without a create schema has no columns to check a filter
+/// against, and no row to match.
+#[tokio::test]
+async fn test_update_and_delete_before_first_commit_are_noops() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type)
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+
+        let deleted = table.delete("value > 1").await.unwrap();
+        assert_eq!(deleted, hudi_core::WriteResult::default());
+        let updated = table.update("value > 1", set_value(0)).await.unwrap();
+        assert_eq!(updated, hudi_core::WriteResult::default());
+
+        // An update no table accepts is still refused.
+        let key = batch(vec![("a", 1)]);
+        let error = table.update("value > 1", key).await.unwrap_err();
+        assert!(error.to_string().contains("cannot SET"), "{error}");
+        assert_no_instant(dir.path());
+    }
+}
+
+#[tokio::test]
+async fn test_update_and_delete_before_first_commit_check_the_create_schema() {
+    let dir = tempdir().unwrap();
+    let schema = r#"{"type": "record", "name": "record", "fields": [
+        {"name": "id", "type": "string"}, {"name": "value", "type": "long"}]}"#;
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_option(HudiTableConfig::CreateSchema, schema)
+        .create()
+        .await
+        .unwrap();
+
+    let error = table.delete("nope > 1").await.unwrap_err();
+    assert!(error.to_string().contains("'nope' not found"), "{error}");
+    let error = table.update("nope > 1", set_value(0)).await.unwrap_err();
+    assert!(error.to_string().contains("'nope' not found"), "{error}");
+
+    let deleted = table.delete("value > 1").await.unwrap();
+    assert_eq!(deleted, hudi_core::WriteResult::default());
+}
+
 #[tokio::test]
 async fn test_update_rejects_multi_row_set_batch() {
     let dir = tempdir().unwrap();
