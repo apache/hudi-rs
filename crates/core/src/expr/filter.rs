@@ -25,11 +25,13 @@ use crate::expr::ExprOperator;
 use crate::statistics::ColumnStatistics;
 use arrow_arith::boolean;
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayAccessor, ArrayRef, BooleanArray, Datum, Scalar, StringArray};
+use arrow_array::{Array, ArrayAccessor, ArrayRef, BooleanArray, Datum, Scalar, StringArray};
 use arrow_buffer::BooleanBuffer;
+use arrow_cast::parse::string_to_datetime;
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use chrono::{NaiveTime, Timelike, Utc};
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -394,11 +396,54 @@ pub fn col(name: impl Into<String>) -> FilterField {
     FilterField::new(name)
 }
 
+/// Fails when casting `literal` to the column's type rounded or cut it, such as `10.005`
+/// for a `decimal(10,2)` column: comparing with the altered value matches other rows.
+fn ensure_cast_keeps_value(column: &str, literal: &str, cast: &dyn Array) -> Result<()> {
+    let data_type = cast.data_type();
+    let altered = match data_type {
+        DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..) => {
+            // Hudi decimals have at most 38 digits, so this holds both exactly.
+            let wide = DataType::Decimal256(76, 38);
+            let exact = cast_with_options(
+                &StringArray::from(vec![literal]),
+                &wide,
+                &CastOptions::default(),
+            )?;
+            let stored = cast_with_options(cast, &wide, &CastOptions::default())?;
+            neq(&exact, &stored)?.value(0)
+        }
+        DataType::Date32 | DataType::Date64 => {
+            string_to_datetime(&Utc, literal).is_ok_and(|time| time.time() != NaiveTime::MIN)
+        }
+        DataType::Timestamp(unit, _) => {
+            let nanos_per_unit = match unit {
+                TimeUnit::Second => 1_000_000_000,
+                TimeUnit::Millisecond => 1_000_000,
+                TimeUnit::Microsecond => 1_000,
+                TimeUnit::Nanosecond => 1,
+            };
+            string_to_datetime(&Utc, literal)
+                .is_ok_and(|time| time.nanosecond() % nanos_per_unit != 0)
+        }
+        _ => false,
+    };
+    if altered {
+        return Err(CoreError::Schema(format!(
+            "Filter value '{literal}' is more precise than column '{column}' of type {data_type}"
+        )));
+    }
+    Ok(())
+}
+
 /// A [`Filter`] resolved against a schema, with its values cast to the column's type.
 ///
 /// Created with `SchemableFilter::try_from((filter, &schema))`, which fails with
-/// [`CoreError::Schema`] when the column is missing or a value cannot be cast, and
-/// with [`CoreError::Unsupported`] when the column is a Variant.
+/// [`CoreError::Schema`] when the column is missing, a value cannot be cast, or the cast
+/// would round or truncate it, and with [`CoreError::Unsupported`] when the column is a
+/// Variant.
 #[derive(Debug, Clone)]
 pub struct SchemableFilter {
     /// The schema field the filter applies to.
@@ -432,7 +477,11 @@ impl TryFrom<(Filter, &Schema)> for SchemableFilter {
         let values: Result<Vec<_>> = filter
             .values
             .iter()
-            .map(|v| Self::cast_value(&[v.as_str()], arrow_field.data_type()))
+            .map(|v| {
+                let value = Self::cast_value(&[v.as_str()], arrow_field.data_type())?;
+                ensure_cast_keeps_value(field_name, v, value.get().0)?;
+                Ok(value)
+            })
             .collect();
 
         Ok(SchemableFilter {
@@ -1295,6 +1344,29 @@ mod tests {
                 vec!["a,b\\c"],
                 "operator {op:?} round-trip"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_refuses_a_value_more_precise_than_the_column() -> Result<()> {
+        let decimal = DataType::Decimal128(10, 2);
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        for (data_type, value, accepted) in [
+            (&decimal, "10.005", false),
+            (&decimal, "-10.005", false),
+            (&decimal, "10.500", true),
+            (&decimal, "10", true),
+            (&DataType::Date32, "2024-01-02T12:00:00", false),
+            (&DataType::Date32, "2024-01-02T00:00:00", true),
+            (&DataType::Date32, "2024-01-02", true),
+            (&millis, "2024-01-01T12:00:00.0005", false),
+            (&millis, "2024-01-01T12:00:00.001000", true),
+        ] {
+            let schema = Schema::new(vec![Field::new("v", data_type.clone(), true)]);
+            let filter = Filter::try_from(("v", "<=", value))?;
+            let bound = SchemableFilter::try_from((filter, &schema));
+            assert_eq!(bound.is_ok(), accepted, "{data_type} {value}: {bound:?}");
         }
         Ok(())
     }
