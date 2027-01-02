@@ -20,7 +20,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray, StructArray};
+use arrow::array::{
+    Array, BooleanArray, Decimal128Array, Int32Array, Int64Array, StringArray, StructArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use hudi_core::config::error::ConfigError;
@@ -3124,6 +3126,46 @@ async fn test_delete_by_non_key_column_scan() {
         rows_by_id(&table.read(&ReadOptions::new()).await.unwrap()),
         vec![("a".to_string(), 1)]
     );
+}
+
+/// `10.005` rounds to `10.01` in a `decimal(10,2)` column, which must not delete that row.
+#[tokio::test]
+async fn test_delete_by_filter_refuses_a_value_more_precise_than_the_column() {
+    for table_type in [TableTypeValue::CopyOnWrite, TableTypeValue::MergeOnRead] {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path().to_str().unwrap())
+            .with_table_name("trips")
+            .with_table_type(table_type.clone())
+            .with_record_key_fields(["id"])
+            .create()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal128(10, 2), false),
+        ]));
+        let prices = Decimal128Array::from(vec![1000, 1001])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let rows = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(prices),
+            ],
+        )
+        .unwrap();
+        table.append([rows]).await.unwrap();
+
+        let error = table.delete("price = 10.005").await.unwrap_err();
+        assert!(
+            error.to_string().contains("more precise"),
+            "{table_type:?}: {error}"
+        );
+        let batches = table.read(&ReadOptions::new()).await.unwrap();
+        let num_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(num_rows, 2, "{table_type:?}");
+    }
 }
 
 /// A row whose filter column is null does not match the filter.

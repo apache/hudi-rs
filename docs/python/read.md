@@ -107,9 +107,11 @@ print(batches[0].schema.names)
 
 `filters` is a list of `(column, operator, value)` tuples, combined with AND. The column and
 operator are strings, and so is the value, except that `IN` and `NOT IN` also take a list or
-tuple of strings. The value is converted to the column's type. Filters on partition columns skip whole partitions;
-on a copy-on-write table, or a read-optimized read, filters on other columns also skip files
-whose column statistics rule them out; and every filter is applied to the rows returned.
+tuple of strings. The value is converted to the column's type, and one the type cannot hold
+exactly, such as `10.005` for a `decimal(10,2)` column, is an error. Filters on partition columns
+skip whole partitions; on a copy-on-write table, or a read-optimized read, filters on other columns
+also skip files whose column statistics rule them out; and every filter is applied to the rows
+returned.
 
 ```python
 batches = table.read(HudiReadOptions(filters=[("city", "!=", "la"), ("fare", ">", "15")]))
