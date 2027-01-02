@@ -1414,3 +1414,67 @@ async fn test_write_with_metadata_table_disabled_updates_it() {
         [("b".to_string(), 2)]
     );
 }
+
+/// The stats count what the read returns: not the base files an upsert or an
+/// overwrite superseded and no clean has removed, nor those of later commits.
+/// Each snapshot here is the one file the estimate samples, so it is exact.
+#[tokio::test]
+async fn test_compute_table_stats_counts_only_the_files_the_snapshot_reads() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut table = Table::create(path)
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .create()
+        .await
+        .unwrap();
+    let ids: Vec<String> = (0..100).map(|i| format!("k{i}")).collect();
+    let rows = |n: usize| batch(ids[..n].iter().map(|id| (id.as_str(), 1)).collect());
+    let num_rows = async |options: &ReadOptions| {
+        let table = Table::new(path).await.unwrap();
+        let (num_rows, _) = table.compute_table_stats(Some(options)).await.unwrap();
+        num_rows
+    };
+    let latest = ReadOptions::new();
+
+    table.append([rows(50)]).await.unwrap();
+    let first = table.get_timeline().get_latest_commit_time().unwrap();
+    assert_eq!(num_rows(&latest).await, 50);
+
+    table.upsert([rows(100)]).await.unwrap();
+    assert_eq!(num_rows(&latest).await, 100);
+    assert_eq!(
+        num_rows(&latest.clone().with_as_of_timestamp(&first)).await,
+        50
+    );
+
+    table.overwrite([rows(10)]).await.unwrap();
+    assert_eq!(num_rows(&latest).await, 10);
+}
+
+#[tokio::test]
+async fn test_compute_table_stats_with_partition_filter_counts_matching_partitions() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path().to_str().unwrap())
+        .with_table_name("trips")
+        .with_record_key_fields(["id"])
+        .with_partition_fields(["city"])
+        .create()
+        .await
+        .unwrap();
+    table
+        .append([partitioned_batch(vec![
+            ("a", "nyc", 1),
+            ("b", "nyc", 2),
+            ("c", "sf", 3),
+        ])])
+        .await
+        .unwrap();
+
+    // The estimate samples the file of `nyc`, so its row count is exact.
+    let options = ReadOptions::new()
+        .with_filters([("city", "=", "nyc")])
+        .unwrap();
+    let (num_rows, _) = table.compute_table_stats(Some(&options)).await.unwrap();
+    assert_eq!(num_rows, 2);
+}

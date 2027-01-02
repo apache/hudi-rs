@@ -391,10 +391,11 @@ A table with no completed commits yields empty `Vec` / `List` for eager reads an
 
 Reader APIs documented here are the supported public surface as of this release. The `FileGroupReader` direct-paths APIs are still labeled experimental in the README; expect minor signature evolution before they finalize.
 
-`compute_table_stats(options)` returns `(estimated_num_rows, estimated_total_byte_size)` for **snapshot queries only**. The estimates are derived from base file on-disk sizes in the metadata table (MDT), scaled by a compression ratio and average row size sampled from one Parquet footer. Returns `None` when:
+`compute_table_stats(options)` returns `(estimated_num_rows, estimated_total_byte_size)` for **snapshot queries only**. Both count only the base files of the slices `get_file_slices(options)` returns, so the as-of timestamp and the filters apply, and superseded or replaced base files are left out. The estimates are derived from base file on-disk sizes in the metadata table (MDT), scaled by a compression ratio and average row size sampled from one Parquet footer. Returns `None` when:
 
 - The MDT is not enabled. A fallback to full table file listing is intentionally omitted — scanning every file to compute planning stats would cost as much as the read itself. Tables that want snapshot stats should enable the metadata table.
 - The base file format is non-Parquet or footer sampling fails.
+- The file slices cannot be planned, or none of them has a base file.
 - The query type is **incremental**. Commit metadata does not reliably carry base file sizes for all commit types — MOR delta commits record the log file size in `fileSizeInBytes`, not the base file size. A mix of COW/compaction commits (with base file sizes) and delta commits (without) would produce misleading partial stats, so `None` is returned unconditionally for incremental queries.
 
 For I/O cost estimation (on-disk base + log file sizes), use `FileSlice::total_size_bytes()` instead.
